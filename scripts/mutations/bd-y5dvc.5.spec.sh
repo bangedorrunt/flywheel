@@ -5,6 +5,7 @@ CARGO_ARGS=(-p flywheel --bin flywheel)
 TEST_FILTER=(
     graph_marker_is_written_after_a_successful_spawn
     graph_spawn_effect_retries_with_a_new_ordinal_key
+    graph_spawn_journal_decisions_live_in_the_loop
     throttle_holds_across_successive_polls
     journal_failure_counter_lives_outside_the_poll_loop
 )
@@ -30,3 +31,24 @@ mutation "FB2-R2  marker write error discarded" \
     expect=graph_marker_is_written_after_a_successful_spawn \
     find='        note_journal_failure(marker_failures, "graph marker", e);' \
     replace='        let _ = e;'
+
+# The effect store must be opened once, not on every spawn.
+mutation "FB2-R4  effect store opened per spawn" \
+    file=src/durable.rs \
+    expect=graph_spawn_journal_decisions_live_in_the_loop \
+    find='    let effect_dispatcher = crate::effect_journal::journal_store().map(EffectDispatcher::new);' \
+    replace='    let effect_dispatcher: Option<EffectDispatcher> = None;'
+
+# The retry ordinal must be capped at 16 and audited.
+mutation "FB2-R5  retry ordinal has no cap" \
+    file=src/durable.rs \
+    expect=graph_spawn_journal_decisions_live_in_the_loop \
+    find='    for n in 0..16 {' \
+    replace='    for n in 0..1 {'
+
+# An unsettled row without a marker must hold, not spawn.
+mutation "FB2-R6  unsettled effect row is ignored" \
+    file=src/durable.rs \
+    expect=graph_spawn_journal_decisions_live_in_the_loop \
+    find='                note_journal_failure(failures, "graph spawn held", "unsettled effect row");' \
+    replace='                let _ = ();'

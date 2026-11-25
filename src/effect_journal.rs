@@ -357,7 +357,12 @@ fn dispatch_once(
 /// Journal one graph-vehicle spawn through the shared dispatcher. The caller
 /// supplies the request (including the retry ordinal in its key) and the
 /// provider; this is the only bridge from a sync spawn path to the journal.
-#[cfg(test)]
+pub(crate) fn effect_state(store: &WorkflowEffectStore, key: &str) -> Result<Option<EffectState>> {
+    let store = store.clone();
+    let key = key.to_string();
+    submit_journal_wait(async move { Ok(store.get_effect(&key).await?.map(|row| row.state)) })
+}
+
 pub(crate) fn dispatch_spawn_request(
     dispatcher: &EffectDispatcher,
     req: &DispatchRequest,
@@ -1572,12 +1577,8 @@ mod tests {
     /// The production sender really delivers through the in-process toron
     /// mailbox — the plane `corr` requires.
     #[tokio::test]
-    #[expect(
-        clippy::await_holding_lock,
-        reason = "ENV_LOCK serializes process-wide env for this test; the guard intentionally spans the awaited send"
-    )]
     async fn in_process_mailbox_sender_delivers_a_workflow_message() {
-        let _env = crate::config::ENV_LOCK.lock().expect("ENV_LOCK poisoned");
+        let _env = crate::config::lock_env();
         let prev_agent = std::env::var_os("AGENT_NAME");
         unsafe { std::env::set_var("AGENT_NAME", "JournalRelay") };
         let (_dir, store) = test_store().await;

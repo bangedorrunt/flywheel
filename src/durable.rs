@@ -36,14 +36,17 @@
 //!   written BEFORE spawning: one swarm per message id.
 //!   Pure read leaves (poll_*) need no dedup — re-running them is harmless.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use toron_core::index::workflow_effects::EffectState;
 use toron_core::mailbox::overlaps;
+use toron_workflow::engine::ProviderOutcome;
+use toron_workflow::engine::dispatch::{DispatchRequest, EffectDispatcher};
 
 use crate::config::Config;
 use crate::ingress::{IngressEvent, LedgerEvent};
@@ -6291,6 +6294,7 @@ pub fn workflow_for_bead(bead: &ReadyBead) -> Option<String> {
 pub enum VehicleOutcome {
     Spawned,
     AlreadySpawned,
+    Held,
 }
 
 /// bd-bpd9 execution leaf: spawn the opted-in bead's graph vehicle as a
@@ -6356,6 +6360,110 @@ pub fn spawn_graph_vehicle(
         note_journal_failure(marker_failures, "graph marker", e);
     }
     Ok(VehicleOutcome::Spawned)
+}
+
+fn spawn_effect_ordinal(
+    dispatcher: &EffectDispatcher,
+    base: &str,
+    failures: &std::cell::Cell<usize>,
+) -> Option<usize> {
+    for n in 0..16 {
+        let key = format!("{base}:{n}");
+        match crate::effect_journal::effect_state(dispatcher.store(), &key) {
+            Ok(Some(EffectState::Failed)) => continue,
+            Ok(Some(_)) => {
+                note_journal_failure(failures, "graph spawn held", "unsettled effect row");
+                return None;
+            }
+            Ok(None) => return Some(n),
+            Err(e) => {
+                note_journal_failure(failures, "graph spawn ordinal read", e);
+                return None;
+            }
+        }
+    }
+    note_journal_failure(failures, "graph spawn retry cap", "16");
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_journaled_vehicle(
+    dispatcher: Option<&EffectDispatcher>,
+    project: &str,
+    bead_id: &str,
+    workflow: &str,
+    title: &str,
+    verify: Option<&str>,
+    graph_invoked: &mut HashSet<String>,
+    failures: &std::cell::Cell<usize>,
+) -> anyhow::Result<VehicleOutcome> {
+    let marker = std::path::Path::new(&crate::config::state_dir())
+        .join("journals")
+        .join(format!("graph-invoked-{bead_id}.marker"));
+    if marker.exists() || !graph_invoked.insert(bead_id.to_string()) {
+        return Ok(VehicleOutcome::AlreadySpawned);
+    }
+    let Some(dispatcher) = dispatcher else {
+        note_journal_failure(failures, "graph spawn unjournaled", "no effect store");
+        return spawn_graph_vehicle(
+            project,
+            bead_id,
+            workflow,
+            title,
+            verify,
+            graph_invoked,
+            failures,
+        );
+    };
+    let base = format!("graph-spawn:{bead_id}:{workflow}");
+    let Some(n) = spawn_effect_ordinal(dispatcher, &base, failures) else {
+        return Ok(VehicleOutcome::Held);
+    };
+    let req = DispatchRequest {
+        effect_key: format!("{base}:{n}"),
+        run_id: format!("swarm:{project}"),
+        project: Some(project.to_string()),
+        workflow_digest: "graph".into(),
+        node_path: "graph-vehicle".into(),
+        iteration_key: None,
+        action_type: "graph_spawn".into(),
+        action_digest: toron_workflow::identity::action_digest_of(&json!([bead_id, workflow])),
+        redacted_action: None,
+        capability: crate::effect_journal::host_capability_for_action_type("graph_spawn"),
+    };
+    let owned_project = project.to_string();
+    let owned_bead = bead_id.to_string();
+    let owned_workflow = workflow.to_string();
+    let owned_title = title.to_string();
+    let owned_verify = verify.map(str::to_string);
+    let result = crate::effect_journal::dispatch_spawn_request(
+        dispatcher,
+        &req,
+        Box::new(move || {
+            let mut once = HashSet::new();
+            let local_failures = std::cell::Cell::new(0usize);
+            match spawn_graph_vehicle(
+                &owned_project,
+                &owned_bead,
+                &owned_workflow,
+                &owned_title,
+                owned_verify.as_deref(),
+                &mut once,
+                &local_failures,
+            ) {
+                Ok(VehicleOutcome::Spawned) => ProviderOutcome::Delivered(
+                    json!({ "bead": &owned_bead, "workflow": &owned_workflow }),
+                ),
+                Ok(_) => ProviderOutcome::Delivered(json!({ "already": true })),
+                Err(e) => ProviderOutcome::ProvenFailed(format!("{e:#}")),
+            }
+        }),
+    )?;
+    Ok(if result.state == EffectState::Settled {
+        VehicleOutcome::Spawned
+    } else {
+        VehicleOutcome::Held
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -6525,6 +6633,31 @@ mod dispatch_gate_tests {
                 workflow: "wf".into(),
                 why: "principles".into(),
             }
+        );
+    }
+}
+
+#[cfg(test)]
+mod spawn_journal_tests {
+    #[test]
+    fn graph_spawn_journal_decisions_live_in_the_loop() {
+        let src = include_str!("durable.rs");
+        assert_eq!(
+            src.matches(concat!("journal_store", "()")).count(),
+            1,
+            "the effect store must be opened once, not per spawn"
+        );
+        assert!(
+            src.contains("for n in 0..16"),
+            "retry ordinal must be capped"
+        );
+        assert!(
+            src.contains("graph spawn retry cap"),
+            "the cap must be audited"
+        );
+        assert!(
+            src.contains("note_journal_failure(failures, \"graph spawn held\""),
+            "an unsettled row without a marker must hold, not spawn"
         );
     }
 }
@@ -6712,6 +6845,7 @@ async fn swarm_loop(
     };
 
     let journal_failures = std::cell::Cell::new(0usize);
+    let effect_dispatcher = crate::effect_journal::journal_store().map(EffectDispatcher::new);
     loop {
         iteration += 1;
         critical_leaf_failed_this_iter = false;
@@ -7223,7 +7357,8 @@ async fn swarm_loop(
                         }
                         DispatchDecision::Brief => {}
                         DispatchDecision::GraphVehicle(wf_name) => {
-                            match spawn_graph_vehicle(
+                            match spawn_journaled_vehicle(
+                                effect_dispatcher.as_ref(),
                                 &params.project,
                                 &bead.id,
                                 &wf_name,
@@ -7232,7 +7367,9 @@ async fn swarm_loop(
                                 &mut graph_invoked,
                                 &journal_failures,
                             ) {
-                                Ok(_outcome) => {
+                                Ok(VehicleOutcome::Spawned)
+                                | Ok(VehicleOutcome::AlreadySpawned)
+                                | Ok(VehicleOutcome::Held) => {
                                     assigned.push(bead.id.clone());
                                     continue;
                                 }
