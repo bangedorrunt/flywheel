@@ -6562,6 +6562,32 @@ mod journal_failure_tests {
     }
 
     #[test]
+    fn journal_failure_counter_lives_outside_the_poll_loop() {
+        let src = include_str!("durable.rs");
+        let loop_pos = src.find("\n    loop {\n").expect("poll loop");
+        let cell_pos = src
+            .find("let journal_failures = std::cell::Cell::new(0usize);")
+            .expect("counter");
+        assert!(
+            cell_pos < loop_pos,
+            "the failure counter must survive across polls"
+        );
+    }
+
+    #[test]
+    fn throttle_holds_across_successive_polls() {
+        let failures = std::cell::Cell::new(0usize);
+        let audits: Vec<bool> = (0..5)
+            .map(|_| {
+                let prior = failures.get();
+                failures.set(prior.saturating_add(1));
+                should_audit_journal_failure(prior)
+            })
+            .collect();
+        assert_eq!(audits, vec![true, true, true, false, true]);
+    }
+
+    #[test]
     fn journal_failure_count_advances_without_stopping() {
         let failures = std::cell::Cell::new(0usize);
         for _ in 0..5 {
@@ -6654,6 +6680,7 @@ async fn swarm_loop(
         }
     };
 
+    let journal_failures = std::cell::Cell::new(0usize);
     loop {
         iteration += 1;
         critical_leaf_failed_this_iter = false;
@@ -7776,7 +7803,6 @@ async fn swarm_loop(
         }
         swarm.states = states.clone();
         let now = authority.now_unix();
-        let journal_failures = std::cell::Cell::new(0usize);
         let fold = |swarm: &mut LoopModel,
                     ws_msg: crate::workspace::Msg,
                     journal: LoopMsg|
