@@ -126,7 +126,7 @@ fn sort_channel_views(views: &mut [ChannelEventView]) {
     views.sort_by(|a, b| {
         b.created_at_secs
             .cmp(&a.created_at_secs)
-            .then_with(|| b.id.cmp(&a.id))
+            .then_with(|| a.id.cmp(&b.id))
     });
 }
 
@@ -2629,13 +2629,13 @@ steps:
     fn same_second_channel_views_order_by_event_id() {
         let views = [
             super::ChannelEventView {
-                id: "a".into(),
+                id: "z".into(),
                 kind: super::CHANNEL_METADATA,
                 content: "{}".into(),
                 created_at_secs: 1_700_000_000,
             },
             super::ChannelEventView {
-                id: "z".into(),
+                id: "a".into(),
                 kind: super::CHANNEL_METADATA,
                 content: "{}".into(),
                 created_at_secs: 1_700_000_000,
@@ -2643,12 +2643,12 @@ steps:
         ];
         let mut views = views;
         super::sort_channel_views(&mut views);
-        assert_eq!(views[0].id, "z", "same second must tie-break by event id");
+        assert_eq!(views[0].id, "a", "NIP-01: lowest id wins a same-second tie");
     }
 
     #[test]
     fn same_stamp_manifests_order_by_stable_id() {
-        let manifests = ["a", "z"].map(|id| super::CoalitionManifest {
+        let manifests = ["z", "a"].map(|id| super::CoalitionManifest {
             id: id.into(),
             goal: "g".into(),
             run_id: "r".into(),
@@ -2666,6 +2666,9 @@ steps:
         });
         let mut manifests = manifests;
         super::sort_manifests(&mut manifests);
-        assert_eq!(manifests[0].id, "z", "same stamp must tie-break by id");
+        assert_eq!(
+            manifests[0].id, "a",
+            "same stamp must order by ascending id"
+        );
     }
 }
