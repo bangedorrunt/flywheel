@@ -6651,6 +6651,89 @@ mod dispatch_gate_tests {
 }
 
 #[cfg(test)]
+mod durable_sim_tests {
+    use super::*;
+
+    fn dispatch(bead: &str) -> LoopMsg {
+        LoopMsg::Dispatch {
+            bead_id: bead.into(),
+            agent_status: "idle".into(),
+            force: false,
+        }
+    }
+
+    #[test]
+    fn b2_a_pending_dispatch_is_not_repeated() {
+        let model = LoopModel::default();
+        let (first, _) = tick(&model, &dispatch("bd-x"));
+        assert_eq!(
+            first.per_bead_phase.get("bd-x"),
+            Some(&LoopPhase::Dispatched)
+        );
+        let (second, _) = tick(&first, &dispatch("bd-x"));
+        assert_eq!(
+            second.per_bead_phase.get("bd-x"),
+            Some(&LoopPhase::Dispatched),
+            "a pending dispatch is not moved to a second dispatch"
+        );
+    }
+
+    #[test]
+    fn b3_a_terminal_phase_emits_no_further_actions() {
+        let mut model = LoopModel::default();
+        model
+            .per_bead_phase
+            .insert("bd-done".into(), LoopPhase::Complete);
+        for msg in [
+            dispatch("bd-done"),
+            LoopMsg::Tick { now: 42 },
+            LoopMsg::WaveGate {
+                bead_id: "bd-done".into(),
+            },
+        ] {
+            let (_, actions) = tick(&model, &msg);
+            assert!(
+                !actions.iter().any(|a| matches!(
+                    a,
+                    LoopAction::Send { .. }
+                        | LoopAction::DispatchImmediate { .. }
+                        | LoopAction::PinStamp { .. }
+                )),
+                "a terminal bead emits no dispatch-side action: {actions:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn b4_the_same_seed_replays_the_same_action_trace() {
+        fn trace(seed: u64) -> Vec<String> {
+            let mut model = LoopModel::default();
+            let mut out = Vec::new();
+            let mut state = seed;
+            for _ in 0..24 {
+                state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+                let msg = match (state >> 33) % 3 {
+                    0 => dispatch("bd-a"),
+                    1 => LoopMsg::Tick { now: state },
+                    _ => LoopMsg::WaveGate {
+                        bead_id: "bd-b".into(),
+                    },
+                };
+                let (next, actions) = tick(&model, &msg);
+                model = next;
+                out.push(format!("{actions:?}"));
+            }
+            out
+        }
+        assert_eq!(
+            trace(2026),
+            trace(2026),
+            "the same seed must replay the same action trace"
+        );
+    }
+}
+
+#[cfg(test)]
 mod spawn_journal_tests {
     use super::*;
     use toron_core::index::workflow_effects::WorkflowEffectStore;
