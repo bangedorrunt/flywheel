@@ -1720,11 +1720,11 @@ fn hosted_subscribers(
 ///
 /// GS-062: `watch.last_event_age_s` is **event-only** — under Quiet wake
 /// (heartbeats alive, no lines) this is `null`/stale while `wake.class=Quiet`.
-fn hosted_watch_age(fw_state: &std::path::Path, hosted: &[String]) -> Option<u64> {
+fn hosted_watch_age(fw_state: &std::path::Path, hosted: &[String], now_secs: u64) -> Option<u64> {
     hosted
         .iter()
         .filter_map(|h| hosted_workspace(h))
-        .filter_map(|ws| doorbell_rt::watchbeat::event_age_secs(fw_state, ws))
+        .filter_map(|ws| doorbell_rt::watchbeat::event_age_secs(fw_state, ws, now_secs))
         .min()
 }
 
@@ -2011,7 +2011,7 @@ fn health_body(app: &AppState) -> String {
         degraded.push("standby_with_known_workspaces".to_string());
     }
     let (sweep_age, max_seq) = hosted_sweep_age(&app.fw_state, &hosted);
-    let watch_age = hosted_watch_age(&app.fw_state, &hosted);
+    let watch_age = hosted_watch_age(&app.fw_state, &hosted, doorbell_rt::lease::unix_now());
     let wake = hosted_wake_pipe(&app.fw_state, &hosted);
     let bins = resolved_bins();
     if !bins.toron_resolved || !bins.hc_resolved {
@@ -2118,8 +2118,10 @@ fn health_body(app: &AppState) -> String {
         degraded.push("wake_brain_dropping".to_string());
     }
     let mailbox_root = doorbell_rt::toron_data_root(None);
-    let presence_age =
-        doorbell_rt::watchbeat::file_age_secs(&doorbell_rt::presence_path(&mailbox_root));
+    let presence_age = doorbell_rt::watchbeat::file_age_secs(
+        &doorbell_rt::presence_path(&mailbox_root),
+        doorbell_rt::lease::unix_now(),
+    );
     let lease_hosted = lease_hosted_for_health(
         &hosted,
         &doorbell_rt::lease::live_leases(&app.fw_state, doorbell_rt::lease::unix_now())

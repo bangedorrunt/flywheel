@@ -206,17 +206,17 @@ pub fn last_heartbeat_ms(state_dir: &Path, workspace: &str) -> Option<u64> {
 }
 
 /// Age of the last **heartbeat** in whole seconds, or `None` when never stamped.
-pub fn age_secs(state_dir: &Path, workspace: &str) -> Option<u64> {
-    file_age_secs(&path(state_dir, workspace))
+pub fn age_secs(state_dir: &Path, workspace: &str, now_secs: u64) -> Option<u64> {
+    file_age_secs(&path(state_dir, workspace), now_secs)
 }
 
 /// Age of the last **event** in whole seconds, or `None` when never stamped.
-pub fn event_age_secs(state_dir: &Path, workspace: &str) -> Option<u64> {
-    file_age_secs(&event_path(state_dir, workspace))
+pub fn event_age_secs(state_dir: &Path, workspace: &str, now_secs: u64) -> Option<u64> {
+    file_age_secs(&event_path(state_dir, workspace), now_secs)
 }
 
 /// mtime age of an arbitrary stamped file, `None` when missing/unreadable.
-pub fn file_age_secs(path: &Path) -> Option<u64> {
+pub fn file_age_secs(path: &Path, now_secs: u64) -> Option<u64> {
     let mtime = std::fs::metadata(path)
         .ok()?
         .modified()
@@ -224,7 +224,7 @@ pub fn file_age_secs(path: &Path) -> Option<u64> {
         .duration_since(std::time::UNIX_EPOCH)
         .ok()?
         .as_secs();
-    Some(crate::lease::unix_now().saturating_sub(mtime))
+    Some(now_secs.saturating_sub(mtime))
 }
 
 #[cfg(test)]
@@ -240,11 +240,29 @@ mod tests {
     #[test]
     fn unstamped_is_unknown_not_zero() {
         let d = dir("unknown");
-        assert_eq!(age_secs(&d, "w"), None);
-        assert_eq!(event_age_secs(&d, "w"), None);
+        assert_eq!(age_secs(&d, "w", 1_700_000_000), None);
+        assert_eq!(event_age_secs(&d, "w", 1_700_000_000), None);
         assert_eq!(last_event_ms(&d, "w"), None);
         assert_eq!(last_heartbeat_ms(&d, "w"), None);
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn stale_age_uses_the_supplied_instant() {
+        let p = dir("stale").join("stamp");
+        std::fs::create_dir_all(p.parent().expect("parent")).expect("dir");
+        std::fs::write(&p, "x").expect("write");
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&p)
+            .expect("open");
+        file.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_699_999_900))
+            .expect("mtime");
+        assert_eq!(
+            file_age_secs(&p, 1_700_000_000),
+            Some(100),
+            "stale age must come from the supplied clock"
+        );
     }
 
     #[test]
@@ -270,8 +288,8 @@ mod tests {
     fn stamp_round_trips_and_is_per_workspace() {
         let d = dir("roundtrip");
         touch_heartbeat(&d, "w");
-        assert!(age_secs(&d, "w").is_some_and(|a| a < 5));
-        assert_eq!(age_secs(&d, "other"), None);
+        assert!(age_secs(&d, "w", 1_700_000_000).is_some_and(|a| a < 5));
+        assert_eq!(age_secs(&d, "other", 1_700_000_000), None);
         let _ = std::fs::remove_dir_all(&d);
     }
 

@@ -1541,7 +1541,12 @@ pub fn ensure_running(
     }
     if !comms_on
         && matches!(
-            resolve_host(state_dir, cfg_url, Some((project, workspace))),
+            resolve_host(
+                state_dir,
+                cfg_url,
+                Some((project, workspace)),
+                doorbell_rt::lease::unix_now(),
+            ),
             DoorbellHost::Proxy { .. }
         )
     {
@@ -1622,10 +1627,10 @@ pub fn resolve_host(
     state_dir: &Path,
     cfg_url: Option<String>,
     target: Option<(&str, &str)>,
+    now: u64,
 ) -> DoorbellHost {
     use doorbell_rt::lease::{deference_decision, live_leases};
     const DEFAULT_URL: &str = "http://127.0.0.1:18980";
-    let now = doorbell_rt::lease::unix_now();
     let probe = target.and_then(|(_, ws)| {
         live_leases(state_dir, now)
             .into_iter()
@@ -5193,6 +5198,7 @@ mod tests {
             &dir,
             Some(format!("http://127.0.0.1:{port}")),
             Some(("proj", "ws")),
+            1_700_000_000,
         );
         assert_eq!(host, DoorbellHost::Embedded, "dead daemon URL embeds");
         let _ = std::fs::remove_dir_all(&dir);
@@ -5223,7 +5229,7 @@ mod tests {
             serde_json::to_string(&lease).unwrap(),
         )
         .unwrap();
-        let host = resolve_host(&dir, None, Some(("proj", "ws")));
+        let host = resolve_host(&dir, None, Some(("proj", "ws")), 1_700_000_000);
         assert_eq!(
             host,
             DoorbellHost::Embedded,

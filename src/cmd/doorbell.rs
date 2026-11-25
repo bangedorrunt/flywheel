@@ -552,9 +552,12 @@ fn wake_brain_status_segment(snap: Option<doorbell_rt::wake_brain::WakeBrainSnap
 /// case arm recording is for. Mirrors the proxy's own resolve + host check
 /// so a remote (out-of-band) daemon never gains a misleading local record.
 fn proxy_targets_loopback_daemon(cfg: &Config) -> bool {
-    let crate::doorbell::DoorbellHost::Proxy { url } =
-        crate::doorbell::resolve_host(&crate::config::state_dir(), cfg.doorbell_url(), None)
-    else {
+    let crate::doorbell::DoorbellHost::Proxy { url } = crate::doorbell::resolve_host(
+        &crate::config::state_dir(),
+        cfg.doorbell_url(),
+        None,
+        doorbell_rt::lease::unix_now(),
+    ) else {
         return false;
     };
     let host = url
@@ -1366,6 +1369,7 @@ pub(crate) fn cmd_internal_doorbell(
             &crate::config::state_dir(),
             cfg.doorbell_url(),
             Some((project, workspace)),
+            doorbell_rt::lease::unix_now(),
         )
     }) {
         crate::doorbell::DoorbellHost::Proxy { url } => {

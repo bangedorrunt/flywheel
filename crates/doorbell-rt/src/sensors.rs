@@ -66,12 +66,15 @@ where
     drop(tx);
     SensorHandle { name, handle }
 }
-pub fn interval_ticker(
+pub fn interval_ticker<F>(
     name: impl Into<String>,
     tx: mpsc::Sender<BrainMsg>,
     interval: std::time::Duration,
-    make_msg: fn() -> BrainMsg,
-) -> SensorHandle {
+    make_msg: F,
+) -> SensorHandle
+where
+    F: Fn() -> BrainMsg + Send + 'static,
+{
     let name = name.into();
     let task_name = name.clone();
     let handle = tokio::spawn(async move {

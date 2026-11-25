@@ -3665,7 +3665,12 @@ pub(crate) fn ensure_doorbell_supervisor(cfg: &crate::config::Config, project: &
 /// read the same journal files either way, so output is identical without
 /// a proxy hop. Returns true when proxied.
 pub(crate) fn proxy_doorbell_verb(cfg: &Config, verb: &str, extra: &[String]) -> Result<bool> {
-    let url = match doorbell::resolve_host(&config::state_dir(), cfg.doorbell_url(), None) {
+    let url = match doorbell::resolve_host(
+        &config::state_dir(),
+        cfg.doorbell_url(),
+        None,
+        doorbell_rt::lease::unix_now(),
+    ) {
         doorbell::DoorbellHost::Proxy { url } => url,
         doorbell::DoorbellHost::Embedded => return Ok(false),
     };

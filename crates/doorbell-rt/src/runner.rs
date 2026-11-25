@@ -34,6 +34,8 @@ pub struct RunnerConfig {
     pub ack_sla_secs: u64,
     /// Daemon liveness probe; embedded passes none (it retires itself).
     pub liveness: Option<Arc<BrainLiveness>>,
+    /// Unix-seconds clock read once per ticker fire, passed in the Msg.
+    pub now: Arc<dyn Fn() -> u64 + Send + Sync>,
 }
 
 impl RunnerConfig {
@@ -44,12 +46,19 @@ impl RunnerConfig {
             sweep_secs: SWEEP_SECS,
             ack_sla_secs: ACK_SLA_SECS,
             liveness: None,
+            now: Arc::new(crate::lease::unix_now),
         }
     }
 
     /// Attach the daemon's liveness probe (embedded leaves this empty).
     pub fn with_liveness(mut self, liveness: Arc<BrainLiveness>) -> Self {
         self.liveness = Some(liveness);
+        self
+    }
+
+    /// Inject the ticker clock (tests pin it to a fixed instant).
+    pub fn with_now(mut self, now: Arc<dyn Fn() -> u64 + Send + Sync>) -> Self {
+        self.now = now;
         self
     }
 }
@@ -97,21 +106,19 @@ impl HostRunner {
         rx: mpsc::Receiver<BrainMsg>,
         config: RunnerConfig,
     ) -> Self {
+        let sweep_now = config.now.clone();
+        let sla_now = config.now.clone();
         let sweep = crate::interval_ticker(
             "sweep",
             tx.clone(),
             Duration::from_secs(config.sweep_secs),
-            || BrainMsg::Sweep {
-                now: crate::lease::unix_now(),
-            },
+            move || BrainMsg::Sweep { now: sweep_now() },
         );
         let sla = crate::interval_ticker(
             "ack-sla",
             tx.clone(),
             Duration::from_secs(config.ack_sla_secs),
-            || BrainMsg::AckSlaTick {
-                now: crate::lease::unix_now(),
-            },
+            move || BrainMsg::AckSlaTick { now: sla_now() },
         );
         let (status_tx, status_rx) = mpsc::channel(STATUS_LANE_CAP);
         Self {
@@ -210,6 +217,23 @@ mod tests {
         assert_eq!((SWEEP_SECS, ACK_SLA_SECS), (1, 60));
         assert!(daemon.liveness.is_some());
         assert!(embedded.liveness.is_none());
+    }
+
+    #[tokio::test]
+    async fn tickers_carry_the_injected_instant() {
+        let config = RunnerConfig::standard("fixed-clock").with_now(Arc::new(|| 1_700_000_000));
+        let mut runner = HostRunner::start(config);
+        let rx = runner.rx.as_mut().expect("receiver");
+        let msg = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("ticker fires")
+            .expect("message");
+        match msg {
+            BrainMsg::Sweep { now } | BrainMsg::AckSlaTick { now } => {
+                assert_eq!(now, 1_700_000_000, "ticker time comes from the clock seam")
+            }
+            other => panic!("expected a timed ticker message, got {other:?}"),
+        }
     }
 
     /// One tick per message: every Msg sent before the token fires is
