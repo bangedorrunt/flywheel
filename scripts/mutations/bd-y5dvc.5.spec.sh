@@ -50,5 +50,5 @@ mutation "FB2-R5  retry ordinal has no cap" \
 mutation "FB2-R6  unsettled effect row is ignored" \
     file=src/durable.rs \
     expect=graph_spawn_journal_decisions_live_in_the_loop \
-    find='                note_journal_failure(failures, "graph spawn held", "unsettled effect row");' \
-    replace='                let _ = ();'
+    find='                note_journal_failure(failures, "graph spawn held", why);' \
+    replace='                let _ = why;'

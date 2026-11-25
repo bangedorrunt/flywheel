@@ -38,7 +38,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -6311,7 +6311,7 @@ pub fn spawn_graph_vehicle(
     title: &str,
     verify: Option<&str>,
     graph_invoked: &mut std::collections::HashSet<String>,
-    marker_failures: &std::cell::Cell<usize>,
+    marker_failures: &AtomicUsize,
 ) -> anyhow::Result<VehicleOutcome> {
     let marker = std::path::Path::new(&crate::config::state_dir())
         .join("journals")
@@ -6365,14 +6365,19 @@ pub fn spawn_graph_vehicle(
 fn spawn_effect_ordinal(
     dispatcher: &EffectDispatcher,
     base: &str,
-    failures: &std::cell::Cell<usize>,
+    failures: &AtomicUsize,
 ) -> Option<usize> {
     for n in 0..16 {
         let key = format!("{base}:{n}");
         match crate::effect_journal::effect_state(dispatcher.store(), &key) {
             Ok(Some(EffectState::Failed)) => continue,
-            Ok(Some(_)) => {
-                note_journal_failure(failures, "graph spawn held", "unsettled effect row");
+            Ok(Some(state)) => {
+                let why = if state == EffectState::Settled {
+                    "spawned, marker missing"
+                } else {
+                    "unsettled effect row"
+                };
+                note_journal_failure(failures, "graph spawn held", why);
                 return None;
             }
             Ok(None) => return Some(n),
@@ -6395,16 +6400,26 @@ fn spawn_journaled_vehicle(
     title: &str,
     verify: Option<&str>,
     graph_invoked: &mut HashSet<String>,
-    failures: &std::cell::Cell<usize>,
+    failures: std::sync::Arc<AtomicUsize>,
 ) -> anyhow::Result<VehicleOutcome> {
     let marker = std::path::Path::new(&crate::config::state_dir())
         .join("journals")
         .join(format!("graph-invoked-{bead_id}.marker"));
-    if marker.exists() || !graph_invoked.insert(bead_id.to_string()) {
+    if marker.exists() || graph_invoked.contains(bead_id) {
+        let _ = spawn_graph_vehicle(
+            project,
+            bead_id,
+            workflow,
+            title,
+            verify,
+            graph_invoked,
+            &failures,
+        );
         return Ok(VehicleOutcome::AlreadySpawned);
     }
+    graph_invoked.insert(bead_id.to_string());
     let Some(dispatcher) = dispatcher else {
-        note_journal_failure(failures, "graph spawn unjournaled", "no effect store");
+        note_journal_failure(&failures, "graph spawn unjournaled", "no effect store");
         return spawn_graph_vehicle(
             project,
             bead_id,
@@ -6412,11 +6427,11 @@ fn spawn_journaled_vehicle(
             title,
             verify,
             graph_invoked,
-            failures,
+            &failures,
         );
     };
     let base = format!("graph-spawn:{bead_id}:{workflow}");
-    let Some(n) = spawn_effect_ordinal(dispatcher, &base, failures) else {
+    let Some(n) = spawn_effect_ordinal(dispatcher, &base, &failures) else {
         return Ok(VehicleOutcome::Held);
     };
     let req = DispatchRequest {
@@ -6436,12 +6451,12 @@ fn spawn_journaled_vehicle(
     let owned_workflow = workflow.to_string();
     let owned_title = title.to_string();
     let owned_verify = verify.map(str::to_string);
+    let provider_failures = failures.clone();
     let result = crate::effect_journal::dispatch_spawn_request(
         dispatcher,
         &req,
         Box::new(move || {
             let mut once = HashSet::new();
-            let local_failures = std::cell::Cell::new(0usize);
             match spawn_graph_vehicle(
                 &owned_project,
                 &owned_bead,
@@ -6449,7 +6464,7 @@ fn spawn_journaled_vehicle(
                 &owned_title,
                 owned_verify.as_deref(),
                 &mut once,
-                &local_failures,
+                &provider_failures,
             ) {
                 Ok(VehicleOutcome::Spawned) => ProviderOutcome::Delivered(
                     json!({ "bead": &owned_bead, "workflow": &owned_workflow }),
@@ -6639,6 +6654,52 @@ mod dispatch_gate_tests {
 
 #[cfg(test)]
 mod spawn_journal_tests {
+    use super::*;
+    use toron_core::index::workflow_effects::WorkflowEffectStore;
+
+    #[tokio::test]
+    async fn spawn_ordinal_steps_failed_rows_and_holds_on_unknown() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = dir.path().join("index.sqlite");
+        let pool = toron_core::index::schema::connect(&db.to_string_lossy())
+            .await
+            .expect("connect");
+        toron_core::index::schema::migrate(&pool)
+            .await
+            .expect("migrate");
+        let dispatcher = EffectDispatcher::new(WorkflowEffectStore::new(pool));
+        let failures = AtomicUsize::new(0);
+        let base = "graph-spawn:bd-x:wf";
+        let request = |n: usize| DispatchRequest {
+            effect_key: format!("{base}:{n}"),
+            run_id: "swarm:demo".into(),
+            project: Some("demo".into()),
+            workflow_digest: "graph".into(),
+            node_path: "graph-vehicle".into(),
+            iteration_key: None,
+            action_type: "graph_spawn".into(),
+            action_digest: "digest".into(),
+            redacted_action: None,
+            capability: crate::effect_journal::host_capability_for_action_type("graph_spawn"),
+        };
+        assert_eq!(spawn_effect_ordinal(&dispatcher, base, &failures), Some(0));
+        crate::effect_journal::dispatch_spawn_request(
+            &dispatcher,
+            &request(0),
+            Box::new(|| ProviderOutcome::ProvenFailed("spawn failed".into())),
+        )
+        .expect("failed row");
+        assert_eq!(spawn_effect_ordinal(&dispatcher, base, &failures), Some(1));
+        crate::effect_journal::dispatch_spawn_request(
+            &dispatcher,
+            &request(1),
+            Box::new(|| ProviderOutcome::Ambiguous("in doubt".into())),
+        )
+        .expect("unknown row");
+        assert_eq!(spawn_effect_ordinal(&dispatcher, base, &failures), None);
+        assert_eq!(failures.load(Ordering::Relaxed), 1);
+    }
+
     #[test]
     fn graph_spawn_journal_decisions_live_in_the_loop() {
         let src = include_str!("durable.rs");
@@ -6690,13 +6751,8 @@ fn should_audit_journal_failure(prior: usize) -> bool {
     prior == 0 || prior.is_power_of_two()
 }
 
-fn note_journal_failure(
-    failures: &std::cell::Cell<usize>,
-    what: &str,
-    err: impl std::fmt::Display,
-) {
-    let prior = failures.get();
-    failures.set(prior.saturating_add(1));
+fn note_journal_failure(failures: &AtomicUsize, what: &str, err: impl std::fmt::Display) {
+    let prior = failures.fetch_add(1, Ordering::Relaxed);
     if should_audit_journal_failure(prior) {
         eprintln!(
             "flywheel: journal_loop_msg failed for {what} (count {}, not retried): {err}",
@@ -6730,7 +6786,10 @@ mod journal_failure_tests {
         let loop_pos = start + rest.find("\n    loop {\n").expect("poll loop");
         let cell_pos = start
             + rest
-                .find("let journal_failures = std::cell::Cell::new(0usize);")
+                .find(concat!(
+                    "let journal_failures = std::sync::atomic::AtomicUsize::new",
+                    "(0);"
+                ))
                 .expect("counter");
         assert!(
             cell_pos < loop_pos,
@@ -6740,11 +6799,10 @@ mod journal_failure_tests {
 
     #[test]
     fn throttle_holds_across_successive_polls() {
-        let failures = std::cell::Cell::new(0usize);
+        let failures = AtomicUsize::new(0);
         let audits: Vec<bool> = (0..5)
             .map(|_| {
-                let prior = failures.get();
-                failures.set(prior.saturating_add(1));
+                let prior = failures.fetch_add(1, Ordering::Relaxed);
                 should_audit_journal_failure(prior)
             })
             .collect();
@@ -6753,11 +6811,11 @@ mod journal_failure_tests {
 
     #[test]
     fn journal_failure_count_advances_without_stopping() {
-        let failures = std::cell::Cell::new(0usize);
+        let failures = AtomicUsize::new(0);
         for _ in 0..5 {
             note_journal_failure(&failures, "test", "boom");
         }
-        assert_eq!(failures.get(), 5);
+        assert_eq!(failures.load(Ordering::Relaxed), 5);
     }
 }
 
@@ -6844,7 +6902,7 @@ async fn swarm_loop(
         }
     };
 
-    let journal_failures = std::cell::Cell::new(0usize);
+    let journal_failures = std::sync::Arc::new(AtomicUsize::new(0));
     let effect_dispatcher = crate::effect_journal::journal_store().map(EffectDispatcher::new);
     loop {
         iteration += 1;
@@ -7365,7 +7423,7 @@ async fn swarm_loop(
                                 &bead.title,
                                 bead.verify.as_deref(),
                                 &mut graph_invoked,
-                                &journal_failures,
+                                journal_failures.clone(),
                             ) {
                                 Ok(VehicleOutcome::Spawned)
                                 | Ok(VehicleOutcome::AlreadySpawned)
