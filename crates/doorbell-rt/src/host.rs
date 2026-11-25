@@ -50,7 +50,7 @@ pub enum Effect {
 /// Flywheel-shaped capabilities the brain orchestrates. All synchronous:
 /// sensors do I/O off-loop and deliver results back as messages (pipe).
 pub trait Host: Send {
-    /// Pure decision: message in, effect intents out (.5: `workspace::tick`).
+    /// Host step: gather state, fold the pure cores, and emit effect intents.
     fn tick(&mut self, msg: &BrainMsg) -> Vec<Effect>;
     /// Wall-clock unix secs (enters tick only as payload, replayable).
     fn now_unix(&self) -> u64;

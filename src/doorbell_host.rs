@@ -1344,6 +1344,11 @@ impl Host for RtHost {
     }
 
     fn tick(&mut self, msg: &BrainMsg) -> Vec<Effect> {
+        let tick_now_us = match msg {
+            BrainMsg::Sweep { now } => Some(now.saturating_mul(1_000_000)),
+            BrainMsg::PlaneStatus { now_us, .. } => Some(*now_us),
+            _ => None,
+        };
         // bd-yc6jf: feed the pure fold the one notion of consumed — each
         // hosted pin's plane-P pull cursor from WakeState.since_by_pin, in
         // micros. A mail watch at or below it is already pulled and must not
@@ -1485,7 +1490,7 @@ impl Host for RtHost {
                         &pin,
                         &line,
                         &cmds,
-                        Some(crate::doorbell::now_micros()),
+                        Some(tick_now_us.unwrap_or_else(crate::doorbell::now_micros)),
                     ) {
                         eprintln!("flywheel: boot refold journal failed: {e}");
                     }
@@ -1612,7 +1617,9 @@ impl Host for RtHost {
             let _ = crate::wake_rung::sweep(
                 &config::state_dir(),
                 crate::wake_rung::WAKE_RUNG_TTL_SECS,
-                unix_now(),
+                tick_now_us
+                    .map(|us| us / 1_000_000)
+                    .unwrap_or_else(unix_now),
             );
             effects.extend(self.stalled_deferrals());
         }
