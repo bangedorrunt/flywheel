@@ -212,6 +212,7 @@ pub(crate) fn cmd_add_rex(
                 add_args.push("--plugin-dir".to_string());
                 add_args.push(format!("{data_home}/flywheel/plugins/claude-flywheel"));
             }
+            add_args.extend(crew_card_args(&kind));
             if crate::needs_in_arg_prime(&kind) {
                 add_args.push(crate::boot_prime_line().to_string());
             }
@@ -1518,6 +1519,29 @@ pub(crate) fn claude_plugin_args(kind: &str) -> Vec<String> {
     ]
 }
 
+/// Deliver `crew-card.md` via each harness's system-prompt carrier so crew
+/// rules survive context compaction. Harnesses without a carrier keep the
+/// one-line PTY fallback in `launch_bootstrap`.
+pub(crate) fn crew_card_args_for(kind: &str, card_path: &std::path::Path) -> Vec<String> {
+    if !card_path.is_file() {
+        return vec![];
+    }
+    let path = card_path.to_string_lossy().into_owned();
+    match crate::harness_registry::canonical(kind).as_str() {
+        "claude" => vec!["--append-system-prompt-file".to_string(), path],
+        "pi" => vec!["--append-system-prompt".to_string(), path],
+        _ => vec![],
+    }
+}
+
+pub(crate) fn crew_card_args(kind: &str) -> Vec<String> {
+    let Some(home) = std::env::var_os("HOME") else {
+        return vec![];
+    };
+    let card_path = std::path::Path::new(&home).join(".agents/skills/flywheel-crew/crew-card.md");
+    crew_card_args_for(kind, &card_path)
+}
+
 /// Verbatim `add`-accepted flags from a spawn request (bd-gjtcw): the join
 /// hint hands back what the operator asked for, never a guessed harness.
 pub(crate) fn requested_spawn_flags(opts: &SpawnOpts) -> String {
@@ -2361,6 +2385,7 @@ projects available: {}",
                 );
             }
             agent_args.extend(claude_plugin_args(&kind));
+            agent_args.extend(crew_card_args(&kind));
             if let Some(line) = crate::seat_resume::deprecation_notice(&kind) {
                 eprintln!("{line}");
             }
@@ -5335,6 +5360,22 @@ mod workspace_origin_tests {
         );
         let arm = concat!("=> prime_via", "_send_text(c, pane_id)");
         assert_eq!(src.matches(arm).count(), 1);
+    }
+
+    #[test]
+    fn crew_card_args_use_system_prompt_carrier() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let card = dir.path().join("crew-card.md");
+        assert!(crew_card_args_for("claude", &card).is_empty());
+        std::fs::write(&card, "# Crew Card\n").unwrap();
+        let claude = crew_card_args_for("claude", &card);
+        assert_eq!(claude.len(), 2);
+        assert_eq!(claude[0], "--append-system-prompt-file");
+        assert!(claude[1].ends_with("crew-card.md"));
+        let pi = crew_card_args_for("pi", &card);
+        assert_eq!(pi.len(), 2);
+        assert_eq!(pi[0], "--append-system-prompt");
+        assert!(crew_card_args_for("opencode", &card).is_empty());
     }
 
     #[test]

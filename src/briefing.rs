@@ -193,15 +193,14 @@ pub struct Briefing {
 /// drivers still read one mode line, while a driver that can load several
 /// skills gets the ledger skill without having to remember it.
 pub fn required_skills(mode: Mode) -> Vec<String> {
-    let mode_skill = match mode {
-        Mode::Swarm => "flywheel-captain",
-        Mode::Open => "flywheel-open",
-    };
-    vec![
-        mode_skill.to_string(),
-        "toron".to_string(),
-        "br".to_string(),
-    ]
+    match mode {
+        Mode::Swarm => vec![
+            "flywheel-captain".to_string(),
+            "toron".to_string(),
+            "br".to_string(),
+        ],
+        Mode::Open => vec!["flywheel-open".to_string()],
+    }
 }
 
 fn held_summary(paths: &[String]) -> String {
@@ -1353,11 +1352,7 @@ mod tests {
         assert!(!mode_text(Mode::Open).contains("flywheel-captain"));
         assert_eq!(
             required_skills(Mode::Open),
-            vec![
-                "flywheel-open".to_string(),
-                "toron".to_string(),
-                "br".to_string()
-            ]
+            vec!["flywheel-open".to_string()]
         );
         assert_eq!(
             required_skills(Mode::Swarm),
