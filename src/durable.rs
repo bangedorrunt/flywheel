@@ -6372,6 +6372,52 @@ fn dispatch_gate(flood_paused: bool, serialize_all: bool) -> DispatchGate {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DispatchDecision {
+    WaveHeld(Vec<String>),
+    FloodPaused,
+    SerializeHeld,
+    ScopeBlocked(String),
+    GraphVehicle(String),
+    Brief,
+    VehicleRefused { workflow: String, why: String },
+}
+
+pub fn dispatch_decision(
+    wave_held: &[String],
+    scope_block: Option<&str>,
+    flood_paused: bool,
+    serialize_all: bool,
+    workflow: Option<String>,
+    verify: Option<&str>,
+    principles_reason: Option<String>,
+) -> DispatchDecision {
+    if !wave_held.is_empty() {
+        return DispatchDecision::WaveHeld(wave_held.to_vec());
+    }
+    if flood_paused {
+        return DispatchDecision::FloodPaused;
+    }
+    if serialize_all {
+        return DispatchDecision::SerializeHeld;
+    }
+    if let Some(reason) = scope_block {
+        return DispatchDecision::ScopeBlocked(reason.to_string());
+    }
+    let Some(workflow) = workflow else {
+        return DispatchDecision::Brief;
+    };
+    if verify.is_some() && principles_reason.is_none() {
+        return DispatchDecision::GraphVehicle(workflow);
+    }
+    let why = if verify.is_none() {
+        "VERIFY fence missing — the vehicle needs the bead's VERIFY command".to_string()
+    } else {
+        principles_reason.unwrap_or_else(|| "principles block".to_string())
+    };
+    DispatchDecision::VehicleRefused { workflow, why }
+}
+
 #[cfg(test)]
 mod dispatch_gate_tests {
     use super::*;
@@ -6385,6 +6431,94 @@ mod dispatch_gate_tests {
     fn serialize_wins_only_when_not_paused() {
         assert_eq!(dispatch_gate(false, true), DispatchGate::Serialize);
         assert_eq!(dispatch_gate(false, false), DispatchGate::Dispatch);
+    }
+
+    #[test]
+    fn wave_hold_precedes_every_other_gate() {
+        let d = dispatch_decision(
+            &["bd-a".into()],
+            Some("scope"),
+            true,
+            true,
+            Some("wf".into()),
+            Some("true"),
+            None,
+        );
+        assert_eq!(d, DispatchDecision::WaveHeld(vec!["bd-a".into()]));
+    }
+
+    #[test]
+    fn flood_serialize_and_scope_name_why_a_bead_waits() {
+        assert_eq!(
+            dispatch_decision(&[], None, true, true, Some("wf".into()), Some("true"), None),
+            DispatchDecision::FloodPaused
+        );
+        assert_eq!(
+            dispatch_decision(
+                &[],
+                None,
+                false,
+                true,
+                Some("wf".into()),
+                Some("true"),
+                None
+            ),
+            DispatchDecision::SerializeHeld
+        );
+        assert_eq!(
+            dispatch_decision(
+                &[],
+                Some("scope"),
+                false,
+                false,
+                Some("wf".into()),
+                Some("true"),
+                None
+            ),
+            DispatchDecision::ScopeBlocked("scope".into())
+        );
+    }
+
+    #[test]
+    fn vehicle_choice_names_graph_brief_and_each_refusal() {
+        assert_eq!(
+            dispatch_decision(&[], None, false, false, None, None, None),
+            DispatchDecision::Brief
+        );
+        assert_eq!(
+            dispatch_decision(
+                &[],
+                None,
+                false,
+                false,
+                Some("wf".into()),
+                Some("true"),
+                None
+            ),
+            DispatchDecision::GraphVehicle("wf".into())
+        );
+        assert_eq!(
+            dispatch_decision(&[], None, false, false, Some("wf".into()), None, None),
+            DispatchDecision::VehicleRefused {
+                workflow: "wf".into(),
+                why: "VERIFY fence missing — the vehicle needs the bead's VERIFY command".into(),
+            }
+        );
+        assert_eq!(
+            dispatch_decision(
+                &[],
+                None,
+                false,
+                false,
+                Some("wf".into()),
+                Some("true"),
+                Some("principles".into())
+            ),
+            DispatchDecision::VehicleRefused {
+                workflow: "wf".into(),
+                why: "principles".into(),
+            }
+        );
     }
 }
 
@@ -6998,39 +7132,43 @@ async fn swarm_loop(
                 );
             } else {
                 for bead in to_assign {
-                    if let Some(wf_name) = workflow_for_bead(bead) {
-                        if bead.verify.is_some() && principles_block_reason(bead).is_none() {
-                            match spawn_graph_vehicle(
-                                &params.project,
-                                &bead.id,
-                                &wf_name,
-                                &bead.title,
-                                bead.verify.as_deref(),
-                                &mut graph_invoked,
-                            ) {
-                                Ok(_outcome) => {
-                                    assigned.push(bead.id.clone());
-                                    continue;
-                                }
-                                Err(e) => eprintln!(
-                                    "flywheel: [bd-bpd9] vehicle spawn failed for {} (falling back to brief): {e}",
-                                    bead.id
-                                ),
+                    let decision = dispatch_decision(
+                        &wave_held,
+                        scope_block.as_deref(),
+                        paused,
+                        serialize_all,
+                        workflow_for_bead(bead),
+                        bead.verify.as_deref(),
+                        principles_block_reason(bead),
+                    );
+                    if let DispatchDecision::GraphVehicle(wf_name) = decision {
+                        match spawn_graph_vehicle(
+                            &params.project,
+                            &bead.id,
+                            &wf_name,
+                            &bead.title,
+                            bead.verify.as_deref(),
+                            &mut graph_invoked,
+                        ) {
+                            Ok(_outcome) => {
+                                assigned.push(bead.id.clone());
+                                continue;
                             }
-                        } else {
-                            let why = if bead.verify.is_none() {
-                                "VERIFY fence missing — the vehicle needs the bead's VERIFY command"
-                                    .to_string()
-                            } else {
-                                principles_block_reason(bead)
-                                    .unwrap_or_else(|| "principles block".to_string())
-                            };
-                            eprintln!(
-                                "flywheel: [bd-bpd9] refusing graph vehicle for {}:                                  marker workflow:{} present but {why} — add the fence                                  (## VERIFY) or fix principles, or remove the marker",
-                                bead.id, wf_name
-                            );
-                            continue;
+                            Err(e) => eprintln!(
+                                "flywheel: [bd-bpd9] vehicle spawn failed for {} (falling back to brief): {e}",
+                                bead.id
+                            ),
                         }
+                    } else if let DispatchDecision::VehicleRefused {
+                        workflow: wf_name,
+                        why,
+                    } = decision
+                    {
+                        eprintln!(
+                            "flywheel: [bd-bpd9] refusing graph vehicle for {}:                                  marker workflow:{} present but {why} — add the fence                                  (## VERIFY) or fix principles, or remove the marker",
+                            bead.id, wf_name
+                        );
+                        continue;
                     }
                     let g_now_us = authority.now_unix() as i64 * 1_000_000;
                     let g_facts = match crate::elm::leaf::run_leaf_journaled(
