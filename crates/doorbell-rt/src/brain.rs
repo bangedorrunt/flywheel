@@ -301,8 +301,12 @@ impl<H: Host> Brain<H> {
             hear.remember_npub(&pin, host.pin_npub(&pin).as_deref());
         }
         let next_seq = store.last_seq(&cfg.workspace) + 1;
+        let fold = store.fold_workspace(&cfg.workspace);
         let mut budgets = std::collections::BTreeMap::new();
-        for row in &store.fold_workspace(&cfg.workspace).rows {
+        let mut watch_seen: std::collections::VecDeque<String> = std::collections::VecDeque::new();
+        let mut watch_seen_set = BTreeSet::new();
+        let mut dedup_high_us: Option<i64> = None;
+        for row in &fold.rows {
             let is_budget = row
                 .get("executed")
                 .and_then(|e| e.get("stage"))
@@ -336,6 +340,40 @@ impl<H: Host> Brain<H> {
                     .record_at(ts);
             }
         }
+        for row in &fold.rows {
+            let executed = row.get("executed");
+            match executed
+                .and_then(|e| e.get("stage"))
+                .and_then(|s| s.as_str())
+            {
+                Some("decided") => {
+                    if let Some(id) = executed
+                        .and_then(|e| e.get("effect"))
+                        .and_then(|f| f.get("watch_id"))
+                        .and_then(|v| v.as_str())
+                    {
+                        if watch_seen_set.insert(id.to_string()) {
+                            watch_seen.push_back(id.to_string());
+                        }
+                        while watch_seen.len() > 512 {
+                            if let Some(old) = watch_seen.pop_front() {
+                                watch_seen_set.remove(&old);
+                            }
+                        }
+                    }
+                }
+                Some("dedup") => {
+                    if let Some(us) = executed
+                        .and_then(|e| e.get("cursor_us"))
+                        .and_then(|v| v.as_i64())
+                        && dedup_high_us.is_none_or(|h| us > h)
+                    {
+                        dedup_high_us = Some(us);
+                    }
+                }
+                _ => {}
+            }
+        }
         let redelivered = count_journaled_prompts(&store, &cfg.workspace);
         let mut this = Self {
             cfg,
@@ -361,9 +399,9 @@ impl<H: Host> Brain<H> {
             wake_save_failed: 0,
             watch_audits: 0,
             deaf_attempts: BTreeMap::new(),
-            dedup_high_us: None,
-            watch_seen: std::collections::VecDeque::new(),
-            watch_seen_set: BTreeSet::new(),
+            dedup_high_us,
+            watch_seen,
+            watch_seen_set,
             sla_seen: BTreeSet::new(),
             liveness: std::sync::Arc::new(BrainLiveness::new()),
             died_bell: None,
@@ -770,8 +808,8 @@ impl<H: Host> Brain<H> {
             self.wake.plane_s_cursor_us = Some(next);
             self.flush_wake("watch-cursor");
         }
-        if let Some(id) = id {
-            self.remember_watch_id(id);
+        if let Some(id) = &id {
+            self.remember_watch_id(id.clone());
         }
         *self.stats.rings_by_class.entry("watch".into()).or_default() += 1;
         let effects = self.host.tick(&BrainMsg::Watch(line.clone()));
@@ -814,6 +852,9 @@ impl<H: Host> Brain<H> {
         });
         if let Some(c) = class {
             effect["class"] = serde_json::Value::String(c);
+        }
+        if let Some(id) = id {
+            effect["watch_id"] = serde_json::Value::String(id);
         }
         let pins: Vec<String> = raw.iter().map(|(p, _)| p.clone()).collect();
         self.journal(
