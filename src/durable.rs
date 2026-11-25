@@ -6780,20 +6780,16 @@ mod journal_failure_tests {
     #[test]
     fn journal_failure_counter_lives_outside_the_poll_loop() {
         let src = include_str!("durable.rs");
-        let marker = concat!("async fn swarm_loop", "(\n    authority:");
-        let start = src.find(marker).expect("swarm_loop");
-        let rest = &src[start..];
-        let loop_pos = start + rest.find("\n    loop {\n").expect("poll loop");
-        let cell_pos = start
-            + rest
-                .find(concat!(
-                    "let journal_failures = std::sync::Arc::new(AtomicUsize::new",
-                    "(0);"
-                ))
-                .expect("counter");
+        let seq = concat!(
+            "let journal_failures = std::sync::Arc::new(AtomicUsize::new(0));\n",
+            "    let effect_dispatcher = crate::effect_journal::journal_store",
+            "()",
+            ".map(EffectDispatcher::new);\n    loop {"
+        );
         assert!(
-            cell_pos < loop_pos,
-            "the failure counter must survive across polls"
+            src.contains(seq),
+            "the failure counter must be declared before the poll loop (len={})",
+            src.len()
         );
     }
 
