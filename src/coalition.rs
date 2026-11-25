@@ -114,6 +114,22 @@ pub struct ChannelEventView {
     pub created_at_secs: i64,
 }
 
+fn sort_manifests(manifests: &mut [CoalitionManifest]) {
+    manifests.sort_by(|a, b| {
+        a.created_at
+            .cmp(&b.created_at)
+            .then_with(|| a.id.cmp(&b.id))
+    });
+}
+
+fn sort_channel_views(views: &mut [ChannelEventView]) {
+    views.sort_by(|a, b| {
+        b.created_at_secs
+            .cmp(&a.created_at_secs)
+            .then_with(|| b.id.cmp(&a.id))
+    });
+}
+
 /// A channel's on-wire view.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChannelView {
@@ -561,7 +577,7 @@ impl CoalitionStore {
                 out.push(m);
             }
         }
-        out.sort_by(|a, b| a.created_at.cmp(&b.created_at));
+        sort_manifests(&mut out);
         Ok(out)
     }
 
@@ -1246,7 +1262,7 @@ impl CoalitionStore {
                 created_at_secs: e.created_at.as_secs() as i64,
             })
             .collect();
-        views.sort_by_key(|v| std::cmp::Reverse(v.created_at_secs));
+        sort_channel_views(&mut views);
         let name = views
             .iter()
             .find(|v| v.kind == CHANNEL_METADATA)
@@ -2608,5 +2624,48 @@ steps:
             offenders.is_empty(),
             "test(s) form a coalition without test_state_home(): {offenders:?}"
         );
+    }
+    #[test]
+    fn same_second_channel_views_order_by_event_id() {
+        let views = [
+            super::ChannelEventView {
+                id: "a".into(),
+                kind: super::CHANNEL_METADATA,
+                content: "{}".into(),
+                created_at_secs: 1_700_000_000,
+            },
+            super::ChannelEventView {
+                id: "z".into(),
+                kind: super::CHANNEL_METADATA,
+                content: "{}".into(),
+                created_at_secs: 1_700_000_000,
+            },
+        ];
+        let mut views = views;
+        super::sort_channel_views(&mut views);
+        assert_eq!(views[0].id, "z", "same second must tie-break by event id");
+    }
+
+    #[test]
+    fn same_stamp_manifests_order_by_stable_id() {
+        let manifests = ["a", "z"].map(|id| super::CoalitionManifest {
+            id: id.into(),
+            goal: "g".into(),
+            run_id: "r".into(),
+            captain: "c".into(),
+            members: Vec::new(),
+            channel_id: id.into(),
+            channel_name: "test".into(),
+            beads: Vec::new(),
+            tracker_repo: None,
+            member_projects: Default::default(),
+            created_at: "2026-08-09T00:00:00Z".into(),
+            status: "active".into(),
+            closed_at: None,
+            close_reason: None,
+        });
+        let mut manifests = manifests;
+        super::sort_manifests(&mut manifests);
+        assert_eq!(manifests[0].id, "z", "same stamp must tie-break by id");
     }
 }
