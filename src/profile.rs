@@ -1160,9 +1160,16 @@ behavior = "be terse"
             Some("jcode"),
             "jcode spawn recipe launches the jcode TUI"
         );
-        for name in cat.names() {
-            let p = cat.get(&name).expect("profile");
-            assert_eq!(p.harness, "", "{name} built-in harness stays empty");
+        for (name, expected_harness) in [
+            ("oracle", "claude"),
+            ("planner", "claude"),
+            ("reviewer", "claude"),
+            ("coder", "opencode"),
+            ("scout", "pi"),
+            ("housekeeper", "opencode"),
+        ] {
+            let p = cat.get(name).expect("profile");
+            assert_eq!(p.harness, expected_harness, "{name} built-in harness");
             assert_eq!(p.model, "harness-default", "{name} uses harness-default");
             assert_eq!(p.smol, "", "{name}.smol empty");
             assert_eq!(p.slow, "", "{name}.slow empty");
@@ -1204,7 +1211,7 @@ model = "deepseek-v3"
         let cat = ProfileCatalog::load_from(Some(&path)).expect("load");
         let s = cat.get("scout").expect("scout present");
         assert_eq!(s.model, "deepseek-v3");
-        assert_eq!(s.harness, "", "built-in harness stays empty");
+        assert_eq!(s.harness, "pi", "built-in scout harness");
     }
 
     /// bd-gsvn.2: the omp role-model fields (smol/slow/plan) layer over the
@@ -1225,7 +1232,7 @@ plan = "glm-5.2"
         assert_eq!(c.plan, "glm-5.2");
         assert_eq!(c.slow, "", "absent role stays empty");
         assert_eq!(c.model, "harness-default", "base model untouched");
-        assert_eq!(c.harness, "", "built-in harness stays empty");
+        assert_eq!(c.harness, "opencode", "built-in coder harness");
         for name in ["oracle", "planner", "reviewer", "scout", "housekeeper"] {
             let p = cat.get(name).expect(name);
             assert_eq!(p.smol, "", "{name}.smol should default empty");
@@ -1255,7 +1262,7 @@ model = "big-pickle"
         assert_eq!(c.model, "deepseek-v4.1-flash");
         let s = cat.get("scout").expect("scout present");
         assert_eq!(s.provider, "", "absent provider defaults empty");
-        assert_eq!(s.harness, "", "built-in harness stays empty (slot inherit)");
+        assert_eq!(s.harness, "pi", "built-in scout harness");
         let path2 = tmp_profiles_toml(
             r#"
 [profiles.coder]
