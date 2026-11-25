@@ -6648,7 +6648,7 @@ mod spawn_journal_tests {
             "the effect store must be opened once, not per spawn"
         );
         assert!(
-            src.contains("for n in 0..16"),
+            src.contains(concat!("for n in 0..", "16")),
             "retry ordinal must be capped"
         );
         assert!(
