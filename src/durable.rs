@@ -6355,6 +6355,39 @@ pub fn spawn_graph_vehicle(
     Ok(VehicleOutcome::Spawned)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DispatchGate {
+    Paused,
+    Serialize,
+    Dispatch,
+}
+
+fn dispatch_gate(flood_paused: bool, serialize_all: bool) -> DispatchGate {
+    if flood_paused {
+        DispatchGate::Paused
+    } else if serialize_all {
+        DispatchGate::Serialize
+    } else {
+        DispatchGate::Dispatch
+    }
+}
+
+#[cfg(test)]
+mod dispatch_gate_tests {
+    use super::*;
+
+    #[test]
+    fn flood_pause_wins_over_serialize() {
+        assert_eq!(dispatch_gate(true, true), DispatchGate::Paused);
+    }
+
+    #[test]
+    fn serialize_wins_only_when_not_paused() {
+        assert_eq!(dispatch_gate(false, true), DispatchGate::Serialize);
+        assert_eq!(dispatch_gate(false, false), DispatchGate::Dispatch);
+    }
+}
+
 fn should_audit_journal_failure(prior: usize) -> bool {
     prior == 0 || prior.is_power_of_two()
 }
@@ -6951,8 +6984,9 @@ async fn swarm_loop(
                 );
                 paused = true;
             }
-            if paused {
-            } else if serialize_all {
+            let gate_decision = dispatch_gate(paused, serialize_all);
+            if gate_decision == DispatchGate::Paused {
+            } else if gate_decision == DispatchGate::Serialize {
                 eprintln!(
                     "flywheel: always-serialize path held ({}) — no new ready-bead dispatch this poll (ADR-0019 Spec 3.5; serialized until the holder releases)",
                     board
