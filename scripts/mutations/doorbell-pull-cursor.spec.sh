@@ -28,8 +28,8 @@ mutation "D2  the skipped pulled wake is silent" \
 mutation "D3  the toron-covered mail rings anyway" \
     file=crates/doorbell-core/src/lib.rs \
     expect=a_cli_pull_at_or_after_created_at_suppresses_the_next_ring \
-    find='                                if toron_read_consumed(read, us, created_secs, Some(&key)) =>' \
-    replace='                                if false =>'
+    find='                            Some(tc) if us <= tc => {' \
+    replace='                            Some(_) if false => {'
 
 mutation "D4  the stale answer parks behind a second ask" \
     file=crates/doorbell-core/src/lib.rs \

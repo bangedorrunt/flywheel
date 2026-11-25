@@ -293,7 +293,6 @@ pub fn replay_msg(v: &serde_json::Value) -> Option<crate::workspace::Msg> {
                 pin,
                 cursor_us,
                 read_at_secs,
-                ..
             } => Msg::ToronCursor {
                 pin,
                 cursor_us,

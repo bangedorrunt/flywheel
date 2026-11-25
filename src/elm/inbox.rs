@@ -544,7 +544,6 @@ mod tests {
                 pin: "BlueRidge".into(),
                 cursor_us: Some(0),
                 read_at_secs: 1_700_000_000,
-                cursor_id: None,
             },
         );
         assert!(
@@ -579,7 +578,6 @@ mod tests {
                 pin: "BlueRidge".into(),
                 cursor_us: Some(1_700_000_000_000_000),
                 read_at_secs: 1_700_000_000,
-                cursor_id: None,
             },
         );
         assert!(
@@ -631,7 +629,6 @@ mod tests {
                 pin: "BlueRidge".into(),
                 cursor_us: Some(1_700_000_000_000_000),
                 read_at_secs: 1_700_000_000,
-                cursor_id: None,
             },
         );
         assert!(
@@ -669,7 +666,6 @@ mod tests {
             doorbell_core::ToronRead {
                 cursor_us: Some(1_700_000_000_000_000),
                 read_at_secs: 1_700_000_000,
-                cursor_id: None,
             },
         );
         model.events_door_pins.insert("BlueRidge".into());

@@ -1399,7 +1399,6 @@ impl Host for RtHost {
                 pin,
                 cursor_us,
                 read_at_secs,
-                ..
             } => (
                 workspace::Msg::ToronCursor {
                     pin: pin.clone(),
@@ -1672,12 +1671,6 @@ impl Host for RtHost {
             return None;
         }
         parse_toron_cursor(&output.stdout)
-    }
-
-    fn read_toron_cursor_id(&self, _pin: &str) -> Option<String> {
-        doorbell_rt::wake_brain::read_cursor(&config::state_dir(), &self.workspace)?
-            .split_once(':')
-            .map(|(_, id)| id.to_string())
     }
 
     /// Fetch-only slice of the old sweep arm (classify + prompt moved to
