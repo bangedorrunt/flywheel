@@ -6564,9 +6564,8 @@ mod journal_failure_tests {
     #[test]
     fn journal_failure_counter_lives_outside_the_poll_loop() {
         let src = include_str!("durable.rs");
-        let start = src
-            .find("async fn swarm_loop(\n    authority:")
-            .expect("swarm_loop");
+        let marker = concat!("async fn swarm_loop", "(\n    authority:");
+        let start = src.find(marker).expect("swarm_loop");
         let rest = &src[start..];
         let loop_pos = start + rest.find("\n    loop {\n").expect("poll loop");
         let cell_pos = start
