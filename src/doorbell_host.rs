@@ -3917,6 +3917,53 @@ mod boot_drain_tests {
     //! deferrals forever if the new host only drains on a working->idle edge.
     use super::*;
 
+    #[test]
+    fn sweep_uses_the_message_instant_for_deferral_stamps() {
+        let _home = crate::config::test_state_home();
+        let project = format!("sweep-clock-{}", std::process::id());
+        let workspace = format!("session:sweep-clock-{}", std::process::id());
+        let state_dir = crate::config::state_dir();
+        let pin = "ClockProbe";
+        crate::doorbell::journal_deferred_wake_with_wm(
+            &state_dir,
+            &workspace,
+            pin,
+            &crate::doorbell::deferred_wake_line(),
+            &[],
+            Some(u64::MAX),
+        )
+        .expect("deferred wake");
+        state::save_spawn_registry(
+            &project,
+            &[crate::state::SpawnEntry::with_mail_identity(
+                "block:clock-1".to_string(),
+                "pane-clock-1".to_string(),
+                pin.to_string(),
+            )],
+        )
+        .expect("map pin to a pane");
+
+        let (tx, _rx) = mpsc::channel(8);
+        let mut host = RtHost::new(Config::default(), &project, &workspace, tx).expect("host");
+        host.tick(&BrainMsg::Sweep { now: 1_700_000_000 });
+
+        let journal = doorbell_rt::FileStore::new(&state_dir).journal_file(&workspace);
+        let raw = std::fs::read_to_string(journal).expect("journal");
+        let stamped = raw
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .any(|row| {
+                row.get("executed")
+                    .and_then(|e| e.get("wm"))
+                    .and_then(|w| w.as_u64())
+                    == Some(1_700_000_000_000_000)
+            });
+        assert!(
+            stamped,
+            "the deferral stamp must come from the Sweep instant, not the wall clock"
+        );
+    }
+
     /// An unpulled deferral for a pin already idle at boot must ring on the
     /// boot refold sweep — no working->idle edge will ever arrive.
     #[test]
