@@ -334,6 +334,8 @@ pub struct RtHost {
     retry: std::sync::Arc<std::sync::Mutex<doorbell_rt::WatchRetry>>,
     authority: crate::authority::RuntimeAuthority,
     clock: Arc<dyn crate::authority::Clock>,
+    /// Microsecond wall read for journal stamps that must not round to secs.
+    now_us: Arc<dyn Fn() -> i64 + Send + Sync>,
     index_refreshed_at: u64,
     index_pins: Vec<String>,
     /// The one live wake-socket consumer. Shared with the restart task so a
@@ -444,6 +446,13 @@ impl RtHost {
         self
     }
 
+    /// Inject the microsecond stamp used by journaled deferrals (tests pin it).
+    #[cfg(test)]
+    pub fn with_now_us(mut self, now_us: Arc<dyn Fn() -> i64 + Send + Sync>) -> Self {
+        self.now_us = now_us;
+        self
+    }
+
     /// Deferrals whose pin has no pane this host can observe: a stuck wake
     /// must be visible, never a quiet queue (bd-346jl). One audit row per pin.
     fn stalled_deferrals(&mut self) -> Vec<Effect> {
@@ -544,6 +553,11 @@ impl RtHost {
             retry: std::sync::Arc::new(std::sync::Mutex::new(doorbell_rt::WatchRetry::default())),
             authority: crate::authority::RuntimeAuthority::resolve(),
             clock: Arc::new(crate::authority::SystemClock),
+            now_us: Arc::new(|| {
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_micros() as i64)
+            }),
             index_refreshed_at: now,
             index_pins,
             wake_task: std::sync::Arc::new(std::sync::Mutex::new(None)),
@@ -1361,11 +1375,6 @@ impl Host for RtHost {
     }
 
     fn tick(&mut self, msg: &BrainMsg) -> Vec<Effect> {
-        let tick_now_us = match msg {
-            BrainMsg::Sweep { now } => Some(now.saturating_mul(1_000_000)),
-            BrainMsg::PlaneStatus { now_us, .. } => Some(*now_us),
-            _ => None,
-        };
         // bd-yc6jf: feed the pure fold the one notion of consumed — each
         // hosted pin's plane-P pull cursor from WakeState.since_by_pin, in
         // micros. A mail watch at or below it is already pulled and must not
@@ -1513,7 +1522,7 @@ impl Host for RtHost {
                         &pin,
                         &line,
                         &cmds,
-                        Some(tick_now_us.expect("sweep carries its instant")),
+                        Some((self.now_us)() as u64),
                     ) {
                         eprintln!("flywheel: boot refold journal failed: {e}");
                     }
@@ -1636,12 +1645,12 @@ impl Host for RtHost {
         // bd-tdpix: claim at delivery time for EVERY path, including deferred,
         // boot-drained and conflict Prompts that arrive outside the Watch arm.
         effects = claim_all_prompts(&config::state_dir(), effects);
-        if matches!(msg, BrainMsg::Sweep { .. }) {
+        if let BrainMsg::Sweep { now } = msg {
             // bd-tdpix: bound the shared claim directory on every sweep.
             let _ = crate::wake_rung::sweep(
                 &config::state_dir(),
                 crate::wake_rung::WAKE_RUNG_TTL_SECS,
-                tick_now_us.expect("sweep carries its instant") / 1_000_000,
+                *now,
             );
             effects.extend(self.stalled_deferrals());
         }
@@ -3976,7 +3985,7 @@ mod boot_drain_tests {
     use super::*;
 
     #[test]
-    fn sweep_uses_the_message_instant_for_deferral_stamps() {
+    fn boot_refold_stamp_keeps_microsecond_precision() {
         let _home = crate::config::test_state_home();
         let project = format!("sweep-clock-{}", std::process::id());
         let workspace = format!("session:sweep-clock-{}", std::process::id());
@@ -4002,7 +4011,9 @@ mod boot_drain_tests {
         .expect("map pin to a pane");
 
         let (tx, _rx) = mpsc::channel(8);
-        let mut host = RtHost::new(Config::default(), &project, &workspace, tx).expect("host");
+        let mut host = RtHost::new(Config::default(), &project, &workspace, tx)
+            .expect("host")
+            .with_now_us(Arc::new(|| 1_700_000_000_900_000));
         host.tick(&BrainMsg::Sweep { now: 1_700_000_000 });
 
         let journal = doorbell_rt::FileStore::new(&state_dir).journal_file(&workspace);
@@ -4014,11 +4025,25 @@ mod boot_drain_tests {
                 row.get("executed")
                     .and_then(|e| e.get("wm"))
                     .and_then(|w| w.as_u64())
-                    == Some(1_700_000_000_000_000)
+                    == Some(1_700_000_000_900_000)
             });
         assert!(
             stamped,
             "the deferral stamp must come from the Sweep instant, not the wall clock"
+        );
+    }
+
+    #[test]
+    fn subsecond_stamp_survives_a_partial_cursor() {
+        let cursor = 1_700_000_000_400_000u64;
+        let stamped = 1_700_000_000_900_000u64;
+        assert!(
+            !crate::doorbell::ring_is_already_pulled(Some(cursor), Some(stamped)),
+            "a cursor at T+0.4s must not drop a ring stamped at T+0.9s"
+        );
+        assert!(
+            crate::doorbell::ring_is_already_pulled(Some(cursor), Some(1_700_000_000_000_000)),
+            "the rounded-to-seconds stamp is the regression being prevented"
         );
     }
 

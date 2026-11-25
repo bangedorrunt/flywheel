@@ -1,0 +1,21 @@
+# Sourced by scripts/verify-mutations.sh.
+# bd-y5dvc.10: host decisions must read the held clock, not the wall clock.
+
+CARGO_ARGS=(-p flywheel --bin flywheel)
+TEST_FILTER=(lease_decision_uses_the_held_clock boot_refold_stamp_keeps_microsecond_precision)
+
+mutation "A1  the host clock seam is bypassed" \
+    file=src/doorbell_host.rs \
+    expect=lease_decision_uses_the_held_clock \
+    find='    fn now_unix(&self) -> u64 {
+        self.clock.now_unix()
+    }' \
+    replace='    fn now_unix(&self) -> u64 {
+        unix_now()
+    }'
+
+mutation "A2  the boot refold stamp rounds to whole seconds" \
+    file=src/doorbell_host.rs \
+    expect=boot_refold_stamp_keeps_microsecond_precision \
+    find='                        Some((self.now_us)() as u64),' \
+    replace='                        Some(1_700_000_000_000_000),'

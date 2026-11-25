@@ -288,7 +288,14 @@ mod tests {
     fn stamp_round_trips_and_is_per_workspace() {
         let d = dir("roundtrip");
         touch_heartbeat(&d, "w");
-        assert!(age_secs(&d, "w", 1_700_000_000).is_some_and(|a| a < 5));
+        let stamped = path(&d, "w");
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&stamped)
+            .expect("open stamp");
+        file.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_699_999_999))
+            .expect("mtime");
+        assert_eq!(age_secs(&d, "w", 1_700_000_000), Some(1));
         assert_eq!(age_secs(&d, "other", 1_700_000_000), None);
         let _ = std::fs::remove_dir_all(&d);
     }
