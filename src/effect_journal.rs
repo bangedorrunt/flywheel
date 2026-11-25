@@ -1521,9 +1521,7 @@ mod tests {
         reason = "ENV_LOCK serializes process-wide env for this test; the guard intentionally spans the awaited send"
     )]
     async fn in_process_mailbox_sender_delivers_a_workflow_message() {
-        let _env = crate::config::ENV_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _env = crate::config::ENV_LOCK.lock().expect("ENV_LOCK poisoned");
         let prev_agent = std::env::var_os("AGENT_NAME");
         unsafe { std::env::set_var("AGENT_NAME", "JournalRelay") };
         let (_dir, store) = test_store().await;

@@ -479,9 +479,9 @@ impl LoopModel {
     /// written back through the same owner.
     pub fn fold_claim_watches(
         &mut self,
-        step: impl FnOnce(&mut std::collections::HashMap<String, ClaimWatch>),
+        step: impl FnOnce(&mut std::collections::BTreeMap<String, ClaimWatch>),
     ) {
-        let mut watches: std::collections::HashMap<String, ClaimWatch> = self
+        let mut watches: std::collections::BTreeMap<String, ClaimWatch> = self
             .bead_slots
             .iter()
             .filter_map(|(id, slot)| slot.watch.clone().map(|w| (id.clone(), w)))
@@ -4868,7 +4868,7 @@ pub fn drain_prompt(bead_id: &str) -> String {
 /// mail guard (the dispatch scan the loop runs on redispatch).
 #[cfg(test)]
 pub fn claim_watch_step(
-    watch: &mut std::collections::HashMap<String, ClaimWatch>,
+    watch: &mut std::collections::BTreeMap<String, ClaimWatch>,
     ready: &[ReadyBead],
     inprogress: &[ReadyBead],
     states: &[AgentState],
@@ -4896,7 +4896,7 @@ pub fn claim_watch_step(
 /// like closure and revokes the worker's live reservations (bd-claim-watch).
 #[allow(clippy::too_many_arguments)]
 pub fn claim_watch_step_with_known(
-    watch: &mut std::collections::HashMap<String, ClaimWatch>,
+    watch: &mut std::collections::BTreeMap<String, ClaimWatch>,
     ready: &[ReadyBead],
     inprogress: &[ReadyBead],
     not_ready: &[&ReadyBead],
@@ -4907,7 +4907,7 @@ pub fn claim_watch_step_with_known(
 ) -> Vec<ClaimWatchAction> {
     let wave_held: std::collections::HashSet<String> =
         wave_gate_held(ready, inprogress).into_iter().collect();
-    let mut obs = std::collections::HashMap::new();
+    let mut obs = std::collections::BTreeMap::new();
     for b in ready {
         if wave_held.contains(&b.id) {
             obs.insert(
@@ -4946,8 +4946,8 @@ pub fn claim_watch_step_with_known(
 
 /// Evaluate claim-watch transitions directly over structured [`crate::verdict::BeadObservation`] states.
 pub fn claim_watch_step_with_observations(
-    watch: &mut std::collections::HashMap<String, ClaimWatch>,
-    observations: &std::collections::HashMap<String, crate::verdict::BeadObservation>,
+    watch: &mut std::collections::BTreeMap<String, ClaimWatch>,
+    observations: &std::collections::BTreeMap<String, crate::verdict::BeadObservation>,
     states: &[AgentState],
     nudge_after_polls: u32,
     overlap: &std::collections::HashSet<String>,
@@ -12076,8 +12076,8 @@ mod tests {
     /// re-dispatch — the agent is engaged, it just never claimed).
     #[test]
     fn claim_watch_nudges_working_agent_after_threshold() {
-        let mut watch: std::collections::HashMap<String, ClaimWatch> =
-            std::collections::HashMap::new();
+        let mut watch: std::collections::BTreeMap<String, ClaimWatch> =
+            std::collections::BTreeMap::new();
         watch.insert("bd-12".into(), cw("oc-1"));
         let ready = vec![rb2("bd-12", "fix auth")];
         let inprogress = vec![];
@@ -12120,8 +12120,8 @@ mod tests {
     /// is queued at the FRONT (another agent takes it).
     #[test]
     fn claim_watch_redispatch_when_agent_settled_without_claim() {
-        let mut watch: std::collections::HashMap<String, ClaimWatch> =
-            std::collections::HashMap::new();
+        let mut watch: std::collections::BTreeMap<String, ClaimWatch> =
+            std::collections::BTreeMap::new();
         watch.insert("bd-12".into(), cw("oc-1"));
         let ready = vec![rb2("bd-12", "fix auth")];
         let inprogress = vec![];
@@ -12154,8 +12154,8 @@ mod tests {
     /// STILL stays unclosed past the threshold — a resume re-dispatch.
     #[test]
     fn claim_watch_close_nudge_then_resume_redispatch() {
-        let mut watch: std::collections::HashMap<String, ClaimWatch> =
-            std::collections::HashMap::new();
+        let mut watch: std::collections::BTreeMap<String, ClaimWatch> =
+            std::collections::BTreeMap::new();
         watch.insert("bd-12".into(), cw("oc-1"));
         let ready = vec![];
         let inprogress = vec![rb_assignee("bd-12", "fix auth", "oc-1")];
@@ -12224,8 +12224,8 @@ mod tests {
     #[test]
     fn resume_suppressed_by_live_lease() {
         use std::collections::HashSet;
-        let mut watch: std::collections::HashMap<String, ClaimWatch> =
-            std::collections::HashMap::new();
+        let mut watch: std::collections::BTreeMap<String, ClaimWatch> =
+            std::collections::BTreeMap::new();
         watch.insert("bd-12".into(), cw("oc-1"));
         let ready = vec![];
         let inprogress = vec![rb_assignee("bd-12", "fix auth", "oc-1")];
@@ -12303,8 +12303,8 @@ mod tests {
     #[test]
     fn redispatch_suppressed_by_live_lease() {
         use std::collections::HashSet;
-        let mut watch: std::collections::HashMap<String, ClaimWatch> =
-            std::collections::HashMap::new();
+        let mut watch: std::collections::BTreeMap<String, ClaimWatch> =
+            std::collections::BTreeMap::new();
         watch.insert("bd-12".into(), cw("oc-1"));
         let ready = vec![rb2("bd-12", "fix auth")];
         let live: HashSet<String> = HashSet::from(["bd-12".to_string()]);
@@ -12344,8 +12344,8 @@ mod tests {
     /// flight) — no close nudge, no redispatch.
     #[test]
     fn claim_watch_working_assignee_no_close_nudge() {
-        let mut watch: std::collections::HashMap<String, ClaimWatch> =
-            std::collections::HashMap::new();
+        let mut watch: std::collections::BTreeMap<String, ClaimWatch> =
+            std::collections::BTreeMap::new();
         watch.insert("bd-12".into(), cw("oc-1"));
         let ready = vec![];
         let inprogress = vec![rb_assignee("bd-12", "fix auth", "oc-1")];
@@ -12370,8 +12370,8 @@ mod tests {
     /// drops (the lifecycle completed; nothing left to enforce).
     #[test]
     fn claim_watch_drops_closed_bead() {
-        let mut watch: std::collections::HashMap<String, ClaimWatch> =
-            std::collections::HashMap::new();
+        let mut watch: std::collections::BTreeMap<String, ClaimWatch> =
+            std::collections::BTreeMap::new();
         watch.insert("bd-12".into(), cw("oc-1"));
         let actions = claim_watch_step(
             &mut watch,
@@ -12396,8 +12396,8 @@ mod tests {
     /// reservations) instead of firing a false release.
     #[test]
     fn claim_watch_keeps_known_not_ready_bead() {
-        let mut watch: std::collections::HashMap<String, ClaimWatch> =
-            std::collections::HashMap::new();
+        let mut watch: std::collections::BTreeMap<String, ClaimWatch> =
+            std::collections::BTreeMap::new();
         watch.insert("bd-12".into(), cw("oc-1"));
         let not_ready = [rb2("bd-12", "Blocked")];
         let refs: Vec<&ReadyBead> = not_ready.iter().collect();
@@ -12423,12 +12423,12 @@ mod tests {
 
     #[test]
     fn claim_watch_step_with_observations_preserves_blocked_and_releases_closed() {
-        let mut watch: std::collections::HashMap<String, ClaimWatch> =
-            std::collections::HashMap::new();
+        let mut watch: std::collections::BTreeMap<String, ClaimWatch> =
+            std::collections::BTreeMap::new();
         watch.insert("bd-blocked".into(), cw("oc-1"));
         watch.insert("bd-closed".into(), cw("oc-2"));
 
-        let mut obs = std::collections::HashMap::new();
+        let mut obs = std::collections::BTreeMap::new();
         obs.insert(
             "bd-blocked".into(),
             crate::verdict::BeadObservation::Blocked {
@@ -12515,8 +12515,8 @@ mod tests {
     /// once (the watch entry drops, so no repeat fire).
     #[test]
     fn claim_watch_close_drops_release_fires_once() {
-        let mut watch: std::collections::HashMap<String, ClaimWatch> =
-            std::collections::HashMap::new();
+        let mut watch: std::collections::BTreeMap<String, ClaimWatch> =
+            std::collections::BTreeMap::new();
         watch.insert("bd-77".into(), cw("oc-1"));
         let actions = claim_watch_step(
             &mut watch,
@@ -12551,8 +12551,8 @@ mod tests {
     /// is re-dispatched — a dead lane must not strand the bead.
     #[test]
     fn claim_watch_redispatch_when_agent_gone() {
-        let mut watch: std::collections::HashMap<String, ClaimWatch> =
-            std::collections::HashMap::new();
+        let mut watch: std::collections::BTreeMap<String, ClaimWatch> =
+            std::collections::BTreeMap::new();
         watch.insert("bd-12".into(), cw("oc-1"));
         let ready = vec![rb2("bd-12", "fix auth")];
         let actions = claim_watch_step(
@@ -12913,8 +12913,8 @@ mod tests {
     /// nudge, wait reason recorded as Overlap.
     #[test]
     fn serialize_overlap_claim_watch_unclaimed_overlap_no_nudge() {
-        let mut watch: std::collections::HashMap<String, ClaimWatch> =
-            std::collections::HashMap::new();
+        let mut watch: std::collections::BTreeMap<String, ClaimWatch> =
+            std::collections::BTreeMap::new();
         watch.insert("bd-b".into(), cw("oc-1"));
         let ready = vec![rb2("bd-b", "blocked bead")];
         let states = vec![st("oc-1", "working")];
@@ -12944,8 +12944,8 @@ mod tests {
     /// the other bead's release — no close nudge, no resume re-dispatch.
     #[test]
     fn serialize_overlap_claim_watch_claimed_settled_overlap_no_close_nudge() {
-        let mut watch: std::collections::HashMap<String, ClaimWatch> =
-            std::collections::HashMap::new();
+        let mut watch: std::collections::BTreeMap<String, ClaimWatch> =
+            std::collections::BTreeMap::new();
         watch.insert("bd-b".into(), cw("oc-1"));
         let inprogress = vec![rb_assignee("bd-b", "blocked bead", "oc-1")];
         let states = vec![st("oc-1", "idle")];
@@ -12972,8 +12972,8 @@ mod tests {
     /// wait reason recorded as WaveGate.
     #[test]
     fn serialize_overlap_claim_watch_unclaimed_wave_held_no_nudge() {
-        let mut watch: std::collections::HashMap<String, ClaimWatch> =
-            std::collections::HashMap::new();
+        let mut watch: std::collections::BTreeMap<String, ClaimWatch> =
+            std::collections::BTreeMap::new();
         watch.insert("bd-w2".into(), cw("oc-1"));
         let ready = vec![rb_wave("bd-w1", 1), rb_wave("bd-w2", 2)];
         let states = vec![st("oc-1", "working")];
@@ -13002,8 +13002,8 @@ mod tests {
     /// their wait reason stays None (a released overlap clears the marker).
     #[test]
     fn serialize_overlap_claim_watch_non_overlap_unchanged() {
-        let mut watch: std::collections::HashMap<String, ClaimWatch> =
-            std::collections::HashMap::new();
+        let mut watch: std::collections::BTreeMap<String, ClaimWatch> =
+            std::collections::BTreeMap::new();
         watch.insert("bd-a".into(), cw("oc-1"));
         let ready = vec![rb2("bd-a", "normal bead")];
         let states = vec![st("oc-1", "working")];

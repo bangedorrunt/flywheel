@@ -1126,6 +1126,7 @@ enum CronBodyOutcome {
         error: String,
         failed_step: Option<String>,
     },
+    Cancelled,
 }
 
 /// Partition result: durable bodies for the ElmCron host, refused bodies
@@ -1558,6 +1559,7 @@ async fn drive_cron_body(
         resolve_child: Some(std::sync::Arc::new(
             crate::workflow_catalog::subworkflow_resolver(None),
         )),
+        sleeper: None,
     };
     match crate::durable_body::drive_in_scope(
         store,
@@ -1574,6 +1576,7 @@ async fn drive_cron_body(
             error,
             failed_step: step,
         },
+        crate::durable_body::BodyOutcome::Cancelled => CronBodyOutcome::Cancelled,
     }
 }
 
@@ -1664,6 +1667,19 @@ async fn settle_cron_fire(
                     crate::doorbell::cron_tick_wake(p, &body.display, &tick.to_string(), "fired");
                 }
             }
+        }
+        CronBodyOutcome::Cancelled => {
+            crate::log(
+                project.unwrap_or("flywheel"),
+                crate::state::EventKind::Workflow,
+                serde_json::json!({
+                    "workflow": body.display,
+                    "cron": body.display,
+                    "status": "cancelled",
+                    "run_id": fire.key,
+                    "live": true,
+                }),
+            );
         }
         CronBodyOutcome::Failed { error, failed_step } => {
             let count = {
@@ -3120,6 +3136,7 @@ owner = "housekeeper"
                 }
             }
             CronBodyOutcome::Failed { error, .. } => panic!("graph body failed: {error}"),
+            CronBodyOutcome::Cancelled => panic!("graph body cancelled"),
         }
         let _ = std::fs::remove_file(&db);
     }

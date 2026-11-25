@@ -55,6 +55,14 @@ type GraphRun = DurableGraphRun<EngineStore, Journal, State>;
 pub type WitnessCheck =
     Arc<dyn Fn(&str, &serde_json::Value) -> Option<PhaseContractReport> + Send + Sync>;
 
+/// Async sleep seam for `ParkUntil`: defaults to `tokio::time::sleep` in
+/// production and virtual clock advancement in tests.
+pub type Sleeper = Arc<
+    dyn Fn(std::time::Duration) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>
+        + Send
+        + Sync,
+>;
+
 /// The seams one body needs.
 pub struct BodySeams {
     /// Leaf execution (runner + verify sink + journal mode).
@@ -79,6 +87,8 @@ pub struct BodySeams {
     pub spawn_resolver: Option<ProfileResolver>,
     /// Resolves a `call_workflow` callee by name. `None` = refuse the shape.
     pub resolve_child: Option<WorkflowLookup>,
+    /// Sleep seam for `ParkUntil` waits (`None` = `tokio::time::sleep`).
+    pub sleeper: Option<Sleeper>,
 }
 
 /// How one body ended.
@@ -93,6 +103,8 @@ pub enum BodyOutcome {
         /// Failed step/node, when known.
         step: Option<String>,
     },
+    /// Explicit cancellation/interruption (distinct from typed failure).
+    Cancelled,
 }
 
 /// Workflow name -> definition (a child-run resolver).
@@ -103,13 +115,28 @@ impl BodyOutcome {
     ///
     /// # Errors
     ///
-    /// Returns the failure text and failed step for a failed body.
-    #[allow(dead_code)]
+    /// Returns the failure text and failed step for a failed or cancelled body.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "Result adapter for callers that do not match BodyOutcome directly"
+        )
+    )]
     pub fn into_result(self) -> Result<Value, (String, Option<String>)> {
         match self {
             Self::Completed(output) => Ok(output),
             Self::Failed { error, step } => Err((error, step)),
+            Self::Cancelled => Err(("run cancelled".to_string(), None)),
         }
+    }
+}
+
+async fn sleep_dur(sleeper: Option<&Sleeper>, dur: std::time::Duration) {
+    if let Some(s) = sleeper {
+        s(dur).await;
+    } else {
+        tokio::time::sleep(dur).await;
     }
 }
 
@@ -267,7 +294,7 @@ fn write_done_sidecar(root: Option<&std::path::Path>, trigger: &Value, node: &st
 pub(crate) fn unix_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
+        .map(|d| d.as_millis().min(u128::from(u64::MAX)) as u64)
         .unwrap_or(0)
 }
 
@@ -558,7 +585,11 @@ async fn drive_linear(
                     }
                     let now = clock();
                     if until_ms > now {
-                        tokio::time::sleep(std::time::Duration::from_millis(until_ms - now)).await;
+                        sleep_dur(
+                            seams.sleeper.as_ref(),
+                            std::time::Duration::from_millis(until_ms - now),
+                        )
+                        .await;
                     }
                     let c = clock.clone();
                     let then = move |mut run: LinearRun| run.woke(c()).map(|eff| (run, eff));
@@ -577,7 +608,7 @@ async fn drive_linear(
                 }
                 RunEffect::Complete { output } => return BodyOutcome::Completed(output),
                 RunEffect::Fail { step, output } => return failure_from(&step, &output),
-                RunEffect::Cancelled => return failed("run cancelled", None),
+                RunEffect::Cancelled => return BodyOutcome::Cancelled,
                 RunEffect::Unsupported { reason } => {
                     return failed(format!("unsupported after open: {reason}"), None);
                 }
@@ -764,7 +795,11 @@ async fn drive_graph(
                 GraphEffect::ParkUntil { until_ms, .. } => {
                     let now = clock();
                     if until_ms > now {
-                        tokio::time::sleep(std::time::Duration::from_millis(until_ms - now)).await;
+                        sleep_dur(
+                            seams.sleeper.as_ref(),
+                            std::time::Duration::from_millis(until_ms - now),
+                        )
+                        .await;
                     }
                     let c = clock.clone();
                     let then = move |mut run: GraphRun| run.woke(c()).map(|eff| (run, eff));
@@ -830,6 +865,14 @@ async fn drive_graph(
                             });
                             run.child_failed(&n, bundle, c()).map(|e| (run, e))
                         }
+                        BodyOutcome::Cancelled => {
+                            let bundle = serde_json::json!({
+                                "status": "cancelled",
+                                "error": "child run cancelled",
+                                "failed_step": n,
+                            });
+                            run.child_failed(&n, bundle, c()).map(|e| (run, e))
+                        }
                     };
                     let Some((back, mut eff)) = verb(run_id, "child feed", move || then(run)).await
                     else {
@@ -850,7 +893,7 @@ async fn drive_graph(
                         step: Some(fail.node),
                     };
                 }
-                GraphEffect::Cancelled => return failed("run cancelled", None),
+                GraphEffect::Cancelled => return BodyOutcome::Cancelled,
                 GraphEffect::Unsupported { reason } => {
                     return failed(format!("unsupported after open: {reason}"), None);
                 }
@@ -918,7 +961,7 @@ fn terminal_linear(run: &mut LinearRun) -> BodyOutcome {
             "steps": run.model().outputs,
         })),
         RunPhase::Failed { error } => failed(error.clone(), None),
-        RunPhase::Cancelled => failed("run cancelled", None),
+        RunPhase::Cancelled => BodyOutcome::Cancelled,
         _ => failed("resume produced no effects while non-terminal", None),
     }
 }
@@ -931,7 +974,7 @@ fn terminal_graph(run: &mut GraphRun) -> BodyOutcome {
             run.model().outputs.clone().into_iter().collect(),
         )),
         GraphPhase::Failed { error } => failed(error.clone(), None),
-        GraphPhase::Cancelled => failed("run cancelled", None),
+        GraphPhase::Cancelled => BodyOutcome::Cancelled,
         _ => failed("resume produced no effects while non-terminal", None),
     }
 }
@@ -1090,6 +1133,7 @@ mod tests {
                 })
             })),
             resolve_child: None,
+            sleeper: None,
         };
 
         let first = tokio::time::timeout(
@@ -1178,6 +1222,7 @@ mod tests {
             clock: Arc::new(unix_ms),
             spawn_resolver: None,
             resolve_child: None,
+            sleeper: None,
         };
 
         let outcome = tokio::time::timeout(
@@ -1215,7 +1260,7 @@ mod tests {
             let q = q.clone();
             Box::pin(async move {
                 q.lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .expect("job watcher queue lock poisoned")
                     .pop_front()
                     .unwrap_or(JobWatchOutcome::TimedOut)
             })
@@ -1309,6 +1354,7 @@ mod tests {
             clock: frozen_clock(),
             spawn_resolver: None,
             resolve_child: None,
+            sleeper: None,
         };
         let outcome = tokio::time::timeout(
             std::time::Duration::from_secs(10),
@@ -1360,6 +1406,7 @@ mod tests {
             clock: frozen_clock(),
             spawn_resolver: None,
             resolve_child: None,
+            sleeper: None,
         };
         let outcome = tokio::time::timeout(
             std::time::Duration::from_secs(10),
@@ -1413,6 +1460,7 @@ mod tests {
             clock: frozen_clock(),
             spawn_resolver: None,
             resolve_child: None,
+            sleeper: None,
         };
         let outcome = tokio::time::timeout(
             std::time::Duration::from_secs(2),
@@ -1472,6 +1520,7 @@ mod tests {
             clock: frozen_clock(),
             spawn_resolver: None,
             resolve_child: None,
+            sleeper: None,
         };
         let outcome = tokio::time::timeout(
             std::time::Duration::from_secs(10),
@@ -1525,6 +1574,7 @@ mod tests {
             clock: frozen_clock(),
             spawn_resolver: None,
             resolve_child: None,
+            sleeper: None,
         };
         let outcome = tokio::time::timeout(
             std::time::Duration::from_secs(10),
@@ -1581,6 +1631,7 @@ mod tests {
             clock: frozen_clock(),
             spawn_resolver: None,
             resolve_child: None,
+            sleeper: None,
         };
         let outcome = tokio::time::timeout(
             std::time::Duration::from_secs(10),
@@ -1637,6 +1688,7 @@ mod tests {
             clock: frozen_clock(),
             spawn_resolver: None,
             resolve_child: None,
+            sleeper: None,
         };
         let outcome = tokio::time::timeout(
             std::time::Duration::from_secs(10),
@@ -1686,6 +1738,7 @@ mod tests {
             clock: frozen_clock(),
             spawn_resolver: None,
             resolve_child: None,
+            sleeper: None,
         };
         let outcome = tokio::time::timeout(
             std::time::Duration::from_secs(10),
@@ -1711,6 +1764,7 @@ mod tests {
                 assert_eq!(node["ok"], serde_json::json!(false));
                 node["error"].as_str().expect("typed error").to_string()
             }
+            BodyOutcome::Cancelled => panic!("unclaimed graph dispatch must not cancel"),
         };
         assert!(
             text.contains("no claim") || text.contains("timed out"),
@@ -1752,6 +1806,7 @@ mod tests {
             clock: frozen_clock(),
             spawn_resolver: None,
             resolve_child: None,
+            sleeper: None,
         };
         let outcome = tokio::time::timeout(
             std::time::Duration::from_secs(10),
@@ -1818,6 +1873,7 @@ mod tests {
             clock: frozen_clock(),
             spawn_resolver: None,
             resolve_child: None,
+            sleeper: None,
         };
         let outcome = tokio::time::timeout(
             std::time::Duration::from_secs(10),
@@ -1915,6 +1971,7 @@ mod tests {
                 })
             })),
             resolve_child: None,
+            sleeper: None,
         };
         let outcome = tokio::time::timeout(
             std::time::Duration::from_secs(10),
@@ -1992,6 +2049,7 @@ mod tests {
             resolve_child: Some(Arc::new(move |name: &str| {
                 (name == "child").then(|| child.clone())
             })),
+            sleeper: None,
         };
 
         let outcome = tokio::time::timeout(
@@ -2011,6 +2069,7 @@ mod tests {
             BodyOutcome::Failed { error, step } => {
                 panic!("a resolved child graph must complete: {error} (step {step:?})")
             }
+            BodyOutcome::Cancelled => panic!("a resolved child graph must not cancel"),
         };
         assert_eq!(
             output["call"]["steps"]["check"]["ok"],
@@ -2065,6 +2124,7 @@ mod tests {
             clock: Arc::new(unix_ms),
             spawn_resolver: None,
             resolve_child: None,
+            sleeper: None,
         };
 
         let outcome = tokio::time::timeout(
@@ -2114,5 +2174,81 @@ mod tests {
         });
         *sink.0.lock().expect("verify sink lock poisoned") = Some(f);
         sink
+    }
+
+    #[test]
+    fn cancelled_outcome_is_distinct_from_failed() {
+        let cancelled = BodyOutcome::Cancelled;
+        assert!(!matches!(cancelled, BodyOutcome::Failed { .. }));
+        assert!(!matches!(cancelled, BodyOutcome::Completed(_)));
+        assert_eq!(
+            cancelled.into_result().unwrap_err(),
+            ("run cancelled".to_string(), None)
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn park_until_uses_injected_sleeper_without_blocking() {
+        use std::sync::atomic::AtomicU64;
+        use toron_core::index::schema;
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let db = std::env::temp_dir().join(format!(
+            "fw-durable-sleeper-{nanos}-{}.sqlite",
+            std::process::id()
+        ));
+        let pool = schema::connect(db.to_str().unwrap())
+            .await
+            .expect("connect");
+        schema::migrate(&pool).await.expect("migrate");
+        let store = toron_core::index::workflow_effects::WorkflowEffectStore::new(pool);
+
+        let wf = toron_workflow::schema::parse_workflow(
+            "name: sleeper-body\nsteps:\n  - name: p\n    action: delay\n    secs: 3600\n",
+        )
+        .expect("parse delay");
+
+        let clock_ms = Arc::new(AtomicU64::new(1_000_000));
+        let sleep_calls = Arc::new(AtomicUsize::new(0));
+        let c = clock_ms.clone();
+        let sc = sleep_calls.clone();
+        let c_read = clock_ms.clone();
+        let sleeper: Sleeper = Arc::new(move |dur| {
+            let ms = dur.as_millis().min(u128::from(u64::MAX)) as u64;
+            c.fetch_add(ms, Ordering::SeqCst);
+            sc.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async {})
+        });
+        let seams = BodySeams {
+            leaf: LeafSeams {
+                async_runner: None,
+                sync_runner: None,
+                verify_sink: toron_workflow::engine::VerifySink::default(),
+                journal_mode: toron_workflow::engine::EffectJournalMode::Recording,
+            },
+            launcher: None,
+            job_watcher: None,
+            witness: None,
+            sidecar_root: None,
+            clock: Arc::new(move || c_read.load(Ordering::SeqCst)),
+            spawn_resolver: None,
+            resolve_child: None,
+            sleeper: Some(sleeper),
+        };
+        let outcome = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            drive(&store, "sleeper-1", &wf, serde_json::json!({}), &seams),
+        )
+        .await
+        .expect("injected sleeper must advance virtual time without waiting 3600s");
+        assert!(matches!(outcome, BodyOutcome::Completed(_)), "{outcome:?}");
+        assert!(
+            sleep_calls.load(Ordering::SeqCst) >= 1,
+            "injected sleeper must be called"
+        );
+        let _ = std::fs::remove_file(&db);
     }
 }
