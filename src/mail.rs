@@ -594,6 +594,10 @@ pub const ACK_SLA_DEFAULT_SECS: u64 = 30 * 60;
 /// `sla_secs = 0` is legal and meaningful: "any unacked ack-required mail".
 /// The blocked-escalation gate uses it (an ack at ANY age is the handling
 /// fact there), which is why the SLA is a parameter and not a constant.
+fn ack_cutoff_us(now_us: i64, sla_secs: u64) -> i64 {
+    now_us.saturating_sub((sla_secs as i64).saturating_mul(1_000_000))
+}
+
 pub fn inbox_row_ack_overdue(row: &Value, now_us: i64, sla_secs: u64) -> bool {
     if row.get("ack_required").and_then(Value::as_bool) != Some(true) {
         return false;
@@ -613,7 +617,7 @@ pub fn inbox_row_ack_overdue(row: &Value, now_us: i64, sla_secs: u64) -> bool {
         .get("created_ts_us")
         .and_then(Value::as_i64)
         .unwrap_or(now_us);
-    now_us.saturating_sub(created_us) >= (sla_secs as i64).saturating_mul(1_000_000)
+    created_us <= ack_cutoff_us(now_us, sla_secs)
 }
 
 /// Filter bag for the ack-overdue read (bd-mail-ack-sla-tracking subtask 4).
@@ -737,10 +741,6 @@ impl Mail {
     pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
         self.clock = clock;
         self
-    }
-
-    fn ack_cutoff_us(&self, sla_secs: u64) -> i64 {
-        self.clock.now_micros() - (sla_secs as i64) * 1_000_000
     }
 
     /// Construct the mail facade from `Config::toron_mail_config()` — shared
@@ -1403,7 +1403,7 @@ impl Mail {
         filter: &AckOverdueFilter,
     ) -> Result<Value> {
         let sla_secs = filter.sla_secs.unwrap_or(ACK_SLA_DEFAULT_SECS);
-        let now_us = self.ack_cutoff_us(sla_secs) + (sla_secs as i64) * 1_000_000;
+        let now_us = self.clock.now_micros();
         let rows: Vec<Value> = match &self.backend {
             BackendKind::InProcess => {
                 let canonical = block_on(mailbox().canonical_project(project_key));
@@ -4647,13 +4647,13 @@ mod mail_door_tests {
     fn ack_overdue_cutoff_uses_the_injected_clock() {
         use crate::authority::SubSecondFixedClock;
         const AT_US: i64 = 1_700_000_000_987_654;
-        let mail = Mail::from_config(None)
-            .expect("mail config")
-            .expect("in-process mail")
-            .with_clock(Arc::new(SubSecondFixedClock {
-                now: 1_700_000_000,
-                nanos: 1_700_000_000_987_654_321,
-            }));
-        assert_eq!(mail.ack_cutoff_us(30), AT_US - 30 * 1_000_000);
+        let clock = SubSecondFixedClock {
+            now: 1_700_000_000,
+            nanos: 1_700_000_000_987_654_321,
+        };
+        assert_eq!(
+            super::ack_cutoff_us(clock.now_micros(), 30),
+            AT_US - 30 * 1_000_000
+        );
     }
 }

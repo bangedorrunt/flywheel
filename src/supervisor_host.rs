@@ -1416,7 +1416,7 @@ impl LivePorts {
             o.insert(
                 "ts".into(),
                 json!(
-                    chrono::DateTime::from_timestamp(self.clock.now_unix() as i64, 0)
+                    chrono::DateTime::from_timestamp_micros(self.clock.now_micros())
                         .unwrap_or(chrono::DateTime::UNIX_EPOCH)
                         .to_rfc3339()
                 ),
@@ -6213,7 +6213,7 @@ mod tests {
         let ws = supervise_lease_workspace("proj", Some("plane"));
         let path = doorbell_rt::lease::state_file(&crate::config::state_dir(), &ws);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        let now = doorbell_rt::lease::unix_now();
+        let now = 1_700_000_000u64;
         let lease = doorbell_rt::lease::OwnerLease {
             pid: sleeper.id(),
             boot_id: doorbell_rt::lease::boot_id(),
