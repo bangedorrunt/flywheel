@@ -57,6 +57,13 @@ pub fn owner_file(state_dir: &Path, workspace: &str) -> PathBuf {
         .join(format!("owner-{workspace}.json"))
 }
 
+pub fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
 /// The unified doorbell record: pid, project, watcher generation and the
 /// owner lease in one atomically-replaced JSON object. `owner-*.json` remains
 /// a read fallback for one migration window.
@@ -64,13 +71,6 @@ pub fn state_file(state_dir: &Path, workspace: &str) -> PathBuf {
     state_dir
         .join("doorbell")
         .join(format!("{workspace}.state.json"))
-}
-
-pub fn unix_now() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
 }
 
 pub fn boot_id() -> String {
@@ -712,6 +712,28 @@ mod tests {
         };
         assert!(lease_stale_pure(&legacy, now, &live_inputs));
         assert!(!lease_stale(&live, now));
+    }
+
+    #[test]
+    fn lease_stale_boundary_uses_the_injected_now() {
+        const NOW: u64 = 1_700_000_000;
+        let boot = boot_id();
+        let inputs = crate::lease::LeaseInputs {
+            current_boot: &boot,
+            pid_alive: true,
+            pid_start: None,
+        };
+        let lease = crate::lease::OwnerLease {
+            pid: std::process::id(),
+            boot_id: boot.clone(),
+            host: host_name(),
+            started_unix: NOW - 100,
+            heartbeat_unix: NOW - LEASE_STALE_SECS,
+            process_start_unix: 12345,
+            kind: None,
+        };
+        assert!(!crate::lease::lease_stale_pure(&lease, NOW, &inputs));
+        assert!(crate::lease::lease_stale_pure(&lease, NOW + 1, &inputs));
     }
 
     /// bd-lease-stale-hotpath-awm4z: the cheap path decides stale without
