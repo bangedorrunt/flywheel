@@ -6355,6 +6355,51 @@ pub fn spawn_graph_vehicle(
     Ok(VehicleOutcome::Spawned)
 }
 
+fn should_audit_journal_failure(prior: usize) -> bool {
+    prior == 0 || prior.is_power_of_two()
+}
+
+fn note_journal_failure(
+    failures: &std::cell::Cell<usize>,
+    what: &str,
+    err: impl std::fmt::Display,
+) {
+    let prior = failures.get();
+    failures.set(prior.saturating_add(1));
+    if should_audit_journal_failure(prior) {
+        eprintln!(
+            "flywheel: journal_loop_msg failed for {what} (count {}, not retried): {err}",
+            prior + 1
+        );
+    }
+}
+
+#[cfg(test)]
+mod journal_failure_tests {
+    use super::*;
+
+    #[test]
+    fn journal_failure_audit_fires_once_then_at_powers_of_two() {
+        let audited: Vec<bool> = (0..17).map(should_audit_journal_failure).collect();
+        assert_eq!(
+            audited,
+            vec![
+                true, true, true, false, true, false, false, false, true, false, false, false,
+                false, false, false, false, true,
+            ]
+        );
+    }
+
+    #[test]
+    fn journal_failure_count_advances_without_stopping() {
+        let failures = std::cell::Cell::new(0usize);
+        for _ in 0..5 {
+            note_journal_failure(&failures, "test", "boom");
+        }
+        assert_eq!(failures.get(), 5);
+    }
+}
+
 async fn swarm_loop(
     authority: crate::authority::RuntimeAuthority,
     params: LoopParams,
@@ -7545,6 +7590,7 @@ async fn swarm_loop(
         }
         swarm.states = states.clone();
         let now = authority.now_unix();
+        let journal_failures = std::cell::Cell::new(0usize);
         let fold = |swarm: &mut LoopModel,
                     ws_msg: crate::workspace::Msg,
                     journal: LoopMsg|
@@ -7555,7 +7601,11 @@ async fn swarm_loop(
                 .iter()
                 .filter_map(super::workspace::Cmd::to_loop_action)
                 .collect();
-            let _ = crate::state::journal_loop_msg(&params.project, &journal, &before, &acts);
+            if let Err(e) =
+                crate::state::journal_loop_msg(&params.project, &journal, &before, &acts)
+            {
+                note_journal_failure(&journal_failures, "loop fold", e);
+            }
             acts
         };
         let mut poll_actions = Vec::new();
@@ -7589,7 +7639,11 @@ async fn swarm_loop(
             let before = swarm.clone();
             let (folded, acts) = crate::workspace::tick_from_loop_msg(&swarm, &journal_msg);
             swarm = folded;
-            let _ = crate::state::journal_loop_msg(&params.project, &journal_msg, &before, &acts);
+            if let Err(e) =
+                crate::state::journal_loop_msg(&params.project, &journal_msg, &before, &acts)
+            {
+                note_journal_failure(&journal_failures, "pause declared", e);
+            }
             poll_actions.extend(acts);
             eprintln!(
                 "flywheel: {name} declared `paused: {}` — grace held, resurfacing every {pause_secs}s (never auto-interrupt)",
@@ -7629,6 +7683,7 @@ async fn swarm_loop(
                     title: title.clone(),
                 },
                 LoopMsg::Rot { name, events } => {
+                    let before = swarm.clone();
                     let (next, acts) = tick(
                         &swarm,
                         &LoopMsg::Rot {
@@ -7637,6 +7692,11 @@ async fn swarm_loop(
                         },
                     );
                     swarm = next;
+                    if let Err(e) =
+                        crate::state::journal_loop_msg(&params.project, &m, &before, &acts)
+                    {
+                        note_journal_failure(&journal_failures, "rot", e);
+                    }
                     poll_actions.extend(acts);
                     continue;
                 }
