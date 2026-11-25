@@ -18342,6 +18342,10 @@ pub(crate) fn command_exists(name: &str) -> bool {
 }
 
 /// Run preflight checks and bail if any fail. No-op when `skip` is true.
+fn is_skill_prompt_kind(kind: &str) -> bool {
+    matches!(kind, "skills" | "claude" | "agy" | "antigravity" | "codex")
+}
+
 /// Per-tool prompt frontmatter (tool-specific format) + {{PHASE_DESCRIPTION}}.
 fn prompt_frontmatter(kind: &str) -> Option<&'static str> {
     match kind {
@@ -18360,35 +18364,32 @@ fn prompt_frontmatter(kind: &str) -> Option<&'static str> {
         "pa" => Some(include_str!(
             "../integrations/prompts/frontmatter-pa.md.tpl"
         )),
+        k if is_skill_prompt_kind(k) => Some(include_str!(
+            "../integrations/prompts/frontmatter-skill.md.tpl"
+        )),
         _ => None,
     }
 }
 
-/// The orchestration slash-command set: open-mode, swarm-mode, loop-mode, and peer-aware-mode.
-/// `open-mode` is direct current-pane work; `loop-mode` is durable solo execution;
-/// `swarm-mode` is captain-led multi-crew execution; `peer-aware-mode` installs
-/// wake coordination across either topology. Catalog workflows and br own
-/// the retired `/workflow-*` / `/beads-*` slash family — regen deletes leftovers.
+/// The orchestration slash-command set: open-mode, swarm-mode, and loop-mode.
+/// Plain chat is open work with zero ceremony; `open-mode` attaches a solo
+/// pane to Toron (absorbing `peer-aware-mode`); `loop-mode` is durable solo
+/// execution; `swarm-mode` is captain-led multi-crew execution.
 const ORCHESTRATION_COMMANDS: &[(&str, &str, &str)] = &[
     (
         "open-mode",
-        "Run the /open-mode command — direct current-pane work with no swarm or durable loop lifecycle.",
+        "Run the /open-mode command — attach this solo pane to Toron without spawning a crew.",
         "open.md.tpl",
     ),
     (
         "swarm-mode",
-        "Run the /swarm-mode command — captain-led multi-crew execution with parallel lanes; peer-aware wake is independent of work tracking.",
+        "Run the /swarm-mode command — captain-led multi-crew execution with parallel lanes.",
         "swarm.md.tpl",
     ),
     (
         "loop-mode",
-        "Run the /loop-mode command — durable solo execution in one current harness; work tracking is optional and enabled by --work.",
+        "Run the /loop-mode command — durable solo execution in one current harness (--work for beads).",
         "loop.md.tpl",
-    ),
-    (
-        "peer-aware-mode",
-        "Retro-prime a running pane: attach to the workspace doorbell dispatcher, inject the identity line, and load the handler. --budget maps to the 5/30/3 limits.",
-        "peer-aware.md.tpl",
     ),
 ];
 
@@ -18399,14 +18400,13 @@ fn prompt_orchestration_template(name: &str) -> Option<&'static str> {
         "open-mode" => Some(include_str!("../integrations/prompts/open.md.tpl")),
         "swarm-mode" => Some(include_str!("../integrations/prompts/swarm.md.tpl")),
         "loop-mode" => Some(include_str!("../integrations/prompts/loop.md.tpl")),
-        "peer-aware-mode" => Some(include_str!("../integrations/prompts/peer-aware.md.tpl")),
         _ => None,
     }
 }
 
 /// Leftover slash files from the retired `/beads-*` / `/workflow-*` family
-/// (and pre-rename bare `/swarm` `/loop` `/peer-aware`). Regen deletes them
-/// so a harness command dir cannot keep serving frozen copies.
+/// (and pre-rename bare `/swarm` `/loop` `/peer-aware` / `/peer-aware-mode`).
+/// Regen deletes them so a harness command dir cannot keep serving frozen copies.
 const RETIRED_SLASH_FILES: &[&str] = &[
     "beads-triage.md",
     "beads-execute.md",
@@ -18423,6 +18423,7 @@ const RETIRED_SLASH_FILES: &[&str] = &[
     "swarm.md",
     "loop.md",
     "peer-aware.md",
+    "peer-aware-mode.md",
 ];
 
 /// The prompts directory for one agent kind (the dir the generated
@@ -18437,6 +18438,7 @@ pub fn prompts_dir(kind: &str) -> Option<std::path::PathBuf> {
         "grok" => home.join(".grok/prompts"),
         "omp" => home.join(".omp/agent/prompts"),
         "pa" => home.join(".prime/agent/commands"),
+        k if is_skill_prompt_kind(k) => home.join(".agents/skills"),
         _ => return None,
     })
 }
@@ -18479,7 +18481,7 @@ fn render_orchestration_prompt(
     generated: &str,
 ) -> Result<String> {
     let frontmatter = prompt_frontmatter(kind).ok_or_else(|| {
-        anyhow!("unknown agent kind: {kind} (known: opencode, pi, grok, omp, pa)")
+        anyhow!("unknown agent kind: {kind} (known: opencode, pi, grok, omp, pa, skills, claude, agy, codex)")
     })?;
     let tpl = prompt_orchestration_template(name).ok_or_else(|| {
         anyhow!("unknown orchestration command: {name} (flywheel integration list)")
@@ -18490,27 +18492,16 @@ fn render_orchestration_prompt(
         .expect("orchestration command in table");
     let (frontmatter, body) = apply_argument_adapter(
         kind,
-        &frontmatter.replace("{{PHASE_DESCRIPTION}}", &yaml_double_quoted(description)),
+        &frontmatter
+            .replace("{{COMMAND_NAME}}", name)
+            .replace("{{PHASE_DESCRIPTION}}", &yaml_double_quoted(description)),
         tpl,
     );
-    let mut out = body
+    let out = body
         .replace("{{TOOL_FRONTMATTER}}", &frontmatter)
         .replace("{{VERSION}}", version)
         .replace("{{GENERATED}}", generated)
         .replace("{{ARGUMENTS_NOTE}}", argument_note(kind));
-    if name == "peer-aware-mode" {
-        const PEER_AWARE_SOT: &str = include_str!("../integrations/peer-aware.md.tpl");
-        out.push_str(
-            "
-
----
-
-## Handler body (SoT: integrations/peer-aware.md.tpl)
-
-",
-        );
-        out.push_str(PEER_AWARE_SOT);
-    }
     Ok(out)
 }
 
@@ -18573,14 +18564,20 @@ fn cmd_integration(kind: Option<&str>, out: Option<&Path>) -> Result<()> {
             ("grok", ""),
             ("omp", ""),
             ("pa", ""),
+            ("skills", ""),
         ] {
             let dir = prompts_dir(k)
                 .map(|p| p.display().to_string())
                 .unwrap_or_else(|| "<HOME>/.config/...".to_string());
-            println!("  {k:9} flywheel integration {k}   -> {dir}/*-mode.md");
+            let target_glob = if is_skill_prompt_kind(k) {
+                "*-mode/SKILL.md"
+            } else {
+                "*-mode.md"
+            };
+            println!("  {k:9} flywheel integration {k}   -> {dir}/{target_glob}");
         }
         println!(
-            "templates: integrations/prompts/{{open,swarm,loop,peer-aware,frontmatter-*}}.tpl — edit, rebuild, re-run to update"
+            "templates: integrations/prompts/{{open,swarm,loop,frontmatter-*}}.tpl — edit, rebuild, re-run to update"
         );
         println!(
             "retired /workflow-* and /beads-* slash files are removed on regen (catalog + br own those verbs)"
@@ -18595,16 +18592,24 @@ fn cmd_integration(kind: Option<&str>, out: Option<&Path>) -> Result<()> {
     let dir = match out {
         Some(p) => p.to_path_buf(),
         None => prompts_dir(kind).ok_or_else(|| {
-            anyhow!("unknown agent kind: {kind} (known: opencode, pi, grok, omp, pa)")
+            anyhow!("unknown agent kind: {kind} (known: opencode, pi, grok, omp, pa, skills, claude, agy, codex)")
         })?,
     };
     std::fs::create_dir_all(&dir)
         .with_context(|| format!("create prompts dir {}", dir.display()))?;
     let generated = state::now_iso();
     let mut written = 0usize;
+    let skill_mode = is_skill_prompt_kind(kind);
     for (name, _, _) in ORCHESTRATION_COMMANDS {
         let rendered = render_orchestration_prompt(kind, name, VERSION, &generated)?;
-        let path = dir.join(format!("{name}.md"));
+        let path = if skill_mode {
+            let skill_dir = dir.join(name);
+            std::fs::create_dir_all(&skill_dir)
+                .with_context(|| format!("create skill dir {}", skill_dir.display()))?;
+            skill_dir.join("SKILL.md")
+        } else {
+            dir.join(format!("{name}.md"))
+        };
         std::fs::write(&path, &rendered).with_context(|| format!("write {}", path.display()))?;
         println!(
             "wrote {} ({} bytes)",
@@ -18613,12 +18618,25 @@ fn cmd_integration(kind: Option<&str>, out: Option<&Path>) -> Result<()> {
         );
         written += 1;
     }
-    for retired in RETIRED_SLASH_FILES {
-        let p = dir.join(retired);
-        if p.exists() {
-            match std::fs::remove_file(&p) {
-                Ok(()) => println!("removed retired {}", dim(&p.display().to_string())),
-                Err(e) => eprintln!("flywheel: could not remove retired {}: {e}", p.display()),
+    if skill_mode {
+        let retired_skill = dir.join("peer-aware-mode");
+        let retired_file = retired_skill.join("SKILL.md");
+        if retired_file.exists() {
+            let _ = std::fs::remove_file(&retired_file);
+            let _ = std::fs::remove_dir(&retired_skill);
+            println!(
+                "removed retired {}",
+                dim(&retired_file.display().to_string())
+            );
+        }
+    } else {
+        for retired in RETIRED_SLASH_FILES {
+            let p = dir.join(retired);
+            if p.exists() {
+                match std::fs::remove_file(&p) {
+                    Ok(()) => println!("removed retired {}", dim(&p.display().to_string())),
+                    Err(e) => eprintln!("flywheel: could not remove retired {}: {e}", p.display()),
+                }
             }
         }
     }
@@ -18627,6 +18645,62 @@ fn cmd_integration(kind: Option<&str>, out: Option<&Path>) -> Result<()> {
         dim(&dir.display().to_string())
     );
     Ok(())
+}
+
+/// Normalize rendered prompt content by stripping the variable timestamp footer
+/// / comment so `prompt_install_status_in` compares templates deterministically.
+fn normalize_prompt_body(raw: &str) -> String {
+    raw.lines()
+        .filter(|l| !l.starts_with("# flywheel prompt -- flywheel "))
+        .filter(|l| !(l.starts_with(VERSION) && l.len() > VERSION.len()))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Report `Missing` / `Stale` / `Current` for installed slash prompts of `kind` under `dir`.
+pub(crate) fn prompt_install_status_in(
+    kind: &str,
+    dir: &Path,
+) -> crate::integration::InstallStatus {
+    use crate::integration::InstallStatus;
+    let skill_mode = is_skill_prompt_kind(kind);
+    let has_retired = if skill_mode {
+        dir.join("peer-aware-mode/SKILL.md").exists()
+    } else {
+        RETIRED_SLASH_FILES.iter().any(|r| dir.join(r).exists())
+    };
+    let mut any_present = false;
+    let mut all_match = true;
+    for (name, _, _) in ORCHESTRATION_COMMANDS {
+        let path = if skill_mode {
+            dir.join(name).join("SKILL.md")
+        } else {
+            dir.join(format!("{name}.md"))
+        };
+        if !path.is_file() {
+            all_match = false;
+            continue;
+        }
+        any_present = true;
+        let Ok(actual) = std::fs::read_to_string(&path) else {
+            all_match = false;
+            continue;
+        };
+        let Ok(expected) = render_orchestration_prompt(kind, name, VERSION, "ts") else {
+            all_match = false;
+            continue;
+        };
+        if normalize_prompt_body(&actual) != normalize_prompt_body(&expected) {
+            all_match = false;
+        }
+    }
+    if !any_present && !has_retired {
+        InstallStatus::Missing
+    } else if all_match && !has_retired {
+        InstallStatus::Current
+    } else {
+        InstallStatus::Stale
+    }
 }
 
 /// Auto-wire the toron MCP server into the agent MCP configs.
@@ -21830,8 +21904,8 @@ mod integration_tests {
         );
         assert_eq!(
             ORCHESTRATION_COMMANDS.len(),
-            4,
-            "four orchestration commands (open + swarm + loop + peer-aware)"
+            3,
+            "three orchestration commands (open + swarm + loop)"
         );
         let (name, description, template) = ORCHESTRATION_COMMANDS[0];
         assert_eq!(name, "open-mode");
@@ -21848,16 +21922,7 @@ mod integration_tests {
         );
         assert!(!description.is_empty(), "/loop-mode has a description");
         assert!(template.ends_with(".tpl"), "template file referenced");
-        let (name, description, template) = ORCHESTRATION_COMMANDS[3];
-        assert_eq!(
-            name, "peer-aware-mode",
-            "peer-aware mode avoids harness command collisions"
-        );
-        assert!(
-            !description.is_empty(),
-            "/peer-aware-mode has a description"
-        );
-        assert!(template.ends_with(".tpl"), "template file referenced");
+        assert_eq!(ORCHESTRATION_COMMANDS.len(), 3);
     }
 
     /// bd-glup / bd-ug9z: a rendered orchestration command = frontmatter (with
@@ -21869,30 +21934,14 @@ mod integration_tests {
             (
                 "swarm-mode",
                 "captain-led multi-crew execution",
-                &[
-                    "CLASSIFY",
-                    "GATE PREP",
-                    "LANES",
-                    "SPAWN",
-                    "BRIEF",
-                    "CONFLICT",
-                    "WAVE GATE",
-                    "TEARDOWN",
-                ],
-                &[],
+                &["Arrive & propose", "Dispatch", "Coordinate", "Watch & land"],
+                &["flywheel-captain"],
             ),
             (
                 "loop-mode",
                 "durable solo execution",
-                &[
-                    "SETUP",
-                    "EXECUTE",
-                    "IN-FLIGHT PEER CHECKPOINTS",
-                    "VERIFY",
-                    "CLOSE",
-                    "PROMOTE",
-                ],
-                &["flywheel collab <proj> --to <reviewer-pin>"],
+                &["Arrive & start", "Execute", "Stay solo"],
+                &["flywheel loop-mode run <project> --work"],
             ),
         ];
         for (mode, description, steps, extras) in cases {
@@ -21947,7 +21996,9 @@ mod integration_tests {
     /// per-command snapshot cannot see it.
     #[test]
     fn every_rendered_prompt_frontmatter_is_valid_yaml() {
-        for kind in ["opencode", "pi", "grok", "omp", "pa"] {
+        for kind in [
+            "opencode", "pi", "grok", "omp", "pa", "skills", "claude", "agy", "codex",
+        ] {
             for (name, _, _) in ORCHESTRATION_COMMANDS {
                 let out = render_orchestration_prompt(kind, name, "0.1.0", "ts")
                     .unwrap_or_else(|e| panic!("{kind}/{name} renders: {e}"));
@@ -21965,26 +22016,18 @@ mod integration_tests {
         }
     }
 
-    /// bd-9z1d: the regression itself. `peer-aware-mode`'s real description
-    /// contains `": "`, so an UNQUOTED substitution is invalid YAML. If this
-    /// ever passes with the quoting removed, the fix is gone.
+    /// bd-9z1d: a description containing `": "` must be double-quoted so it
+    /// parses as valid YAML rather than a nested mapping.
     #[test]
     fn a_description_containing_a_colon_stays_valid_yaml() {
-        let (_, description, _) = ORCHESTRATION_COMMANDS
-            .iter()
-            .find(|(n, _, _)| *n == "peer-aware-mode")
-            .expect("peer-aware-mode is in the table");
-        assert!(
-            description.contains(": "),
-            "the premise: this description is what broke the generated prompt"
-        );
+        let description = "Retro-prime a running pane: attach to the dispatcher.";
         let quoted = yaml_double_quoted(description);
         let doc = format!("description: {quoted}\n");
         let parsed: serde_yaml::Value =
             serde_yaml::from_str(&doc).expect("quoted description parses");
         assert_eq!(
             parsed["description"].as_str(),
-            Some(*description),
+            Some(description),
             "quoting must preserve the description verbatim"
         );
         assert!(
@@ -22019,30 +22062,14 @@ mod integration_tests {
 
     /// bd-glup: unknown kind or command is an actionable error.
     #[test]
-    fn peer_aware_command_renders_attach_and_budget() {
-        for kind in ["opencode", "pi", "grok", "omp", "pa"] {
-            let out = render_orchestration_prompt(kind, "peer-aware-mode", "0.1.0", "ts").unwrap();
+    fn skill_prompts_include_disable_model_invocation() {
+        for kind in ["skills", "claude", "agy", "codex"] {
+            let out = render_orchestration_prompt(kind, "swarm-mode", "0.1.0", "ts").unwrap();
             assert!(
-                out.contains("# Orchestration: peer-aware-mode"),
-                "{kind} heading"
+                out.contains("disable-model-invocation: true"),
+                "{kind} must disable model invocation"
             );
-            assert!(
-                out.contains("ATTACH") || out.contains("attach"),
-                "{kind} must attach, not fork"
-            );
-            assert!(
-                out.contains("5/30/3") || out.contains("--budget"),
-                "{kind} budget knobs"
-            );
-            assert!(out.contains("doorbell"), "{kind} names the doorbell");
-            assert!(
-                out.contains("OPERATING CONTRACT") || out.contains("Peer-aware agent template"),
-                "{kind} must embed integrations/peer-aware.md.tpl SoT"
-            );
-            assert!(
-                out.contains("integrations/peer-aware.md.tpl"),
-                "{kind} must name the SoT path"
-            );
+            assert!(out.contains("name: swarm-mode"), "{kind} names skill");
         }
     }
 
@@ -22121,7 +22148,7 @@ mod integration_tests {
 
     #[test]
     fn render_orchestration_rejects_unknown() {
-        assert!(render_orchestration_prompt("claude", "swarm-mode", "0.1.0", "ts").is_err());
+        assert!(render_orchestration_prompt("unknown-kind", "swarm-mode", "0.1.0", "ts").is_err());
         assert!(render_orchestration_prompt("opencode", "bogus-cmd", "0.1.0", "ts").is_err());
     }
 
@@ -22197,6 +22224,10 @@ mod integration_tests {
             ("pi", ".pi/agent/prompts"),
             ("grok", ".grok/prompts"),
             ("omp", ".omp/agent/prompts"),
+            ("skills", ".agents/skills"),
+            ("claude", ".agents/skills"),
+            ("agy", ".agents/skills"),
+            ("codex", ".agents/skills"),
         ] {
             let p = prompts_dir(kind).expect(kind);
             assert!(
@@ -22206,8 +22237,38 @@ mod integration_tests {
             );
             assert!(!p.to_string_lossy().is_empty());
         }
-        assert!(prompts_dir("claude").is_none());
+        assert!(prompts_dir("unknown-kind").is_none());
         unsafe { std::env::remove_var("HOME") };
+    }
+
+    #[test]
+    fn prompt_install_status_detects_missing_current_and_stale() {
+        use crate::integration::InstallStatus;
+        let dir = std::env::temp_dir().join(format!(
+            "fw-prompt-status-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(
+            prompt_install_status_in("opencode", &dir),
+            InstallStatus::Missing
+        );
+
+        cmd_integration(Some("opencode"), Some(&dir)).expect("install opencode");
+        assert_eq!(
+            prompt_install_status_in("opencode", &dir),
+            InstallStatus::Current
+        );
+
+        std::fs::write(dir.join("swarm-mode.md"), "outdated").unwrap();
+        assert_eq!(
+            prompt_install_status_in("opencode", &dir),
+            InstallStatus::Stale
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

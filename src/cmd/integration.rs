@@ -235,6 +235,17 @@ fn apply_integration(
             }
         }
     }
+    if matches!(cmd, IntegrationCmd::Status { .. }) && harnesses.len() > 1 {
+        for (kind, sub) in [
+            ("opencode", ".config/opencode/commands"),
+            ("pi", ".pi/agent/prompts"),
+            ("skills", ".agents/skills"),
+        ] {
+            let dir = paths.home.join(sub);
+            let st = crate::prompt_install_status_in(kind, &dir);
+            println!("prompts ({kind}): {st:?} ({})", dir.display());
+        }
+    }
     Ok(())
 }
 
