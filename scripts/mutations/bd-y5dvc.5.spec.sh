@@ -43,8 +43,8 @@ mutation "FB2-R4  effect store opened per spawn" \
 mutation "FB2-R5  retry ordinal has no cap" \
     file=src/durable.rs \
     expect=graph_spawn_journal_decisions_live_in_the_loop \
-    find='    for n in 0..16 {' \
-    replace='    for n in 0..1 {'
+    find=$'    for n in 0..16 {\n        let key = format!("{base}:{n}");' \
+    replace=$'    for n in 0..1 {\n        let key = format!("{base}:{n}");'
 
 # An unsettled row without a marker must hold, not spawn.
 mutation "FB2-R6  unsettled effect row is ignored" \

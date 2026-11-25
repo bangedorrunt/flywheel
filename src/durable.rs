@@ -6304,6 +6304,12 @@ pub enum VehicleOutcome {
 /// receipt; close still requires loop VERIFY + CommandVerified.
 /// `graph_invoked` dedupes within one loop process; across restarts the
 /// marker file answers AlreadySpawned (loud, typed — never a silent Ok).
+fn log_already_spawned(bead_id: &str, why: &str) {
+    eprintln!(
+        "flywheel: [bd-bpd9] AlreadySpawned for {bead_id} ({why}) — vehicle owns the bead, no re-brief"
+    );
+}
+
 pub fn spawn_graph_vehicle(
     project: &str,
     bead_id: &str,
@@ -6317,16 +6323,11 @@ pub fn spawn_graph_vehicle(
         .join("journals")
         .join(format!("graph-invoked-{bead_id}.marker"));
     if marker.exists() {
-        eprintln!(
-            "flywheel: [bd-bpd9] AlreadySpawned for {bead_id} (marker {}) — vehicle owns the bead, no re-brief",
-            marker.display()
-        );
+        log_already_spawned(bead_id, &format!("marker {}", marker.display()));
         return Ok(VehicleOutcome::AlreadySpawned);
     }
     if !graph_invoked.insert(bead_id.to_string()) {
-        eprintln!(
-            "flywheel: [bd-bpd9] AlreadySpawned for {bead_id} (this process) — vehicle owns the bead, no re-brief"
-        );
+        log_already_spawned(bead_id, "this process");
         return Ok(VehicleOutcome::AlreadySpawned);
     }
     let inputs = serde_json::json!({
@@ -6406,15 +6407,12 @@ fn spawn_journaled_vehicle(
         .join("journals")
         .join(format!("graph-invoked-{bead_id}.marker"));
     if marker.exists() || graph_invoked.contains(bead_id) {
-        let _ = spawn_graph_vehicle(
-            project,
-            bead_id,
-            workflow,
-            title,
-            verify,
-            graph_invoked,
-            &failures,
-        );
+        let why = if marker.exists() {
+            format!("marker {}", marker.display())
+        } else {
+            "this process".to_string()
+        };
+        log_already_spawned(bead_id, &why);
         return Ok(VehicleOutcome::AlreadySpawned);
     }
     graph_invoked.insert(bead_id.to_string());
@@ -6698,6 +6696,54 @@ mod spawn_journal_tests {
         .expect("unknown row");
         assert_eq!(spawn_effect_ordinal(&dispatcher, base, &failures), None);
         assert_eq!(failures.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn settled_row_and_full_retry_cap_both_hold_with_audits() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = dir.path().join("index.sqlite");
+        let pool = toron_core::index::schema::connect(&db.to_string_lossy())
+            .await
+            .expect("connect");
+        toron_core::index::schema::migrate(&pool)
+            .await
+            .expect("migrate");
+        let dispatcher = EffectDispatcher::new(WorkflowEffectStore::new(pool));
+        let failures = AtomicUsize::new(0);
+        let request = |base: &str, n: usize| DispatchRequest {
+            effect_key: format!("{base}:{n}"),
+            run_id: "swarm:demo".into(),
+            project: Some("demo".into()),
+            workflow_digest: "graph".into(),
+            node_path: "graph-vehicle".into(),
+            iteration_key: None,
+            action_type: "graph_spawn".into(),
+            action_digest: "digest".into(),
+            redacted_action: None,
+            capability: crate::effect_journal::host_capability_for_action_type("graph_spawn"),
+        };
+
+        let settled = "graph-spawn:bd-s:wf";
+        crate::effect_journal::dispatch_spawn_request(
+            &dispatcher,
+            &request(settled, 0),
+            Box::new(|| ProviderOutcome::Delivered(json!({ "ok": true }))),
+        )
+        .expect("settled row");
+        assert_eq!(spawn_effect_ordinal(&dispatcher, settled, &failures), None);
+        assert_eq!(failures.load(Ordering::Relaxed), 1);
+
+        let capped = "graph-spawn:bd-c:wf";
+        for n in 0..16 {
+            crate::effect_journal::dispatch_spawn_request(
+                &dispatcher,
+                &request(capped, n),
+                Box::new(|| ProviderOutcome::ProvenFailed("spawn failed".into())),
+            )
+            .expect("failed row");
+        }
+        assert_eq!(spawn_effect_ordinal(&dispatcher, capped, &failures), None);
+        assert_eq!(failures.load(Ordering::Relaxed), 2);
     }
 
     #[test]
