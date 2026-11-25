@@ -19,7 +19,7 @@ flowchart LR
 
 | Noun | What it is | What it is not |
 |---|---|---|
-| **stage** | One named prompt. `send --stage ce-execute`. Catalog: `stage list`. | Not a runner. |
+| **stage** | One named prompt. `send --stage ce-work`. Catalog: `stage list`. | Not a runner. |
 | **workflow** | An engine procedure: YAML steps or graph. A step may dispatch a stage to a role. | Not a topology. |
 | **compose token** | A bare `--parts` name (`wave-swarm`, `repair-until-verified`, `beads-lifecycle`) that expands a compiled pipeline inline, in one engine run, one artifact trail. | Not every builtin; ordinary builtins run via `workflow run <name> --execute`. |
 | **profile** | Role bound to harness + model + skills + preamble. `crew: auto` infers unique roles and packs to N (cap `crew.max`, default 5). | Not a compose token. |

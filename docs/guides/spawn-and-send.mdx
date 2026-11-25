@@ -34,16 +34,14 @@ flywheel spawn <project> --profile coder --count 2 --join-channel steer-bd-z2d0
 ```
 
 ```text
-9 profiles
-  coder        | opencode | muse-spark-1.3-contributor | builtin=true
-  housekeeper  |          | @standard                  | builtin=true
-  oracle       |          | @premium                   | builtin=true
-  planner      | pi       | muse-spark-1.3-contributor | builtin=true
+6 profiles
+  coder        | opencode | harness-default            | builtin=true
+  housekeeper  | opencode | harness-default            | builtin=true
+  oracle       | claude   | harness-default            | builtin=true
+  planner      | claude   | harness-default            | builtin=true
 ```
 
-A profile with an empty harness is one whose route comes from a slot alias
-(`@standard`, `@premium`) rather than a pinned harness, so the effective
-harness is resolved at spawn time and recorded in the ledger.
+A profile uses its configured harness and `harness-default` unless overridden in `profiles.toml` or by `--model` on an open harness (`opencode`/`pi`/`omp`). The effective route is resolved at spawn time and recorded in the ledger.
 
 Unsure of the role: list first. Bare harness flags (`--oc/--pi/--gk`) count only under an explicit captain harness constraint, recorded in the trail. `--join-channel` auto-joins every spawned pin at pane creation (join-before-post: a non-member post fails loud and names the remedy). Extending a live swarm is `flywheel add <project> --pi N` (or `--kind <kind=N>`): it splits new panes into the running workspace. `spawn --join` only attaches and arrives — it does not add panes.
 
@@ -64,7 +62,7 @@ Panes are peer-aware by default (`integrations/peer-aware.md.tpl`). Opt out per 
 
 Registry keys are composite `provider/model`, for example `[models."opencode-go/deepseek-v4.1-flash"]`. `Profile.provider` pins the composite key; bare ids fall back to the default provider (user-file entries first, else alphabetically first). `resolve_strict` adds the prefix and enforces `caps`; an unregistered id or a caps-excluded harness fails the spawn and names the fix (`flywheel model add <id> --provider <p>`). Nothing bypasses the registry.
 
-Compiled slots: `cheap` (opencode/big-pickle), `standard` (pi + muse-spark), `premium` (omp + glm, fallback grok). The grok harness runs only its own proprietary model; grok models are available on pi, omp, and opencode. Dotted ids need quotes: `[models."glm-5.2"]`.
+Compiled defaults assign each role a harness (`oracle`/`planner`/`reviewer` = `claude`, `coder`/`housekeeper` = `opencode`, `scout` = `pi`) and `harness-default` for the model. Explicit model overrides (`--model`, `flywheel prefer`, or `@slot` aliases in `models.toml`) are optional on open harnesses (`opencode`, `pi`, `omp`). The grok harness runs only its own proprietary model; grok models are available on pi, omp, and opencode. Dotted ids need quotes: `[models."glm-5.2"]`.
 
 An `@slot` alias resolves through the operator-wide default pair when one is set (`flywheel model set-default <harness> <model>`; `flywheel model defaults` shows the effective pair, `clear-default` restores per-slot behavior). Precedence is CLI > concrete id > defaults > slot.
 
@@ -83,7 +81,7 @@ Bare `spawn --model <id> [--provider <p>]` is the lenient fallback for spawns wi
 ## Send semantics
 
 ```bash
-flywheel send <p> --to <pin> --stage ce-execute --param bead=bd-z2d0 --param scope=crates/x "<note>"
+flywheel send <p> --to <pin> --stage ce-work --param bead=bd-z2d0 --param scope=crates/x "<note>"
 ```
 
 ```text
@@ -97,7 +95,7 @@ only after `--wait` or `--confirm`.
 
 Stage payloads substitute `{{k}}` slots from repeatable `--param k=v`. Reserved slots: `{{bead}}`, `{{scope}}`, `{{exit}}`, `{{channel}}`, `{{pin}}`, `{{report_file}}`. The wave DISPATCH adds `--param learnings=<paths>` when the grounding gate matched. Missing required params exit nonzero and name the slot. Zero params renders byte-identical to the unparameterized prompt. Message text alongside `--stage` appends after the rendered stage; a `--param` with no matching slot warns and is ignored. Every send headers the bound bead (`BEAD: <id>`) or states none is bound. Project-tier `.flywheel/stages.toml` resolves in CLI sends.
 
-`send` prepends the target's profile preamble plus a skill-load prefix on first dispatch. Unprofiled targets stay raw. `--raw` is for nudges and mail wakes only: a raw brief drops the stage scaffold, and the missing-close stalls are the documented result. Coder execution is `--stage ce-execute`; scout exploration is `--stage fresh-eyes-explore`.
+`send` prepends the target's profile preamble plus a skill-load prefix on first dispatch. Unprofiled targets stay raw. `--raw` is for nudges and mail wakes only: a raw brief drops the stage scaffold, and the missing-close stalls are the documented result. Coder execution is `--stage ce-work`; scout exploration is `--stage fresh-eyes-explore`.
 
 ## The send receipt
 

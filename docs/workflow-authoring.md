@@ -63,14 +63,7 @@ flywheel profile remove hachiko-researcher
 `scout`, `housekeeper`. Each has a tuned `behavior` preamble (200+ words) + `model` + `skills`.
 `housekeeper` is the cron owner (idempotent, health-gated, honest reporting).
 
-**Default model map (2026-08-10):** all six profiles run **`omp`** by default. Per-role:
-`oracle` = `opencode-go/glm-5.2` (high/max effort; fallback to the grok harness's premium model on rate-limit),
-`planner`/`coder`/`reviewer`/`housekeeper` = `opencode-go/deepseek-v4.1-flash`,
-`scout` = `opencode/big-pickle`. Registered in `~/.config/flywheel/models.toml`. `reviewer` runs on
-**opencode** in review/debate workflows (a per-step harness override — cross-harness review independence);
-grok/opencode are otherwise used only when a profile/workflow explicitly asks. If a pinned harness has no
-pane (profile resolution yielded none), pane-mode dispatch falls back to the step's `@role` pane with a
-loud WARNING naming the downgrade; it bails only when no role pane exists either.
+**Default role routing:** `oracle`/`planner`/`reviewer` = `claude`, `coder`/`housekeeper` = `opencode`, `scout` = `pi`; all six default to `model = "harness-default"`. Explicit model overrides are optional on open harnesses (`opencode`/`pi`/`omp`) via `profiles.toml` or `models.toml`. If a pinned harness has no pane, pane-mode dispatch falls back to the step's `@role` pane with a loud WARNING naming the downgrade; it bails only when no role pane exists either.
 
 **Key fields:**
 - `harness` — `pi | oc | grok | omp | ...` (omp is a first-class hc kind; `hc run --bg --kind omp` works).
@@ -174,7 +167,7 @@ steps:
   - name: build
     action: parallel
     over: "@crew.coder"              # fan out across the 2 coders
-    each: { action: spawn, stage: ce-execute, await: true }
+    each: { action: spawn, stage: ce-work, await: true }
   - name: review
     action: spawn
     profile: "@reviewer"
@@ -289,10 +282,10 @@ self-improvement cron: scout-fanout → oracle → ONE follow-up bead; see §4) 
 **`ce-sweep`** (ADR-0009 learnings capture + corpus maintenance — any topology). Zero-config:
 `flywheel workflow run debate --inputs '{"proposal":"..."}'` works on a fresh install.
 
-**Slash commands:** `flywheel integration <kind>` writes only operating-mode playbooks —
-`/open-mode`, `/swarm-mode`, `/loop-mode`, `/peer-aware-mode`. Catalog workflows
-(`flywheel workflow list --brief --json`) and `br` own bead/workflow verbs; the old
-`/beads-*` and `/workflow-*` slash files are deleted on regen. The former `beads`
+**Slash commands:** `flywheel integration <kind>` writes only the 3 operating-mode playbooks —
+`/open-mode`, `/swarm-mode`, `/loop-mode`. Catalog workflows
+(`flywheel workflow list --brief --json`) and `br` own bead/workflow verbs; retired
+`/peer-aware-mode`, `/beads-*`, and `/workflow-*` slash files are deleted on regen. The former `beads`
 SUBAGENT is retired; the loop's dispatch prompt (swarm path) is the remaining
 lifecycle delivery.
 

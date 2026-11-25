@@ -11,7 +11,7 @@ Compound Engineering contributes a work shape, not a second runtime. Its useful 
 |---|---|---|
 | Brainstorm and hold a goal | `ce-brainstorm`, briefing, `decide` | catalog row and goal inputs |
 | Plan | `ce-plan`, `ce-plan-review` | bead IDs, acceptance, `dep_cycles=0` |
-| Execute | `ce-execute`, wave dispatch | commit, receipt, Toron effect rows |
+| Execute | `ce-work`, wave dispatch | commit, receipt, Toron effect rows |
 | Review | `ce-review` | findings with detection conditions and quoted evidence |
 | Evaluate and verify | `ce-evaluate`, `verify`, repair paths | host contract verdict, VerifySink result, and receipt artifact |
 | Compound | `ce-compound`, chiebukuro | one learning or an explicit `clean_skip` |
@@ -25,7 +25,7 @@ The `ce-` names are stage vocabulary. They do not bypass the normal session door
 flowchart LR
     A["briefing / decide"] --> P["ce-plan"]
     P --> B["br bead + dependency graph"]
-    B --> X["ce-execute"]
+    B --> X["ce-work"]
     X --> R["ce-review: inspect diff"]
     R --> V["VerifySink + receipt"]
     V --> C["ce-compound: learning gate"]

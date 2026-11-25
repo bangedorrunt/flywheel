@@ -141,10 +141,10 @@ spawning fresh. Use it for repeat work on a live swarm.
 
 ```bash
 # parts only: lint + preview the inferred crew (no run)
-flywheel workflow compose "<target>" --parts "scout:fresh-eyes-explore,coder:ce-execute"
+flywheel workflow compose "<target>" --parts "scout:fresh-eyes-explore,coder:ce-work"
 
 # seed from an existing workflow, then extend
-flywheel workflow compose "<target>" --base triage --parts "coder:ce-execute"
+flywheel workflow compose "<target>" --base triage --parts "coder:ce-work"
 
 # chain a catalog workflow as one part of something bigger
 flywheel workflow compose "<target>" --parts "workflow:weekly-review"
@@ -241,7 +241,7 @@ findings." No single catalog workflow does both in sequence.
 1. `flywheel briefing "explore then fix module X" --project <p> --json` →
    compose-parts (the `decide` leaf reports the arm).
 2. Compose + preview:
-   `flywheel workflow compose "explore then fix module X" --parts "scout:fresh-eyes-explore,coder:ce-execute"`
+   `flywheel workflow compose "explore then fix module X" --parts "scout:fresh-eyes-explore,coder:ce-work"`
    → read the lint output and the crew preview.
 3. Lint issues? Fix the parts (wrong stage name, wrong role) — never the gate.
 4. Run: append `--run --project <p>`.
@@ -268,8 +268,7 @@ into `~/.config/opencode/commands/` — plural):
 
 - `/swarm-mode` — captain-led multi-crew (`workflow compose --parts wave-swarm --run`)
 - `/loop-mode` — start/inspect the durable solo loop
-- `/open-mode` — current-pane work, no lifecycle
-- `/peer-aware-mode` — attach a running pane to the doorbell
+- `/open-mode` — attach/work in the current pane (replaces retired `/peer-aware-mode`)
 - Catalog workflows (`workflow list --brief`) and `br` own bead/workflow verbs;
   `/workflow-*` and `/beads-*` slash files are gone (`flywheel integration`
   deletes leftovers)

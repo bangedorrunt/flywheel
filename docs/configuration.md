@@ -102,18 +102,14 @@ harness-less profile runs. Use a slot, or name the harness.
 
 ```toml
 [profiles.coder]
-harness = "opencode"                     # empty = inherit slot
-model = "muse-spark-1.3-contributor"
-provider = "opencode-go"                 # pins the composite key
-effort = "high"
-fallback = ["scout"]                     # profile names: billing/auth/provider hops
-model_fallback = ["opencode-go/deepseek-v4.1-flash"]  # model ids: rate_limit hops
+harness = "opencode"                     # empty = inherit default/slot
+model = "harness-default"                # explicit model optional on open harnesses
+# effort = "high"
+# fallback = ["scout"]                   # profile names: billing/auth/provider hops
+# model_fallback = ["provider/model"]    # model ids: rate_limit hops
 ```
 
-Six builtins (oracle/planner/reviewer @premium, coder/housekeeper
-@standard, scout @cheap). `fallback[]` ≠ `model_fallback[]` (ADR-0013
-D4). Unknown fallback name = load error. Live panes change only via
-`flywheel binding-rebind` (journaled), never by editing this file.
+Six builtins (`oracle`/`planner`/`reviewer` = `claude`, `coder`/`housekeeper` = `opencode`, `scout` = `pi`), all defaulting to `model = "harness-default"`. `fallback[]` ≠ `model_fallback[]` (ADR-0013 D4). Unknown fallback name = load error. Live panes change only via `flywheel binding-rebind` (journaled), never by editing this file.
 
 ### `~/.config/flywheel/workflows/*.yaml`, `crons/*.yaml`
 
