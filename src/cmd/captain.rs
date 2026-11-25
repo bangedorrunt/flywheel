@@ -20,8 +20,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-#[cfg(feature = "backend-superlogical")]
 use crate::authority::{Clock, SystemClock};
+
+#[cfg(feature = "backend-superlogical")]
 use crate::backend::MultiplexerBackend as _;
 use crate::config::Config;
 use crate::mail::MailInboxFilter;
