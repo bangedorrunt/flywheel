@@ -204,6 +204,10 @@ pub struct MockHost {
     /// Scripted toron cursor answer for `read_toron_cursor` (bd-yc6jf tests).
     /// None models toron not answering (fail-open: ring anyway).
     pub toron_cursor: Option<i64>,
+    /// Test-only pin index returned by `Host::doorbell_index` so watch lines
+    /// target real pins in the simulation.
+    #[cfg(test)]
+    index: doorbell_core::SelfIndex,
     /// Inbox probes served (bd-0uzrq.20): the fake host's fetch counter, so a
     /// test can prove the backoff bounds the work instead of trusting a
     /// journal row that only the non-empty fetches produce.
@@ -226,7 +230,16 @@ impl MockHost {
             npubs: Default::default(),
             toron_cursor: None,
             fetch_calls: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            index: doorbell_core::SelfIndex::default(),
         }
+    }
+
+    /// Register a pin for watch-line targeting in tests.
+    #[cfg(test)]
+    pub(crate) fn seed_pin(&mut self, pin: &str, npub: Option<&str>) {
+        self.index
+            .insert_pin(pin.to_string(), npub.map(str::to_string));
     }
 
     /// Tick through the REAL `doorbell-core` reducer: the same-Msg-log →
@@ -246,6 +259,9 @@ impl Host for MockHost {
     }
 
     fn doorbell_index(&self) -> Option<&doorbell_core::SelfIndex> {
+        #[cfg(test)]
+        return Some(&self.index);
+        #[cfg(not(test))]
         None
     }
 

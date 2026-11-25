@@ -535,7 +535,7 @@ impl<H: Host> Brain<H> {
         }
     }
 
-    async fn dispatch(&mut self, msg: BrainMsg) {
+    pub(crate) async fn dispatch(&mut self, msg: BrainMsg) {
         match msg {
             BrainMsg::Watch(line) => self.on_watch(line).await,
             BrainMsg::PlaneStatus {

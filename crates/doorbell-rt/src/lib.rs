@@ -20,6 +20,8 @@ pub mod pollers;
 pub mod registry_prune;
 pub mod runner;
 pub mod sensors;
+#[cfg(test)]
+mod sim;
 pub mod sinks;
 pub mod store;
 pub mod subscribe;
