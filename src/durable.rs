@@ -6355,26 +6355,9 @@ pub fn spawn_graph_vehicle(
     Ok(VehicleOutcome::Spawned)
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum DispatchGate {
-    Paused,
-    Serialize,
-    Dispatch,
-}
-
-fn dispatch_gate(flood_paused: bool, serialize_all: bool) -> DispatchGate {
-    if flood_paused {
-        DispatchGate::Paused
-    } else if serialize_all {
-        DispatchGate::Serialize
-    } else {
-        DispatchGate::Dispatch
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DispatchDecision {
-    WaveHeld(Vec<String>),
+    WaveHeld,
     FloodPaused,
     SerializeHeld,
     ScopeBlocked(String),
@@ -6383,8 +6366,11 @@ pub enum DispatchDecision {
     VehicleRefused { workflow: String, why: String },
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn dispatch_decision(
+    bead_id: &str,
     wave_held: &[String],
+    scope_ids: Option<&std::collections::HashSet<String>>,
     scope_block: Option<&str>,
     flood_paused: bool,
     serialize_all: bool,
@@ -6392,8 +6378,8 @@ pub fn dispatch_decision(
     verify: Option<&str>,
     principles_reason: Option<String>,
 ) -> DispatchDecision {
-    if !wave_held.is_empty() {
-        return DispatchDecision::WaveHeld(wave_held.to_vec());
+    if wave_held.iter().any(|held| held == bead_id) {
+        return DispatchDecision::WaveHeld;
     }
     if flood_paused {
         return DispatchDecision::FloodPaused;
@@ -6401,8 +6387,8 @@ pub fn dispatch_decision(
     if serialize_all {
         return DispatchDecision::SerializeHeld;
     }
-    if let Some(reason) = scope_block {
-        return DispatchDecision::ScopeBlocked(reason.to_string());
+    if scope_block.is_some() && !scope_ids.is_some_and(|ids| ids.contains(bead_id)) {
+        return DispatchDecision::ScopeBlocked(scope_block.unwrap_or_default().to_string());
     }
     let Some(workflow) = workflow else {
         return DispatchDecision::Brief;
@@ -6422,52 +6408,51 @@ pub fn dispatch_decision(
 mod dispatch_gate_tests {
     use super::*;
 
-    #[test]
-    fn flood_pause_wins_over_serialize() {
-        assert_eq!(dispatch_gate(true, true), DispatchGate::Paused);
-    }
-
-    #[test]
-    fn serialize_wins_only_when_not_paused() {
-        assert_eq!(dispatch_gate(false, true), DispatchGate::Serialize);
-        assert_eq!(dispatch_gate(false, false), DispatchGate::Dispatch);
+    fn decision(bead: &str, held: &[String], flood: bool, serialize: bool) -> DispatchDecision {
+        dispatch_decision(
+            bead,
+            held,
+            None,
+            None,
+            flood,
+            serialize,
+            Some("wf".into()),
+            Some("true"),
+            None,
+        )
     }
 
     #[test]
     fn wave_hold_precedes_every_other_gate() {
-        let d = dispatch_decision(
-            &["bd-a".into()],
-            Some("scope"),
-            true,
-            true,
-            Some("wf".into()),
-            Some("true"),
-            None,
+        assert_eq!(
+            decision("bd-a", &["bd-a".into()], true, true),
+            DispatchDecision::WaveHeld
         );
-        assert_eq!(d, DispatchDecision::WaveHeld(vec!["bd-a".into()]));
+    }
+
+    #[test]
+    fn another_beads_wave_hold_does_not_change_this_vehicle() {
+        assert_eq!(
+            decision("bd-b", &["bd-a".into()], false, false),
+            DispatchDecision::GraphVehicle("wf".into())
+        );
     }
 
     #[test]
     fn flood_serialize_and_scope_name_why_a_bead_waits() {
         assert_eq!(
-            dispatch_decision(&[], None, true, true, Some("wf".into()), Some("true"), None),
+            decision("bd-a", &[], true, true),
             DispatchDecision::FloodPaused
         );
         assert_eq!(
-            dispatch_decision(
-                &[],
-                None,
-                false,
-                true,
-                Some("wf".into()),
-                Some("true"),
-                None
-            ),
+            decision("bd-a", &[], false, true),
             DispatchDecision::SerializeHeld
         );
         assert_eq!(
             dispatch_decision(
+                "bd-a",
                 &[],
+                None,
                 Some("scope"),
                 false,
                 false,
@@ -6477,18 +6462,13 @@ mod dispatch_gate_tests {
             ),
             DispatchDecision::ScopeBlocked("scope".into())
         );
-    }
-
-    #[test]
-    fn vehicle_choice_names_graph_brief_and_each_refusal() {
-        assert_eq!(
-            dispatch_decision(&[], None, false, false, None, None, None),
-            DispatchDecision::Brief
-        );
+        let in_scope: std::collections::HashSet<String> = ["bd-a".into()].into_iter().collect();
         assert_eq!(
             dispatch_decision(
+                "bd-a",
                 &[],
-                None,
+                Some(&in_scope),
+                Some("scope"),
                 false,
                 false,
                 Some("wf".into()),
@@ -6497,8 +6477,30 @@ mod dispatch_gate_tests {
             ),
             DispatchDecision::GraphVehicle("wf".into())
         );
+    }
+
+    #[test]
+    fn vehicle_choice_names_graph_brief_and_each_refusal() {
         assert_eq!(
-            dispatch_decision(&[], None, false, false, Some("wf".into()), None, None),
+            dispatch_decision("", &[], None, None, false, false, None, None, None),
+            DispatchDecision::Brief
+        );
+        assert_eq!(
+            decision("bd-a", &[], false, false),
+            DispatchDecision::GraphVehicle("wf".into())
+        );
+        assert_eq!(
+            dispatch_decision(
+                "bd-a",
+                &[],
+                None,
+                None,
+                false,
+                false,
+                Some("wf".into()),
+                None,
+                None
+            ),
             DispatchDecision::VehicleRefused {
                 workflow: "wf".into(),
                 why: "VERIFY fence missing — the vehicle needs the bead's VERIFY command".into(),
@@ -6506,7 +6508,9 @@ mod dispatch_gate_tests {
         );
         assert_eq!(
             dispatch_decision(
+                "bd-a",
                 &[],
+                None,
                 None,
                 false,
                 false,
@@ -7118,9 +7122,10 @@ async fn swarm_loop(
                 );
                 paused = true;
             }
-            let gate_decision = dispatch_gate(paused, serialize_all);
-            if gate_decision == DispatchGate::Paused {
-            } else if gate_decision == DispatchGate::Serialize {
+            let gate_decision =
+                dispatch_decision("", &[], None, None, paused, serialize_all, None, None, None);
+            if gate_decision == DispatchDecision::FloodPaused {
+            } else if gate_decision == DispatchDecision::SerializeHeld {
                 eprintln!(
                     "flywheel: always-serialize path held ({}) — no new ready-bead dispatch this poll (ADR-0019 Spec 3.5; serialized until the holder releases)",
                     board
@@ -7133,7 +7138,9 @@ async fn swarm_loop(
             } else {
                 for bead in to_assign {
                     let decision = dispatch_decision(
+                        &bead.id,
                         &wave_held,
+                        scope_ids.as_ref(),
                         scope_block.as_deref(),
                         paused,
                         serialize_all,
@@ -7141,34 +7148,41 @@ async fn swarm_loop(
                         bead.verify.as_deref(),
                         principles_block_reason(bead),
                     );
-                    if let DispatchDecision::GraphVehicle(wf_name) = decision {
-                        match spawn_graph_vehicle(
-                            &params.project,
-                            &bead.id,
-                            &wf_name,
-                            &bead.title,
-                            bead.verify.as_deref(),
-                            &mut graph_invoked,
-                        ) {
-                            Ok(_outcome) => {
-                                assigned.push(bead.id.clone());
-                                continue;
-                            }
-                            Err(e) => eprintln!(
-                                "flywheel: [bd-bpd9] vehicle spawn failed for {} (falling back to brief): {e}",
-                                bead.id
-                            ),
+                    match decision {
+                        DispatchDecision::WaveHeld
+                        | DispatchDecision::FloodPaused
+                        | DispatchDecision::SerializeHeld
+                        | DispatchDecision::ScopeBlocked(_) => continue,
+                        DispatchDecision::VehicleRefused {
+                            workflow: wf_name,
+                            why,
+                        } => {
+                            eprintln!(
+                                "flywheel: [bd-bpd9] refusing graph vehicle for {}:                                  marker workflow:{} present but {why} — add the fence                                  (## VERIFY) or fix principles, or remove the marker",
+                                bead.id, wf_name
+                            );
+                            continue;
                         }
-                    } else if let DispatchDecision::VehicleRefused {
-                        workflow: wf_name,
-                        why,
-                    } = decision
-                    {
-                        eprintln!(
-                            "flywheel: [bd-bpd9] refusing graph vehicle for {}:                                  marker workflow:{} present but {why} — add the fence                                  (## VERIFY) or fix principles, or remove the marker",
-                            bead.id, wf_name
-                        );
-                        continue;
+                        DispatchDecision::Brief => {}
+                        DispatchDecision::GraphVehicle(wf_name) => {
+                            match spawn_graph_vehicle(
+                                &params.project,
+                                &bead.id,
+                                &wf_name,
+                                &bead.title,
+                                bead.verify.as_deref(),
+                                &mut graph_invoked,
+                            ) {
+                                Ok(_outcome) => {
+                                    assigned.push(bead.id.clone());
+                                    continue;
+                                }
+                                Err(e) => eprintln!(
+                                    "flywheel: [bd-bpd9] vehicle spawn failed for {} (falling back to brief): {e}",
+                                    bead.id
+                                ),
+                            }
+                        }
                     }
                     let g_now_us = authority.now_unix() as i64 * 1_000_000;
                     let g_facts = match crate::elm::leaf::run_leaf_journaled(
