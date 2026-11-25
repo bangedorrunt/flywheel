@@ -709,6 +709,7 @@ pub enum Msg {
     PlaneStatus {
         pin: String,
         status: String,
+        now_us: u64,
     },
     /// bd-9mjla: the pane refused a Prompt as busy. The doorbell slice keeps
     /// the wake (one per pin) and rings it once at the next at-prompt status;
@@ -1959,13 +1960,17 @@ pub fn tick(model: &WorkspaceModel, msg: &Msg) -> (WorkspaceModel, Vec<Cmd>) {
             }
             let _ = pin;
         }
-        Msg::PlaneStatus { pin, status } => {
+        Msg::PlaneStatus {
+            pin,
+            status,
+            now_us,
+        } => {
             let (dm, c) = doorbell_slice(
                 &model.doorbell,
                 crate::doorbell_tick::DoorbellMsg::PlaneStatus {
                     pin: pin.clone(),
                     status: status.clone(),
-                    now_us: crate::doorbell::now_micros(),
+                    now_us: *now_us,
                 },
             );
             next.doorbell = dm;
@@ -2792,6 +2797,7 @@ mod tests {
             &Msg::PlaneStatus {
                 pin: "BlueRidge".into(),
                 status: "working".into(),
+                now_us: 1_700_000_000_000_000,
             },
         );
         assert_eq!(
@@ -2811,6 +2817,7 @@ mod tests {
             &Msg::PlaneStatus {
                 pin: "BlueRidge".into(),
                 status: "idle".into(),
+                now_us: 1_700_000_000_000_000,
             },
         );
         assert!(
@@ -2823,6 +2830,15 @@ mod tests {
                 .get("BlueRidge")
                 .is_none_or(std::vec::Vec::is_empty)
         );
+    }
+
+    #[test]
+    fn plane_status_tick_has_no_wall_clock_read() {
+        let src = include_str!("workspace.rs");
+        let start = src.find("Msg::PlaneStatus {").expect("tick arm");
+        let slice = &src[start..src.len().min(start + 600)];
+        assert!(slice.contains("now_us: *now_us"));
+        assert!(!slice.contains("now_micros"));
     }
 
     /// bd-346jl: the afk batch must never swallow a MAIL wake. A normal
@@ -3260,6 +3276,7 @@ mod tests {
             Msg::PlaneStatus {
                 pin: "P".into(),
                 status: "idle".into(),
+                now_us: 1_700_000_000_000_000,
             },
             Msg::Fact {
                 summary: "test".into(),
@@ -4397,6 +4414,7 @@ mod presence_model_tests {
             &Msg::PlaneStatus {
                 pin: "BlueRidge".into(),
                 status: "idle".into(),
+                now_us: 1_700_000_000_000_000,
             },
         );
         let prompts: Vec<&Cmd> = c3
@@ -4453,6 +4471,7 @@ mod presence_model_tests {
             &Msg::PlaneStatus {
                 pin: "B".into(),
                 status: "idle".into(),
+                now_us: 1_700_000_000_000_000,
             },
         );
         assert!(
@@ -7153,6 +7172,7 @@ mod shadow_tests {
             Msg::PlaneStatus {
                 pin: "P".into(),
                 status: "idle".into(),
+                now_us: 1_700_000_000_000_000,
             },
             Msg::Fact {
                 summary: "s".into(),

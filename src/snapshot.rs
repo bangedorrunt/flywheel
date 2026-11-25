@@ -275,9 +275,15 @@ pub fn replay_msg(v: &serde_json::Value) -> Option<crate::workspace::Msg> {
             crate::doorbell_tick::DoorbellMsg::InboxRows { rows, pin } => {
                 Msg::InboxRows { rows, pin }
             }
-            crate::doorbell_tick::DoorbellMsg::PlaneStatus { pin, status, .. } => {
-                Msg::PlaneStatus { pin, status }
-            }
+            crate::doorbell_tick::DoorbellMsg::PlaneStatus {
+                pin,
+                status,
+                now_us,
+            } => Msg::PlaneStatus {
+                pin,
+                status,
+                now_us,
+            },
             crate::doorbell_tick::DoorbellMsg::Sweep { .. } => return None,
             crate::doorbell_tick::DoorbellMsg::PromptRefused {
                 pin,

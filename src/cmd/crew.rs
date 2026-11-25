@@ -2168,6 +2168,7 @@ mod tests {
             &crate::workspace::Msg::PlaneStatus {
                 pin: "BlueRidge".into(),
                 status: "idle".into(),
+                now_us: 1_700_000_000_000_000,
             },
         );
         let rings: Vec<&crate::workspace::Cmd> = idle
@@ -2180,6 +2181,7 @@ mod tests {
             &crate::workspace::Msg::PlaneStatus {
                 pin: "BlueRidge".into(),
                 status: "idle".into(),
+                now_us: 1_700_000_000_000_000,
             },
         );
         assert!(

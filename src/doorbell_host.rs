@@ -333,6 +333,7 @@ pub struct RtHost {
     /// the transport never regained a fast first retry.
     retry: std::sync::Arc<std::sync::Mutex<doorbell_rt::WatchRetry>>,
     authority: crate::authority::RuntimeAuthority,
+    clock: Arc<dyn crate::authority::Clock>,
     index_refreshed_at: u64,
     index_pins: Vec<String>,
     /// The one live wake-socket consumer. Shared with the restart task so a
@@ -437,6 +438,12 @@ fn wake_forwarder(
 }
 
 impl RtHost {
+    /// Inject the clock used for host decisions (tests pin it to a fixed instant).
+    pub fn with_clock(mut self, clock: Arc<dyn crate::authority::Clock>) -> Self {
+        self.clock = clock;
+        self
+    }
+
     /// Deferrals whose pin has no pane this host can observe: a stuck wake
     /// must be visible, never a quiet queue (bd-346jl). One audit row per pin.
     fn stalled_deferrals(&mut self) -> Vec<Effect> {
@@ -536,6 +543,7 @@ impl RtHost {
             pending_conflict_prompts: Vec::new(),
             retry: std::sync::Arc::new(std::sync::Mutex::new(doorbell_rt::WatchRetry::default())),
             authority: crate::authority::RuntimeAuthority::resolve(),
+            clock: Arc::new(crate::authority::SystemClock),
             index_refreshed_at: now,
             index_pins,
             wake_task: std::sync::Arc::new(std::sync::Mutex::new(None)),
@@ -695,12 +703,21 @@ impl RtHost {
                     .collect();
                 let mut applied = 0usize;
                 for update in updates {
-                    if let BrainMsg::PlaneStatus { pin, status, .. } = update
+                    if let BrainMsg::PlaneStatus {
+                        pin,
+                        status,
+                        now_us,
+                        ..
+                    } = update
                         && live_pins.contains(&pin)
                     {
                         let (next, _) = workspace::tick(
                             &self.model,
-                            &workspace::Msg::PlaneStatus { pin, status },
+                            &workspace::Msg::PlaneStatus {
+                                pin,
+                                status,
+                                now_us,
+                            },
                         );
                         self.model = next;
                         applied += 1;
@@ -1366,10 +1383,16 @@ impl Host for RtHost {
         let mut boot_drain_effects: Vec<Effect> = Vec::new();
         let (wmsg, drain_waits) = match msg {
             BrainMsg::Watch(line) => (workspace::Msg::WatchNdjson { line: line.clone() }, true),
-            BrainMsg::PlaneStatus { pin, status, .. } => (
+            BrainMsg::PlaneStatus {
+                pin,
+                status,
+                now_us,
+                ..
+            } => (
                 workspace::Msg::PlaneStatus {
                     pin: pin.clone(),
                     status: status.clone(),
+                    now_us: *now_us,
                 },
                 false,
             ),
@@ -1490,7 +1513,7 @@ impl Host for RtHost {
                         &pin,
                         &line,
                         &cmds,
-                        Some(tick_now_us.unwrap_or_else(crate::doorbell::now_micros)),
+                        Some(tick_now_us.expect("sweep carries its instant")),
                     ) {
                         eprintln!("flywheel: boot refold journal failed: {e}");
                     }
@@ -1504,6 +1527,7 @@ impl Host for RtHost {
                         &workspace::Msg::PlaneStatus {
                             pin: pin.clone(),
                             status: "idle".into(),
+                            now_us: crate::doorbell::now_micros(),
                         },
                     );
                     self.model = next;
@@ -1617,9 +1641,7 @@ impl Host for RtHost {
             let _ = crate::wake_rung::sweep(
                 &config::state_dir(),
                 crate::wake_rung::WAKE_RUNG_TTL_SECS,
-                tick_now_us
-                    .map(|us| us / 1_000_000)
-                    .unwrap_or_else(unix_now),
+                tick_now_us.expect("sweep carries its instant") / 1_000_000,
             );
             effects.extend(self.stalled_deferrals());
         }
@@ -1627,7 +1649,7 @@ impl Host for RtHost {
     }
 
     fn now_unix(&self) -> u64 {
-        unix_now()
+        self.clock.now_unix()
     }
 
     fn doorbell_index(&self) -> Option<&doorbell_core::SelfIndex> {
@@ -1930,7 +1952,8 @@ impl RtHost {
 pub fn run_embedded(cfg: &Config, project: &str, workspace: &str) -> anyhow::Result<()> {
     use anyhow::Context;
     let _ = doorbell::cleanup_legacy_sidecars(&config::state_dir());
-    let now = doorbell_rt::lease::unix_now();
+    let clock: Arc<dyn crate::authority::Clock> = Arc::new(crate::authority::SystemClock);
+    let now = clock.now_unix();
     let lease = match doorbell_rt::lease::acquire_lease(&config::state_dir(), workspace, now) {
         Ok(l) => l,
         Err(doorbell_rt::lease::LeaseDenied::Held(h))
@@ -1968,6 +1991,7 @@ pub fn run_embedded(cfg: &Config, project: &str, workspace: &str) -> anyhow::Res
         project,
         workspace,
         generation,
+        clock,
     ));
     doorbell_rt::lease::release_lease(&config::state_dir(), workspace, &lease);
     res
@@ -1978,6 +2002,7 @@ async fn run_embedded_async(
     project: &str,
     workspace: &str,
     generation: Option<doorbell::WatcherGen>,
+    clock: Arc<dyn crate::authority::Clock>,
 ) -> anyhow::Result<()> {
     use doorbell_rt::SinkManager;
     // wave7-a2: the loop (channel, tickers, beads, brain drive) is the one
@@ -1985,7 +2010,8 @@ async fn run_embedded_async(
     let mut runner = doorbell_rt::HostRunner::start(doorbell_rt::RunnerConfig::standard(workspace));
     let tx = runner.sender();
     let died_bell = runner.died_bell();
-    let mut host = RtHost::new(cfg.clone(), project, workspace, tx.clone())?;
+    let mut host =
+        RtHost::new(cfg.clone(), project, workspace, tx.clone())?.with_clock(clock.clone());
     host.set_died_bell(std::sync::Arc::clone(&died_bell));
     // bd-0uzrq.17: plane statuses ride their own lane, polled by the brain
     // before mail, so a status cannot queue behind a mail-bound dispatch.
@@ -2104,12 +2130,13 @@ async fn run_embedded_async(
         runner.spawn_beads_poller(repo);
     }
     let beat_ws = workspace.to_string();
+    let beat_clock = clock.clone();
     let _lease_beat = tokio::spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_secs(30));
         loop {
             tick.tick().await;
             let sd = config::state_dir();
-            let now = doorbell_rt::lease::unix_now();
+            let now = beat_clock.now_unix();
             if let Some(mut cur) = doorbell_rt::lease::read_lease(&sd, &beat_ws) {
                 doorbell_rt::lease::refresh_lease(&sd, &beat_ws, &mut cur, now);
             }
@@ -2331,6 +2358,31 @@ mod stale_retire_tests {
     //! it on the new code); deliberate retires stay silent exit 0.
 
     #[test]
+    fn lease_decision_uses_the_held_clock() {
+        let _home = crate::config::test_state_home();
+        use doorbell_rt::Host;
+        let clock: std::sync::Arc<dyn crate::authority::Clock> =
+            std::sync::Arc::new(crate::authority::FixedClock { now: 1_700_000_000 });
+        let dir = std::env::temp_dir().join(format!("fa5-lease-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let lease = doorbell_rt::lease::acquire_lease(&dir, "fa5-ws", clock.now_unix())
+            .expect("lease acquired at the injected instant");
+        assert_eq!(lease.heartbeat_unix, 1_700_000_000);
+        assert!(!doorbell_rt::lease::lease_stale(&lease, clock.now_unix()));
+
+        let (tx, _rx) = tokio::sync::mpsc::channel(8);
+        let host = super::RtHost::new(crate::Config::default(), "fa5", "fa5-ws", tx)
+            .expect("host")
+            .with_clock(clock.clone());
+        assert_eq!(
+            host.now_unix(),
+            1_700_000_000,
+            "the host seam reads the injected clock"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn stale_binary_retire_is_a_restartable_error() {
         let err = super::stale_binary_exit().expect_err("stale binary must not exit 0");
         let msg = format!("{err:?}");
@@ -2446,6 +2498,7 @@ mod parity_tests {
             &crate::workspace::Msg::PlaneStatus {
                 pin: "PinA".into(),
                 status: "idle".into(),
+                now_us: 1_700_000_000_000_000,
             },
         );
         model
@@ -2532,6 +2585,7 @@ mod parity_tests {
             &crate::workspace::Msg::PlaneStatus {
                 pin: "PinA".into(),
                 status: "idle".into(),
+                now_us: 1_700_000_000_000_000,
             },
         );
         let ids: Vec<Option<String>> = super::cmds_to_effects(cmds)
@@ -2611,6 +2665,7 @@ mod parity_tests {
             &crate::workspace::Msg::PlaneStatus {
                 pin: "PinA".into(),
                 status: "idle".into(),
+                now_us: 1_700_000_000_000_000,
             },
         );
         let effects = super::cmds_to_effects(cmds);
@@ -3013,6 +3068,7 @@ mod presence_producer_tests {
             &crate::workspace::Msg::PlaneStatus {
                 pin: "BoldCliff".into(),
                 status: "blocked".into(),
+                now_us: 1_700_000_000_000_000,
             },
         );
         assert!(
@@ -3218,6 +3274,7 @@ mod presence_producer_tests {
             &crate::workspace::Msg::PlaneStatus {
                 pin: pin.clone(),
                 status: status.clone(),
+                now_us: 1_700_000_000_000_000,
             },
         );
         assert!(
@@ -3714,6 +3771,7 @@ mod off_runtime_tests {
             &workspace::Msg::PlaneStatus {
                 pin: "BlueRidge".into(),
                 status: "idle".into(),
+                now_us: 1_700_000_000_000_000,
             },
             &[
                 workspace::Cmd::Audit {

@@ -323,6 +323,7 @@ mod tests {
         let msg = Msg::PlaneStatus {
             pin: "BrashOtter".into(),
             status: "idle".into(),
+            now_us: 1_700_000_000_000_000,
         };
 
         let (a, ca) = crate::workspace::tick(&model, &msg);

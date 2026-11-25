@@ -2092,6 +2092,7 @@ pub fn once_json(stdin: &str, status_by_pin: &BTreeMap<String, String>) -> Strin
             &crate::workspace::Msg::PlaneStatus {
                 pin: pin.clone(),
                 status: status.clone(),
+                now_us: crate::doorbell::now_micros(),
             },
         );
         model = next;
@@ -3048,6 +3049,7 @@ mod tests {
             &crate::workspace::Msg::PlaneStatus {
                 pin: "BlueRidge".into(),
                 status: "idle".into(),
+                now_us: 1_700_000_000_000_000,
             },
             &[drained],
             serde_json::json!({ "stage": "drain" }),
@@ -3467,6 +3469,7 @@ mod tests {
         let idle = crate::workspace::Msg::PlaneStatus {
             pin: "BlueRidge".into(),
             status: "idle".into(),
+            now_us: 1_700_000_000_000_000,
         };
         // The journal records what the fold EMITTED, so the seed keeps the
         // actions too: an idle edge now asks for the inbox (bd-0uzrq.2), and a
@@ -3560,6 +3563,7 @@ mod tests {
         let idle = Msg::PlaneStatus {
             pin: "BlueRidge".into(),
             status: "idle".into(),
+            now_us: 1_700_000_000_000_000,
         };
         let (next, cmds) = crate::workspace::tick(&model, &idle);
         journal_append_workspace(
@@ -3866,6 +3870,7 @@ mod tests {
             &crate::workspace::Msg::PlaneStatus {
                 pin: "BlueRidge".into(),
                 status: "idle".into(),
+                now_us: 1_700_000_000_000_000,
             },
         );
         let drained: Vec<_> = cmds2
@@ -4001,6 +4006,7 @@ mod tests {
             &Msg::PlaneStatus {
                 pin: "BlueRidge".into(),
                 status: "idle".into(),
+                now_us: 1_700_000_000_000_000,
             },
         );
         let row = serde_json::json!({
@@ -5213,7 +5219,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("dbll-audit-lease-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("doorbell")).unwrap();
-        let now = doorbell_rt::lease::unix_now();
+        let now = 1_700_000_000;
         let lease = OwnerLease {
             pid: std::process::id(),
             boot_id: doorbell_rt::lease::boot_id(),
