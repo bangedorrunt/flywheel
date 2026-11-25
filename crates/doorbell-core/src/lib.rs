@@ -1051,6 +1051,7 @@ pub enum DoorbellMsg {
         pin: String,
         cursor_us: Option<i64>,
         read_at_secs: u64,
+        cursor_id: Option<String>,
     },
     /// The watch child died; supervisor must restart (never exit).
     WatchDied,
@@ -1200,7 +1201,12 @@ pub fn already_pulled(pulled_us: &BTreeMap<String, i64>, pin: &str, created_us: 
 /// watch, inbox fetch, and the idle drain. Non-mail kinds pass `None` and are
 /// never dropped by a pull cursor.
 #[must_use]
-pub fn mail_consumed(model: &DoorbellModel, pin: &str, created_us: Option<i64>) -> bool {
+pub fn mail_consumed(
+    model: &DoorbellModel,
+    pin: &str,
+    created_us: Option<i64>,
+    event_id: Option<&str>,
+) -> bool {
     // bd-slt2n: an events-door plugin reads mail with the pin's token and
     // advances toron's cursor without showing it to the agent. A cursor read
     // is not proof the agent saw the mail; ring toward delivery instead.
@@ -1211,7 +1217,7 @@ pub fn mail_consumed(model: &DoorbellModel, pin: &str, created_us: Option<i64>) 
         return false;
     };
     let created_secs = (us / 1_000_000).max(0) as u64;
-    next_toron_cursor_consumed(model, pin, us, created_secs).unwrap_or(false)
+    next_toron_cursor_consumed(model, pin, us, created_secs, event_id).unwrap_or(false)
 }
 
 /// The toron per-pin read cursor decides consumption. `None` means no fresh
@@ -1222,12 +1228,18 @@ fn next_toron_cursor_consumed(
     pin: &str,
     created_us: i64,
     created_secs: u64,
+    event_id: Option<&str>,
 ) -> Option<bool> {
     let read = model.toron_cursor.get(pin)?;
     if !toron_read_is_fresh(read, created_secs) {
         return None;
     }
-    Some(read.cursor_us.is_some_and(|cursor| created_us <= cursor))
+    Some(toron_read_consumed(
+        read,
+        created_us,
+        created_secs,
+        event_id,
+    ))
 }
 
 /// One answered toron pull-cursor read (bd-yc6jf). `cursor_us` is None
@@ -1239,6 +1251,8 @@ fn next_toron_cursor_consumed(
 pub struct ToronRead {
     pub cursor_us: Option<i64>,
     pub read_at_secs: u64,
+    #[serde(default)]
+    pub cursor_id: Option<String>,
 }
 
 /// A mail ring candidate parked while its pin's toron read is in flight
@@ -1255,6 +1269,32 @@ pub struct ParkedMail {
 /// stamps are journaled, so the verdict replays exactly.
 pub fn toron_read_is_fresh(read: &ToronRead, created_secs: u64) -> bool {
     read.read_at_secs.saturating_add(5) >= created_secs
+}
+
+/// A mail at the cursor's exact instant is consumed only when its event id is
+/// at or below the cursor's id. Old cursors without an id cannot order a
+/// same-second tie, so they fail toward ringing.
+#[must_use]
+pub fn toron_read_consumed(
+    read: &ToronRead,
+    created_us: i64,
+    created_secs: u64,
+    event_id: Option<&str>,
+) -> bool {
+    if !toron_read_is_fresh(read, created_secs) {
+        return false;
+    }
+    let Some(cursor_us) = read.cursor_us else {
+        return false;
+    };
+    match created_us.cmp(&cursor_us) {
+        std::cmp::Ordering::Less => true,
+        std::cmp::Ordering::Greater => false,
+        std::cmp::Ordering::Equal => match (&read.cursor_id, event_id) {
+            (Some(cursor), Some(id)) => id <= cursor,
+            _ => false,
+        },
+    }
 }
 
 /// Per-pin 5/30/3 budget (D1 item 2, D4.5 home).
@@ -1458,8 +1498,7 @@ pub fn tick(model: &DoorbellModel, msg: &DoorbellMsg) -> (DoorbellModel, Vec<Doo
                 let cursor_past = mail
                     && created_us.is_some_and(|us| {
                         next.toron_cursor.get(&pin).is_some_and(|t| {
-                            toron_read_is_fresh(t, (us / 1_000_000).max(0) as u64)
-                                && t.cursor_us.is_some_and(|c| us <= c)
+                            toron_read_consumed(t, us, (us / 1_000_000).max(0) as u64, Some(&key))
                         })
                     });
                 let line_out = if next.events_door_pins.contains(&pin) && cursor_past {
@@ -1496,8 +1535,10 @@ pub fn tick(model: &DoorbellModel, msg: &DoorbellMsg) -> (DoorbellModel, Vec<Doo
                         .get(&pin)
                         .is_some_and(|t| toron_read_is_fresh(t, created_secs));
                     if fresh || decide_only {
-                        match next.toron_cursor.get(&pin).and_then(|t| t.cursor_us) {
-                            Some(tc) if us <= tc => {
+                        match next.toron_cursor.get(&pin) {
+                            Some(read)
+                                if toron_read_consumed(read, us, created_secs, Some(&key)) =>
+                            {
                                 actions.push(DoorbellAction::Audit {
                                     kind: "already-pulled".into(),
                                     pin: pin.clone(),
@@ -1506,6 +1547,14 @@ pub fn tick(model: &DoorbellModel, msg: &DoorbellMsg) -> (DoorbellModel, Vec<Doo
                                     ),
                                 });
                                 continue;
+                            }
+                            Some(read) if read.cursor_us.is_none() => {
+                                actions.push(DoorbellAction::Audit {
+                                    kind: "toron-cursor-unavailable".into(),
+                                    pin: pin.clone(),
+                                    detail: "toron could not answer; ringing toward delivery"
+                                        .into(),
+                                });
                             }
                             None => {
                                 actions.push(DoorbellAction::Audit {
@@ -1600,7 +1649,9 @@ pub fn tick(model: &DoorbellModel, msg: &DoorbellMsg) -> (DoorbellModel, Vec<Doo
                 let key = row_key(item, &line_out);
                 let thread = row_thread(item);
                 let created_us = row_created_us(item);
-                if class == EventClass::PlanePMail && mail_consumed(&next, pin, created_us) {
+                if class == EventClass::PlanePMail
+                    && mail_consumed(&next, pin, created_us, Some(&key))
+                {
                     actions.push(DoorbellAction::Audit {
                         kind: "already-pulled".into(),
                         pin: pin.clone(),
@@ -1631,7 +1682,9 @@ pub fn tick(model: &DoorbellModel, msg: &DoorbellMsg) -> (DoorbellModel, Vec<Doo
                 let key = row_key(item, &line_out);
                 let thread = row_thread(item);
                 let created_us = row_created_us(item);
-                if class == EventClass::PlanePMail && mail_consumed(&next, pin, created_us) {
+                if class == EventClass::PlanePMail
+                    && mail_consumed(&next, pin, created_us, Some(&key))
+                {
                     actions.push(DoorbellAction::Audit {
                         kind: "already-pulled".into(),
                         pin: pin.clone(),
@@ -1818,6 +1871,7 @@ pub fn tick(model: &DoorbellModel, msg: &DoorbellMsg) -> (DoorbellModel, Vec<Doo
             pin,
             cursor_us,
             read_at_secs,
+            cursor_id,
         } => {
             // bd-yc6jf: record the answer, then re-fold every parked
             // candidate for this pin as decide-only — the parked path and
@@ -1829,6 +1883,7 @@ pub fn tick(model: &DoorbellModel, msg: &DoorbellMsg) -> (DoorbellModel, Vec<Doo
                 ToronRead {
                     cursor_us: *cursor_us,
                     read_at_secs: *read_at_secs,
+                    cursor_id: cursor_id.clone(),
                 },
             );
             next.cursor_inflight.remove(pin);
@@ -1856,10 +1911,14 @@ pub fn tick(model: &DoorbellModel, msg: &DoorbellMsg) -> (DoorbellModel, Vec<Doo
                 next.cursor_inflight.remove(pin);
                 let mut deliverable = Vec::new();
                 for wake in slot.wakes {
-                    if wake
-                        .created_us
-                        .is_some_and(|us| cursor_us.is_some_and(|cursor| us <= cursor))
-                        && !next.events_door_pins.contains(pin)
+                    if wake.created_us.is_some_and(|us| {
+                        toron_read_consumed(
+                            &next.toron_cursor[pin],
+                            us,
+                            (us / 1_000_000).max(0) as u64,
+                            Some(&wake.key),
+                        )
+                    }) && !next.events_door_pins.contains(pin)
                     {
                         actions.push(DoorbellAction::Audit {
                             kind: "already-pulled".into(),
@@ -2041,6 +2100,58 @@ mod tests {
         m
     }
 
+    #[test]
+    fn same_second_cursor_does_not_swallow_the_next_mail() {
+        let npub = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
+        let mut index = SelfIndex::default();
+        index.insert_pin("BlueRidge".into(), Some(npub.into()));
+        let line = |id: &str| {
+            format!(
+                r#"{{"kind":9,"id":"{id}","pubkey":"senderpk","created_at":1700000000,"tags":[["p","{npub}"],["t","flywheel"],["toron-kind","mail-delivered"],["mid","m-{id}"]],"content":"mail"}}"#
+            )
+        };
+        let first_id = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let second_id = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let mut model = DoorbellModel {
+            index,
+            statuses: [("BlueRidge".into(), "idle".into())].into(),
+            ..Default::default()
+        };
+        model.toron_cursor.insert(
+            "BlueRidge".into(),
+            ToronRead {
+                cursor_us: Some(1_700_000_000_000_000),
+                read_at_secs: 1_700_000_000,
+                cursor_id: Some(format!("m-{first_id}")),
+            },
+        );
+
+        let (_, first) = tick(
+            &model,
+            &DoorbellMsg::WatchNdjson {
+                line: line(first_id),
+            },
+        );
+        assert!(
+            !first
+                .iter()
+                .any(|a| matches!(a, DoorbellAction::Prompt { .. })),
+            "the cursor's own message stays consumed"
+        );
+        let (_, second) = tick(
+            &model,
+            &DoorbellMsg::WatchNdjson {
+                line: line(second_id),
+            },
+        );
+        assert!(
+            second
+                .iter()
+                .any(|a| matches!(a, DoorbellAction::Prompt { pin, .. } if pin == "BlueRidge")),
+            "a different message in the cursor's own second must still ring"
+        );
+    }
+
     /// bd-yc6jf: over ONE message log, once the pin's pull cursor has passed a
     /// mail event, the doorbell must not ring it again — the same consumed
     /// fact the captain watch uses. Ack-SLA (non-mail) has no inbox row and is
@@ -2084,6 +2195,7 @@ mod tests {
                 pin: "BlueRidge".into(),
                 cursor_us: Some(0),
                 read_at_secs: 1_700_000_000,
+                cursor_id: None,
             },
         );
         assert!(
@@ -2101,6 +2213,7 @@ mod tests {
             super::ToronRead {
                 cursor_us: Some(1_700_000_000_000_000),
                 read_at_secs: 1_700_000_000,
+                cursor_id: Some("msg-pulled-1".into()),
             },
         );
         let (_, pulled_actions) = tick(&pulled, &DoorbellMsg::WatchNdjson { line: watch });
@@ -2146,6 +2259,7 @@ mod tests {
             ToronRead {
                 cursor_us: Some(1_700_000_000_000_000),
                 read_at_secs: 1_700_000_000,
+                cursor_id: Some("msg-since-1".into()),
             },
         );
         model.events_door_pins.insert("BlueRidge".into());
@@ -2184,6 +2298,7 @@ mod tests {
             ToronRead {
                 cursor_us: Some(1_700_000_000_000_000),
                 read_at_secs: 1_700_000_000,
+                cursor_id: Some("msg-since-1".into()),
             },
         );
         model.events_door_pins.insert("BlueRidge".into());
@@ -2285,6 +2400,7 @@ mod tests {
                 pin: "BlueRidge".into(),
                 cursor_us: Some(1_700_000_000_000_000),
                 read_at_secs: 1_700_000_000,
+                cursor_id: Some("msg-cursor-1".into()),
             },
         );
         assert!(
@@ -2309,9 +2425,9 @@ mod tests {
             "a fresh read is reused: {a4:?}"
         );
         assert!(
-            !a4.iter()
+            a4.iter()
                 .any(|a| matches!(a, DoorbellAction::Prompt { pin, .. } if pin == "BlueRidge")),
-            "still covered: {a4:?}"
+            "a later mail in the cursor's own second is not covered by it: {a4:?}"
         );
         let _ = m4;
     }
@@ -2341,6 +2457,7 @@ mod tests {
                 pin: "BlueRidge".into(),
                 cursor_us: None,
                 read_at_secs: 1_700_000_000,
+                cursor_id: None,
             },
         );
         assert!(
@@ -2363,6 +2480,7 @@ mod tests {
                 pin: "BlueRidge".into(),
                 cursor_us: Some(1),
                 read_at_secs: 1_699_999_000,
+                cursor_id: None,
             },
         );
         assert!(
@@ -2420,6 +2538,7 @@ mod tests {
                 pin: "BlueRidge".into(),
                 cursor_us: Some(1_700_000_000_000_000),
                 read_at_secs: 1_700_000_000,
+                cursor_id: None,
             },
         );
         assert!(
@@ -2532,6 +2651,7 @@ mod tests {
             super::ToronRead {
                 cursor_us: Some(2_000_000),
                 read_at_secs: 1,
+                cursor_id: None,
             },
         );
         let row = serde_json::json!({
@@ -2591,6 +2711,7 @@ mod tests {
             super::ToronRead {
                 cursor_us: Some(2_000_000),
                 read_at_secs: 1,
+                cursor_id: None,
             },
         );
         let (parked, drained) = tick(
@@ -2613,6 +2734,7 @@ mod tests {
                 pin: "BlueRidge".into(),
                 cursor_us: Some(2_000_000),
                 read_at_secs: 1_700_000_000,
+                cursor_id: None,
             },
         );
         let drained = [drained, answered].concat();
@@ -2670,6 +2792,7 @@ mod tests {
                 pin: "BlueRidge".into(),
                 cursor_us: Some(2_000_000),
                 read_at_secs: 1_700_000_000,
+                cursor_id: None,
             },
         );
         assert!(
@@ -2737,6 +2860,7 @@ mod tests {
             super::ToronRead {
                 cursor_us: Some(2_000_000),
                 read_at_secs: 1,
+                cursor_id: None,
             },
         );
         let row = serde_json::json!({
@@ -4194,6 +4318,7 @@ mod tests {
                 pin: "BlueRidge".into(),
                 cursor_us: Some(0),
                 read_at_secs: 1_700_000_000,
+                cursor_id: None,
             },
         );
         assert!(

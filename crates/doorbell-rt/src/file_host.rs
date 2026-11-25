@@ -1772,6 +1772,7 @@ impl Host for FileHost {
                 pin,
                 cursor_us,
                 read_at_secs,
+                cursor_id,
             } => {
                 let (next, actions) = doorbell_core::tick(
                     &self.reducer.model,
@@ -1779,6 +1780,7 @@ impl Host for FileHost {
                         pin: pin.clone(),
                         cursor_us: *cursor_us,
                         read_at_secs: *read_at_secs,
+                        cursor_id: cursor_id.clone(),
                     },
                 );
                 self.reducer.model = next;

@@ -1701,6 +1701,7 @@ pub(crate) fn cmd_doorbell_why(
                     pin,
                     cursor_us,
                     read_at_secs,
+                    ..
                 } => workspace::Msg::ToronCursor {
                     pin,
                     cursor_us,

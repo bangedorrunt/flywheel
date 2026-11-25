@@ -70,6 +70,10 @@ pub trait Host: Send {
     fn read_toron_cursor(&self, _pin: &str) -> Option<i64> {
         None
     }
+    /// The event id at that cursor, when the host can order same-second ties.
+    fn read_toron_cursor_id(&self, _pin: &str) -> Option<String> {
+        None
+    }
     fn scan_ack_sla(&mut self) -> Vec<String>;
     /// Fetch the inbox rows for `pins` and hand them to the brain.
     ///
@@ -345,10 +349,12 @@ impl CoreReducer {
                 pin,
                 cursor_us,
                 read_at_secs,
+                cursor_id,
             } => DoorbellMsg::ToronCursor {
                 pin: pin.clone(),
                 cursor_us: *cursor_us,
                 read_at_secs: *read_at_secs,
+                cursor_id: cursor_id.clone(),
             },
             BrainMsg::Sweep { now } => DoorbellMsg::Sweep {
                 now_us: now.saturating_mul(1_000_000),

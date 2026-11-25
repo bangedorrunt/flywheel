@@ -8,5 +8,5 @@ TEST_FILTER=(a_mail_pulled_after_queueing_is_dropped_at_drain)
 mutation "D1  the idle drain rings already-pulled mail" \
     file=crates/doorbell-core/src/lib.rs \
     expect=a_mail_pulled_after_queueing_is_dropped_at_drain \
-    find='cursor_us.is_some_and(|cursor| us <= cursor)' \
+    find='                            &next.toron_cursor[pin],' \
     replace='false'

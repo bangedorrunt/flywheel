@@ -2050,6 +2050,7 @@ pub fn tick(model: &WorkspaceModel, msg: &Msg) -> (WorkspaceModel, Vec<Cmd>) {
             pin,
             cursor_us,
             read_at_secs,
+            ..
         } => {
             let (dm, c) = doorbell_slice(
                 &model.doorbell,
@@ -2057,6 +2058,7 @@ pub fn tick(model: &WorkspaceModel, msg: &Msg) -> (WorkspaceModel, Vec<Cmd>) {
                     pin: pin.clone(),
                     cursor_us: *cursor_us,
                     read_at_secs: *read_at_secs,
+                    cursor_id: None,
                 },
             );
             next.doorbell = dm;

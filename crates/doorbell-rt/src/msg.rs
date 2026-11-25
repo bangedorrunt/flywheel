@@ -39,6 +39,7 @@ pub enum BrainMsg {
         pin: String,
         cursor_us: Option<i64>,
         read_at_secs: u64,
+        cursor_id: Option<String>,
     },
     /// Fault-as-data: sensor/sink death, never fatal to the runtime.
     Degraded { source: String, reason: String },
