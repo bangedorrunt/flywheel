@@ -30,6 +30,9 @@
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
+use std::sync::Arc;
+
+use crate::authority::{Clock, SystemClock};
 use anyhow::{Context, Result, anyhow, bail};
 use serde_json::{Value, json};
 use sha1::{Digest, Sha1};
@@ -703,12 +706,22 @@ enum BackendKind {
 /// commands; in the default build (toron backend off) the ops the CLI doesn't
 /// call are dead — suppressed so the default build stays warning-free.
 #[cfg_attr(not(feature = "mail-toron"), allow(dead_code))]
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Mail {
     /// The agent identity this facade sends AS / reads the inbox for.
     pub name: String,
     /// Active backend (in-process default; remote when `url` is set).
     backend: BackendKind,
+    clock: Arc<dyn Clock>,
+}
+
+impl std::fmt::Debug for Mail {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Mail")
+            .field("name", &self.name)
+            .field("backend", &self.backend)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Mail {
@@ -717,6 +730,12 @@ impl Mail {
     /// mutability needed; `name` is never written through `&self`).
     pub fn with_name(mut self, name: String) -> Self {
         self.name = name;
+        self
+    }
+
+    #[must_use]
+    pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
+        self.clock = clock;
         self
     }
 
@@ -738,6 +757,7 @@ impl Mail {
                         .and_then(|c| c.name.clone())
                         .unwrap_or_else(|| "flywheel".to_string()),
                     backend: BackendKind::InProcess,
+                    clock: Arc::new(SystemClock),
                 }))
             }
         }
@@ -758,6 +778,7 @@ impl Mail {
         Ok(Some(Self {
             name,
             backend: BackendKind::Remote(client),
+            clock: Arc::new(SystemClock),
         }))
     }
 
@@ -1227,7 +1248,7 @@ impl Mail {
         agent_name: &str,
         filter: &MailInboxFilter,
     ) -> Result<Value> {
-        let now_us = chrono::Utc::now().timestamp_micros();
+        let now_us = self.clock.now_micros();
         let is_last = filter.since_ts.as_deref() == Some("last");
         let since_us = if is_last {
             None
@@ -1378,7 +1399,7 @@ impl Mail {
         filter: &AckOverdueFilter,
     ) -> Result<Value> {
         let sla_secs = filter.sla_secs.unwrap_or(ACK_SLA_DEFAULT_SECS);
-        let now_us = chrono::Utc::now().timestamp_micros();
+        let now_us = self.clock.now_micros();
         let rows: Vec<Value> = match &self.backend {
             BackendKind::InProcess => {
                 let canonical = block_on(mailbox().canonical_project(project_key));
@@ -1618,7 +1639,7 @@ impl Mail {
             audience: None,
             result_path: None,
             verdict: None,
-            created_at_ms: chrono::Utc::now().timestamp_millis().max(0) as u64,
+            created_at_ms: (self.clock.now_micros().max(0) / 1_000) as u64,
         };
         toron_core::queued_send::enqueue(&entry)?;
         Ok(json!({ "delivery": "queued", "corr": corr }))

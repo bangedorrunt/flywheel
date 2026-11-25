@@ -81,7 +81,6 @@ pub fn guard_fleet_mutation(
 
 /// Wall-clock authority. Reducers never own or read this trait; effects use it
 /// to stamp observations before sending time back as a message.
-#[allow(dead_code)]
 pub trait Clock: Send + Sync {
     fn now_unix(&self) -> u64;
     /// Nanosecond resolution, for ids that must differ WITHIN a second.
@@ -89,6 +88,10 @@ pub trait Clock: Send + Sync {
     /// and silently re-run a settled promise (bd-bvwf.4 resume contract).
     fn now_nanos(&self) -> u128 {
         u128::from(self.now_unix()) * 1_000_000_000
+    }
+
+    fn now_micros(&self) -> i64 {
+        (self.now_nanos() / 1_000) as i64
     }
 }
 
@@ -468,5 +471,10 @@ mod tests {
         unsafe { std::env::remove_var("FLYWHEEL_PANE") };
         super::guard_fleet_mutation(&cfg, Some(&project), false, "stack install")
             .expect("outside a pane an unset identity is the operator shell");
+    }
+    #[test]
+    fn fixed_clock_now_micros_is_derived_from_the_injected_instant() {
+        let clock = FixedClock { now: 1_700_000_000 };
+        assert_eq!(clock.now_micros(), 1_700_000_000_000_000);
     }
 }

@@ -18,8 +18,10 @@ use clap::Subcommand;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 #[cfg(feature = "backend-superlogical")]
+use crate::authority::{Clock, SystemClock};
 use crate::backend::MultiplexerBackend as _;
 use crate::config::Config;
 use crate::mail::MailInboxFilter;
@@ -499,7 +501,7 @@ fn stall_verdict(p: &StallProbe) -> StallVerdict {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn cmd_captain_watch(
+fn cmd_captain_watch_with_clock(
     cfg: &Config,
     project: &str,
     interval: u64,
@@ -509,6 +511,7 @@ fn cmd_captain_watch(
     as_agent: Option<&str>,
     preflight: Option<preflight::Mode>,
     stream: bool,
+    clock: Arc<dyn Clock>,
 ) -> Result<()> {
     if let Some(mode) = preflight
         && let Some(code) = preflight_arm_exit(cfg, project, mode, json_out, stream)
@@ -517,7 +520,7 @@ fn cmd_captain_watch(
     }
     let interval = interval.max(1);
     let key = crate::project_dir_str(cfg, project)?;
-    let mail = crate::mail_as(cfg, &key, as_agent)?;
+    let mail = crate::mail_as(cfg, &key, as_agent)?.with_clock(clock.clone());
     mail.ensure_project(&key)?;
 
     let armed = inbox_rows(&mail, &key, None)?;
@@ -546,7 +549,7 @@ fn cmd_captain_watch(
     let mut idle = IdleWatch::default();
     // Seed the fold with the fleet as it stands at arm time: a pin already
     // working must page if it goes idle before the first poll.
-    let armed_now = chrono::Utc::now().timestamp().max(0) as u64;
+    let armed_now = clock.now_unix();
     let armed_snap =
         crate::snapshot::assemble_with_label(cfg, project, &swarm_label_for(project), armed_now);
     let _ = idle.step(&idle_sample(&mail, project, &key, &armed_snap, &registry)?);
@@ -610,7 +613,7 @@ fn cmd_captain_watch(
             std::process::exit(code);
         }
 
-        let now = chrono::Utc::now().timestamp().max(0) as u64;
+        let now = clock.now_unix();
         let snap =
             crate::snapshot::assemble_with_label(cfg, project, &swarm_label_for(project), now);
 
@@ -754,6 +757,32 @@ fn cmd_captain_watch(
 }
 
 /// The live stall probe: fleet + lanes from the snapshot, commit age from git.
+#[allow(clippy::too_many_arguments)]
+fn cmd_captain_watch(
+    cfg: &Config,
+    project: &str,
+    interval: u64,
+    json_out: bool,
+    stall: bool,
+    stall_minutes: u64,
+    as_agent: Option<&str>,
+    preflight: Option<preflight::Mode>,
+    stream: bool,
+) -> Result<()> {
+    cmd_captain_watch_with_clock(
+        cfg,
+        project,
+        interval,
+        json_out,
+        stall,
+        stall_minutes,
+        as_agent,
+        preflight,
+        stream,
+        Arc::new(SystemClock),
+    )
+}
+
 pub(crate) fn probe_stall(
     cfg: &Config,
     project: &str,
@@ -2282,7 +2311,7 @@ mod tests {
     #[test]
     fn captain_watch_stream_wiring_keeps_the_one_shot_exits_guarded() {
         let src = include_str!("captain.rs");
-        let watch = crate::tripwire::fn_body(src, "cmd_captain_watch");
+        let watch = crate::tripwire::fn_body(src, "cmd_captain_watch_with_clock");
         assert!(
             watch.contains("stream: bool"),
             "watch takes the stream flag"

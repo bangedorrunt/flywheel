@@ -35,12 +35,14 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use toron_core::kernel::{Cmd as _, Durability, Program};
 
+use crate::authority::{Clock, SystemClock};
 use crate::supervisor_program::{
     ChildKind, ChildSpec, ChildState, CrewRow, PASS, Policy, Restart, SteerOp, SupCmd, SupModel,
     SupMsg, SupervisorProgram, Tier, crew_view,
@@ -1086,6 +1088,7 @@ pub struct ToronEffectJournal {
     j: toron_core::journal::ToronJournal,
     owner: String,
     lease_ms: i64,
+    clock: Arc<dyn Clock>,
 }
 
 impl ToronEffectJournal {
@@ -1095,7 +1098,14 @@ impl ToronEffectJournal {
             j,
             owner: owner.into(),
             lease_ms: 60_000,
+            clock: Arc::new(SystemClock),
         }
+    }
+
+    #[must_use]
+    pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
+        self.clock = clock;
+        self
     }
 
     /// Open `scope` on the shared comms index database.
@@ -1124,7 +1134,7 @@ impl EffectJournal for ToronEffectJournal {
         if row.state.is_terminal() {
             return Begin::Skip;
         }
-        let now = chrono::Utc::now().timestamp_millis();
+        let now = (self.clock.now_unix() as i64) * 1000;
         let claim = |owner: &str| {
             self.j
                 .try_claim(key, owner, now + self.lease_ms, now, row.generation)
@@ -1321,6 +1331,7 @@ pub struct LivePorts {
     /// The captain/operator pin, resolved once at construction (role, never a
     /// name). The alias rarely changes; a restart picks up a rebind.
     captain: Option<String>,
+    clock: Arc<dyn Clock>,
 }
 
 impl LivePorts {
@@ -1345,6 +1356,7 @@ impl LivePorts {
             lead: None,
             idle_since: BTreeMap::new(),
             captain,
+            clock: Arc::new(SystemClock),
         }
     }
 
@@ -1352,6 +1364,12 @@ impl LivePorts {
     /// The lead this host claimed at startup (rv23 #6).
     pub(crate) fn with_lead(mut self, lead: Option<u64>) -> Self {
         self.lead = lead;
+        self
+    }
+
+    #[must_use]
+    pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
+        self.clock = clock;
         self
     }
 
@@ -1395,7 +1413,14 @@ impl LivePorts {
         if let Some(o) = v.as_object_mut() {
             o.insert("key".into(), json!(key));
             o.insert("project".into(), json!(self.project));
-            o.insert("ts".into(), json!(chrono::Utc::now().to_rfc3339()));
+            o.insert(
+                "ts".into(),
+                json!(
+                    chrono::DateTime::from_timestamp(self.clock.now_unix() as i64, 0)
+                        .unwrap_or(chrono::DateTime::UNIX_EPOCH)
+                        .to_rfc3339()
+                ),
+            );
         }
         let path = self.facts_path();
         if let Some(d) = path.parent() {
@@ -1685,7 +1710,7 @@ impl Ports for LivePorts {
         let shown = crate::redact::present(line);
         eprintln!("{shown} — paging the captain once");
         self.fact(
-            &format!("page:{kind}:{pin}:{}", chrono::Utc::now().timestamp()),
+            &format!("page:{kind}:{pin}:{}", self.clock.now_unix()),
             json!({"kind": "page", "page": kind, "pin": pin}),
         )?;
         match kind {
@@ -2436,6 +2461,7 @@ pub fn run_supervise(
     {
         bail!("--context must be letters, digits, '-' or '_'");
     }
+    let clock: Arc<dyn Clock> = Arc::new(SystemClock);
     let mut hc = HostCfg::try_from_env()?;
     if hc.idle_retire_after_ms.is_none() {
         hc.idle_retire_after_ms = cfg
@@ -2456,7 +2482,7 @@ pub fn run_supervise(
     };
     let lease_ws = supervise_lease_workspace(project, context);
     let sd = crate::config::state_dir();
-    let now_s = || chrono::Utc::now().timestamp().max(0) as u64;
+    let now_s = || clock.now_unix();
     let mut lease = match doorbell_rt::lease::acquire_lease(&sd, &lease_ws, now_s()) {
         Ok(l) => l,
         Err(doorbell_rt::lease::LeaseDenied::Held(o)) => {
@@ -2480,6 +2506,7 @@ pub fn run_supervise(
         &lease_ws,
         &mut lease,
         context,
+        &clock,
     );
     doorbell_rt::lease::release_lease(&sd, &lease_ws, &lease);
     result
@@ -2499,7 +2526,9 @@ fn host_loop(
     lease_ws: &str,
     lease: &mut doorbell_rt::lease::OwnerLease,
     context: Option<&str>,
+    clock: &Arc<dyn Clock>,
 ) -> Result<()> {
+    let now_ms = || clock.now_unix() * 1000;
     let mut core = Core::open(paths.clone(), me, Tier::Lead, hc.policy())?;
     let lead_ctx = crate::lead_claim::lead_context(project, context);
     let claim = claim_for_host(&mut core, project, &lead_ctx, me)?;
@@ -2507,8 +2536,11 @@ fn host_loop(
     let mut journal = ToronEffectJournal::open(
         &journal_scope(project, context),
         &journal_owner(lease_ws, epoch),
-    )?;
-    let mut ports = LivePorts::new(cfg, project, project).with_lead(claim.lead);
+    )?
+    .with_clock(clock.clone());
+    let mut ports = LivePorts::new(cfg, project, project)
+        .with_lead(claim.lead)
+        .with_clock(clock.clone());
     if let Some(c) = context {
         ports = ports.in_context(c);
     }
@@ -2612,7 +2644,7 @@ fn host_loop(
             &crate::config::state_dir(),
             lease_ws,
             lease,
-            chrono::Utc::now().timestamp().max(0) as u64,
+            clock.now_unix(),
         );
         match core.model.status {
             crate::supervisor_program::Status::Failed => {
@@ -5622,6 +5654,31 @@ mod tests {
         assert_eq!(js[1].begin("relaunch:x:2"), Begin::Held(other_ctx.clone()));
         assert!(matches!(js[3].begin("relaunch:y:2"), Begin::Run(_)));
         assert_eq!(js[1].begin("relaunch:y:2"), Begin::Held(newer.clone()));
+    }
+
+    #[test]
+    fn journal_claim_expiry_uses_the_injected_clock() {
+        use crate::authority::FixedClock;
+        use toron_core::kernel::JournalStore;
+
+        const NOW: u64 = 1_700_000_000;
+        let (mut js, _rt) = toron_journals(&["clock-owner"]);
+        js[0].clock = Arc::new(FixedClock { now: NOW });
+        let generation = match js[0].begin("relaunch:clock") {
+            Begin::Run(g) => g,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(generation, 1);
+        let row = js[0]
+            .j
+            .get("relaunch:clock")
+            .expect("read claim")
+            .expect("claim row");
+        assert_eq!(
+            row.lease_deadline,
+            Some(NOW as i64 * 1_000 + 60_000),
+            "claim deadline comes from the injected clock"
+        );
     }
 
     /// rv23 S2, the nested-lead half: the lead host dies (kill -9) holding
