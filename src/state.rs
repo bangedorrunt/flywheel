@@ -1316,7 +1316,8 @@ pub fn publish_agent_bindings(project: &str, entries: &[SpawnEntry]) -> anyhow::
     runtime.block_on(async move {
         let pool = toron_core::index::schema::connect(&db).await?;
         toron_core::index::schema::migrate(&pool).await?;
-        let now_us = toron_core::mailbox::lease_liveness::host_now_us();
+        let now_us =
+            toron_core::index::writer::Clock::now_us(&toron_core::index::writer::SystemClock);
         for entry in entries {
             let Some(pin) = entry
                 .mail_identity

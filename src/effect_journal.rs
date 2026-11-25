@@ -23,9 +23,7 @@ use anyhow::Result;
 use serde_json::Value;
 
 use anyhow::bail;
-use toron_core::index::workflow_effects::{
-    EffectState, NewRun, RunStatus, WorkflowEffectStore, now_us,
-};
+use toron_core::index::workflow_effects::{EffectState, NewRun, RunStatus, WorkflowEffectStore};
 use toron_core::kernel::{Executor, TokioExecutor};
 use toron_core::mailbox::SendMessage;
 use toron_core::nostr::Tag;
@@ -476,6 +474,10 @@ pub struct Journals {
     pub run: RunJournal,
 }
 
+fn system_now_us() -> i64 {
+    toron_core::index::writer::Clock::now_us(&toron_core::index::writer::SystemClock)
+}
+
 /// [`effect_runner`] + [`run_journal`] against the process journal and mail
 /// plane, or `None` when no toron index is open — the engine then keeps its
 /// loud `bypassed-no-effect-runner` marker rather than a run that only looks
@@ -486,7 +488,7 @@ pub fn journals(cfg: &crate::config::Config, inner: EffectRunner) -> Option<Jour
         Some(store) => {
             match submit_journal_wait(sweep_expired_leases(
                 store.clone(),
-                now_us(),
+                system_now_us(),
                 SWEEP_LIMIT_DEFAULT,
             )) {
                 Ok(report) if !report.is_empty() => {
@@ -1906,11 +1908,13 @@ mod tests {
         assert_eq!(rt.max_blocking_threads(), 4096);
     }
 
-    use toron_core::index::workflow_effects::{ClaimAttempt, NewEffect, now_us};
+    use toron_core::index::workflow_effects::{ClaimAttempt, NewEffect};
 
     /// Crash simulation WITHOUT the runner: prepare + claim directly, then
     /// leave the row in_flight under an already-expired lease — the owner
     /// died between claim and invoke. Returns the invocation + key.
+    const TEST_NOW_US: i64 = 1_700_000_000_000_000;
+
     async fn crashed_in_flight(
         store: &WorkflowEffectStore,
         action: Action,
@@ -1943,7 +1947,7 @@ mod tests {
                     attempt: 1,
                     attempt_id: format!("att-{run_id}-a1"),
                     claim_token: "tok-dead-owner".to_string(),
-                    lease_expires_at: now_us() - 60_000_000,
+                    lease_expires_at: TEST_NOW_US - 60_000_000,
                     expected_claim_token: None,
                 },
             )
@@ -1962,7 +1966,7 @@ mod tests {
         let (_dir, store) = test_store().await;
         let (inv, key) = crashed_in_flight(&store, send_message(), "run-sweep", "notify").await;
 
-        let report = super::sweep_expired_leases(store.clone(), now_us(), 100)
+        let report = super::sweep_expired_leases(store.clone(), TEST_NOW_US, 100)
             .await
             .expect("sweep runs");
         assert!(
@@ -2020,7 +2024,7 @@ mod tests {
         let (_dir, store) = test_store().await;
         let (inv, key) = crashed_in_flight(&store, dispatch_job(), "run-sweep-job", "ship").await;
 
-        let report = super::sweep_expired_leases(store.clone(), now_us(), 100)
+        let report = super::sweep_expired_leases(store.clone(), TEST_NOW_US, 100)
             .await
             .expect("sweep runs");
         assert!(report.reclaimed.is_empty(), "{report:?}");
