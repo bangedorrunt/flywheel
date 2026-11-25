@@ -47,6 +47,7 @@ fn a_recorded_deferral_restart_and_boot_drain_conforms() {
     let store = FileStore::new(&dir);
     let mut reducer = CoreReducer {
         model: DoorbellModel::default(),
+        ..Default::default()
     };
     reducer
         .model

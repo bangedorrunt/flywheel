@@ -301,6 +301,7 @@ impl Host for MockHost {
 #[derive(Default)]
 pub struct CoreReducer {
     pub model: doorbell_core::DoorbellModel,
+    pub now_us: u64,
 }
 
 impl CoreReducer {
@@ -311,10 +312,7 @@ impl CoreReducer {
             BrainMsg::PlaneStatus { pin, status } => DoorbellMsg::PlaneStatus {
                 pin: pin.clone(),
                 status: status.clone(),
-                now_us: std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_micros() as u64)
-                    .unwrap_or_default(),
+                now_us: self.now_us,
             },
             BrainMsg::Fact { summary } => DoorbellMsg::Fact {
                 summary: summary.clone(),
@@ -392,5 +390,48 @@ impl CoreReducer {
                 DoorbellAction::Digest { pin, line, why } => Effect::Digest { pin, line, why },
             })
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use doorbell_core::{QueuedWake, WakeKind};
+
+    #[test]
+    fn plane_status_uses_the_held_clock() {
+        const PIN: &str = "BlueRidge";
+        const NOW_US: u64 = 1_700_000_000_000_000;
+        let mut reducer = CoreReducer {
+            now_us: NOW_US,
+            ..Default::default()
+        };
+        reducer.model.statuses.insert(PIN.into(), "active".into());
+        reducer.model.queues.insert(
+            PIN.into(),
+            vec![QueuedWake {
+                kind: WakeKind::AtIdle,
+                event_id: None,
+                key: String::new(),
+                core: String::new(),
+                thread: None,
+                line: "[wake] new mail".into(),
+                count: 1,
+                created_us: Some(NOW_US as i64),
+                pin: PIN.into(),
+                project: "demo".into(),
+            }],
+        );
+
+        reducer.tick_effects(&BrainMsg::PlaneStatus {
+            pin: PIN.into(),
+            status: "idle".into(),
+        });
+
+        assert_eq!(
+            reducer.model.draining.get(PIN).map(|d| d.stamp_us),
+            Some(NOW_US),
+            "PlaneStatus must use the host-provided instant"
+        );
     }
 }

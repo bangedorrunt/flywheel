@@ -391,15 +391,18 @@ async fn worker_loop(
 }
 
 /// Shared sent-log handle for the recording test sinks.
+#[cfg(any(test, feature = "test-support"))]
 type SentLog = Arc<std::sync::Mutex<Vec<(String, String)>>>;
 
 /// Recording sink for tests; `stall_ms` simulates a slow endpoint.
+#[cfg(any(test, feature = "test-support"))]
 pub struct MockSink {
     pub sent: SentLog,
     pub stall_ms: u64,
     pub fail_after: Option<usize>,
 }
 
+#[cfg(any(test, feature = "test-support"))]
 impl MockSink {
     pub fn new() -> (Self, SentLog) {
         let sent = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -418,10 +421,17 @@ impl MockSink {
     }
 }
 
+#[cfg(any(test, feature = "test-support"))]
 impl PromptSink for MockSink {
     fn send(&mut self, pin: &str, line: &str) -> Result<(), RtError> {
         if self.stall_ms > 0 {
-            std::thread::sleep(std::time::Duration::from_millis(self.stall_ms));
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .build()
+                .expect("stall runtime");
+            rt.block_on(tokio::time::sleep(std::time::Duration::from_millis(
+                self.stall_ms,
+            )));
         }
         let fail_after = self.fail_after;
         let mut sent = self.sent_mut();

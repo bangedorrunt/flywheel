@@ -5,6 +5,9 @@ edition = "2024"
 description = "Doorbell runtime actors (ADR-0012 Phase 1) — single-writer brain, sensor/sink tasks, store"
 license = "MIT"
 
+[features]
+test-support = []
+
 [dependencies]
 doorbell-core = { path = "../doorbell-core" }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "io-util"] }
