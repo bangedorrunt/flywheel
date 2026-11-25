@@ -239,7 +239,7 @@ impl MockHost {
 impl Host for MockHost {
     fn tick(&mut self, msg: &BrainMsg) -> Vec<Effect> {
         self.tick_log.push(format!("{msg:?}"));
-        if let BrainMsg::PlaneStatus { pin, status } = msg {
+        if let BrainMsg::PlaneStatus { pin, status, .. } = msg {
             self.statuses.insert(pin.clone(), status.clone());
         }
         self.script.pop_front().unwrap_or_default()
@@ -301,7 +301,6 @@ impl Host for MockHost {
 #[derive(Default)]
 pub struct CoreReducer {
     pub model: doorbell_core::DoorbellModel,
-    pub now_us: u64,
 }
 
 impl CoreReducer {
@@ -309,10 +308,14 @@ impl CoreReducer {
         use doorbell_core::{DoorbellAction, DoorbellMsg};
         let core_msg = match msg {
             BrainMsg::Watch(line) => DoorbellMsg::WatchNdjson { line: line.clone() },
-            BrainMsg::PlaneStatus { pin, status } => DoorbellMsg::PlaneStatus {
+            BrainMsg::PlaneStatus {
+                pin,
+                status,
+                now_us,
+            } => DoorbellMsg::PlaneStatus {
                 pin: pin.clone(),
                 status: status.clone(),
-                now_us: self.now_us,
+                now_us: *now_us,
             },
             BrainMsg::Fact { summary } => DoorbellMsg::Fact {
                 summary: summary.clone(),
@@ -402,10 +405,7 @@ mod tests {
     fn plane_status_uses_the_held_clock() {
         const PIN: &str = "BlueRidge";
         const NOW_US: u64 = 1_700_000_000_000_000;
-        let mut reducer = CoreReducer {
-            now_us: NOW_US,
-            ..Default::default()
-        };
+        let mut reducer = CoreReducer::default();
         reducer.model.statuses.insert(PIN.into(), "active".into());
         reducer.model.queues.insert(
             PIN.into(),
@@ -426,6 +426,7 @@ mod tests {
         reducer.tick_effects(&BrainMsg::PlaneStatus {
             pin: PIN.into(),
             status: "idle".into(),
+            now_us: NOW_US,
         });
 
         assert_eq!(

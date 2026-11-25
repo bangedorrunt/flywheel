@@ -47,7 +47,6 @@ fn a_recorded_deferral_restart_and_boot_drain_conforms() {
     let store = FileStore::new(&dir);
     let mut reducer = CoreReducer {
         model: DoorbellModel::default(),
-        ..Default::default()
     };
     reducer
         .model
@@ -66,6 +65,7 @@ fn a_recorded_deferral_restart_and_boot_drain_conforms() {
             BrainMsg::PlaneStatus {
                 pin: "P".into(),
                 status: "working".into(),
+                now_us: 1_700_000_000_000_000,
             },
         ),
         (json!({"rt_kind":"Watch"}), BrainMsg::Watch(line.clone())),
@@ -76,6 +76,7 @@ fn a_recorded_deferral_restart_and_boot_drain_conforms() {
             BrainMsg::PlaneStatus {
                 pin: "P".into(),
                 status: "idle".into(),
+                now_us: 1_700_000_000_000_000,
             },
         ),
     ];

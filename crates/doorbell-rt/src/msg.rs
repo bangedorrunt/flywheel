@@ -9,7 +9,11 @@ pub enum BrainMsg {
     /// Plane-S watch NDJSON line (`{kind,id,tags,content,created_at}`).
     Watch(String),
     /// Hc pane status change for one pin.
-    PlaneStatus { pin: String, status: String },
+    PlaneStatus {
+        pin: String,
+        status: String,
+        now_us: u64,
+    },
     /// Watch child died; supervisor must restart, never exit (GS-007).
     Died,
     /// 1s sweep beat (`since` RFC3339, `now` unix secs).

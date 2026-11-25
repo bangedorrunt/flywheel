@@ -284,7 +284,7 @@ fn apply_hook_turn_state(project: &str, updates: &mut [BrainMsg]) {
     let state_dir = config::state_dir();
     let now = crate::turn_hooks::now_us();
     for msg in updates.iter_mut() {
-        if let BrainMsg::PlaneStatus { pin, status } = msg
+        if let BrainMsg::PlaneStatus { pin, status, .. } = msg
             && let Some(turn) = crate::turn_hooks::read_turn(&state_dir, project, pin)
         {
             *status = crate::turn_state::status_from_turn(status, Some(&turn), now);
@@ -695,7 +695,7 @@ impl RtHost {
                     .collect();
                 let mut applied = 0usize;
                 for update in updates {
-                    if let BrainMsg::PlaneStatus { pin, status } = update
+                    if let BrainMsg::PlaneStatus { pin, status, .. } = update
                         && live_pins.contains(&pin)
                     {
                         let (next, _) = workspace::tick(
@@ -845,7 +845,11 @@ impl RtHost {
                     Some("error") => "error".to_string(),
                     _ => status.as_str().to_string(),
                 };
-                Some(BrainMsg::PlaneStatus { pin, status })
+                Some(BrainMsg::PlaneStatus {
+                    pin,
+                    status,
+                    now_us: crate::doorbell::now_micros(),
+                })
             }
             _ => None,
         }
@@ -861,7 +865,7 @@ impl RtHost {
         updates
             .into_iter()
             .filter(|msg| match msg {
-                BrainMsg::PlaneStatus { pin, status } => match last.get(pin) {
+                BrainMsg::PlaneStatus { pin, status, .. } => match last.get(pin) {
                     Some(prev) if prev == status => false,
                     _ => {
                         last.insert(pin.clone(), status.clone());
@@ -966,6 +970,7 @@ impl RtHost {
                 Some(pin) => updates.push(BrainMsg::PlaneStatus {
                     pin: pin.clone(),
                     status: ag.agent_status.as_str().to_string(),
+                    now_us: crate::doorbell::now_micros(),
                 }),
                 None => unmapped.push(ag.pane_id.clone()),
             }
@@ -1130,6 +1135,7 @@ impl RtHost {
                             let msg = BrainMsg::PlaneStatus {
                                 pin,
                                 status: change.agent_status.as_str().to_string(),
+                                now_us: crate::doorbell::now_micros(),
                             };
                             if tx.blocking_send(msg).is_err() {
                                 break;
@@ -1196,6 +1202,7 @@ fn reconcile_status_after_events_lost(
         let msg = BrainMsg::PlaneStatus {
             pin: pin.clone(),
             status: ag.agent_status.as_str().to_string(),
+            now_us: crate::doorbell::now_micros(),
         };
         if tx.blocking_send(msg).is_err() {
             break;
@@ -1354,7 +1361,7 @@ impl Host for RtHost {
         let mut boot_drain_effects: Vec<Effect> = Vec::new();
         let (wmsg, drain_waits) = match msg {
             BrainMsg::Watch(line) => (workspace::Msg::WatchNdjson { line: line.clone() }, true),
-            BrainMsg::PlaneStatus { pin, status } => (
+            BrainMsg::PlaneStatus { pin, status, .. } => (
                 workspace::Msg::PlaneStatus {
                     pin: pin.clone(),
                     status: status.clone(),
@@ -2762,10 +2769,12 @@ mod parity_tests {
                 BrainMsg::PlaneStatus {
                     pin: "PinA".into(),
                     status: "idle".into(),
+                    now_us: 1_700_000_000_000_000,
                 },
                 BrainMsg::PlaneStatus {
                     pin: "PinB".into(),
                     status: "working".into(),
+                    now_us: 1_700_000_000_000_000,
                 },
                 BrainMsg::Presence {
                     pin: "PinA".into(),
@@ -2786,6 +2795,7 @@ mod parity_tests {
                 BrainMsg::PlaneStatus {
                     pin: "PinB".into(),
                     status: "idle".into(),
+                    now_us: 1_700_000_000_000_000,
                 },
                 BrainMsg::InboxFetched {
                     pin: "PinA".into(),
@@ -2806,6 +2816,7 @@ mod parity_tests {
                 BrainMsg::PlaneStatus {
                     pin: "PinA".into(),
                     status: "working".into(),
+                    now_us: 1_700_000_000_000_000,
                 },
                 BrainMsg::Watch(watch(9, serde_json::json!([["p", "PinA"]]), "e4", 4)),
                 BrainMsg::Watch(watch(
@@ -2817,6 +2828,7 @@ mod parity_tests {
                 BrainMsg::PlaneStatus {
                     pin: "PinA".into(),
                     status: "idle".into(),
+                    now_us: 1_700_000_000_000_000,
                 },
             ]
         };
@@ -2975,7 +2987,7 @@ mod presence_producer_tests {
         panes.insert("block:seat".to_string(), "BoldCliff".to_string());
         let msg = RtHost::program_status_to_brain(&ev, &panes).expect("mapped push event");
         match &msg {
-            BrainMsg::PlaneStatus { pin, status } => {
+            BrainMsg::PlaneStatus { pin, status, .. } => {
                 assert_eq!(pin, "BoldCliff");
                 assert_eq!(status, "blocked");
             }
@@ -3056,7 +3068,7 @@ mod presence_producer_tests {
         assert!(unmapped.is_empty(), "mapped pins never audit: {unmapped:?}");
         assert_eq!(updates.len(), 1, "one row in, one PlaneStatus out");
         match &updates[0] {
-            BrainMsg::PlaneStatus { pin, status } => {
+            BrainMsg::PlaneStatus { pin, status, .. } => {
                 assert_eq!(pin, "PinA");
                 assert_eq!(status, "idle");
                 assert!(
@@ -3074,7 +3086,7 @@ mod presence_producer_tests {
         let (updates, unmapped) = RtHost::presence_updates_for(&agents, &pin_map());
         assert!(unmapped.is_empty());
         match &updates[0] {
-            BrainMsg::PlaneStatus { pin, status } => {
+            BrainMsg::PlaneStatus { pin, status, .. } => {
                 assert_eq!(pin, "PinB");
                 assert_eq!(status, "working");
                 assert!(
@@ -3154,7 +3166,7 @@ mod presence_producer_tests {
         let idle = RtHost::changed_statuses(&mut last, status(AgentStatus::Idle));
         assert_eq!(idle.len(), 1, "the idle flip must reach the fold: {idle:?}");
         match &idle[0] {
-            BrainMsg::PlaneStatus { pin, status } => {
+            BrainMsg::PlaneStatus { pin, status, .. } => {
                 assert_eq!(pin, "PinA");
                 assert_eq!(status, "idle");
                 assert!(
@@ -3191,7 +3203,7 @@ mod presence_producer_tests {
                 .any(|c| matches!(c, crate::workspace::Cmd::Prompt { .. })),
             "a working pane queues, never prompts: {qcmds:?}"
         );
-        let BrainMsg::PlaneStatus { pin, status } = &idle[0] else {
+        let BrainMsg::PlaneStatus { pin, status, .. } = &idle[0] else {
             unreachable!()
         };
         let (_, drained) = crate::workspace::tick(
@@ -3409,11 +3421,13 @@ mod off_runtime_tests {
         host.tick(&BrainMsg::PlaneStatus {
             pin: pin.to_string(),
             status: "working".into(),
+            now_us: 1_700_000_000_000_000,
         });
         host.tick(&BrainMsg::Sweep { now: 1 });
         let effects = host.tick(&BrainMsg::PlaneStatus {
             pin: pin.to_string(),
             status: "idle".into(),
+            now_us: 1_700_000_000_000_001,
         });
         assert!(
             !effects
@@ -3509,11 +3523,13 @@ mod off_runtime_tests {
         host.tick(&BrainMsg::PlaneStatus {
             pin: pin.to_string(),
             status: "working".into(),
+            now_us: 1_700_000_000_000_000,
         });
         host.tick(&BrainMsg::Sweep { now: 1 });
         let effects = host.tick(&BrainMsg::PlaneStatus {
             pin: pin.to_string(),
             status: "idle".into(),
+            now_us: 1_700_000_000_000_001,
         });
         assert!(
             effects
@@ -3546,6 +3562,7 @@ mod off_runtime_tests {
         host.tick(&BrainMsg::PlaneStatus {
             pin: "BlueRidge".into(),
             status: "working".into(),
+            now_us: 1_700_000_000_000_000,
         });
 
         let effects = host.tick(&BrainMsg::Sweep { now: 1 });
@@ -3569,6 +3586,7 @@ mod off_runtime_tests {
         let effects = host.tick(&BrainMsg::PlaneStatus {
             pin: "BlueRidge".into(),
             status: "idle".into(),
+            now_us: 1_700_000_000_000_000,
         });
         assert!(
             effects
@@ -3604,6 +3622,7 @@ mod off_runtime_tests {
         host_a.tick(&BrainMsg::PlaneStatus {
             pin: "LilacChapel".into(),
             status: "working".into(),
+            now_us: 1_700_000_000_000_000,
         });
         let (tx_b, _rx_b) = mpsc::channel(8);
         let mut host_b =
@@ -3611,6 +3630,7 @@ mod off_runtime_tests {
         host_b.tick(&BrainMsg::PlaneStatus {
             pin: "BlueRidge".into(),
             status: "working".into(),
+            now_us: 1_700_000_000_000_000,
         });
 
         host_a.tick(&BrainMsg::Sweep { now: 1 });
@@ -3638,6 +3658,7 @@ mod off_runtime_tests {
         let ring = host_b.tick(&BrainMsg::PlaneStatus {
             pin: "BlueRidge".into(),
             status: "idle".into(),
+            now_us: 1_700_000_000_000_000,
         });
         assert!(
             ring.iter()
@@ -3666,6 +3687,7 @@ mod off_runtime_tests {
         host.tick(&BrainMsg::PlaneStatus {
             pin: "BlueRidge".into(),
             status: "idle".into(),
+            now_us: 1_700_000_000_000_000,
         });
 
         // bd-evuag: the pin was already idle at boot, so the refolded wake must
@@ -3706,11 +3728,13 @@ mod off_runtime_tests {
         after.tick(&BrainMsg::PlaneStatus {
             pin: "BlueRidge".into(),
             status: "idle".into(),
+            now_us: 1_700_000_000_000_000,
         });
         after.tick(&BrainMsg::Sweep { now: 1 });
         let effects = after.tick(&BrainMsg::PlaneStatus {
             pin: "BlueRidge".into(),
             status: "idle".into(),
+            now_us: 1_700_000_000_000_000,
         });
         assert!(
             !effects.iter().any(|e| matches!(e, Effect::Prompt { .. })),
@@ -3804,6 +3828,7 @@ mod off_runtime_tests {
         host.tick(&BrainMsg::PlaneStatus {
             pin: "SwiftBay".into(),
             status: "idle".into(),
+            now_us: 1_700_000_000_000_000,
         });
         let line = format!(
             r#"{{"kind":9,"id":"wake-npub-1","tags":[["p","{npub}"],["t","{project}"],["toron-kind","mail-delivered"],["mid","msg-npub-1"]],"content":"[doorbell] mail from SwiftBay thread t importance normal"}}"#
@@ -3927,6 +3952,7 @@ mod boot_drain_tests {
         host.tick(&BrainMsg::PlaneStatus {
             pin: pin.to_string(),
             status: "idle".into(),
+            now_us: 1_700_000_000_000_000,
         });
         let effects = host.tick(&BrainMsg::Sweep { now: 1 });
         assert!(
@@ -3978,6 +4004,7 @@ mod boot_drain_tests {
         host.tick(&BrainMsg::PlaneStatus {
             pin: pin.to_string(),
             status: "idle".into(),
+            now_us: 1_700_000_000_000_000,
         });
         let effects = host.tick(&BrainMsg::Sweep { now: 1 });
         assert!(

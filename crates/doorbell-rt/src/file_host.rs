@@ -1742,14 +1742,18 @@ impl Host for FileHost {
                 self.reducer.model = next;
                 self.normalize(actions)
             }
-            BrainMsg::PlaneStatus { pin, status } => {
+            BrainMsg::PlaneStatus {
+                pin,
+                status,
+                now_us,
+            } => {
                 self.hc.insert(pin.clone(), status.clone());
                 let (next, actions) = doorbell_core::tick(
                     &self.reducer.model,
                     &doorbell_core::DoorbellMsg::PlaneStatus {
                         pin: pin.clone(),
                         status: status.clone(),
-                        now_us: self.reducer.now_us,
+                        now_us: *now_us,
                     },
                 );
                 self.reducer.model = next;
@@ -3010,6 +3014,7 @@ mod tests {
         host.tick(&BrainMsg::PlaneStatus {
             pin: "PinA".into(),
             status: "idle".into(),
+            now_us: 1_700_000_000_000_000,
         });
         let fx = host.tick(&BrainMsg::Watch(watch_line("PinA", "hello")));
         assert!(
@@ -3040,6 +3045,7 @@ mod tests {
         host.tick(&BrainMsg::PlaneStatus {
             pin: "PinA".into(),
             status: "idle".into(),
+            now_us: 1_700_000_000_000_000,
         });
         let rows = vec![serde_json::json!({"importance": "urgent", "body": "x"})];
         let fx = host.tick(&BrainMsg::InboxFetched {
@@ -3097,6 +3103,7 @@ mod tests {
         host.tick(&BrainMsg::PlaneStatus {
             pin: "PinA".into(),
             status: "idle".into(),
+            now_us: 1_700_000_000_000_000,
         });
         host.tick(&BrainMsg::Presence {
             pin: "PinA".into(),
@@ -3128,6 +3135,7 @@ mod tests {
         host.tick(&BrainMsg::PlaneStatus {
             pin: "PinA".into(),
             status: "working".into(),
+            now_us: 1_700_000_000_000_000,
         });
         host.tick(&BrainMsg::Presence {
             pin: "PinA".into(),
@@ -3172,6 +3180,7 @@ mod tests {
         host.tick(&BrainMsg::PlaneStatus {
             pin: "PinA".into(),
             status: "idle".into(),
+            now_us: 1_700_000_000_000_000,
         });
         let fx = host.tick(&BrainMsg::Watch(line("h1", 1)));
         assert!(
@@ -3187,6 +3196,7 @@ mod tests {
         host.tick(&BrainMsg::PlaneStatus {
             pin: "PinA".into(),
             status: "working".into(),
+            now_us: 1_700_000_000_000_000,
         });
         let fx = host.tick(&BrainMsg::Watch(line("h2", 2)));
         assert!(

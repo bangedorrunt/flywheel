@@ -561,6 +561,7 @@ JSON
                 tx.send(BrainMsg::PlaneStatus {
                     pin: pin.clone(),
                     status: "idle".to_string(),
+                    now_us: 1_700_000_000_000_000,
                 })
                 .await
                 .unwrap();
@@ -688,6 +689,7 @@ JSON
         tx.send(BrainMsg::PlaneStatus {
             pin: pin.to_string(),
             status: "idle".to_string(),
+            now_us: 1_700_000_000_000_000,
         })
         .await
         .unwrap();

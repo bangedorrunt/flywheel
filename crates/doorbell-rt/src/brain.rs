@@ -538,7 +538,11 @@ impl<H: Host> Brain<H> {
     async fn dispatch(&mut self, msg: BrainMsg) {
         match msg {
             BrainMsg::Watch(line) => self.on_watch(line).await,
-            BrainMsg::PlaneStatus { pin, status } => self.on_status(pin, status).await,
+            BrainMsg::PlaneStatus {
+                pin,
+                status,
+                now_us,
+            } => self.on_status(pin, status, now_us).await,
             BrainMsg::Died => self.on_died().await,
             BrainMsg::Sweep { now } => self.on_sweep(now).await,
             BrainMsg::RoleBound { role, pin } => self.on_rolebound(role, pin).await,
@@ -874,11 +878,12 @@ impl<H: Host> Brain<H> {
         self.persist_wake(delivered.first().map(String::as_str), "events");
     }
 
-    async fn on_status(&mut self, pin: String, status: String) {
+    async fn on_status(&mut self, pin: String, status: String, now_us: u64) {
         let from = self.host.prev_status(&pin).map(|f| f.to_ascii_lowercase());
         let effects = self.host.tick(&BrainMsg::PlaneStatus {
             pin: pin.clone(),
             status: status.clone(),
+            now_us,
         });
         // bd-ba4nl: at an idle edge the core parks mail wakes and asks for a
         // drain-time toron read. The watch hook is not on this path, so answer
@@ -1952,6 +1957,7 @@ mod tests {
             .dispatch(BrainMsg::PlaneStatus {
                 pin: "CyanCove".into(),
                 status: "blocked".into(),
+                now_us: 1_700_000_000_000_000,
             })
             .await;
         // The sink worker is its own task, so "nothing sent" needs a settle
@@ -2011,6 +2017,7 @@ mod tests {
             .dispatch(BrainMsg::PlaneStatus {
                 pin: "CyanCove".into(),
                 status: "idle".into(),
+                now_us: 1_700_000_000_000_000,
             })
             .await;
         brain.dispatch(BrainMsg::Sweep { now: 2_000 }).await;
@@ -2018,6 +2025,7 @@ mod tests {
             .dispatch(BrainMsg::PlaneStatus {
                 pin: "CyanCove".into(),
                 status: "blocked".into(),
+                now_us: 1_700_000_000_000_000,
             })
             .await;
         brain.dispatch(BrainMsg::Sweep { now: 2_601 }).await;
@@ -2613,6 +2621,7 @@ mod tests {
             .send(BrainMsg::PlaneStatus {
                 pin: "PinA".into(),
                 status: "idle".into(),
+                now_us: 1_700_000_000_000_000,
             })
             .await
             .expect("status lane");
@@ -3086,7 +3095,7 @@ mod tests {
             use doorbell_core::{DoorbellAction as A, DoorbellMsg as M};
             let core_msg = match msg {
                 BrainMsg::Watch(line) => M::WatchNdjson { line: line.clone() },
-                BrainMsg::PlaneStatus { pin, status } => M::PlaneStatus {
+                BrainMsg::PlaneStatus { pin, status, .. } => M::PlaneStatus {
                     pin: pin.clone(),
                     status: status.clone(),
                     now_us: self.now_secs.saturating_mul(1_000_000),
@@ -3217,6 +3226,7 @@ mod tests {
             .dispatch(BrainMsg::PlaneStatus {
                 pin: "BlueRidge".into(),
                 status: "idle".into(),
+                now_us: 1_700_000_000_000_000,
             })
             .await;
         let recent = brain.host.recent(from);
@@ -3253,6 +3263,7 @@ mod tests {
             .dispatch(BrainMsg::PlaneStatus {
                 pin: "BlueRidge".into(),
                 status: "idle".into(),
+                now_us: 1_700_000_000_000_000,
             })
             .await;
         let prompts = brain
@@ -3278,6 +3289,7 @@ mod tests {
             .dispatch(BrainMsg::PlaneStatus {
                 pin: "BlueRidge".into(),
                 status: "idle".into(),
+                now_us: 1_700_000_000_000_000,
             })
             .await;
         let recent = brain.host.recent(from);
@@ -3656,6 +3668,7 @@ mod tests {
             BrainMsg::PlaneStatus {
                 pin: "p".into(),
                 status: "idle".into(),
+                now_us: 1_700_000_000_000_000,
             },
             BrainMsg::AckSlaTick { now: 2_000_000 },
         ];
@@ -3772,6 +3785,7 @@ mod tests {
                 BrainMsg::PlaneStatus {
                     pin: "p".into(),
                     status: "idle".into(),
+                    now_us: 1_700_000_000_000_000,
                 },
                 BrainMsg::AckSlaTick { now: 1_000_200 },
                 BrainMsg::Fact {
@@ -4026,6 +4040,7 @@ mod tests {
             .dispatch(BrainMsg::PlaneStatus {
                 pin: "p".into(),
                 status: "idle".into(),
+                now_us: 1_700_000_000_000_000,
             })
             .await;
         assert_eq!(brain.wake.last_wake_unix, Some(t), "liveness stamped at T");
@@ -4035,6 +4050,7 @@ mod tests {
             .dispatch(BrainMsg::PlaneStatus {
                 pin: "p".into(),
                 status: "done".into(),
+                now_us: 1_700_000_000_000_000,
             })
             .await;
         assert_eq!(
@@ -4052,6 +4068,7 @@ mod tests {
             .dispatch(BrainMsg::PlaneStatus {
                 pin: "p".into(),
                 status: "idle".into(),
+                now_us: 1_700_000_000_000_000,
             })
             .await;
         assert_eq!(brain.wake.last_wake_unix, Some(t + 7_200));
@@ -4162,6 +4179,7 @@ mod tests {
                     status: ["idle", "working", "done", "blocked", "mystery"]
                         [(next_rand(rng) % 5) as usize]
                         .into(),
+                    now_us: 1_700_000_000_000_000,
                 },
                 2 => BrainMsg::Died,
                 3 => BrainMsg::Sweep {
@@ -4374,6 +4392,7 @@ mod tests {
             .dispatch(BrainMsg::PlaneStatus {
                 pin: "p".into(),
                 status: "working".into(),
+                now_us: 1_700_000_000_000_000,
             })
             .await;
         let first = brain.wake.last_wake_unix;
@@ -4381,6 +4400,7 @@ mod tests {
             .dispatch(BrainMsg::PlaneStatus {
                 pin: "p".into(),
                 status: "idle".into(),
+                now_us: 1_700_000_000_000_000,
             })
             .await;
         let second = brain.wake.last_wake_unix;
@@ -4392,6 +4412,7 @@ mod tests {
             .dispatch(BrainMsg::PlaneStatus {
                 pin: "p".into(),
                 status: "idle".into(),
+                now_us: 1_700_000_000_000_000,
             })
             .await;
         assert_eq!(
@@ -4409,6 +4430,7 @@ mod tests {
             .dispatch(BrainMsg::PlaneStatus {
                 pin: "p".into(),
                 status: "idle".into(),
+                now_us: 1_700_000_000_000_000,
             })
             .await;
         let raw = std::fs::read_to_string(brain.store.journal_file("w")).unwrap();

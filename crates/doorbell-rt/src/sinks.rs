@@ -425,13 +425,7 @@ impl MockSink {
 impl PromptSink for MockSink {
     fn send(&mut self, pin: &str, line: &str) -> Result<(), RtError> {
         if self.stall_ms > 0 {
-            let rt = tokio::runtime::Builder::new_current_thread()
-                .enable_time()
-                .build()
-                .expect("stall runtime");
-            rt.block_on(tokio::time::sleep(std::time::Duration::from_millis(
-                self.stall_ms,
-            )));
+            std::thread::sleep(std::time::Duration::from_millis(self.stall_ms));
         }
         let fail_after = self.fail_after;
         let mut sent = self.sent_mut();
