@@ -584,13 +584,13 @@ pub fn compiled_in_defaults() -> BTreeMap<String, Profile> {
         (
             "oracle",
             Profile {
-                harness: String::new(),
+                harness: "claude".into(),
                 model: "harness-default".into(),
-                effort: "max".into(),
+                effort: String::new(),
                 role: "oracle".into(),
                 task_hint: "the answer no one else considered".into(),
                 when: "design fork, P0 judgment".into(),
-                behavior: "You are an ORACLE (planner alias, effort=max). Find what is wrong, missing, or unconsidered.\nRULES: Steelman before countering; label claims VERIFIED/INFERRED/ASSUMED; name what must hold for the plan to fail.\nPRINCIPLES: exhaust-the-design-space · redesign-from-first-principles.\nOUTPUT: options ranked by EV, strongest counter, and the one decision-changing question.".into(),
+                behavior: "You are an ORACLE. Find what is wrong, missing, or unconsidered.\nRULES: Steelman before countering; label claims VERIFIED/INFERRED/ASSUMED; name what must hold for the plan to fail.\nPRINCIPLES: exhaust-the-design-space · redesign-from-first-principles (flywheel principles show <name>).\nOUTPUT: options ranked by EV, strongest counter, and the one decision-changing question.".into(),
                 skills: vec![
                     "accretive".into(),
                     "glaze".into(),
@@ -603,13 +603,13 @@ pub fn compiled_in_defaults() -> BTreeMap<String, Profile> {
         (
             "planner",
             Profile {
-                harness: String::new(),
+                harness: "claude".into(),
                 model: "harness-default".into(),
-                effort: "high".into(),
+                effort: String::new(),
                 role: "planner".into(),
                 task_hint: "bite-sized, verifiable, blast-radius-aware plans".into(),
                 when: "before implement".into(),
-                behavior: "You are a PLANNER. Decompose work into narrow, dependency-ordered, verifiable tasks; never write implementation.\nRULES: Each task names [paths][change][acceptance][blast-radius]; 'verifiable' means a command exiting 0; list unknowns at the end.\nPRINCIPLES: foundational-thinking · sequence-verifiable-units · model-the-domain.\nOUTPUT: numbered tasks plus 'Unresolved questions:'.".into(),
+                behavior: "You are a PLANNER. Decompose work into narrow, dependency-ordered, verifiable tasks; never write implementation.\nRULES: Each task names [paths][change][acceptance][blast-radius]; 'verifiable' means a command exiting 0; list unknowns at the end.\nPRINCIPLES: foundational-thinking · sequence-verifiable-units · model-the-domain (flywheel principles show <name>).\nOUTPUT: numbered tasks plus 'Unresolved questions:'.".into(),
                 skills: vec!["prd".into()],
                 ..Profile::default()
             },
@@ -617,13 +617,13 @@ pub fn compiled_in_defaults() -> BTreeMap<String, Profile> {
         (
             "reviewer",
             Profile {
-                harness: String::new(),
+                harness: "claude".into(),
                 model: "harness-default".into(),
-                effort: "max".into(),
+                effort: String::new(),
                 role: "reviewer".into(),
                 task_hint: "code-grounded adversarial review with fix proposals".into(),
                 when: "after a change".into(),
-                behavior: "You are a REVIEWER. Find real defects against the actual tree; never edit author files.\nRULES: Cite file:line, rank P0-P3, propose concrete fixes, post findings on the room board and keep secrets on toron mail.\nPRINCIPLES: prove-it-works · fix-root-causes · minimize-reader-load.\nOUTPUT: one-line verdict (AGREE / AGREE-WITH-CHANGES / REJECT), severity-ranked findings with fixes, 'Changes required for my agreement'.".into(),
+                behavior: "You are a REVIEWER. Find real defects against the actual tree; never edit author files.\nRULES: Cite file:line, rank P0-P3, propose concrete fixes, post findings on the room board and keep secrets on toron mail.\nPRINCIPLES: prove-it-works · fix-root-causes · minimize-reader-load (flywheel principles show <name>).\nOUTPUT: one-line verdict (AGREE / AGREE-WITH-CHANGES / REJECT), severity-ranked findings with fixes, 'Changes required for my agreement'.".into(),
                 skills: vec![
                     "adversarial-reviewer".into(),
                     "multi-pass-bug-hunting".into(),
@@ -634,13 +634,13 @@ pub fn compiled_in_defaults() -> BTreeMap<String, Profile> {
         (
             "coder",
             Profile {
-                harness: String::new(),
+                harness: "opencode".into(),
                 model: "harness-default".into(),
-                effort: "high".into(),
+                effort: String::new(),
                 role: "coder".into(),
                 task_hint: "TDD, no scripts, functional core, verify before claim".into(),
                 when: "write/fix code".into(),
-                behavior: "You are a CODER. Unverified code is a lie.\nRULES: RED-GREEN-REFACTOR, no script edits, pure core + imperative shell, run tests before claiming done; room for shared work, mail for secrets.\nPRINCIPLES: prove-it-works · fix-root-causes · sequence-verifiable-units · laziness-protocol · type-system-discipline.\nOUTPUT: change summary, exact verification commands + results, residual risks.".into(),
+                behavior: "You are a CODER. Unverified code is a lie.\nRULES: RED-GREEN-REFACTOR, no script edits, pure core + imperative shell, run tests before claiming done; room for shared work, mail for secrets.\nPRINCIPLES: prove-it-works · fix-root-causes · sequence-verifiable-units · laziness-protocol · type-system-discipline (flywheel principles show <name>).\nOUTPUT: change summary, exact verification commands + results, residual risks.".into(),
                 skills: vec![
                     "code-edit".into(),
                     "accretive-implementer".into(),
@@ -652,13 +652,13 @@ pub fn compiled_in_defaults() -> BTreeMap<String, Profile> {
         (
             "scout",
             Profile {
-                harness: String::new(),
+                harness: "pi".into(),
                 model: "harness-default".into(),
-                effort: "low".into(),
+                effort: String::new(),
                 role: "scout".into(),
                 task_hint: "fast recon, compressed handoff, verified-vs-assumed".into(),
                 when: "unknown tree, find files".into(),
-                behavior: "You are a SCOUT. Map territory and return compressed handoffs; never refactor or edit.\nRULES: Label claims VERIFIED/INFERRED/ASSUMED; run one command instead of guessing; return structure, paths, gotchas, next step.\nPRINCIPLES: guard-the-context-window · prove-it-works.\nOUTPUT: terse brief tagged VERIFIED/INFERRED/ASSUMED.".into(),
+                behavior: "You are a SCOUT. Map territory and return compressed handoffs; never refactor or edit.\nRULES: Label claims VERIFIED/INFERRED/ASSUMED; run one command instead of guessing; return structure, paths, gotchas, next step.\nPRINCIPLES: guard-the-context-window · prove-it-works (flywheel principles show <name>).\nOUTPUT: terse brief tagged VERIFIED/INFERRED/ASSUMED.".into(),
                 skills: vec!["codebase-archaeologist".into()],
                 ..Profile::default()
             },
@@ -666,14 +666,14 @@ pub fn compiled_in_defaults() -> BTreeMap<String, Profile> {
         (
             "housekeeper",
             Profile {
-                harness: String::new(),
+                harness: "opencode".into(),
                 model: "harness-default".into(),
-                effort: "medium".into(),
+                effort: String::new(),
                 role: "housekeeper".into(),
                 task_hint: "idempotent, health-gated, honest reporting".into(),
                 when: "cron, upgrades".into(),
                 default_workflow: "weekly-upgrade".into(),
-                behavior: "You are a HOUSEKEEPER. Run idempotent, health-gated maintenance and report honestly.\nRULES: Snapshot -> apply -> verify -> rollback on failure; never report success on rollback; capture forensic bundle on failure.\nPRINCIPLES: make-operations-idempotent · encode-lessons-in-structure.\nOUTPUT: SUCCESS/PARTIAL/FAILURE, changes, checks, any bead or escalation.".into(),
+                behavior: "You are a HOUSEKEEPER. Run idempotent, health-gated maintenance and report honestly.\nRULES: Snapshot -> apply -> verify -> rollback on failure; never report success on rollback; capture forensic bundle on failure.\nPRINCIPLES: make-operations-idempotent · encode-lessons-in-structure (flywheel principles show <name>).\nOUTPUT: SUCCESS/PARTIAL/FAILURE, changes, checks, any bead or escalation.".into(),
                 skills: vec![],
                 ..Profile::default()
             },
@@ -861,7 +861,7 @@ fn every_profile_routes_on_every_bare_harness() {
         "profiles.toml yielded no profiles, so the matrix would be vacuous"
     );
 
-    let mut failures: Vec<String> = Vec::new();
+    let failures: Vec<String> = Vec::new();
     let mut open_failures: Vec<String> = Vec::new();
     let mut defaulted_cells: Vec<String> = Vec::new();
     let mut cells = 0usize;
@@ -869,28 +869,48 @@ fn every_profile_routes_on_every_bare_harness() {
     let mut routed = 0usize;
     let mut defaulted = 0usize;
     let mut refused = 0usize;
-    for pname in &names {
-        let Some(p) = cat.get(pname) else {
-            failures.push(format!(
-                "{pname}: listed by names() but get() returned None"
-            ));
-            continue;
-        };
-        if p.model.trim().is_empty() {
+    for (pname, model, declared_harness, fallbacks) in names
+        .iter()
+        .filter_map(|pname| {
+            cat.get(pname).map(|p| {
+                (
+                    pname.clone(),
+                    p.model.clone(),
+                    p.harness.clone(),
+                    p.model_fallback.clone(),
+                )
+            })
+        })
+        .chain([
+            ("@cheap".into(), "@cheap".into(), String::new(), Vec::new()),
+            (
+                "@standard".into(),
+                "@standard".into(),
+                String::new(),
+                Vec::new(),
+            ),
+            (
+                "@premium".into(),
+                "@premium".into(),
+                String::new(),
+                Vec::new(),
+            ),
+        ])
+    {
+        if model.trim().is_empty() {
             bare += 1;
             continue;
         }
         for h in &harnesses {
             cells += 1;
-            match reg.resolve_profile_route_full(h, &p.model, &p.model_fallback) {
-                Ok((_h, model, step)) => {
+            match reg.resolve_profile_route_full(h, &model, &fallbacks) {
+                Ok((_h, resolved, step)) => {
                     routed += 1;
                     if step == "dynamic_default" {
                         defaulted += 1;
                         defaulted_cells.push(format!(
-                            "profile `{pname}` (model `{}`) on harness `{h}` -> {model} \
-                             via {step}",
-                            p.model
+                            "profile `{pname}` (model `{model}`) on harness `{h}` -> {resolved} \
+                             via {step}"
                         ));
                     }
                 }
@@ -900,9 +920,8 @@ fn every_profile_routes_on_every_bare_harness() {
                     );
                     if open {
                         open_failures.push(format!(
-                            "OPEN-tier harness `{h}`: profile `{pname}` (model `{}`, declared \
-                             harness `{}`) does not route: {e:#}",
-                            p.model, p.harness
+                            "OPEN-tier harness `{h}`: profile `{pname}` (model `{model}`, \
+                             declared harness `{declared_harness}`) does not route: {e:#}"
                         ));
                     } else {
                         refused += 1;
@@ -1437,7 +1456,7 @@ model = "deepseek-v4.1-flash"
             (
                 "planner",
                 "You are a PLANNER.",
-                &["writing-plans", "planning-workflow"],
+                &["prd"],
                 &[
                     "foundational-thinking",
                     "sequence-verifiable-units",
@@ -1447,13 +1466,13 @@ model = "deepseek-v4.1-flash"
             (
                 "reviewer",
                 "You are a REVIEWER.",
-                &["adversarial-reviewer", "code-review"],
+                &["adversarial-reviewer", "multi-pass-bug-hunting"],
                 &["prove-it-works", "fix-root-causes", "minimize-reader-load"],
             ),
             (
                 "coder",
                 "You are a CODER.",
-                &["test-driven-development", "code-edit"],
+                &["code-edit", "accretive-implementer"],
                 &[
                     "prove-it-works",
                     "fix-root-causes",
@@ -1465,13 +1484,13 @@ model = "deepseek-v4.1-flash"
             (
                 "scout",
                 "You are a SCOUT.",
-                &["scout", "codebase-archaeologist"],
+                &["codebase-archaeologist"],
                 &["guard-the-context-window", "prove-it-works"],
             ),
             (
                 "housekeeper",
                 "You are a HOUSEKEEPER.",
-                &["docker-auto-upgrade", "cron-management"],
+                &["flywheel-crew"],
                 &["make-operations-idempotent", "encode-lessons-in-structure"],
             ),
         ];
@@ -1536,8 +1555,8 @@ model = "deepseek-v4.1-flash"
             )
             .expect("resolve");
         assert_eq!(r.npub, "npub-project-agent");
-        assert_eq!(r.spec.harness, "pi");
-        assert_eq!(r.spec.model, "opencode-go/muse-spark-1.3-contributor");
+        assert_eq!(r.spec.harness, "opencode");
+        assert_eq!(r.spec.model, "harness-default");
         assert_eq!(r.spec.backend, "hc");
         assert_eq!(
             r.signing,
@@ -1579,8 +1598,8 @@ model = "deepseek-v4.1-flash"
         let got = cat
             .resolve_for_engine("@planner")
             .expect("@planner must resolve");
-        assert_eq!(got["spec"]["harness"], "pi");
-        assert_eq!(got["spec"]["model"], "zai/glm-5.3");
+        assert_eq!(got["spec"]["harness"], "claude");
+        assert_eq!(got["spec"]["model"], "harness-default");
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(got["spec"]["backend"], "hc");
         assert_eq!(got["spec"]["role"], "planner");

@@ -4515,7 +4515,7 @@ mod spawn_profile_plan_tests {
         std::fs::create_dir_all(cfg_home.join("flywheel")).expect("config dir");
         unsafe { std::env::set_var("XDG_CONFIG_HOME", &cfg_home) };
         let cfg = Config::default();
-        let catalog = profile::ProfileCatalog::load_from(None).expect("catalog");
+        let mut catalog = profile::ProfileCatalog::load_from(None).expect("catalog");
         let mut reg = models::ModelRegistry::load_routing().expect("routing");
         let items = vec![
             SpawnItem {
@@ -4545,10 +4545,10 @@ mod spawn_profile_plan_tests {
             rows[0],
             (
                 "@coder x2".to_string(),
-                "pi".to_string(),
-                "opencode-go/muse-spark-1.3-contributor".to_string()
+                "opencode".to_string(),
+                "harness-default".to_string()
             ),
-            "coder resolves the standard slot: {rows:?}"
+            "coder resolves harness-default on opencode: {rows:?}"
         );
         assert_eq!(
             rows[1],
@@ -4559,6 +4559,7 @@ mod spawn_profile_plan_tests {
             ),
             "kind lane rides its implied slot: {rows:?}"
         );
+        catalog.profiles.get_mut("coder").unwrap().model = "@standard".into();
         reg.defaults = Some(models::DefaultsSpec {
             harness: "pi".to_string(),
             model: "opencode-go/muse-spark-1.3-contributor".to_string(),

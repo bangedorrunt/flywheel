@@ -683,8 +683,8 @@ mod profile_cli_tests {
         let r = cat
             .resolve("housekeeper", None, "npub-op", &|_, _| None)
             .expect("resolve");
-        assert_eq!(r.spec.harness, "pi");
-        assert_eq!(r.spec.model, "opencode-go/muse-spark-1.3-contributor");
+        assert_eq!(r.spec.harness, "opencode");
+        assert_eq!(r.spec.model, "harness-default");
         assert_eq!(r.spec.backend, "hc");
         assert_eq!(
             r.signing,
@@ -716,7 +716,7 @@ mod profile_cli_tests {
                 "no user recipe named {name} in a fresh install"
             );
         }
-        assert_eq!(names.len(), 9, "9 job profiles (ADR-0007 D2)");
+        assert_eq!(names.len(), 6, "6 job profiles");
     }
 
     #[test]
