@@ -17,5 +17,7 @@ mutation "A1  the host clock seam is bypassed" \
 mutation "A2  the boot refold stamp rounds to whole seconds" \
     file=src/doorbell_host.rs \
     expect=boot_refold_stamp_keeps_microsecond_precision \
-    find='                        Some((self.now_us)() as u64),' \
-    replace='                        Some(1_700_000_000_000_000),'
+    find='                        &cmds,
+                        Some(self.clock.now_micros() as u64),' \
+    replace='                        &cmds,
+                        Some(1_700_000_000_000_000),'

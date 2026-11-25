@@ -334,8 +334,6 @@ pub struct RtHost {
     retry: std::sync::Arc<std::sync::Mutex<doorbell_rt::WatchRetry>>,
     authority: crate::authority::RuntimeAuthority,
     clock: Arc<dyn crate::authority::Clock>,
-    /// Microsecond wall read for journal stamps that must not round to secs.
-    now_us: Arc<dyn Fn() -> i64 + Send + Sync>,
     index_refreshed_at: u64,
     index_pins: Vec<String>,
     /// The one live wake-socket consumer. Shared with the restart task so a
@@ -446,13 +444,6 @@ impl RtHost {
         self
     }
 
-    /// Inject the microsecond stamp used by journaled deferrals (tests pin it).
-    #[cfg(test)]
-    pub fn with_now_us(mut self, now_us: Arc<dyn Fn() -> i64 + Send + Sync>) -> Self {
-        self.now_us = now_us;
-        self
-    }
-
     /// Deferrals whose pin has no pane this host can observe: a stuck wake
     /// must be visible, never a quiet queue (bd-346jl). One audit row per pin.
     fn stalled_deferrals(&mut self) -> Vec<Effect> {
@@ -553,11 +544,6 @@ impl RtHost {
             retry: std::sync::Arc::new(std::sync::Mutex::new(doorbell_rt::WatchRetry::default())),
             authority: crate::authority::RuntimeAuthority::resolve(),
             clock: Arc::new(crate::authority::SystemClock),
-            now_us: Arc::new(|| {
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map_or(0, |d| d.as_micros() as i64)
-            }),
             index_refreshed_at: now,
             index_pins,
             wake_task: std::sync::Arc::new(std::sync::Mutex::new(None)),
@@ -1150,6 +1136,7 @@ impl RtHost {
         let covered_shared = Arc::clone(&self.covered_panes);
         let clear_ids = attempt_ids.clone();
         let socket_for_reconcile = socket.clone();
+        let status_clock = Arc::clone(&self.clock);
         std::thread::spawn(move || {
             loop {
                 match stream.read_outcome() {
@@ -1166,7 +1153,7 @@ impl RtHost {
                             let msg = BrainMsg::PlaneStatus {
                                 pin,
                                 status: change.agent_status.as_str().to_string(),
-                                now_us: crate::doorbell::now_micros(),
+                                now_us: status_clock.now_micros() as u64,
                             };
                             if tx.blocking_send(msg).is_err() {
                                 break;
@@ -1522,7 +1509,7 @@ impl Host for RtHost {
                         &pin,
                         &line,
                         &cmds,
-                        Some((self.now_us)() as u64),
+                        Some(self.clock.now_micros() as u64),
                     ) {
                         eprintln!("flywheel: boot refold journal failed: {e}");
                     }
@@ -1536,7 +1523,7 @@ impl Host for RtHost {
                         &workspace::Msg::PlaneStatus {
                             pin: pin.clone(),
                             status: "idle".into(),
-                            now_us: crate::doorbell::now_micros(),
+                            now_us: self.clock.now_micros() as u64,
                         },
                     );
                     self.model = next;
@@ -1565,7 +1552,7 @@ impl Host for RtHost {
                     &pin,
                     &line,
                     &cmds,
-                    Some(crate::doorbell::now_micros()),
+                    Some(self.clock.now_micros() as u64),
                 ) {
                     eprintln!("flywheel: deferred wake journal failed: {e}");
                     journaled = false;
@@ -4013,7 +4000,10 @@ mod boot_drain_tests {
         let (tx, _rx) = mpsc::channel(8);
         let mut host = RtHost::new(Config::default(), &project, &workspace, tx)
             .expect("host")
-            .with_now_us(Arc::new(|| 1_700_000_000_900_000));
+            .with_clock(Arc::new(crate::authority::SubSecondFixedClock {
+                now: 1_700_000_000,
+                nanos: 1_700_000_000_900_000_000,
+            }));
         host.tick(&BrainMsg::Sweep { now: 1_700_000_000 });
 
         let journal = doorbell_rt::FileStore::new(&state_dir).journal_file(&workspace);
