@@ -354,6 +354,24 @@ fn dispatch_once(
     })
 }
 
+/// Journal one graph-vehicle spawn through the shared dispatcher. The caller
+/// supplies the request (including the retry ordinal in its key) and the
+/// provider; this is the only bridge from a sync spawn path to the journal.
+#[cfg(test)]
+pub(crate) fn dispatch_spawn_request(
+    dispatcher: &EffectDispatcher,
+    req: &DispatchRequest,
+    provider: Box<dyn FnOnce() -> ProviderOutcome + Send>,
+) -> Result<toron_workflow::engine::dispatch::DispatchResult> {
+    let dispatcher = dispatcher.clone();
+    let req = req.clone();
+    submit_journal_wait(async move {
+        dispatcher
+            .dispatch(&req, move |_spawn_req| run_invoke(provider))
+            .await
+    })
+}
+
 /// Run one invoke-Effect to its outcome. The value is built in
 /// [`interpret_invoke`] and executed here, once, on the journal worker —
 /// never inline in the constructor, never twice.
@@ -1005,6 +1023,42 @@ mod tests {
             .await
             .expect("migrate");
         (dir, WorkflowEffectStore::new(pool))
+    }
+
+    #[tokio::test]
+    async fn graph_spawn_effect_retries_with_a_new_ordinal_key() {
+        let (_dir, store) = test_store().await;
+        let dispatcher = EffectDispatcher::new(store.clone());
+        let request = |n: usize| DispatchRequest {
+            effect_key: format!("graph-spawn:bd-x:wf:{n}"),
+            run_id: "swarm:demo".into(),
+            project: Some("demo".into()),
+            workflow_digest: "wf-digest".into(),
+            node_path: "graph".into(),
+            iteration_key: None,
+            action_type: "graph_spawn".into(),
+            action_digest: "digest".into(),
+            redacted_action: None,
+            capability: host_capability_for_action_type("graph_spawn"),
+        };
+
+        let first = dispatch_spawn_request(
+            &dispatcher,
+            &request(0),
+            Box::new(|| ProviderOutcome::ProvenFailed("spawn failed".into())),
+        )
+        .expect("first dispatch");
+        assert_eq!(first.state, EffectState::Failed);
+        assert_eq!(first.effect_key, "graph-spawn:bd-x:wf:0");
+
+        let second = dispatch_spawn_request(
+            &dispatcher,
+            &request(1),
+            Box::new(|| ProviderOutcome::Delivered(json!({ "pid": 42 }))),
+        )
+        .expect("second dispatch");
+        assert_eq!(second.state, EffectState::Settled);
+        assert_eq!(second.effect_key, "graph-spawn:bd-x:wf:1");
     }
 
     /// bd-6ppj (failing first): a fenced non-settled outcome always
