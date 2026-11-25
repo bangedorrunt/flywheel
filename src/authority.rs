@@ -140,8 +140,8 @@ impl MonotonicClock for SystemMonotonicClock {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
 #[allow(dead_code)]
+#[derive(Debug, Clone, Copy, Default)]
 pub struct FixedClock {
     pub now: u64,
 }
@@ -149,6 +149,26 @@ pub struct FixedClock {
 impl Clock for FixedClock {
     fn now_unix(&self) -> u64 {
         self.now
+    }
+}
+
+/// Fixed clock with a sub-second instant, for tests that assert millisecond
+/// precision survives the seam.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy)]
+pub struct SubSecondFixedClock {
+    pub now: u64,
+    pub nanos: u128,
+}
+
+#[cfg(test)]
+impl Clock for SubSecondFixedClock {
+    fn now_unix(&self) -> u64 {
+        self.now
+    }
+
+    fn now_nanos(&self) -> u128 {
+        self.nanos
     }
 }
 
@@ -474,7 +494,10 @@ mod tests {
     }
     #[test]
     fn fixed_clock_now_micros_is_derived_from_the_injected_instant() {
-        let clock = FixedClock { now: 1_700_000_000 };
-        assert_eq!(clock.now_micros(), 1_700_000_000_000_000);
+        let clock = SubSecondFixedClock {
+            now: 1_700_000_000,
+            nanos: 1_700_000_000_987_654_321,
+        };
+        assert_eq!(clock.now_micros(), 1_700_000_000_987_654);
     }
 }

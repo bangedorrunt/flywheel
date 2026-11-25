@@ -739,6 +739,10 @@ impl Mail {
         self
     }
 
+    fn ack_cutoff_us(&self, sla_secs: u64) -> i64 {
+        self.clock.now_micros() - (sla_secs as i64) * 1_000_000
+    }
+
     /// Construct the mail facade from `Config::toron_mail_config()` — shared
     /// identity `name` from `[agent_mail]`, transport `url` from
     /// `[mail.toron]` only. Picks the backend: `cfg.url` Some → remote-daemon
@@ -1399,7 +1403,7 @@ impl Mail {
         filter: &AckOverdueFilter,
     ) -> Result<Value> {
         let sla_secs = filter.sla_secs.unwrap_or(ACK_SLA_DEFAULT_SECS);
-        let now_us = self.clock.now_micros();
+        let now_us = self.ack_cutoff_us(sla_secs) + (sla_secs as i64) * 1_000_000;
         let rows: Vec<Value> = match &self.backend {
             BackendKind::InProcess => {
                 let canonical = block_on(mailbox().canonical_project(project_key));
@@ -4638,5 +4642,18 @@ mod mail_door_tests {
         let empty = serde_json::json!({ "id": "msg-9", "thread_id": "" });
         assert_eq!(reply_thread(Some(&empty), "msg-9"), "msg-9");
         assert_eq!(reply_thread(None, "msg-10"), "msg-10");
+    }
+    #[test]
+    fn ack_overdue_cutoff_uses_the_injected_clock() {
+        use crate::authority::SubSecondFixedClock;
+        const AT_US: i64 = 1_700_000_000_987_654;
+        let mail = Mail::from_config(None)
+            .expect("mail config")
+            .expect("in-process mail")
+            .with_clock(Arc::new(SubSecondFixedClock {
+                now: 1_700_000_000,
+                nanos: 1_700_000_000_987_654_321,
+            }));
+        assert_eq!(mail.ack_cutoff_us(30), AT_US - 30 * 1_000_000);
     }
 }

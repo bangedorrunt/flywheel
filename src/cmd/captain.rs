@@ -501,6 +501,10 @@ fn stall_verdict(p: &StallProbe) -> StallVerdict {
     }
 }
 
+fn watch_now(clock: &Arc<dyn Clock>) -> u64 {
+    clock.now_unix()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn cmd_captain_watch_with_clock(
     cfg: &Config,
@@ -550,7 +554,7 @@ fn cmd_captain_watch_with_clock(
     let mut idle = IdleWatch::default();
     // Seed the fold with the fleet as it stands at arm time: a pin already
     // working must page if it goes idle before the first poll.
-    let armed_now = clock.now_unix();
+    let armed_now = watch_now(&clock);
     let armed_snap =
         crate::snapshot::assemble_with_label(cfg, project, &swarm_label_for(project), armed_now);
     let _ = idle.step(&idle_sample(&mail, project, &key, &armed_snap, &registry)?);
@@ -614,7 +618,7 @@ fn cmd_captain_watch_with_clock(
             std::process::exit(code);
         }
 
-        let now = clock.now_unix();
+        let now = watch_now(&clock);
         let snap =
             crate::snapshot::assemble_with_label(cfg, project, &swarm_label_for(project), now);
 
@@ -2327,5 +2331,11 @@ mod tests {
             preflight.contains("(!stream).then_some(PREFLIGHT_EXIT)"),
             "stream mode never exits on a preflight failure"
         );
+    }
+    #[test]
+    fn captain_watch_snapshot_time_comes_from_the_held_clock() {
+        use crate::authority::FixedClock;
+        let clock: Arc<dyn Clock> = Arc::new(FixedClock { now: 1_700_000_123 });
+        assert_eq!(super::watch_now(&clock), 1_700_000_123);
     }
 }

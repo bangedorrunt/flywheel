@@ -1134,7 +1134,7 @@ impl EffectJournal for ToronEffectJournal {
         if row.state.is_terminal() {
             return Begin::Skip;
         }
-        let now = (self.clock.now_unix() as i64) * 1000;
+        let now = self.clock.now_micros() / 1000;
         let claim = |owner: &str| {
             self.j
                 .try_claim(key, owner, now + self.lease_ms, now, row.generation)
@@ -2528,7 +2528,7 @@ fn host_loop(
     context: Option<&str>,
     clock: &Arc<dyn Clock>,
 ) -> Result<()> {
-    let now_ms = || clock.now_unix() * 1000;
+    let now_ms = || (clock.now_micros() / 1000) as u64;
     let mut core = Core::open(paths.clone(), me, Tier::Lead, hc.policy())?;
     let lead_ctx = crate::lead_claim::lead_context(project, context);
     let claim = claim_for_host(&mut core, project, &lead_ctx, me)?;
@@ -5658,12 +5658,16 @@ mod tests {
 
     #[test]
     fn journal_claim_expiry_uses_the_injected_clock() {
-        use crate::authority::FixedClock;
+        use crate::authority::SubSecondFixedClock;
         use toron_core::kernel::JournalStore;
 
         const NOW: u64 = 1_700_000_000;
+        const NOW_US: i64 = 1_700_000_000_987_654;
         let (mut js, _rt) = toron_journals(&["clock-owner"]);
-        js[0].clock = Arc::new(FixedClock { now: NOW });
+        js[0].clock = Arc::new(SubSecondFixedClock {
+            now: NOW,
+            nanos: 1_700_000_000_987_654_321,
+        });
         let generation = match js[0].begin("relaunch:clock") {
             Begin::Run(g) => g,
             other => panic!("{other:?}"),
@@ -5676,7 +5680,7 @@ mod tests {
             .expect("claim row");
         assert_eq!(
             row.lease_deadline,
-            Some(NOW as i64 * 1_000 + 60_000),
+            Some(NOW_US / 1000 + 60_000),
             "claim deadline comes from the injected clock"
         );
     }
