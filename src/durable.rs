@@ -6307,6 +6307,7 @@ pub fn spawn_graph_vehicle(
     title: &str,
     verify: Option<&str>,
     graph_invoked: &mut std::collections::HashSet<String>,
+    marker_failures: &std::cell::Cell<usize>,
 ) -> anyhow::Result<VehicleOutcome> {
     let marker = std::path::Path::new(&crate::config::state_dir())
         .join("journals")
@@ -6324,7 +6325,6 @@ pub fn spawn_graph_vehicle(
         );
         return Ok(VehicleOutcome::AlreadySpawned);
     }
-    let _ = crate::project_state::write_atomic(&marker, workflow.as_bytes());
     let inputs = serde_json::json!({
         "bead_id": bead_id,
         "verify": verify,
@@ -6352,6 +6352,9 @@ pub fn spawn_graph_vehicle(
         "flywheel: [bd-bpd9] graph vehicle pid={} workflow={workflow} bead={bead_id}",
         child.id()
     );
+    if let Err(e) = crate::project_state::write_atomic(&marker, workflow.as_bytes()) {
+        note_journal_failure(marker_failures, "graph marker", e);
+    }
     Ok(VehicleOutcome::Spawned)
 }
 
@@ -6522,6 +6525,30 @@ mod dispatch_gate_tests {
                 workflow: "wf".into(),
                 why: "principles".into(),
             }
+        );
+    }
+}
+
+#[cfg(test)]
+mod spawn_marker_tests {
+    #[test]
+    fn graph_marker_is_written_after_a_successful_spawn() {
+        let src = include_str!("durable.rs");
+        let start = src.find("pub fn spawn_graph_vehicle(").expect("spawn fn");
+        let rest = &src[start..];
+        let spawn = start + rest.find(".spawn()?").expect("spawn call");
+        let write = start + rest.find("write_atomic(&marker").expect("marker write");
+        assert!(
+            write > spawn,
+            "the marker must be written only after the spawn succeeds"
+        );
+        assert!(
+            !rest[..write - start].contains("let _ = crate::project_state::write_atomic"),
+            "the marker write result must not be dropped"
+        );
+        assert!(
+            rest.contains("note_journal_failure(marker_failures, \"graph marker\", e)"),
+            "a failed marker write must be counted and audited"
         );
     }
 }
@@ -7203,6 +7230,7 @@ async fn swarm_loop(
                                 &bead.title,
                                 bead.verify.as_deref(),
                                 &mut graph_invoked,
+                                &journal_failures,
                             ) {
                                 Ok(_outcome) => {
                                     assigned.push(bead.id.clone());
