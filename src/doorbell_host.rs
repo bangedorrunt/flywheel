@@ -233,6 +233,7 @@ fn run_events_pump(tx: mpsc::Sender<BrainMsg>, project: String, pin: String, url
             &client,
             &mut cursor,
             &mut deduper,
+            &project,
             &pin,
             &mut journal,
             &mut sink,

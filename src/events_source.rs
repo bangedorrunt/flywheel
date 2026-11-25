@@ -9,17 +9,28 @@
 use crate::events_bridge::{self, BridgeCmd};
 use doorbell_rt::BrainMsg;
 
+/// Canonical pull line with explicit `--project` and `--as` flags when known.
+pub fn mail_line_for(project: &str, pin: &str) -> String {
+    // bd-ofa1s: the event id rides as typed data on BrainMsg::EventsHint.
+    doorbell_core::doorbell_line_for(
+        doorbell_core::EventClass::PlanePMail,
+        "toron next",
+        project,
+        pin,
+    )
+}
+
 /// Canonical pull line. `toron next` classifies as `AtIdle` (a real mail
 /// wake); `SYSTEM_NOTICE_HINT` would be a silent notice that never rings.
+#[cfg(test)]
 pub fn mail_line() -> String {
-    // bd-ofa1s: the event id rides as typed data on BrainMsg::EventsHint.
-    doorbell_core::doorbell_line(doorbell_core::EventClass::PlanePMail, "toron next")
+    mail_line_for("", "")
 }
 
 /// Pure: one events-kernel command -> the brain input that feeds the existing
 /// fold. `JournalCursor` is an effect the interpreter performs, not a brain
 /// input. A gap collapses to ONE digest msg, never a prompt storm.
-pub fn cmd_to_brain(pin: &str, cmd: &BridgeCmd) -> Option<BrainMsg> {
+pub fn cmd_to_brain_for(project: &str, pin: &str, cmd: &BridgeCmd) -> Option<BrainMsg> {
     match cmd {
         BridgeCmd::JournalCursor(_) => None,
         BridgeCmd::Emit(notice) => {
@@ -31,29 +42,48 @@ pub fn cmd_to_brain(pin: &str, cmd: &BridgeCmd) -> Option<BrainMsg> {
                 Some(BrainMsg::EventsHint {
                     event_id: notice.event_id.clone(),
                     pin: pin.to_string(),
-                    line: mail_line(),
+                    line: mail_line_for(project, pin),
                 })
             }
         }
     }
 }
 
+#[cfg(test)]
+pub fn cmd_to_brain(pin: &str, cmd: &BridgeCmd) -> Option<BrainMsg> {
+    cmd_to_brain_for("", pin, cmd)
+}
+
 /// Pure fold of one page through the events kernel. The deduper keyed by bus
 /// event id is what makes a seat reached by both wake.sock and events ring
 /// once; the returned cursor is journaled AFTER the msgs are emitted.
+pub fn fold_page_for(
+    deduper: &mut events_bridge::Deduper,
+    cursor: &mut String,
+    page: &events_bridge::Page,
+    project: &str,
+    pin: &str,
+) -> (Vec<BrainMsg>, Option<String>) {
+    let cmds = events_bridge::apply_page(deduper, cursor, page);
+    let msgs = cmds
+        .iter()
+        .filter_map(|c| cmd_to_brain_for(project, pin, c))
+        .collect();
+    let journal = cmds.iter().find_map(|c| match c {
+        BridgeCmd::JournalCursor(c) => Some(c.clone()),
+        _ => None,
+    });
+    (msgs, journal)
+}
+
+#[cfg(test)]
 pub fn fold_page(
     deduper: &mut events_bridge::Deduper,
     cursor: &mut String,
     page: &events_bridge::Page,
     pin: &str,
 ) -> (Vec<BrainMsg>, Option<String>) {
-    let cmds = events_bridge::apply_page(deduper, cursor, page);
-    let msgs = cmds.iter().filter_map(|c| cmd_to_brain(pin, c)).collect();
-    let journal = cmds.iter().find_map(|c| match c {
-        BridgeCmd::JournalCursor(c) => Some(c.clone()),
-        _ => None,
-    });
-    (msgs, journal)
+    fold_page_for(deduper, cursor, page, "", pin)
 }
 
 /// Harnesses whose only inbound door is toron events (ADR-0039 D8). Canonical
@@ -84,13 +114,14 @@ pub fn pump_once<R: crate::events_client::EventsRpc, J: PumpJournal, S: PumpSink
     client: &crate::events_client::ToronEventsClient<R>,
     cursor: &mut String,
     deduper: &mut events_bridge::Deduper,
+    project: &str,
     pin: &str,
     journal: &mut J,
     sink: &mut S,
 ) -> Result<(), String> {
     journal.row("fetch", None);
     let page = client.fetch(cursor)?;
-    let (msgs, next) = fold_page(deduper, cursor, &page, pin);
+    let (msgs, next) = fold_page_for(deduper, cursor, &page, project, pin);
     for msg in msgs {
         sink.send(msg);
     }
@@ -321,6 +352,7 @@ mod tests {
             &client,
             &mut cursor,
             &mut deduper,
+            "proj",
             "P",
             &mut journal,
             &mut sink,
@@ -346,6 +378,7 @@ mod tests {
             &client,
             &mut cursor,
             &mut deduper,
+            "proj",
             "P",
             &mut journal,
             &mut sink,
@@ -399,5 +432,14 @@ mod tests {
         for kind in ["opencode", "oc", "claude", "pi"] {
             assert!(!events_only_harness(kind), "{kind} has a native door");
         }
+    }
+
+    #[test]
+    fn mail_line_for_includes_project_and_pin() {
+        let line = mail_line_for("flywheel", "HazyHollow");
+        assert!(
+            line.contains("toron next --project flywheel --as HazyHollow"),
+            "{line}"
+        );
     }
 }

@@ -2700,11 +2700,19 @@ pub(crate) fn find_workspace_info(c: &mut Client, project: &str) -> Result<hc::W
         exact
     } else {
         ws_list
-            .into_iter()
+            .iter()
             .filter(|ws| workspace_label_is_owned(project, &ws.label, meta.as_deref()))
+            .cloned()
             .collect()
     };
     if matches.is_empty() {
+        let reg_panes = registry_panes(project);
+        if !reg_panes.is_empty()
+            && let Ok(agents) = c.agent_list()
+            && let Some(ws_id) = hc::resolve_workspace_from_registry(&ws_list, &agents, &reg_panes)
+        {
+            return Ok(pick_workspace(ws_list, &ws_id));
+        }
         bail!("no flywheel swarm for {project} (run: flywheel spawn {project})")
     }
     let labels: std::collections::BTreeSet<&str> =
@@ -22239,6 +22247,44 @@ mod integration_tests {
         }
         assert!(prompts_dir("unknown-kind").is_none());
         unsafe { std::env::remove_var("HOME") };
+    }
+
+    #[test]
+    fn resolve_workspace_from_registry_survives_label_rename() {
+        let ws = vec![hc::WorkspaceInfo {
+            workspace_id: "session:renamed-1".into(),
+            label: "flywheel-hazyhollow-seat".into(),
+            number: 1,
+            focused: false,
+            pane_count: 1,
+            tab_count: 1,
+            active_tab_id: String::new(),
+            agent_status: toron_core::pane_types::AgentStatus::Unknown,
+            cwd: None,
+        }];
+        let agents = vec![AgentInfo {
+            agent: Some("claude".into()),
+            agent_status: toron_core::pane_types::AgentStatus::Unknown,
+            cwd: None,
+            display_agent: None,
+            focused: false,
+            foreground_cwd: None,
+            interactive_ready: true,
+            launch_pending: false,
+            name: Some("HazyHollow".into()),
+            pane_id: "block:pane-1".into(),
+            revision: 0,
+            state_change_seq: 0,
+            completion_seq: None,
+            state_labels: serde_json::Map::new(),
+            tab_id: "session:renamed-1:t1".into(),
+            terminal_id: "term".into(),
+            terminal_title: Some(String::new()),
+            workspace_id: "session:renamed-1".into(),
+        }];
+        let resolved =
+            hc::resolve_workspace_from_registry(&ws, &agents, &["block:pane-1".to_string()]);
+        assert_eq!(resolved.as_deref(), Some("session:renamed-1"));
     }
 
     #[test]
