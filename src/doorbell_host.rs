@@ -474,6 +474,7 @@ impl RtHost {
         workspace: &str,
         brain_tx: mpsc::Sender<BrainMsg>,
     ) -> anyhow::Result<Self> {
+        let now = unix_now();
         let mut model = workspace::WorkspaceModel::from_environment();
         model.project = Some(project.to_string());
         // bd-slt2n: an events-door plugin can move toron's read cursor without
@@ -500,7 +501,7 @@ impl RtHost {
             crate::cmd::doorbell::rebuild_assignment_from_receipts(&mut model);
             Ok(())
         })?;
-        model.last_now = unix_now();
+        model.last_now = now;
         let state_log = match std::env::var("FLYWHEEL_RUN_STATE_LOG") {
             Ok(v) if v.trim() == "1" || v.trim().eq_ignore_ascii_case("true") => {
                 crate::run_state_recorder::RunStateRecorder::attach(&format!("flywheel/{project}"))
@@ -513,7 +514,6 @@ impl RtHost {
         let exe_path = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("flywheel"));
         let rich_index = build_index(&cfg, project);
         merge_index(&mut model.doorbell.index, &rich_index);
-        let now = unix_now();
         let index_pins = state::load_spawn_registry(project)
             .iter()
             .filter_map(|e| e.mail_identity.clone())
@@ -1746,7 +1746,7 @@ impl Host for RtHost {
 
     fn sweep_maintenance(&mut self) -> Vec<(String, String)> {
         let pins_now: Vec<String> = self.registry_pins();
-        let now = unix_now();
+        let now = self.now_unix();
         if pins_now != self.index_pins || now.saturating_sub(self.index_refreshed_at) >= 60 {
             let rich_index = build_index(&self.cfg, &self.project);
             merge_index(&mut self.model.doorbell.index, &rich_index);
@@ -1763,7 +1763,7 @@ impl Host for RtHost {
             return Vec::new();
         };
         let pins: Vec<String> = self.registry_pins();
-        crate::cmd::doorbell::timeout_presence_rows(&body, unix_now())
+        crate::cmd::doorbell::timeout_presence_rows(&body, self.now_unix())
             .into_iter()
             .filter(|(pin, _)| pins.contains(pin))
             .collect()
