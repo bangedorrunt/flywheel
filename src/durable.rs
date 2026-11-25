@@ -6787,7 +6787,7 @@ mod journal_failure_tests {
         let cell_pos = start
             + rest
                 .find(concat!(
-                    "let journal_failures = std::sync::atomic::AtomicUsize::new",
+                    "let journal_failures = std::sync::Arc::new(AtomicUsize::new",
                     "(0);"
                 ))
                 .expect("counter");
