@@ -345,7 +345,7 @@ async fn seeded_doorbell_schedules_hold_the_ring_invariants() {
 }
 
 #[tokio::test]
-#[ignore = "bd-y5dvc.16: restart re-rings prompts already executed before it"]
+#[ignore = "bd-y5dvc.11: restart re-rings prompts already executed before it"]
 async fn a4_restart_rerings_an_executed_prompt() {
     let budget = Budget {
         window_minutes: 30,
