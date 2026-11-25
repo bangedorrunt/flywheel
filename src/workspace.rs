@@ -437,6 +437,8 @@ pub struct WorkspaceModel {
     pub session_topology: Option<String>,
     /// GS-048: last announced vehicle line (`vehicle: …` or `none: raw`).
     pub last_vehicle: Option<String>,
+    #[serde(default)]
+    pub project: String,
 }
 
 impl WorkspaceModel {
@@ -623,13 +625,21 @@ pub const fn doorbell_ring_max() -> u32 {
 
 /// D1 shrunk prompt: the payload rides the toron message, hc gets
 /// the doorbell only.
-pub fn doorbell_mail_line(unacked: usize, pin: &str, _corr: &str) -> String {
-    // bd-ofa1s: name who it is for and the exact command; the correlation id
-    // stays typed data, never buried in prose (bd-tdpix).
+pub fn doorbell_mail_line_for(project: &str, unacked: usize, pin: &str, _corr: &str) -> String {
+    let project = if project.trim().is_empty() {
+        "flywheel"
+    } else {
+        project.trim()
+    };
     format!(
-        "{} Urgent mail: {unacked} unacked message(s) for {pin} in project flywheel. Read and reply with: toron next --project flywheel --as {pin}",
+        "{} Urgent mail: {unacked} unacked message(s) for {pin} in project {project}. Read and reply with: toron next --project {project} --as {pin}",
         doorbell_core::agent_text::WAKE_PREFIX
     )
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn doorbell_mail_line(unacked: usize, pin: &str, corr: &str) -> String {
+    doorbell_mail_line_for("flywheel", unacked, pin, corr)
 }
 
 /// ADR-0010 D1 (bd-w98c residual): pure ladder-registration predicate over
@@ -2065,7 +2075,7 @@ pub fn tick(model: &WorkspaceModel, msg: &Msg) -> (WorkspaceModel, Vec<Cmd>) {
                     ReringDecision::Ring { attempt } => {
                         cmds.push(Cmd::Prompt {
                             pin: entry.pin.clone(),
-                            line: doorbell_mail_line(1, &entry.pin, &corr),
+                            line: doorbell_mail_line_for(&next.project, 1, &entry.pin, &corr),
                             event_id: None,
                         });
                         if let Some(e) = next.wake.ladders.get_mut(&corr) {
@@ -6122,6 +6132,18 @@ mod adr0010_d5_tests {
             "digest batch must emit the captain entry: {cmds2:?}"
         );
         assert!(m2.wake.digests.is_empty(), "batch drains the queue");
+    }
+
+    #[test]
+    fn doorbell_mail_line_for_uses_workspace_project() {
+        assert_eq!(
+            doorbell_mail_line_for("toron", 2, "RubyDune", "c-1"),
+            "[wake] Urgent mail: 2 unacked message(s) for RubyDune in project toron. Read and reply with: toron next --project toron --as RubyDune"
+        );
+        assert_eq!(
+            doorbell_mail_line_for("", 1, "RubyDune", "c-1"),
+            doorbell_mail_line(1, "RubyDune", "c-1")
+        );
     }
 
     #[test]

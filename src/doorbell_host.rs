@@ -475,6 +475,7 @@ impl RtHost {
         brain_tx: mpsc::Sender<BrainMsg>,
     ) -> anyhow::Result<Self> {
         let mut model = workspace::WorkspaceModel::from_environment();
+        model.project = project.to_string();
         // bd-slt2n: an events-door plugin can move toron's read cursor without
         // showing the mail to the agent. Record those pins so the fold rings
         // an idle pane even when the cursor has passed the mail.

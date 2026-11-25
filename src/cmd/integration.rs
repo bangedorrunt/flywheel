@@ -235,6 +235,19 @@ fn apply_integration(
             }
         }
     }
+    if matches!(cmd, IntegrationCmd::Install { .. }) && harnesses.len() > 1 {
+        for (kind, sub) in [
+            ("opencode", ".config/opencode/commands"),
+            ("pi", ".pi/agent/prompts"),
+            ("skills", ".agents/skills"),
+        ] {
+            let dir = paths.home.join(sub);
+            if dir.is_dir() || dir.parent().is_some_and(|p| p.is_dir()) {
+                let written = crate::install_prompts_in(kind, &dir)?;
+                println!("prompts ({kind}): {written} file(s) in {}", dir.display());
+            }
+        }
+    }
     if matches!(cmd, IntegrationCmd::Status { .. }) && harnesses.len() > 1 {
         for (kind, sub) in [
             ("opencode", ".config/opencode/commands"),
@@ -365,5 +378,40 @@ mod tests {
         let original = "[features]\nother = true\n";
         let with = with_codex_hooks_flag(original);
         assert_eq!(with, "[features]\nhooks = true\nother = true\n");
+    }
+
+    #[test]
+    fn install_refreshes_prompts_when_parent_dirs_exist() {
+        let (home, paths) = temp_paths("prompts");
+        for dir in [
+            ".codex",
+            ".grok/hooks",
+            ".gemini/config",
+            ".config/opencode",
+            ".pi/agent",
+            ".agents",
+        ] {
+            std::fs::create_dir_all(home.join(dir)).unwrap();
+        }
+        let harnesses = vec!["codex".into(), "grok".into(), "gemini".into()];
+        let install = IntegrationCmd::Install {
+            args: IntegrationArgs {
+                harness: vec![],
+                operator: false,
+            },
+        };
+        apply_integration(&install, &harnesses, &paths).unwrap();
+        for (kind, sub) in [
+            ("opencode", ".config/opencode/commands"),
+            ("pi", ".pi/agent/prompts"),
+            ("skills", ".agents/skills"),
+        ] {
+            assert_eq!(
+                crate::prompt_install_status_in(kind, &home.join(sub)),
+                crate::integration::InstallStatus::Current,
+                "{kind} prompts must be Current after install"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&home);
     }
 }

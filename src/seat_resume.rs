@@ -38,6 +38,7 @@ pub fn resume_args(harness: &str, recorded: Option<&str>) -> Result<Vec<String>>
 pub fn resume_launch_args(harness: &str, recorded: Option<&str>) -> Result<Vec<String>> {
     let mut args = resume_args(harness, recorded)?;
     args.extend(crate::cmd::spawn::claude_plugin_args(harness));
+    args.extend(crate::cmd::spawn::crew_card_args(harness));
     Ok(args)
 }
 
@@ -232,7 +233,18 @@ mod tests {
         let args = resume_launch_args("claude", Some("sid")).unwrap();
         assert_eq!(&args[..2], ["--resume", "sid"]);
         assert!(args.iter().any(|a| a == "--plugin-dir"), "{args:?}");
-        assert_eq!(resume_launch_args("pi", None).unwrap(), ["--continue"]);
+        let crew_card = crate::cmd::spawn::crew_card_args("claude");
+        assert!(
+            args.ends_with(&crew_card),
+            "claude resume must carry crew-card suffix {crew_card:?}: {args:?}"
+        );
+        let pi = resume_launch_args("pi", None).unwrap();
+        assert_eq!(pi[0], "--continue", "{pi:?}");
+        assert_eq!(&pi[1..], crate::cmd::spawn::crew_card_args("pi").as_slice());
+        assert_eq!(
+            resume_launch_args("opencode", Some("ses")).unwrap(),
+            ["--session", "ses"]
+        );
     }
 
     fn row(pin: &str, harness: Option<&str>, session: Option<&str>) -> crate::state::SpawnEntry {
