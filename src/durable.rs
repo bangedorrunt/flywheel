@@ -6755,7 +6755,10 @@ mod spawn_journal_tests {
             "the effect store must be opened once, not per spawn"
         );
         assert!(
-            src.contains(concat!("for n in 0..", "16")),
+            src.contains(concat!(
+                "for n in 0..",
+                "16 {\n        let key = format!(\"{base}:{n}\");"
+            )),
             "retry ordinal must be capped"
         );
         assert!(
