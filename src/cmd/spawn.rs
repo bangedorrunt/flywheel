@@ -204,15 +204,11 @@ pub(crate) fn cmd_add_rex(
             }
             let identity = mail_identity.as_deref().unwrap_or(&name);
             let (mut add_args, env_model_pin) = add_model_launch(&kind, model)?;
-            if crate::harness_registry::canonical(&kind) == "claude" {
-                let data_home = std::env::var("XDG_DATA_HOME").unwrap_or_else(|_| {
-                    let home = std::env::var("HOME").unwrap_or_default();
-                    format!("{home}/.local/share")
-                });
-                add_args.push("--plugin-dir".to_string());
-                add_args.push(format!("{data_home}/flywheel/plugins/claude-flywheel"));
-            }
-            add_args.extend(crew_card_args(&kind));
+            add_args.extend(claude_plugin_args(&kind));
+            add_args.extend(crew_card_args_for(
+                &kind,
+                default_crew_card_path().as_deref(),
+            ));
             if crate::needs_in_arg_prime(&kind) {
                 add_args.push(crate::boot_prime_line().to_string());
             }
@@ -1522,10 +1518,10 @@ pub(crate) fn claude_plugin_args(kind: &str) -> Vec<String> {
 /// Deliver `crew-card.md` via each harness's system-prompt carrier so crew
 /// rules survive context compaction. Harnesses without a carrier keep the
 /// one-line PTY fallback in `launch_bootstrap`.
-pub(crate) fn crew_card_args_for(kind: &str, card_path: &std::path::Path) -> Vec<String> {
-    if !card_path.is_file() {
+pub(crate) fn crew_card_args_for(kind: &str, card_path: Option<&std::path::Path>) -> Vec<String> {
+    let Some(card_path) = card_path else {
         return vec![];
-    }
+    };
     let path = card_path.to_string_lossy().into_owned();
     match crate::harness_registry::canonical(kind).as_str() {
         "claude" => vec!["--append-system-prompt-file".to_string(), path],
@@ -1534,12 +1530,10 @@ pub(crate) fn crew_card_args_for(kind: &str, card_path: &std::path::Path) -> Vec
     }
 }
 
-pub(crate) fn crew_card_args(kind: &str) -> Vec<String> {
-    let Some(home) = std::env::var_os("HOME") else {
-        return vec![];
-    };
+pub(crate) fn default_crew_card_path() -> Option<std::path::PathBuf> {
+    let home = std::env::var_os("HOME")?;
     let card_path = std::path::Path::new(&home).join(".agents/skills/flywheel-crew/crew-card.md");
-    crew_card_args_for(kind, &card_path)
+    card_path.is_file().then_some(card_path)
 }
 
 /// Verbatim `add`-accepted flags from a spawn request (bd-gjtcw): the join
@@ -2385,7 +2379,10 @@ projects available: {}",
                 );
             }
             agent_args.extend(claude_plugin_args(&kind));
-            agent_args.extend(crew_card_args(&kind));
+            agent_args.extend(crew_card_args_for(
+                &kind,
+                default_crew_card_path().as_deref(),
+            ));
             if let Some(line) = crate::seat_resume::deprecation_notice(&kind) {
                 eprintln!("{line}");
             }
@@ -5365,18 +5362,16 @@ mod workspace_origin_tests {
 
     #[test]
     fn crew_card_args_use_system_prompt_carrier() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let card = dir.path().join("crew-card.md");
-        assert!(crew_card_args_for("claude", &card).is_empty());
-        std::fs::write(&card, "# Crew Card\n").unwrap();
-        let claude = crew_card_args_for("claude", &card);
+        let card = std::path::Path::new("/fake/crew-card.md");
+        assert!(crew_card_args_for("claude", None).is_empty());
+        let claude = crew_card_args_for("claude", Some(card));
         assert_eq!(claude.len(), 2);
         assert_eq!(claude[0], "--append-system-prompt-file");
         assert!(claude[1].ends_with("crew-card.md"));
-        let pi = crew_card_args_for("pi", &card);
+        let pi = crew_card_args_for("pi", Some(card));
         assert_eq!(pi.len(), 2);
         assert_eq!(pi[0], "--append-system-prompt");
-        assert!(crew_card_args_for("opencode", &card).is_empty());
+        assert!(crew_card_args_for("opencode", Some(card)).is_empty());
     }
 
     #[test]

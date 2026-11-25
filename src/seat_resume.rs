@@ -33,13 +33,23 @@ pub fn resume_args(harness: &str, recorded: Option<&str>) -> Result<Vec<String>>
     }
 }
 
-/// The full resume argv: the session flag plus what every seat of that harness
-/// carries (Claude's plugin dir).
-pub fn resume_launch_args(harness: &str, recorded: Option<&str>) -> Result<Vec<String>> {
+/// The full resume argv with an explicitly supplied crew-card path.
+pub fn resume_launch_args_with_card(
+    harness: &str,
+    recorded: Option<&str>,
+    card_path: Option<&std::path::Path>,
+) -> Result<Vec<String>> {
     let mut args = resume_args(harness, recorded)?;
     args.extend(crate::cmd::spawn::claude_plugin_args(harness));
-    args.extend(crate::cmd::spawn::crew_card_args(harness));
+    args.extend(crate::cmd::spawn::crew_card_args_for(harness, card_path));
     Ok(args)
+}
+
+/// The full resume argv: the session flag plus what every seat of that harness
+/// carries (Claude's plugin dir and optional crew-card).
+pub fn resume_launch_args(harness: &str, recorded: Option<&str>) -> Result<Vec<String>> {
+    let card = crate::cmd::spawn::default_crew_card_path();
+    resume_launch_args_with_card(harness, recorded, card.as_deref())
 }
 
 /// One line for a harness that has been replaced, or `None`.
@@ -233,16 +243,38 @@ mod tests {
         let args = resume_launch_args("claude", Some("sid")).unwrap();
         assert_eq!(&args[..2], ["--resume", "sid"]);
         assert!(args.iter().any(|a| a == "--plugin-dir"), "{args:?}");
-        let crew_card = crate::cmd::spawn::crew_card_args("claude");
-        assert!(
-            args.ends_with(&crew_card),
-            "claude resume must carry crew-card suffix {crew_card:?}: {args:?}"
-        );
         let pi = resume_launch_args("pi", None).unwrap();
         assert_eq!(pi[0], "--continue", "{pi:?}");
-        assert_eq!(&pi[1..], crate::cmd::spawn::crew_card_args("pi").as_slice());
         assert_eq!(
             resume_launch_args("opencode", Some("ses")).unwrap(),
+            ["--session", "ses"]
+        );
+    }
+
+    #[test]
+    fn resume_launch_args_with_card_is_deterministic() {
+        let card = std::path::Path::new("/fake/crew-card.md");
+        let claude = resume_launch_args_with_card("claude", Some("sid"), Some(card)).unwrap();
+        assert_eq!(
+            &claude[claude.len() - 2..],
+            ["--append-system-prompt-file", "/fake/crew-card.md"]
+        );
+        let claude_none = resume_launch_args_with_card("claude", Some("sid"), None).unwrap();
+        assert!(
+            !claude_none
+                .iter()
+                .any(|a| a == "--append-system-prompt-file")
+        );
+        assert_eq!(
+            resume_launch_args_with_card("pi", None, Some(card)).unwrap(),
+            ["--continue", "--append-system-prompt", "/fake/crew-card.md"]
+        );
+        assert_eq!(
+            resume_launch_args_with_card("pi", None, None).unwrap(),
+            ["--continue"]
+        );
+        assert_eq!(
+            resume_launch_args_with_card("opencode", Some("ses"), Some(card)).unwrap(),
             ["--session", "ses"]
         );
     }

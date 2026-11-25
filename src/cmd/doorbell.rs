@@ -1732,6 +1732,7 @@ pub(crate) fn cmd_doorbell_why(
             let (next, actual) = {
                 let model = models.entry(workspace.clone()).or_insert_with(|| {
                     let mut m = workspace::WorkspaceModel::from_environment();
+                    m.project = workspace::project_from_workspace_label(workspace);
                     rebuild_assignment_from_receipts(&mut m);
                     seed_why_presence(&mut m, presence_rows.clone());
                     m
@@ -2016,6 +2017,7 @@ pub(crate) fn cmd_doorbell_afk(cfg: &Config, project: &str, limit: usize) -> Res
         if let Some(msg) = snapshot::replay_msg(&msg_val) {
             let model = models.entry(ws.clone()).or_insert_with(|| {
                 let mut m = workspace::WorkspaceModel::from_environment();
+                m.project = workspace::project_from_workspace_label(ws);
                 rebuild_assignment_from_receipts(&mut m);
                 m
             });

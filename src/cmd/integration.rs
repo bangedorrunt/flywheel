@@ -117,6 +117,23 @@ fn gemini_hooks(p: &IntegrationPaths) -> PathBuf {
     p.home.join(".gemini/config/hooks.json")
 }
 
+const PROMPT_TARGETS: &[(&str, &str)] = &[
+    ("opencode", ".config/opencode/commands"),
+    ("pi", ".pi/agent/prompts"),
+    ("skills", ".agents/skills"),
+];
+
+fn prompt_target(kind: &str, p: &IntegrationPaths) -> Option<(&'static str, PathBuf)> {
+    let canonical = match kind {
+        "oc" => "opencode",
+        other => other,
+    };
+    PROMPT_TARGETS
+        .iter()
+        .find(|(k, _)| *k == canonical)
+        .map(|(k, sub)| (*k, p.home.join(sub)))
+}
+
 fn target(kind: &str, p: &IntegrationPaths) -> Option<PathBuf> {
     match crate::harness_registry::canonical(kind).as_str() {
         // bd-9os20: the Claude plugin is delivered per seat with
@@ -187,6 +204,32 @@ fn apply_integration(
             println!("claude: plugin delivered per seat by --plugin-dir (no config edit)");
             continue;
         }
+        if let Some((prompt_kind, dir)) = prompt_target(kind, paths) {
+            match &cmd {
+                IntegrationCmd::Install { .. } => {
+                    let report =
+                        crate::install_prompts_in(prompt_kind, &dir, &crate::state::now_iso())?;
+                    for warn in &report.warnings {
+                        eprintln!("flywheel: {warn}");
+                    }
+                    println!(
+                        "prompts ({prompt_kind}): {} file(s) in {}",
+                        report.written.len(),
+                        dir.display()
+                    );
+                }
+                IntegrationCmd::Status { .. } => {
+                    let st = crate::prompt_install_status_in(prompt_kind, &dir);
+                    println!("prompts ({prompt_kind}): {st:?} ({})", dir.display());
+                }
+                IntegrationCmd::Uninstall { .. } => {
+                    println!(
+                        "{prompt_kind}: prompts are managed via template files (no hooks to remove)"
+                    );
+                }
+            }
+            continue;
+        }
         let Some(path) = target(kind, paths) else {
             bail!("unsupported harness: {kind}");
         };
@@ -235,28 +278,33 @@ fn apply_integration(
             }
         }
     }
-    if matches!(cmd, IntegrationCmd::Install { .. }) && harnesses.len() > 1 {
-        for (kind, sub) in [
-            ("opencode", ".config/opencode/commands"),
-            ("pi", ".pi/agent/prompts"),
-            ("skills", ".agents/skills"),
-        ] {
-            let dir = paths.home.join(sub);
-            if dir.is_dir() || dir.parent().is_some_and(|p| p.is_dir()) {
-                let written = crate::install_prompts_in(kind, &dir)?;
-                println!("prompts ({kind}): {written} file(s) in {}", dir.display());
+    if cmd.args().harness.is_empty() {
+        match &cmd {
+            IntegrationCmd::Install { .. } => {
+                let generated = crate::state::now_iso();
+                for (kind, sub) in PROMPT_TARGETS {
+                    let dir = paths.home.join(sub);
+                    if dir.is_dir() || dir.parent().is_some_and(|p| p.is_dir()) {
+                        let report = crate::install_prompts_in(kind, &dir, &generated)?;
+                        for warn in &report.warnings {
+                            eprintln!("flywheel: {warn}");
+                        }
+                        println!(
+                            "prompts ({kind}): {} file(s) in {}",
+                            report.written.len(),
+                            dir.display()
+                        );
+                    }
+                }
             }
-        }
-    }
-    if matches!(cmd, IntegrationCmd::Status { .. }) && harnesses.len() > 1 {
-        for (kind, sub) in [
-            ("opencode", ".config/opencode/commands"),
-            ("pi", ".pi/agent/prompts"),
-            ("skills", ".agents/skills"),
-        ] {
-            let dir = paths.home.join(sub);
-            let st = crate::prompt_install_status_in(kind, &dir);
-            println!("prompts ({kind}): {st:?} ({})", dir.display());
+            IntegrationCmd::Status { .. } => {
+                for (kind, sub) in PROMPT_TARGETS {
+                    let dir = paths.home.join(sub);
+                    let st = crate::prompt_install_status_in(kind, &dir);
+                    println!("prompts ({kind}): {st:?} ({})", dir.display());
+                }
+            }
+            IntegrationCmd::Uninstall { .. } => {}
         }
     }
     Ok(())
@@ -401,17 +449,38 @@ mod tests {
             },
         };
         apply_integration(&install, &harnesses, &paths).unwrap();
-        for (kind, sub) in [
-            ("opencode", ".config/opencode/commands"),
-            ("pi", ".pi/agent/prompts"),
-            ("skills", ".agents/skills"),
-        ] {
+        for (kind, sub) in PROMPT_TARGETS {
             assert_eq!(
                 crate::prompt_install_status_in(kind, &home.join(sub)),
                 crate::integration::InstallStatus::Current,
                 "{kind} prompts must be Current after install"
             );
         }
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn install_and_status_accept_explicit_prompt_target() {
+        let (home, paths) = temp_paths("explicit-prompt");
+        std::fs::create_dir_all(home.join(".config/opencode")).unwrap();
+        let install = IntegrationCmd::Install {
+            args: IntegrationArgs {
+                harness: vec!["opencode".into()],
+                operator: false,
+            },
+        };
+        apply_integration(&install, &["opencode".into()], &paths).unwrap();
+        assert_eq!(
+            crate::prompt_install_status_in("opencode", &home.join(".config/opencode/commands")),
+            crate::integration::InstallStatus::Current
+        );
+        let status = IntegrationCmd::Status {
+            args: IntegrationArgs {
+                harness: vec!["opencode".into()],
+                operator: false,
+            },
+        };
+        apply_integration(&status, &["opencode".into()], &paths).unwrap();
         let _ = std::fs::remove_dir_all(&home);
     }
 }

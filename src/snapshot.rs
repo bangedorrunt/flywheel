@@ -313,6 +313,7 @@ pub fn fold_model_for(
     ws_label: &str,
 ) -> crate::workspace::WorkspaceModel {
     let mut model = crate::workspace::WorkspaceModel::from_environment();
+    model.project = crate::workspace::project_from_workspace_label(ws_label);
     for (ws, entry) in entries {
         if ws != ws_label {
             continue;

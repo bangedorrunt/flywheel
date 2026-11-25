@@ -11760,7 +11760,7 @@ fn cmd_reclassify(
 ) -> Result<()> {
     let project = project_door(project, "toron", "reclassify")?;
     let mut ws_model = workspace::WorkspaceModel::from_environment();
-    ws_model.project = project.to_string();
+    ws_model.project = Some(project.to_string());
     if let Some(topo) = state::load_session_topology(project) {
         ws_model.session_topology = Some(topo);
     }
@@ -18543,60 +18543,24 @@ fn apply_argument_adapter(kind: &str, frontmatter: &str, body: &str) -> (String,
     (fm, body)
 }
 
-/// `flywheel integration [KIND] [--out PATH]` — generate the orchestration
-/// slash commands ({open,swarm,loop,peer-aware}-mode.md) for one agent kind.
-/// With no KIND, list kinds. `--out <dir>` writes there instead of the
-/// conventional prompts dir. Also deletes leftover `/beads-*` / `/workflow-*`
-/// (and pre-rename bare swarm/loop/peer-aware) files in that dir.
-pub(crate) fn install_prompts_in(kind: &str, dir: &Path) -> Result<usize> {
-    std::fs::create_dir_all(dir)
-        .with_context(|| format!("create prompts dir {}", dir.display()))?;
-    let generated = state::now_iso();
-    let mut written = 0usize;
-    let skill_mode = is_skill_prompt_kind(kind);
-    for (name, _, _) in ORCHESTRATION_COMMANDS {
-        let rendered = render_orchestration_prompt(kind, name, VERSION, &generated)?;
-        let path = if skill_mode {
-            let skill_dir = dir.join(name);
-            std::fs::create_dir_all(&skill_dir)
-                .with_context(|| format!("create skill dir {}", skill_dir.display()))?;
-            skill_dir.join("SKILL.md")
-        } else {
-            dir.join(format!("{name}.md"))
-        };
-        std::fs::write(&path, &rendered).with_context(|| format!("write {}", path.display()))?;
-        println!(
-            "wrote {} ({} bytes)",
-            dim(&path.display().to_string()),
-            rendered.len()
-        );
-        written += 1;
-    }
-    if skill_mode {
-        let retired_skill = dir.join("peer-aware-mode");
-        let retired_file = retired_skill.join("SKILL.md");
-        if retired_file.exists() {
-            let _ = std::fs::remove_file(&retired_file);
-            let _ = std::fs::remove_dir(&retired_skill);
-            println!(
-                "removed retired {}",
-                dim(&retired_file.display().to_string())
-            );
-        }
-    } else {
-        for retired in RETIRED_SLASH_FILES {
-            let p = dir.join(retired);
-            if p.exists() {
-                match std::fs::remove_file(&p) {
-                    Ok(()) => println!("removed retired {}", dim(&p.display().to_string())),
-                    Err(e) => eprintln!("flywheel: could not remove retired {}: {e}", p.display()),
-                }
-            }
-        }
-    }
-    Ok(written)
+pub(crate) struct PromptInstallReport {
+    pub(crate) written: Vec<(PathBuf, usize)>,
+    pub(crate) removed: Vec<PathBuf>,
+    pub(crate) warnings: Vec<String>,
 }
 
+fn write_prompt_atomic(path: &Path, body: &str) -> Result<()> {
+    let tmp = path.with_extension("flywheel.tmp");
+    std::fs::write(&tmp, body).with_context(|| format!("write {}", tmp.display()))?;
+    std::fs::rename(&tmp, path).with_context(|| format!("rename {}", path.display()))?;
+    Ok(())
+}
+
+/// `flywheel integration [KIND] [--out PATH]` — generate the orchestration
+/// slash commands ({open,swarm,loop}-mode.md) for one agent kind.
+/// With no KIND, list kinds. `--out <dir>` writes there instead of the
+/// conventional prompts dir. Also deletes leftover `/beads-*` / `/workflow-*`
+/// and retired `/peer-aware-mode` files in that dir.
 fn cmd_integration(kind: Option<&str>, out: Option<&Path>) -> Result<()> {
     let Some(kind) = kind else {
         println!("flywheel orchestration prompts (flywheel {VERSION}):");
@@ -18646,12 +18610,79 @@ fn cmd_integration(kind: Option<&str>, out: Option<&Path>) -> Result<()> {
             anyhow!("unknown agent kind: {kind} (known: opencode, pi, grok, omp, pa, skills, claude, agy, codex)")
         })?,
     };
-    let written = install_prompts_in(kind, &dir)?;
+    let report = install_prompts_in(kind, &dir, &state::now_iso())?;
+    for (path, bytes) in &report.written {
+        println!("wrote {} ({bytes} bytes)", dim(&path.display().to_string()));
+    }
+    for path in &report.removed {
+        println!("removed retired {}", dim(&path.display().to_string()));
+    }
+    for warn in &report.warnings {
+        eprintln!("flywheel: {warn}");
+    }
     println!(
-        "flywheel integration {kind}: {written} prompt file(s) in {}",
+        "flywheel integration {kind}: {} prompt file(s) in {}",
+        report.written.len(),
         dim(&dir.display().to_string())
     );
     Ok(())
+}
+
+pub(crate) fn install_prompts_in(
+    kind: &str,
+    dir: &Path,
+    generated: &str,
+) -> Result<PromptInstallReport> {
+    std::fs::create_dir_all(dir)
+        .with_context(|| format!("create prompts dir {}", dir.display()))?;
+    let mut report = PromptInstallReport {
+        written: Vec::new(),
+        removed: Vec::new(),
+        warnings: Vec::new(),
+    };
+    let skill_mode = is_skill_prompt_kind(kind);
+    for (name, _, _) in ORCHESTRATION_COMMANDS {
+        let rendered = render_orchestration_prompt(kind, name, VERSION, generated)?;
+        let path = if skill_mode {
+            let skill_dir = dir.join(name);
+            std::fs::create_dir_all(&skill_dir)
+                .with_context(|| format!("create skill dir {}", skill_dir.display()))?;
+            skill_dir.join("SKILL.md")
+        } else {
+            dir.join(format!("{name}.md"))
+        };
+        write_prompt_atomic(&path, &rendered)?;
+        report.written.push((path, rendered.len()));
+    }
+    if skill_mode {
+        let retired_skill = dir.join("peer-aware-mode");
+        let retired_file = retired_skill.join("SKILL.md");
+        if retired_file.exists() {
+            match std::fs::remove_file(&retired_file) {
+                Ok(()) => {
+                    let _ = std::fs::remove_dir(&retired_skill);
+                    report.removed.push(retired_file);
+                }
+                Err(e) => report.warnings.push(format!(
+                    "could not remove retired {}: {e}",
+                    retired_file.display()
+                )),
+            }
+        }
+    } else {
+        for retired in RETIRED_SLASH_FILES {
+            let p = dir.join(retired);
+            if p.exists() {
+                match std::fs::remove_file(&p) {
+                    Ok(()) => report.removed.push(p),
+                    Err(e) => report
+                        .warnings
+                        .push(format!("could not remove retired {}: {e}", p.display())),
+                }
+            }
+        }
+    }
+    Ok(report)
 }
 
 /// Normalize rendered prompt content by stripping the variable timestamp footer

@@ -2205,9 +2205,7 @@ pub fn live_effort_suggestion<T: Transport>(
 /// confidence); this table is what the steer briefing shows when Jev is
 /// unreachable, and `@coder` is the default the compose tokens ship. The
 /// user always decides — a suggestion never dispatches, holds, or closes.
-pub fn suggest_profile_pick(objective: &str) -> &'static str {
-    let lower = objective.to_lowercase();
-    let _ = lower;
+pub fn suggest_profile_pick(_objective: &str) -> &'static str {
     "@coder"
 }
 

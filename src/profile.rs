@@ -574,9 +574,9 @@ fn pick(user: String, base: &str) -> String {
     }
 }
 
-/// Compiled-in default profiles: the 6 canonical Spec 1b roles with their
-/// EXACT `behavior` preambles + `skills` from ADR-0005 (copied verbatim — do
-/// not paraphrase; the behavior IS the discipline, not documentation).
+/// Compiled-in default profiles: the 6 canonical roles (`oracle`, `planner`,
+/// `reviewer` on `claude`; `coder`, `housekeeper` on `opencode`; `scout` on
+/// `pi`), each defaulting to `model = "harness-default"`.
 pub fn compiled_in_defaults() -> BTreeMap<String, Profile> {
     use std::collections::BTreeMap;
     let mut m = BTreeMap::new();
