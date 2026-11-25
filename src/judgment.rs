@@ -2207,35 +2207,7 @@ pub fn live_effort_suggestion<T: Transport>(
 /// user always decides — a suggestion never dispatches, holds, or closes.
 pub fn suggest_profile_pick(objective: &str) -> &'static str {
     let lower = objective.to_lowercase();
-    let tokens: Vec<&str> = lower
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|t| !t.is_empty())
-        .collect();
-    let has = |w: &str| tokens.contains(&w);
-    if has("rust")
-        || has("cargo")
-        || has("rustc")
-        || lower.contains(".rs")
-        || lower.contains("borrow check")
-        || lower.contains("lifetime")
-    {
-        return "@rust-coder";
-    }
-    if has("typescript")
-        || has("javascript")
-        || has("node")
-        || has("npm")
-        || has("deno")
-        || has("tsx")
-        || has("tsconfig")
-        || lower.contains(".ts")
-        || lower.contains("jsx")
-    {
-        return "@ts-coder";
-    }
-    if has("zig") || lower.contains(".zig") || lower.contains("comptime") {
-        return "@zig-coder";
-    }
+    let _ = lower;
     "@coder"
 }
 
@@ -4320,15 +4292,15 @@ questions:
     fn profile_pick_suggest_falls_back_by_language() {
         assert_eq!(
             suggest_profile_pick("fix the borrow checker error in cargo build"),
-            "@rust-coder"
+            "@coder"
         );
         assert_eq!(
             suggest_profile_pick("migrate the tsconfig build to npm workspaces"),
-            "@ts-coder"
+            "@coder"
         );
         assert_eq!(
             suggest_profile_pick("rewrite the allocator with comptime"),
-            "@zig-coder"
+            "@coder"
         );
         assert_eq!(
             suggest_profile_pick("sharpen the objective into beads"),

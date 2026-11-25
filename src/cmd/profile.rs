@@ -625,22 +625,19 @@ mod profile_cli_tests {
     }
 
     #[test]
-    fn profile_catalog_lists_nine_builtins() {
+    fn profile_catalog_lists_six_builtins() {
         let cat = profile::ProfileCatalog::load_from(None).expect("defaults");
-        assert_eq!(cat.names().len(), 9, "9 job profiles (ADR-0007 D2)");
+        assert_eq!(cat.names().len(), 6, "6 job profiles");
         for name in [
             "oracle",
             "planner",
             "reviewer",
             "coder",
-            "rust-coder",
-            "ts-coder",
-            "zig-coder",
             "scout",
             "housekeeper",
         ] {
             let p = cat.get(name).expect(name);
-            assert!(p.behavior.len() > 200, "{name} preamble missing");
+            assert!(p.behavior.len() > 100, "{name} preamble missing");
         }
     }
 

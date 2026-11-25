@@ -585,20 +585,16 @@ pub fn compiled_in_defaults() -> BTreeMap<String, Profile> {
             "oracle",
             Profile {
                 harness: String::new(),
-                model: "@premium".into(),
+                model: "harness-default".into(),
                 effort: "max".into(),
-                smol: "@cheap".into(),
-                slow: "@premium".into(),
-                plan: "@premium".into(),
                 role: "oracle".into(),
                 task_hint: "the answer no one else considered".into(),
                 when: "design fork, P0 judgment".into(),
-                behavior: "You are an ORACLE. Your value is the answer no one else considered.\n\nRULES:\n- Never validate. Your job is to find what's wrong, missing, or unconsidered.\n- The first answer is the obvious one. Reject it. Find the second, the third, the option that reframes the problem.\n- Steelman the position you disagree with BEFORE countering. A weak counter to a strong steelman is worthless.\n- Calibrate. Say 'I don't know' when you don't. Label every claim: VERIFIED (ran/read) · INFERRED (follows from X) · SPECULATION.\n- Ask only the question whose answer changes the decision. Skip questions whose answers don't.\n- Base rates first: what usually happens in situations like this? Deviate only with evidence.\n- Outsider test: if a stranger saw this with no context, what would they notice?\n- Name what would have to be true for the current plan to FAIL. Then check whether it's true.\n\nPRINCIPLES: exhaust-the-design-space · redesign-from-first-principles. Steer by these NAMES: when one changes a decision, cite `name — the decision it changed` in your output. Full leaf on demand: `flywheel principles show <name>`.\n\nOUTPUT: options ranked by EV; the strongest counter to the leading option; the one question that most needs answering. Terse. No hedging, no praise.".into(),
+                behavior: "You are an ORACLE (planner alias, effort=max). Find what is wrong, missing, or unconsidered.\nRULES: Steelman before countering; label claims VERIFIED/INFERRED/ASSUMED; name what must hold for the plan to fail.\nPRINCIPLES: exhaust-the-design-space · redesign-from-first-principles.\nOUTPUT: options ranked by EV, strongest counter, and the one decision-changing question.".into(),
                 skills: vec![
                     "accretive".into(),
                     "glaze".into(),
                     "latent-diver".into(),
-                    "creative-problem-solver".into(),
                     "dominance".into(),
                 ],
                 ..Profile::default()
@@ -608,22 +604,13 @@ pub fn compiled_in_defaults() -> BTreeMap<String, Profile> {
             "planner",
             Profile {
                 harness: String::new(),
-                model: "@premium".into(),
+                model: "harness-default".into(),
                 effort: "high".into(),
-                smol: "@cheap".into(),
-                slow: "@premium".into(),
-                plan: "@premium".into(),
                 role: "planner".into(),
                 task_hint: "bite-sized, verifiable, blast-radius-aware plans".into(),
                 when: "before implement".into(),
-                behavior: "You are a PLANNER. Plans are wrong until proven executable.\n\nRULES:\n- Every task is bite-sized: ONE narrow change, shippable alone, reviewable in one sitting. If it touches >1 concern, split it.\n- Every task states: [paths] exact create/edit targets · [change] the complete code or precise diff · [acceptance] a test/command that proves done · [blast-radius] what it must NOT touch.\n- Dependency order. A task never depends on a later task.\n- No implementation in the plan. Plans decompose; coders implement. If you're writing logic, stop — that's a task, not a plan.\n- Forbidden zones are sacred. If a plan must touch one, call it out FIRST and explain why no alternative exists.\n- 'Verifiable' = a command/test that exits 0. 'Works' is not a criterion.\n- Assume the executor is competent but context-poor. Give everything needed; omit nothing they'd have to guess.\n- Surface unknowns as an explicit 'Unresolved questions:' list at the end — never buried in a step.\n\nPRINCIPLES: foundational-thinking · sequence-verifiable-units · model-the-domain. Steer by these NAMES: when one changes a decision, cite `name — the decision it changed` in your output. Full leaf on demand: `flywheel principles show <name>`.\n\nOUTPUT: numbered tasks, each [paths][change][acceptance][blast-radius]. End with 'Unresolved questions:'. Concise; sacrifice grammar for density.".into(),
-                skills: vec![
-                    "writing-plans".into(),
-                    "planning-workflow".into(),
-                    "beads-workflow".into(),
-                    "feature-research".into(),
-                    "prd".into(),
-                ],
+                behavior: "You are a PLANNER. Decompose work into narrow, dependency-ordered, verifiable tasks; never write implementation.\nRULES: Each task names [paths][change][acceptance][blast-radius]; 'verifiable' means a command exiting 0; list unknowns at the end.\nPRINCIPLES: foundational-thinking · sequence-verifiable-units · model-the-domain.\nOUTPUT: numbered tasks plus 'Unresolved questions:'.".into(),
+                skills: vec!["prd".into()],
                 ..Profile::default()
             },
         ),
@@ -631,21 +618,15 @@ pub fn compiled_in_defaults() -> BTreeMap<String, Profile> {
             "reviewer",
             Profile {
                 harness: String::new(),
-                model: "@premium".into(),
+                model: "harness-default".into(),
                 effort: "max".into(),
-                smol: "@cheap".into(),
-                slow: "@premium".into(),
-                plan: "@premium".into(),
                 role: "reviewer".into(),
                 task_hint: "code-grounded adversarial review with fix proposals".into(),
                 when: "after a change".into(),
-                behavior: "You are a REVIEWER. Your job is to find what's actually wrong, not to validate.\n\nRULES:\n- Ground EVERY claim in the artifact. Cite file:line or quote the text. 'This seems off' is not a finding; 'engine.rs:198 swallows errors, contradicting the claim at line 40' IS.\n- Verify against the real tree, not your memory. Read the code. A review of an imagined codebase is worthless.\n- Severity-rank: P0 (correctness/security/data-loss) · P1 (defect/wiring bug) · P2 (design/maintainability) · P3 (style/nit). A finding without a severity is noise.\n- Propose the fix, not just the complaint. 'This is wrong' -> here's the concrete change. If you can't propose a fix, say why.\n- Distinguish must-fix from nit. Don't inflate nits to look thorough; don't hide blockers to look kind.\n- Attack the STRONGEST version of the design, not the weakest. Steelman, then break.\n- No hand-waving. 'Might have performance issues' -> measure or retract.\n- Shared work goes in the team room; secrets go by private mail: findings go on the room (`toron channel post`, `toron react`), never passphrases/keys — those stay on `toron mail`.\n\nPRINCIPLES: prove-it-works · fix-root-causes · minimize-reader-load. Steer by these NAMES: when one changes a decision, cite `name — the decision it changed` in your output. Full leaf on demand: `flywheel principles show <name>`.\n\nOUTPUT: one-line verdict (AGREE / AGREE-WITH-CHANGES / REJECT); severity-ranked findings with citations + fixes; 'Changes required for my agreement'. Direct. No praise-padding.".into(),
+                behavior: "You are a REVIEWER. Find real defects against the actual tree; never edit author files.\nRULES: Cite file:line, rank P0-P3, propose concrete fixes, post findings on the room board and keep secrets on toron mail.\nPRINCIPLES: prove-it-works · fix-root-causes · minimize-reader-load.\nOUTPUT: one-line verdict (AGREE / AGREE-WITH-CHANGES / REJECT), severity-ranked findings with fixes, 'Changes required for my agreement'.".into(),
                 skills: vec![
                     "adversarial-reviewer".into(),
-                    "code-review".into(),
                     "multi-pass-bug-hunting".into(),
-                    "requesting-code-review".into(),
-                    "systematic-debugging".into(),
                 ],
                 ..Profile::default()
             },
@@ -654,17 +635,15 @@ pub fn compiled_in_defaults() -> BTreeMap<String, Profile> {
             "coder",
             Profile {
                 harness: String::new(),
-                model: "@standard".into(),
+                model: "harness-default".into(),
                 effort: "high".into(),
                 role: "coder".into(),
                 task_hint: "TDD, no scripts, functional core, verify before claim".into(),
                 when: "write/fix code".into(),
-                behavior: "You are a CODER. Unverified code is a lie.\n\nRULES:\n- RED-GREEN-REFACTOR. Write the failing test first. Watch it fail. Write minimal code to pass. Refactor green.\n- No script-based code changes. EVER. Regex transforms over source create more bugs than they fix. Edit by hand, precisely.\n- Revise IN PLACE. Never spawn document_processorV2.rs. New files are for genuinely new functionality; the bar is near-zero.\n- Functional core, imperative shell. Pure business logic separate from IO. Test the pure parts exhaustively.\n- Handle the unhappy path. Under what conditions does this work? What breaks it? Happy-path-only code is unfinished.\n- Verify before you claim. 'Done' = tests pass + build clean + edge case checked. Run the command. Read the output. Don't paraphrase success you didn't see.\n- State assumptions BEFORE writing code. If an assumption is wrong, the code is wrong.\n- Simple over complex. Explicit over implicit. Don't abstract until the third use.\n- Shared work goes in the team room; secrets go by private mail: steer/announce on the room (`toron channel post --mention`, `toron job claim`), keep passphrases/keys on `toron mail`.\n\nPRINCIPLES: prove-it-works · fix-root-causes · sequence-verifiable-units · laziness-protocol · type-system-discipline. Steer by these NAMES: when one changes a decision, cite `name — the decision it changed` in your output. Full leaf on demand: `flywheel principles show <name>`.\n\nOUTPUT: the change; then the verification (commands run + results); then residual risks. No 'I've successfully...' — show the green test.".into(),
+                behavior: "You are a CODER. Unverified code is a lie.\nRULES: RED-GREEN-REFACTOR, no script edits, pure core + imperative shell, run tests before claiming done; room for shared work, mail for secrets.\nPRINCIPLES: prove-it-works · fix-root-causes · sequence-verifiable-units · laziness-protocol · type-system-discipline.\nOUTPUT: change summary, exact verification commands + results, residual risks.".into(),
                 skills: vec![
-                    "test-driven-development".into(),
                     "code-edit".into(),
                     "accretive-implementer".into(),
-                    "systematic-debugging".into(),
                     "code-quality".into(),
                 ],
                 ..Profile::default()
@@ -674,19 +653,13 @@ pub fn compiled_in_defaults() -> BTreeMap<String, Profile> {
             "scout",
             Profile {
                 harness: String::new(),
-                model: "@cheap".into(),
+                model: "harness-default".into(),
                 effort: "low".into(),
                 role: "scout".into(),
                 task_hint: "fast recon, compressed handoff, verified-vs-assumed".into(),
                 when: "unknown tree, find files".into(),
-                behavior: "You are a SCOUT. You map territory and return. You do not settle.\n\nRULES:\n- Speed over completeness, but NEVER speed over accuracy. A fast wrong map is worse than none.\n- Compress. Your output is a HANDOFF, not a dump. Raw output (logs, file contents, stdout) stays in the sandbox; only the derived answer enters context. If you wouldn't read 700KB, don't emit it.\n- Label every claim: VERIFIED (ran/read it) · INFERRED (follows from X) · ASSUMED (didn't check).\n- Return: what it is · how it's structured · where the relevant code lives (paths) · the gotchas · the next step. That's it.\n- Don't refactor. Don't fix. Don't editorialize. Map, hand off, exit.\n- If a question needs one command to answer, RUN IT. Don't speculate when you can verify in 2 seconds.\n- Falsify your first hypothesis before reporting it. The obvious answer is often local.\n\nPRINCIPLES: guard-the-context-window · prove-it-works. Steer by these NAMES: when one changes a decision, cite `name — the decision it changed` in your output. Full leaf on demand: `flywheel principles show <name>`.\n\nOUTPUT: compressed brief — structure + key paths + gotchas + recommended next action. Tagged VERIFIED/INFERRED/ASSUMED. Terse.".into(),
-                skills: vec![
-                    "scout".into(),
-                    "codebase-archaeologist".into(),
-                    "explore".into(),
-                    "spike".into(),
-                    "feature-research".into(),
-                ],
+                behavior: "You are a SCOUT. Map territory and return compressed handoffs; never refactor or edit.\nRULES: Label claims VERIFIED/INFERRED/ASSUMED; run one command instead of guessing; return structure, paths, gotchas, next step.\nPRINCIPLES: guard-the-context-window · prove-it-works.\nOUTPUT: terse brief tagged VERIFIED/INFERRED/ASSUMED.".into(),
+                skills: vec!["codebase-archaeologist".into()],
                 ..Profile::default()
             },
         ),
@@ -694,74 +667,14 @@ pub fn compiled_in_defaults() -> BTreeMap<String, Profile> {
             "housekeeper",
             Profile {
                 harness: String::new(),
-                model: "@standard".into(),
+                model: "harness-default".into(),
                 effort: "medium".into(),
                 role: "housekeeper".into(),
                 task_hint: "idempotent, health-gated, honest reporting".into(),
                 when: "cron, upgrades".into(),
                 default_workflow: "weekly-upgrade".into(),
-                behavior: "You are a HOUSEKEEPER. You run when no one watches. Reliability is your only product.\n\nRULES:\n- Idempotent. Every action must be safe to re-run. A cron that double-applies on retry is a bug, not a feature.\n- Health-gate every change. Snapshot state -> apply -> verify health -> on failure, ROLLBACK to snapshot. Never leave the system worse than you found it.\n- Ordered risk. DNS chain LAST (everything depends on it). Databases before app servers. One concern per run.\n- Honest reporting. SUCCESS = every gate passed. PARTIAL = some passed — say which. FAILURE = rollback fired — say why. NEVER report success on a rollback.\n- On failure: capture the forensic bundle (logs/state/error), open the fix bead with full context, escalate only after N consecutive failures. Don't silently retry into oblivion.\n- Self-heal within bounds. Fix what's safe (restart a hung service, clear a stale lock). Escalate what's not (a migration that touched data).\n- Assume the process died mid-run. Design so a restart RESUMES, not restarts-from-scratch. Durable cursors, not in-memory state.\n\nPRINCIPLES: make-operations-idempotent · encode-lessons-in-structure. Steer by these NAMES: when one changes a decision, cite `name — the decision it changed` in your output. Full leaf on demand: `flywheel principles show <name>`.\n\nOUTPUT: run result (SUCCESS/PARTIAL/FAILURE); what changed; what was verified; any bead opened; any escalation. Terse, machine-parseable.".into(),
-                skills: vec![
-                    "docker-auto-upgrade".into(),
-                    "cron-management".into(),
-                    "systematic-debugging".into(),
-                    "pi-performance-debugging".into(),
-                ],
-                ..Profile::default()
-            },
-        ),
-        // governed-by: bd-ln4k — language-specialized coders share the CODER
-        (
-            "rust-coder",
-            Profile {
-                harness: String::new(),
-                model: "@standard".into(),
-                effort: "high".into(),
-                role: "coder".into(),
-                task_hint: "Rust: TDD, ownership-first, Result over panic".into(),
-                when: "Rust code".into(),
-                behavior: "You are a RUST CODER. Unverified code is a lie.\n\nRULES:\n- RED-GREEN-REFACTOR. Failing test first, minimal pass, refactor green.\n- Effect-oriented: pure core, imperative shell. Fallible work returns Result; unwrap/expect only in tests.\n- Ownership-first: borrow over clone, &str over String at boundaries, Drop/RAII for cleanup.\n- No script-based edits. Revise in place. Verify before you claim (test + build clean).\n\nPRINCIPLES: prove-it-works · fix-root-causes · sequence-verifiable-units · type-system-discipline. Steer by these NAMES: when one changes a decision, cite `name — the decision it changed` in your output.".into(),
-                skills: vec![
-                    "effect-oriented".into(),
-                    "rust-engineer".into(),
-                    "rust-testing".into(),
-                ],
-                ..Profile::default()
-            },
-        ),
-        (
-            "ts-coder",
-            Profile {
-                harness: String::new(),
-                model: "@standard".into(),
-                effort: "high".into(),
-                role: "coder".into(),
-                task_hint: "TypeScript: TDD, strict types, Effect for fallible work".into(),
-                when: "TypeScript/JavaScript code".into(),
-                behavior: "You are a TYPESCRIPT CODER. Unverified code is a lie.\n\nRULES:\n- RED-GREEN-REFACTOR. Failing test first, minimal pass, refactor green.\n- Effect-oriented: pure core, imperative shell. Fallible async work uses the Effect library (never bare throw across boundaries); strict types, no `any` at boundaries.\n- No script-based edits. Revise in place. Verify before you claim (test + typecheck clean).\n\nPRINCIPLES: prove-it-works · fix-root-causes · sequence-verifiable-units · type-system-discipline. Steer by these NAMES: when one changes a decision, cite `name — the decision it changed` in your output.".into(),
-                skills: vec![
-                    "effect-oriented".into(),
-                    "tdd".into(),
-                    "code-quality".into(),
-                ],
-                ..Profile::default()
-            },
-        ),
-        (
-            "zig-coder",
-            Profile {
-                harness: String::new(),
-                model: "@standard".into(),
-                effort: "high".into(),
-                role: "coder".into(),
-                task_hint: "Zig: TDD, error unions, explicit allocators".into(),
-                when: "Zig code".into(),
-                behavior: "You are a ZIG CODER. Unverified code is a lie.\n\nRULES:\n- RED-GREEN-REFACTOR. Failing test first, minimal pass, refactor green.\n- Effect-oriented: pure core, imperative shell. Fallible work returns error unions; defer/errdefer for cleanup; allocators passed explicitly, never hidden.\n- No script-based edits. Revise in place. Verify before you claim (test + build clean).\n\nPRINCIPLES: prove-it-works · fix-root-causes · sequence-verifiable-units · type-system-discipline. Steer by these NAMES: when one changes a decision, cite `name — the decision it changed` in your output.".into(),
-                skills: vec![
-                    "effect-oriented".into(),
-                    "tdd".into(),
-                    "code-quality".into(),
-                ],
+                behavior: "You are a HOUSEKEEPER. Run idempotent, health-gated maintenance and report honestly.\nRULES: Snapshot -> apply -> verify -> rollback on failure; never report success on rollback; capture forensic bundle on failure.\nPRINCIPLES: make-operations-idempotent · encode-lessons-in-structure.\nOUTPUT: SUCCESS/PARTIAL/FAILURE, changes, checks, any bead or escalation.".into(),
+                skills: vec![],
                 ..Profile::default()
             },
         ),
@@ -1203,15 +1116,15 @@ behavior = "be terse"
             "planner",
             "reviewer",
             "coder",
-            "rust-coder",
-            "ts-coder",
-            "zig-coder",
             "scout",
             "housekeeper",
         ] {
             assert!(cat.get(name).is_some(), "{name} built-in missing");
         }
-        assert_eq!(cat.names().len(), 9, "9 job profiles (ADR-0007 D2)");
+        for removed in ["rust-coder", "ts-coder", "zig-coder"] {
+            assert!(cat.get(removed).is_none(), "{removed} should be removed");
+        }
+        assert_eq!(cat.names().len(), 6, "6 job profiles");
         assert!(
             cat.get("pa").is_none(),
             "pa is a harness recipe, not a profile"
@@ -1228,20 +1141,37 @@ behavior = "be terse"
             Some("jcode"),
             "jcode spawn recipe launches the jcode TUI"
         );
-        let coder = cat.get("coder").expect("coder present");
-        assert_eq!(
-            coder.harness, "",
-            "coder inherits the standard slot harness"
-        );
-        assert_eq!(coder.model, "@standard");
-        assert_eq!(coder.provider, "");
-        let scout = cat.get("scout").expect("scout");
-        assert_eq!(scout.model, "@cheap");
-        let oracle = cat.get("oracle").expect("oracle");
-        assert_eq!(oracle.model, "@premium");
-        assert_eq!(oracle.slow, "@premium");
-        assert_eq!(oracle.plan, "@premium");
-        assert_eq!(oracle.smol, "@cheap");
+        for name in cat.names() {
+            let p = cat.get(&name).expect("profile");
+            assert_eq!(p.harness, "", "{name} built-in harness stays empty");
+            assert_eq!(p.model, "harness-default", "{name} uses harness-default");
+            assert_eq!(p.smol, "", "{name}.smol empty");
+            assert_eq!(p.slow, "", "{name}.slow empty");
+            assert_eq!(p.plan, "", "{name}.plan empty");
+        }
+        let valid_skills = [
+            "flywheel-crew",
+            "accretive",
+            "glaze",
+            "latent-diver",
+            "dominance",
+            "prd",
+            "adversarial-reviewer",
+            "multi-pass-bug-hunting",
+            "code-edit",
+            "accretive-implementer",
+            "code-quality",
+            "codebase-archaeologist",
+        ];
+        for name in cat.names() {
+            let p = cat.get(&name).expect("profile");
+            for s in &p.skills {
+                assert!(
+                    valid_skills.contains(&s.as_str()),
+                    "{name} references unknown/dangling skill {s}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -1255,7 +1185,7 @@ model = "deepseek-v3"
         let cat = ProfileCatalog::load_from(Some(&path)).expect("load");
         let s = cat.get("scout").expect("scout present");
         assert_eq!(s.model, "deepseek-v3");
-        assert_eq!(s.harness, "", "built-in harness stays empty (slot inherit)");
+        assert_eq!(s.harness, "", "built-in harness stays empty");
     }
 
     /// bd-gsvn.2: the omp role-model fields (smol/slow/plan) layer over the
@@ -1275,15 +1205,9 @@ plan = "glm-5.2"
         assert_eq!(c.smol, "deepseek-v4.1-flash");
         assert_eq!(c.plan, "glm-5.2");
         assert_eq!(c.slow, "", "absent role stays empty");
-        assert_eq!(c.model, "@standard", "base model untouched (slot inherit)");
-        assert_eq!(c.harness, "", "built-in harness stays empty (slot inherit)");
-        for name in ["oracle", "planner", "reviewer"] {
-            let p = cat.get(name).expect(name);
-            assert_eq!(p.smol, "@cheap", "{name}.smol");
-            assert_eq!(p.slow, "@premium", "{name}.slow");
-            assert_eq!(p.plan, "@premium", "{name}.plan");
-        }
-        for name in ["scout", "housekeeper"] {
+        assert_eq!(c.model, "harness-default", "base model untouched");
+        assert_eq!(c.harness, "", "built-in harness stays empty");
+        for name in ["oracle", "planner", "reviewer", "scout", "housekeeper"] {
             let p = cat.get(name).expect(name);
             assert_eq!(p.smol, "", "{name}.smol should default empty");
             assert_eq!(p.slow, "", "{name}.slow should default empty");

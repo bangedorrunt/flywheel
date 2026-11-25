@@ -5663,24 +5663,18 @@ mod steer_engine_tests {
             steer_briefing_context("fix the borrow checker error in cargo build", "ce-lfg")
                 .expect("steer ctx");
         assert_eq!(
-            ctx.profile_suggestion.as_deref(),
-            Some("@rust-coder"),
-            "table suggestion present before enrich"
+            ctx.profile_suggestion, None,
+            "generic coder default stays silent when no language-clone profiles exist"
         );
         enrich_suggestions_live(
             &mut ctx,
             "fix the borrow checker error in cargo build",
             &authority,
         );
-        assert_eq!(
-            ctx.profile_suggestion.as_deref(),
-            Some("@rust-coder"),
-            "keyless enrich keeps the table"
-        );
+        assert_eq!(ctx.profile_suggestion, None, "keyless enrich keeps None");
     }
 
-    /// bd-adv4: the briefing context carries the profile-pick suggestion —
-    /// a language-cued objective suggests the specialist, a generic one
+    /// bd-adv4: with language-clone profiles removed, briefing context
     /// stays silent (None = keep @coder).
     #[test]
     fn profile_pick_briefing_context_carries_suggestion() {
@@ -5688,9 +5682,8 @@ mod steer_engine_tests {
             steer_briefing_context("fix the borrow checker error in cargo build", "ce-lfg")
                 .expect("steer ctx");
         assert_eq!(
-            rust_ctx.profile_suggestion.as_deref(),
-            Some("@rust-coder"),
-            "rust objective suggests rust-coder"
+            rust_ctx.profile_suggestion, None,
+            "rust objective stays on generic coder"
         );
         let plain_ctx = steer_briefing_context("fix the flake", "ce-lfg").expect("steer ctx");
         assert_eq!(
@@ -20411,7 +20404,7 @@ fn enrich_suggestions_live(
         Err(_) => return,
     };
     let catalog = crate::profile::ProfileCatalog::load().unwrap_or_default();
-    let candidates: Vec<(String, String)> = ["coder", "rust-coder", "ts-coder", "zig-coder"]
+    let candidates: Vec<(String, String)> = ["coder"]
         .iter()
         .filter_map(|n| catalog.get(n).map(|p| (n.to_string(), p.when.clone())))
         .collect();
