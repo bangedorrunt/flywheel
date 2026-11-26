@@ -36,6 +36,21 @@ mutation "FB2-R2  marker write error discarded" \
     find='        note_journal_failure(marker_failures, "graph marker", e);' \
     replace='        let _ = e;'
 
+# B1: a non-settled row must not be reported as success.
+mutation "FB2-R9  non-settled effect reads as success" \
+    file=src/effect_journal.rs \
+    expect=b1_a_failed_effect_keeps_one_key_and_is_never_reinvoked \
+    find='        Ok(res) if res.state == EffectState::Settled => res.outcome,' \
+    replace='        Ok(res) => res.outcome,'
+
+# B4: mixing a per-call value into the seed must break same-seed determinism.
+mutation "FB2-R10  seed mixed with a per-call counter" \
+    file=src/durable.rs \
+    expect=b4_the_same_seed_replays_the_same_phase_trace \
+    find='        let mut state = seed;' \
+    replace='        static N: AtomicU64 = AtomicU64::new(0);
+        let mut state = seed ^ N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);'
+
 # B2: widening Dispatch to every phase must break the phase-transition invariant.
 mutation "FB2-R7  dispatch accepted from any phase" \
     file=src/durable_transition.rs \
