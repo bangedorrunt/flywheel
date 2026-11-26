@@ -25,7 +25,7 @@ plugin_install_path() { # root name -> absolute-ish path
     claude-mcp-events) printf '%s/flywheel/plugins/claude-mcp-events\n' "$root" ;;
     pi-mcp-events) printf '%s/flywheel/extensions/pi-mcp-events\n' "$root" ;;
     opencode-mcp-events) printf '%s/flywheel/plugins/opencode-mcp-events\n' "$root" ;;
-    agy-mcp-events) printf '%s/flywheel/plugins/agy-mcp-events\n' "$root" ;;
+    agy-mcp-events) printf '%s/.gemini/config/plugins/mcp-events\n' "${HOME:?HOME must be set for the agy plugin target}" ;;
     *) echo "plugin-pins: unknown plugin $name" >&2; return 2 ;;
   esac
 }
@@ -38,7 +38,7 @@ plugin_build_src() { # name -> subdir inside the archive
 }
 
 build_plugin_pins() { # root
-  local root="$1" name rev repo work src dest
+  local root="$1" name rev repo work src dest backup
   [ -n "$root" ] || { echo "plugin-pins: empty data home" >&2; return 2; }
   work="$(mktemp -d "${TMPDIR:-/tmp}/flywheel-plugin-pins.XXXXXX")"
   for name in $PLUGIN_NAMES; do
@@ -54,6 +54,11 @@ build_plugin_pins() { # root
     src="$work/$(plugin_build_src "$name")"
     dest="$(plugin_install_path "$root" "$name")"
     mkdir -p "${dest%/*}"
+    if [ "$name" = "agy-mcp-events" ] && [ -d "$dest" ]; then
+      backup="$dest.backup.$(date +%Y%m%d%H%M%S)"
+      mv "$dest" "$backup"
+      echo "plugin-pins: previous agy plugin moved to $backup"
+    fi
     rm -rf "$dest"
     cp -R "$src" "$dest"
     rm -rf "$work"
