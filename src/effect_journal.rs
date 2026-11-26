@@ -1067,7 +1067,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn b1_a_retry_keeps_one_effect_key_and_settles_once() {
+    async fn b1_a_failed_effect_keeps_one_key_and_is_never_reinvoked() {
         use std::sync::atomic::{AtomicUsize, Ordering};
         let (_dir, store) = test_store().await;
         let calls = Arc::new(AtomicUsize::new(0));
