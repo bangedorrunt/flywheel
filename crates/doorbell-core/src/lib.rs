@@ -1890,6 +1890,11 @@ pub fn tick(model: &DoorbellModel, msg: &DoorbellMsg) -> (DoorbellModel, Vec<Doo
                 },
             );
             next.cursor_inflight.remove(pin);
+            // A new outage starts its own audit sequence: a read that answered
+            // clears the failure count so the next failure is row 1 again.
+            if cursor_us.is_some() {
+                next.cursor_fail_count.remove(pin);
+            }
             let parked: Vec<String> = next
                 .parked_mail
                 .extract_if(.., |p| p.pin == *pin)
@@ -2355,6 +2360,47 @@ mod tests {
             audits, 4,
             "failures 1, 2, 4 and 8 are audited, not all eight"
         );
+    }
+
+    #[test]
+    fn cursor_failure_count_resets_after_a_successful_read() {
+        let now_us = 1_700_000_031_000_000u64;
+        let mut model = model_with("BlueRidge");
+        model.events_door_pins.insert("BlueRidge".into());
+        let stall = |m: &DoorbellModel| {
+            let mut m = m.clone();
+            m.draining.insert(
+                "BlueRidge".into(),
+                Draining {
+                    stamp_us: now_us - DRAIN_CURSOR_BOUND_US - 1,
+                    wakes: Vec::new(),
+                    events_fallback: true,
+                },
+            );
+            m
+        };
+        let audited = |actions: &[DoorbellAction]| {
+            actions.iter().any(|a| {
+                matches!(a, DoorbellAction::Audit { kind, .. } if kind == "toron-cursor-unavailable")
+            })
+        };
+
+        let (m1, a1) = tick(&stall(&model), &DoorbellMsg::Sweep { now_us });
+        assert!(audited(&a1), "first failure is audited");
+        model = m1;
+
+        let (m2, _) = tick(
+            &model,
+            &DoorbellMsg::ToronCursor {
+                pin: "BlueRidge".into(),
+                cursor_us: Some(1_700_000_000_000_000),
+                read_at_secs: now_us / 1_000_000,
+            },
+        );
+        model = m2;
+
+        let (_, a3) = tick(&stall(&model), &DoorbellMsg::Sweep { now_us });
+        assert!(audited(&a3), "a failure after a good read is row 1 again");
     }
 
     #[test]

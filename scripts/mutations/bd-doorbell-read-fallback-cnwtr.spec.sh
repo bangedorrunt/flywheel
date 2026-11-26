@@ -22,6 +22,7 @@ TEST_FILTER=(
     ordinary_owed_with_foreign_owner_still_does_not_replay
     events_door_busy_pane_past_ack_window_does_not_ask_for_a_cursor
     cursor_failure_audits_are_power_of_two_sampled
+    cursor_failure_count_resets_after_a_successful_read
 )
 
 CORE=crates/doorbell-core/src/lib.rs
@@ -175,3 +176,13 @@ mutation "F18  cursor failure audits are not power-of-two sampled" \
     expect=cursor_failure_audits_are_power_of_two_sampled \
     find='    let audit = *count == 0 || count.is_power_of_two();' \
     replace='    let audit = true;'
+
+mutation "F19  a successful cursor read does not reset the failure count" \
+    file=$CORE \
+    expect=cursor_failure_count_resets_after_a_successful_read \
+    find='            if cursor_us.is_some() {
+                next.cursor_fail_count.remove(pin);
+            }' \
+    replace='            if false {
+                next.cursor_fail_count.remove(pin);
+            }'
