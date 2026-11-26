@@ -900,17 +900,25 @@ mod tests {
                 "ClaudePin".to_string(),
                 "claude".to_string(),
             ),
+            ("other".to_string(), "FxPin".to_string(), "fx".to_string()),
         ];
         let tokened: std::collections::HashSet<String> =
             ["PiPin".to_string()].into_iter().collect();
         assert_eq!(
             super::tokenless_events_seats(&rows, &tokened),
-            vec![(
-                "other".to_string(),
-                "GemPin".to_string(),
-                "gemini".to_string()
-            )],
-            "only the tokenless events-door seat is reported"
+            vec![
+                (
+                    "other".to_string(),
+                    "GemPin".to_string(),
+                    "gemini".to_string()
+                ),
+                (
+                    "flywheel".to_string(),
+                    "ClaudePin".to_string(),
+                    "claude".to_string()
+                ),
+            ],
+            "every tokenless events-door seat is reported, matched by pin"
         );
         assert!(
             super::tokenless_events_seats(&[], &tokened).is_empty(),

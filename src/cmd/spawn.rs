@@ -4192,13 +4192,16 @@ mod spawn_profile_plan_tests {
             "antigravity",
             "grok",
             "codex",
+            "claude",
         ] {
             assert!(
                 crate::harness_registry::has_events_door(kind),
                 "{kind} has an events door"
             );
         }
-        for kind in ["claude", "codex-unknown", "", "Muse"] {
+        // `fx` is a registered doorbell-only harness; the other three are
+        // unknown names and must not be guessed into a door.
+        for kind in ["fx", "codex-unknown", "", "Muse"] {
             assert!(
                 !crate::harness_registry::has_events_door(kind),
                 "{kind} keeps the doorbell fallback"
@@ -4228,9 +4231,17 @@ mod spawn_profile_plan_tests {
             if !crate::harness_registry::has_events_door(kind) {
                 continue;
             }
+            let before = cli.calls.get();
             let outcome =
                 super::ensure_seat_events_token(&cli, &state, "demo", pin, now_us).expect("mint");
             assert_eq!(outcome, super::SeatTokenOutcome::Minted, "{pin}");
+            if kind == "claude" {
+                assert_eq!(
+                    cli.calls.get(),
+                    before + 1,
+                    "the claude door mints once, on its first launch"
+                );
+            }
             let token_path = crate::events_tokens::token_path(&state, "demo", pin);
             assert!(token_path.is_file(), "{pin} token file exists");
             #[cfg(unix)]
@@ -4258,7 +4269,7 @@ mod spawn_profile_plan_tests {
         let outcome = super::ensure_seat_events_token(&cli, &state, "demo", "PiSeat", now_us + 1)
             .expect("reuse");
         assert_eq!(outcome, super::SeatTokenOutcome::Current);
-        assert_eq!(cli.calls.get(), 3, "no re-mint while current");
+        assert_eq!(cli.calls.get(), 4, "no re-mint while current");
         // An expired token rotates: new file content, revoke covered by
         // the rotate unit tests.
         let late = now_us + (crate::events_tokens::PIN_TTL_SECS as i64 + 10) * 1_000_000;
@@ -4271,6 +4282,7 @@ mod spawn_profile_plan_tests {
             ("opencode", "OpencodeSeat"),
             ("gemini", "GemSeat"),
             ("claude", "ClaudeSeat"),
+            ("fx", "FxSeat"),
         ]
         .into_iter()
         .map(|(harness, pin)| {
@@ -4281,8 +4293,12 @@ mod spawn_profile_plan_tests {
         let enabled = crate::config::Config::default().doorbell_toron_events_in(&state);
         assert!(enabled, "minted tokens switch the default pump on");
         assert!(
-            !crate::events_tokens::token_path(&state, "demo", "ClaudeSeat").is_file(),
-            "no door, no token file"
+            crate::events_tokens::token_path(&state, "demo", "ClaudeSeat").is_file(),
+            "claude is an events door and keeps its token"
+        );
+        assert!(
+            !crate::events_tokens::token_path(&state, "demo", "FxSeat").is_file(),
+            "a registered no-door harness keeps no token file"
         );
         assert_eq!(
             crate::events_source::seats_to_pump(enabled, &seats),
@@ -4313,11 +4329,16 @@ mod spawn_profile_plan_tests {
             now_us,
         );
         assert!(
-            !crate::events_tokens::token_path(&state, "demo", "SeamClaude").is_file(),
-            "no door, no token file"
+            crate::events_tokens::token_path(&state, "demo", "SeamClaude").is_file(),
+            "claude now provisions a token through the same seam"
+        );
+        super::provision_seat_before_launch(&cli, &state, "demo", "fx", Some("SeamFx"), now_us);
+        assert!(
+            !crate::events_tokens::token_path(&state, "demo", "SeamFx").is_file(),
+            "a registered no-door harness keeps no token file"
         );
         super::provision_seat_before_launch(&cli, &state, "demo", "pi", None, now_us);
-        assert_eq!(cli.calls.get(), 1, "exactly one mint for the three seats");
+        assert_eq!(cli.calls.get(), 2, "one mint per events-door seat");
     }
 
     /// bd-rrlo2: the rex spawn path never reached the mint. This is that
