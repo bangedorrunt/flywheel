@@ -444,27 +444,6 @@ do_install() {
     run "${CARGO_CMD_ARR[@]}" install --path "$TORON_SOURCE_RESOLVED/crates/toron-cli" --force
   fi
 
-  # bd-9os20: seats load the plugin with --plugin-dir, so install from this export.
-  plugin_src="$FLYWHEEL_SOURCE/plugins/claude-flywheel"
-  plugin_dir="${XDG_DATA_HOME:-$HOME/.local/share}/flywheel/plugins/claude-flywheel"
-  if [ -f "$plugin_src/hooks/hooks.json" ]; then
-    echo "installing Claude wake plugin into $plugin_dir"
-    run mkdir -p "${plugin_dir%/*}"
-    run rm -rf "$plugin_dir"
-    run cp -R "$plugin_src" "$plugin_dir"
-  fi
-
-  # bd-zc7b4: the pi events extension must survive proof-export cleanup, so
-  # install it beside the Claude plugin under the durable data home.
-  ext_src="$FLYWHEEL_SOURCE/extensions/pi-flywheel-events"
-  ext_dir="${XDG_DATA_HOME:-$HOME/.local/share}/flywheel/extensions/pi-flywheel-events"
-  if [ -f "$ext_src/src/index.ts" ]; then
-    echo "installing pi events extension into $ext_dir"
-    run mkdir -p "${ext_dir%/*}"
-    run rm -rf "$ext_dir"
-    run cp -R "$ext_src" "$ext_dir"
-  fi
-
   # bd-events-plugin-pins-5h110: build and install the four reviewed events
   # plugin revs beside the other data-home plugins.
   do_plugins
