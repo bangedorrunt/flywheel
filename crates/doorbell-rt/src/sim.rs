@@ -257,6 +257,17 @@ async fn drive(world: &mut World, plan: &[Op], restart_at: Option<usize>) {
             world.segments.push(world.log());
             let _ = FileStore::new(&world.dir).sync_journal(&world.workspace);
             world.restart(i);
+            // An explicit replay of an already-decided watch: the refold must
+            // suppress it exactly as the live seen set would.
+            for (id, pin) in plan.iter().filter_map(|op| match op {
+                Op::Mail { id, pin, .. } => Some((*id, *pin)),
+                _ => None,
+            }) {
+                world
+                    .brain
+                    .dispatch(BrainMsg::Watch(mail_line(id, PINS[pin], BASE)))
+                    .await;
+            }
         }
         world.brain.dispatch(msg_for(op)).await;
         for _ in 0..8 {
