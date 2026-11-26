@@ -1,40 +1,146 @@
-//! bd-znczi/bd-rrlo2: gated live proof that ADR-0039 "Events primary" works.
+//! Live positive MCP Events delivery and client-kill fallback proof
+//! (`bd-live-events-positive-proof-tppsm`).
 //!
-//! Run only through `FLYWHEEL_LIVE_E2E=1 bash scripts/e2e-live-five.sh`, which
-//! supplies a throwaway project and state dir. This leg owns a fake no-door
-//! seat: it seeds one registry row and one 0600 token, then starts its own
-//! doorbell host so the daemon events pump arms for that pin. No harness kind
-//! (grok, gemini, antigravity) and no runner env branch are needed.
+//! Supersedes `bd-znczi` (no-door `EventsProbe` assertions): once a harness row
+//! in `src/harness_registry.rs` (`HarnessSpec`) flips to `EventsClient::Plugin`,
+//! this test exercises the real harness-native MCP Events delivery path end to
+//! end per seat (`agy`, `opencode`, `claude`, `pi`):
+//!
+//! 1. Send addressed mail -> assert a **positive delivery record** from that
+//!    seat's plugin (`agy` `data/status.json`, `opencode`/`claude`/`pi` plugin state).
+//! 2. Assert **no doorbell ring** within `EVENTS_ACK_BOUND_US`.
+//! 3. After plugin wake + `toron next` -> assert **no doorbell ring** when the
+//!    ack window expires.
+//! 4. Kill an already-connected MCP client -> send second addressed mail ->
+//!    assert the doorbell **types a fallback ring** within
+//!    `EVENTS_ACK_BOUND_US` + sweep.
+//!
+//! Live carve-out (AGENTS.md): every `#[test]` here is `#[ignore]`d AND gated on
+//! `FLYWHEEL_LIVE_E2E=1`. Crews write and compile-check this file; only the
+//! captain executes `FLYWHEEL_LIVE_E2E=1` against the live stack.
 
-use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
+use doorbell_core::EVENTS_ACK_BOUND_US;
+use serde::Deserialize;
+use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::time::{Duration, Instant};
 
-const GATE: &str = "FLYWHEEL_LIVE_E2E";
+const SWEEP_MARGIN: Duration = Duration::from_secs(12);
 
-fn enabled() -> bool {
-    std::env::var(GATE).ok().as_deref() == Some("1")
+#[derive(Debug, Deserialize)]
+struct HarnessManifest {
+    harnesses: Vec<HarnessProofRow>,
 }
 
-fn live_var(key: &str) -> String {
-    std::env::var(key)
-        .ok()
-        .filter(|v| !v.trim().is_empty())
-        .unwrap_or_else(|| panic!("{GATE}=1 requires {key} to be set"))
+#[derive(Debug, Deserialize)]
+struct HarnessProofRow {
+    canonical: String,
+    #[serde(default)]
+    aliases: Vec<String>,
+    events_client_mode: String,
+    plugin_kind: Option<String>,
 }
 
-fn bin(key: &str, fallback: &str) -> String {
-    std::env::var(key).unwrap_or_else(|_| fallback.to_string())
+#[derive(Debug, Deserialize)]
+struct DeliveryReceipt {
+    pid: Option<u64>,
+    cursor: Option<String>,
+    path: String,
+    detail: String,
 }
 
-fn run(bin: &str, args: &[&str]) -> std::process::Output {
-    Command::new(bin)
-        .args(args)
-        .output()
-        .unwrap_or_else(|e| panic!("{bin} {}: {e}", args.join(" ")))
+#[derive(Clone, Copy)]
+struct SeatLiveProfile {
+    canonical: &'static str,
+    spawn_kind: &'static str,
+    verify_client_process: &'static str,
 }
 
-fn text(out: &std::process::Output) -> String {
+/// Per-harness live seat overrides. Follow-on switch beads flip their row in
+/// `src/harness_registry.rs` to `EventsClient::Plugin` and can extend this
+/// table (for example multi-seat `agy` isolation) without rewriting the loop.
+const LIVE_PROFILES: &[SeatLiveProfile] = &[
+    SeatLiveProfile {
+        canonical: "antigravity",
+        spawn_kind: "agy",
+        verify_client_process: "agy-mcp-events",
+    },
+    SeatLiveProfile {
+        canonical: "opencode",
+        spawn_kind: "opencode",
+        verify_client_process: "opencode",
+    },
+    SeatLiveProfile {
+        canonical: "claude",
+        spawn_kind: "claude",
+        verify_client_process: "claude-mcp-events",
+    },
+    SeatLiveProfile {
+        canonical: "pi",
+        spawn_kind: "pi",
+        verify_client_process: "pi",
+    },
+];
+
+struct LiveEnv {
+    project: String,
+    state_dir: PathBuf,
+    flywheel_bin: String,
+    toron_bin: String,
+    harness_filter: Vec<String>,
+}
+
+fn live_env() -> Option<LiveEnv> {
+    if std::env::var("FLYWHEEL_LIVE_E2E").ok().as_deref() != Some("1") {
+        return None;
+    }
+    let var = |k: &str| std::env::var(k).ok().filter(|v| !v.trim().is_empty());
+    let project = var("FLYWHEEL_LIVE_PROJECT")?;
+    let state_dir = var("FLYWHEEL_LIVE_STATE_DIR")
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var("XDG_STATE_HOME")
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+                .map(|s| PathBuf::from(s).join("flywheel"))
+        })
+        .or_else(|| {
+            std::env::var("HOME")
+                .ok()
+                .map(|h| PathBuf::from(h).join(".local/state/flywheel"))
+        })?;
+    let flywheel_bin = var("FLYWHEEL_BIN").unwrap_or_else(|| "flywheel".to_string());
+    let toron_bin = var("TORON_BIN").unwrap_or_else(|| "toron".to_string());
+    let harness_filter = var("FLYWHEEL_LIVE_HARNESSES")
+        .map(|s| {
+            s.split(',')
+                .map(|v| v.trim().to_ascii_lowercase())
+                .filter(|v| !v.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    Some(LiveEnv {
+        project,
+        state_dir,
+        flywheel_bin,
+        toron_bin,
+        harness_filter,
+    })
+}
+
+fn sanitize_seg(raw: &str) -> String {
+    raw.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+fn output_text(out: &std::process::Output) -> String {
     format!(
         "{}{}",
         String::from_utf8_lossy(&out.stdout),
@@ -42,166 +148,297 @@ fn text(out: &std::process::Output) -> String {
     )
 }
 
-fn poll(secs: u64, mut ready: impl FnMut() -> bool) -> bool {
-    let deadline = Instant::now() + Duration::from_secs(secs);
+fn run_ok(cmd: &mut Command, label: &str) -> Vec<u8> {
+    let out = cmd
+        .output()
+        .unwrap_or_else(|e| panic!("{label}: failed to execute: {e}"));
+    assert!(
+        out.status.success(),
+        "{label}: exited {}:\n{}",
+        out.status,
+        output_text(&out)
+    );
+    out.stdout
+}
+
+fn load_plugin_harnesses(env: &LiveEnv) -> Vec<HarnessProofRow> {
+    let raw = run_ok(
+        Command::new(&env.flywheel_bin).args(["__events-harness-specs", "--json"]),
+        "flywheel __events-harness-specs --json",
+    );
+    let manifest: HarnessManifest =
+        serde_json::from_slice(&raw).expect("parse __events-harness-specs JSON");
+    manifest
+        .harnesses
+        .into_iter()
+        .filter(|row| row.events_client_mode == "plugin")
+        .filter(|row| {
+            env.harness_filter.is_empty()
+                || env
+                    .harness_filter
+                    .iter()
+                    .any(|f| f == &row.canonical || row.aliases.iter().any(|a| a == f))
+        })
+        .collect()
+}
+
+fn wait_for_positive_delivery(
+    env: &LiveEnv,
+    plugin_kind: &str,
+    seat_dir: &Path,
+    timeout: Duration,
+) -> DeliveryReceipt {
+    let deadline = Instant::now() + timeout;
+    let mut last_err = String::new();
     while Instant::now() < deadline {
-        if ready() {
-            return true;
+        let out = Command::new(&env.flywheel_bin)
+            .args([
+                "__events-verify-delivery",
+                "--plugin",
+                plugin_kind,
+                "--seat-dir",
+            ])
+            .arg(seat_dir)
+            .arg("--require-cursor")
+            .output()
+            .expect("run __events-verify-delivery");
+        if out.status.success() {
+            return serde_json::from_slice(&out.stdout)
+                .expect("parse __events-verify-delivery receipt JSON");
+        }
+        last_err = output_text(&out);
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    panic!(
+        "{plugin_kind}: never recorded positive delivery in {} within {:?}: {last_err}",
+        seat_dir.display(),
+        timeout
+    );
+}
+
+fn journal_lines(path: &Path) -> Vec<String> {
+    std::fs::read_to_string(path)
+        .map(|s| s.lines().map(str::to_string).collect())
+        .unwrap_or_default()
+}
+
+fn slice_rings_for_pin(lines: &[String], start_idx: usize, pin: &str, marker: &str) -> Vec<String> {
+    lines
+        .iter()
+        .skip(start_idx)
+        .filter(|line| {
+            let lower = line.to_ascii_lowercase();
+            line.contains(pin)
+                && (line.contains(marker) || lower.contains("prompt") || lower.contains("rung"))
+                && !lower.contains("suppressed")
+                && !lower.contains("deferred")
+        })
+        .cloned()
+        .collect()
+}
+
+fn find_connected_client_pid(receipt: &DeliveryReceipt, seat_dir: &Path, proc_hint: &str) -> u64 {
+    if let Some(pid) = receipt.pid.filter(|&p| p > 0) {
+        return pid;
+    }
+    let needle = seat_dir.to_string_lossy();
+    let out = Command::new("pgrep")
+        .args(["-f", needle.as_ref()])
+        .output()
+        .ok();
+    if let Some(out) = out
+        && out.status.success()
+        && let Some(pid) = String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .filter_map(|l| l.trim().parse::<u64>().ok())
+            .next()
+    {
+        return pid;
+    }
+    panic!(
+        "could not identify live {proc_hint} client pid for seat {} (receipt={:?})",
+        seat_dir.display(),
+        receipt.path
+    );
+}
+
+fn kill_pid(pid: u64) {
+    let status = Command::new("kill")
+        .args(["-KILL", &pid.to_string()])
+        .status()
+        .expect("kill connected MCP client");
+    assert!(status.success(), "kill -KILL {pid} failed");
+}
+
+fn verify_one_harness(env: &LiveEnv, row: &HarnessProofRow) {
+    let plugin_kind = row
+        .plugin_kind
+        .as_deref()
+        .unwrap_or_else(|| panic!("{}: plugin mode requires plugin_kind", row.canonical));
+    let profile = LIVE_PROFILES
+        .iter()
+        .find(|p| p.canonical == row.canonical)
+        .unwrap_or_else(|| panic!("no LIVE_PROFILES entry for {}", row.canonical));
+
+    let spawned_raw = run_ok(
+        Command::new(&env.flywheel_bin).args([
+            "spawn",
+            &env.project,
+            "--kind",
+            &format!("{}=1", profile.spawn_kind),
+            "--model",
+            "harness-default",
+            "--escape",
+            "--yes",
+        ]),
+        &format!("spawn {}", profile.spawn_kind),
+    );
+    let _ = spawned_raw;
+
+    let status_raw = run_ok(
+        Command::new(&env.flywheel_bin).args(["swarm", "status", &env.project, "--json"]),
+        "flywheel swarm status --json",
+    );
+    let status_doc: serde_json::Value =
+        serde_json::from_slice(&status_raw).expect("parse swarm status JSON");
+    let seat = status_doc["seats"]
+        .as_array()
+        .and_then(|rows| rows.iter().find(|s| s["harness"] == row.canonical))
+        .unwrap_or_else(|| panic!("no spawned seat for {}: {status_doc}", row.canonical));
+    let pin = seat["pin"].as_str().expect("spawned seat pin").to_string();
+    let pane_id = seat["pane_id"]
+        .as_str()
+        .or_else(|| seat["pane"].as_str())
+        .expect("spawned seat pane")
+        .to_string();
+
+    struct RetireSeat<'a> {
+        bin: &'a str,
+        project: &'a str,
+        pin: String,
+    }
+    impl Drop for RetireSeat<'_> {
+        fn drop(&mut self) {
+            let _ = Command::new(self.bin)
+                .args([
+                    "retire",
+                    &self.pin,
+                    "--project",
+                    self.project,
+                    "--force-working",
+                ])
+                .output();
+        }
+    }
+    let _retire = RetireSeat {
+        bin: &env.flywheel_bin,
+        project: &env.project,
+        pin: pin.clone(),
+    };
+
+    let seat_dir = env
+        .state_dir
+        .join("mcp-events")
+        .join(sanitize_seg(&env.project))
+        .join(sanitize_seg(&pin));
+    let journal_path = env.state_dir.join("journals").join(format!(
+        "doorbell-journal-{}.jsonl",
+        sanitize_seg(&env.project)
+    ));
+    let ack_window = Duration::from_micros(EVENTS_ACK_BOUND_US);
+
+    // 1. Send addressed mail -> positive plugin delivery record + 0 rings in ack window.
+    let before_mail1 = journal_lines(&journal_path).len();
+    let marker1 = format!("pos-{}-{}-1", profile.spawn_kind, std::process::id());
+    run_ok(
+        Command::new(&env.flywheel_bin).args(["send", &env.project, &marker1, "--to", &pin]),
+        "flywheel send marker1",
+    );
+
+    let receipt = wait_for_positive_delivery(env, plugin_kind, &seat_dir, Duration::from_secs(90));
+    assert!(
+        receipt.cursor.is_some(),
+        "{plugin_kind}: missing cursor in positive receipt ({})",
+        receipt.detail
+    );
+
+    std::thread::sleep(ack_window);
+    let early_rings =
+        slice_rings_for_pin(&journal_lines(&journal_path), before_mail1, &pin, &marker1);
+    assert!(
+        early_rings.is_empty(),
+        "{plugin_kind}: doorbell rang inside EVENTS_ACK_BOUND_US for {marker1}: {early_rings:?}"
+    );
+
+    // 2. Drain via `toron next` -> wait past ack window + sweep -> STILL no ring.
+    run_ok(
+        Command::new(&env.toron_bin).args(["next", "--project", &env.project, "--as", &pin]),
+        "toron next",
+    );
+    std::thread::sleep(ack_window + SWEEP_MARGIN);
+    let after_read_rings =
+        slice_rings_for_pin(&journal_lines(&journal_path), before_mail1, &pin, &marker1);
+    assert!(
+        after_read_rings.is_empty(),
+        "{plugin_kind}: doorbell rang after plugin wake + toron next for {marker1}: {after_read_rings:?}"
+    );
+
+    // 3. Kill connected client -> send second mail -> doorbell types fallback within ACK + sweep.
+    let pid = find_connected_client_pid(&receipt, &seat_dir, profile.verify_client_process);
+    kill_pid(pid);
+
+    let before_mail2 = journal_lines(&journal_path).len();
+    let marker2 = format!("pos-{}-{}-2", profile.spawn_kind, std::process::id());
+    run_ok(
+        Command::new(&env.flywheel_bin).args(["send", &env.project, &marker2, "--to", &pin]),
+        "flywheel send marker2",
+    );
+
+    let deadline = Instant::now() + ack_window + SWEEP_MARGIN;
+    let mut fell_back = false;
+    while Instant::now() < deadline {
+        if !slice_rings_for_pin(&journal_lines(&journal_path), before_mail2, &pin, &marker2)
+            .is_empty()
+        {
+            fell_back = true;
+            break;
+        }
+        if let Ok(cap) = Command::new("rex")
+            .args(["capture", "--block", &pane_id])
+            .output()
+            && cap.status.success()
+            && String::from_utf8_lossy(&cap.stdout).contains("toron next")
+        {
+            fell_back = true;
+            break;
         }
         std::thread::sleep(Duration::from_millis(500));
     }
-    false
-}
-
-fn state_dir() -> PathBuf {
-    std::env::var("XDG_STATE_HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| {
-            PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".local/state")
-        })
-        .join("flywheel")
-}
-
-/// Kill the test-owned doorbell child even if an assertion fails.
-struct PumpHost(Child);
-impl Drop for PumpHost {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
+    assert!(
+        fell_back,
+        "{plugin_kind}: doorbell failed to type fallback within ack bound + sweep after client kill ({marker2})"
+    );
 }
 
 #[test]
 #[ignore = "gated live: FLYWHEEL_LIVE_E2E=1, run only via scripts/e2e-live-five.sh"]
-fn one_addressed_mail_reaches_the_events_pump_not_the_doorbell() {
-    if !enabled() {
-        eprintln!("{GATE} unset — live events witness skipped");
+fn live_events_positive_delivery_and_kill_fallback_per_plugin_harness() {
+    let Some(env) = live_env() else {
+        eprintln!(
+            "bd-live-events-positive-proof-tppsm skipped: set FLYWHEEL_LIVE_E2E=1 and FLYWHEEL_LIVE_PROJECT"
+        );
+        return;
+    };
+
+    let rows = load_plugin_harnesses(&env);
+    if rows.is_empty() {
+        eprintln!(
+            "bd-live-events-positive-proof-tppsm: no harnesses currently switched to EventsClient::Plugin in HarnessSpec; switch beads activate rows here"
+        );
         return;
     }
-    let project = live_var("FLYWHEEL_LIVE_PROJECT");
-    let fw = bin("FLYWHEEL_BIN", env!("CARGO_BIN_EXE_flywheel"));
-    let toron = bin("TORON_BIN", "toron");
-    let state = state_dir();
-    let tag = format!("znczi-{}", std::process::id());
-    let probe = format!("{project}-probe");
-    let pin = format!("EventsProbe{}", std::process::id());
 
-    // One fake no-door seat, owned by this test. The pump only needs the
-    // registry row and its token; no harness process is involved.
-    let agents = state.join("agents");
-    std::fs::create_dir_all(&agents).expect("agents dir");
-    let registry = agents.join(format!("{probe}.json"));
-    let row = serde_json::json!([{
-        "pane_id": "block:fake-events-seat",
-        "name": "fake-events-seat",
-        "harness": "gemini",
-        "mail_identity": pin,
-        "skills_injected": false,
-        "incarnation": 0
-    }]);
-    std::fs::write(&registry, row.to_string()).expect("fake seat row");
-
-    let minted = run(
-        &toron,
-        &[
-            "events",
-            "token",
-            "mint",
-            "--pin",
-            &pin,
-            "--project",
-            &probe,
-            "--ttl-secs",
-            "600",
-        ],
-    );
-    assert!(
-        minted.status.success(),
-        "token mint failed: {}",
-        text(&minted)
-    );
-    let minted_json: serde_json::Value =
-        serde_json::from_str(std::str::from_utf8(&minted.stdout).expect("mint utf8"))
-            .expect("mint json");
-    let token = minted_json
-        .get("token")
-        .and_then(serde_json::Value::as_str)
-        .expect("mint token");
-    let tokens = state.join("events-tokens");
-    std::fs::create_dir_all(&tokens).expect("token dir");
-    let token_file = tokens.join(format!("{probe}-{pin}.token"));
-    std::fs::write(&token_file, token).expect("token file");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        std::fs::set_permissions(&token_file, std::fs::Permissions::from_mode(0o600))
-            .expect("token mode");
+    for row in &rows {
+        verify_one_harness(&env, row);
     }
-
-    // Arm the pump with a test-owned doorbell host. spawn_events_pumps reads
-    // the registry at host start, so the row above must exist first.
-    let workspace = format!("session:events-probe-{}", std::process::id());
-    let host = Command::new(&fw)
-        .args(["__doorbell", "--project", &probe, "--workspace", &workspace])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("spawn test-owned doorbell host");
-    let _host = PumpHost(host);
-
-    let journal = state.join("doorbell").join(format!("events-{pin}.jsonl"));
-    let pumped = poll(90, || {
-        std::fs::read_to_string(&journal)
-            .map(|s| s.lines().any(|l| l.contains("\"op\":\"fetch\"")))
-            .unwrap_or(false)
-    });
-    assert!(
-        pumped,
-        "{pin}: no events-journal fetch rows — the daemon pump did not arm: {}",
-        journal.display()
-    );
-
-    let sent = run(
-        &toron,
-        &[
-            "mail",
-            "send",
-            "--project",
-            &probe,
-            "--as",
-            &pin,
-            "--to",
-            &pin,
-            "--subject",
-            &tag,
-            "--body",
-            &tag,
-        ],
-    );
-    assert!(sent.status.success(), "mail send failed: {}", text(&sent));
-
-    let doorbell_journal_dir = state.join("journals");
-    let mut rings = Vec::new();
-    if let Ok(entries) = std::fs::read_dir(&doorbell_journal_dir) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if !path.to_string_lossy().contains("doorbell-journal-") {
-                continue;
-            }
-            if let Ok(body) = std::fs::read_to_string(&path) {
-                for line in body.lines() {
-                    if line.contains(&format!("\"pin\":\"{pin}\"")) && line.contains(&tag) {
-                        rings.push(line.to_string());
-                    }
-                }
-            }
-        }
-    }
-    assert!(
-        rings.is_empty(),
-        "{pin}: the doorbell rang for {tag} instead of the events path: {rings:?}"
-    );
-
-    let _ = std::fs::remove_file(&registry);
-    let _ = std::fs::remove_file(&token_file);
 }

@@ -4,6 +4,9 @@
 //! yet). These checks run ALWAYS: they pin the gate, the ignore discipline and
 //! the e2e runner wiring so the live test cannot silently rot into an
 //! ungated test that boots live state during a normal `cargo test`.
+//!
+//! The positive per-seat proof in `tests/live_events_delivery.rs` supersedes
+//! these static assertions; this file only pins the gate and runner wiring.
 
 fn root() -> &'static str {
     env!("CARGO_MANIFEST_DIR")
