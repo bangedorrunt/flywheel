@@ -238,7 +238,7 @@ pub const REGISTRY: &[HarnessSpec] = &[
             verified_by: "opencode_wake_rides_the_session_api",
             session_prefix: "ses",
         },
-        events_client: EventsClient::LegacyBridge(EventsPlugin::OpencodeInline),
+        events_client: EventsClient::Plugin(EventsPlugin::OpencodeInline),
     },
     HarnessSpec {
         canonical: "pi",

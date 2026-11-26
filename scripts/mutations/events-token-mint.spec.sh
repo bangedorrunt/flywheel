@@ -9,7 +9,7 @@ TEST_FILTER=(only_events_door_harnesses_get_a_token spawn_mints_a_per_pin_token_
 mutation "T1  opencode loses its events door" \
     file=src/harness_registry.rs \
     expect=only_events_door_harnesses_get_a_token \
-    find='        events_client: EventsClient::LegacyBridge(EventsPlugin::OpencodeInline),' \
+    find='        events_client: EventsClient::Plugin(EventsPlugin::OpencodeInline),' \
     replace='        events_client: EventsClient::None,'
 
 mutation "T2  an expired token is never rotated" \

@@ -10481,6 +10481,64 @@ mod prepare_seat_events_tests {
     }
 
     #[test]
+    fn prepare_seat_events_opencode_live_registry_uses_plugin_with_two_watches() {
+        let _home = crate::config::test_state_home();
+        let state = crate::config::state_dir();
+        let cli = FakeMint::ok();
+        let mut env = BTreeMap::new();
+        super::prepare_seat_events_before_launch(
+            &cli,
+            &state,
+            "opencode",
+            "demo",
+            Some("LiveOpencode"),
+            &mut env,
+        );
+        let token = crate::events_tokens::token_path(&state, "demo", "LiveOpencode");
+        assert!(token.is_file(), "plugin path must mint the token file");
+        let doc: serde_json::Value =
+            serde_json::from_str(&env["OPENCODE_CONFIG_CONTENT"]).expect("valid opencode config");
+        assert!(
+            doc.get("experimental")
+                .and_then(|e| e.get("mcp_events"))
+                .is_none(),
+            "the legacy experimental.mcp_events switch is gone after the flip"
+        );
+        assert!(
+            doc.get("mcp")
+                .and_then(|m| m.get("flywheel-events"))
+                .is_none(),
+            "the legacy flywheel-events stdio proxy is gone after the flip"
+        );
+        let plugins = doc["plugins"].as_array().expect("plugins array");
+        let plugin = plugins
+            .iter()
+            .find(|p| {
+                p["package"]
+                    .as_str()
+                    .is_some_and(|s| s.ends_with("opencode-mcp-events"))
+            })
+            .expect("opencode-mcp-events plugin entry");
+        let options = &plugin["options"];
+        assert_eq!(
+            options["servers"]["toron"]["tokenFile"],
+            token.display().to_string()
+        );
+        let watches = options["watches"].as_array().expect("watches array");
+        assert_eq!(watches.len(), 2, "urgent + normal watches: {watches:?}");
+        assert_eq!(watches[0]["id"], "mail-addressed-urgent");
+        assert_eq!(watches[0]["arguments"]["importance"], "urgent");
+        assert_eq!(watches[0]["sessionDelivery"], "steer");
+        assert_eq!(watches[1]["id"], "mail-addressed-normal");
+        assert_eq!(watches[1]["arguments"]["importance"], "normal");
+        assert_eq!(watches[1]["sessionDelivery"], "queue");
+        for watch in watches {
+            assert_eq!(watch["arguments"]["project"], "demo");
+            assert_eq!(watch["payload"], "full");
+        }
+    }
+
+    #[test]
     fn prepare_seat_events_live_registry_stays_unswitched() {
         let _home = crate::config::test_state_home();
         let state = crate::config::state_dir();
