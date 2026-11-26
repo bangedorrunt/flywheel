@@ -889,10 +889,9 @@ mod tests {
     fn proxy_notice_fixture_is_the_real_renderer_output() {
         let n = event_to_notice(&ev("evt-proxy-1", "mail.addressed")).expect("wake event maps");
         let real = notice_to_rpc(&n);
-        let fixture: serde_json::Value = serde_json::from_str(include_str!(
-            "../plugins/claude-flywheel/test/fixtures/proxy-notice.json"
-        ))
-        .expect("fixture is JSON");
+        let fixture: serde_json::Value =
+            serde_json::from_str(include_str!("../tests/fixtures/proxy-notice.json"))
+                .expect("fixture is JSON");
         assert_eq!(real, fixture, "the fixture must be the proxy's real frame");
     }
 
@@ -926,10 +925,9 @@ mod tests {
         assert_eq!(rpc["params"]["meta"]["importance"], "urgent");
 
         // The checked-in urgent fixture is the proxy's real frame too.
-        let fixture: serde_json::Value = serde_json::from_str(include_str!(
-            "../plugins/claude-flywheel/test/fixtures/proxy-notice-urgent.json"
-        ))
-        .expect("fixture is JSON");
+        let fixture: serde_json::Value =
+            serde_json::from_str(include_str!("../tests/fixtures/proxy-notice-urgent.json"))
+                .expect("fixture is JSON");
         assert_eq!(
             rpc, fixture,
             "the urgent fixture must be the proxy's real frame"

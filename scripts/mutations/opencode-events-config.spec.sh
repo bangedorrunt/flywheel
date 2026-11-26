@@ -3,22 +3,25 @@
 # enable the native flag, and share the doorbell rung set for one ring.
 
 CARGO_ARGS=(--bin flywheel)
-TEST_FILTER=(the_config_carries_only_a_token_path the_pane_config_enables_the_flag_and_merges_existing_content one_event_id_rings_once_across_both_paths)
+TEST_FILTER=(
+    prepare_seat_events_opencode_live_registry_uses_plugin_with_two_watches
+    one_event_id_rings_once_across_both_paths
+)
 
-HC=src/hc.rs
+SPAWN=src/cmd/spawn.rs
 BRIDGE=src/events_bridge.rs
 
-mutation "O1  the config carries a literal Authorization header instead of a token path" \
-    file=$HC \
-    expect=the_config_carries_only_a_token_path \
-    find='        "env": { "FLYWHEEL_TORON_TOKEN_FILE": token_path.to_string_lossy() },' \
-    replace='        "headers": { "Authorization": "Bearer literal-secret" },'
+mutation "O1  the plugin server drops the 0600 token file path" \
+    file=$SPAWN \
+    expect=prepare_seat_events_opencode_live_registry_uses_plugin_with_two_watches \
+    find='        toron_server["tokenFile"] = serde_json::json!(token_path.display().to_string());' \
+    replace='        toron_server["tokenFile"] = serde_json::json!("literal-secret");'
 
-mutation "O2  the native mcp_events flag is not enabled" \
-    file=$HC \
-    expect=the_pane_config_enables_the_flag_and_merges_existing_content \
-    find='    obj.insert("mcp_events".to_string(), serde_json::Value::Bool(true));' \
-    replace='    obj.insert("mcp_events".to_string(), serde_json::Value::Bool(false));'
+mutation "O2  the urgent watch loses its steering split" \
+    file=$SPAWN \
+    expect=prepare_seat_events_opencode_live_registry_uses_plugin_with_two_watches \
+    find='        arguments["importance"] = serde_json::json!(level);' \
+    replace='        let _ = level;'
 
 mutation "O3  the fallback bypasses the shared rung dedupe" \
     file=$BRIDGE \

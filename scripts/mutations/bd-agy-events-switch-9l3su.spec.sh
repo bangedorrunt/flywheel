@@ -58,8 +58,8 @@ mutation "A4  is_events_door_pin excludes Plugin(_) so doorbell drops AgPin" \
     file=src/harness_registry.rs \
     expect=events_door_pins_follows_harness_registry_door_table \
     find='    pub const fn is_events_door_pin(self) -> bool {
-        matches!(self, Self::LegacyBridge(_) | Self::Plugin(_))
+        matches!(self, Self::Plugin(_))
     }' \
     replace='    pub const fn is_events_door_pin(self) -> bool {
-        matches!(self, Self::LegacyBridge(_))
+        matches!(self, Self::None)
     }'

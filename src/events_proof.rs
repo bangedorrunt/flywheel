@@ -48,14 +48,7 @@ pub fn harness_proof_specs() -> Vec<HarnessProofSpec> {
         .map(|spec| {
             let (mode, plugin_kind, plugin_rel_dir, record_path) = match spec.events_client {
                 EventsClient::None => ("none", None, None, None),
-                EventsClient::ClaudeLegacyHook { plugin_rel_dir } => {
-                    ("legacy_hook", None, Some(plugin_rel_dir), None)
-                }
                 EventsClient::DaemonPump => ("daemon_pump", None, None, None),
-                EventsClient::LegacyBridge(plugin) => {
-                    let (kind, rel_dir, record) = plugin_meta(plugin);
-                    ("legacy_bridge", Some(kind), rel_dir, Some(record))
-                }
                 EventsClient::Plugin(plugin) => {
                     let (kind, rel_dir, record) = plugin_meta(plugin);
                     ("plugin", Some(kind), rel_dir, Some(record))

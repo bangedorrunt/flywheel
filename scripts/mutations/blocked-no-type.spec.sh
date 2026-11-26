@@ -25,7 +25,7 @@ mutation "B2  a blocked pane is typed into when urgent" \
 mutation "B3  a blocked episode notices on every ring" \
     file=crates/doorbell-core/src/lib.rs \
     expect=a_blocked_episode_notices_once_then_goes_quiet \
-    find='        if !next.blocked_episode.contains_key(pin) {' \
+    find='        if !next.blocked_episode.contains_key(&pin) {' \
     replace='        if true {'
 
 mutation "B4  a blocked episode never notices the captain" \

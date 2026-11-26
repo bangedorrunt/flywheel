@@ -509,7 +509,7 @@ impl RtHost {
             })
             .collect()
     }
-    /// Pins whose harness has an in-seat events client (`LegacyBridge` or `Plugin`).
+    /// Pins whose harness has an in-seat events client (`Plugin`).
     pub(crate) fn events_door_pins_from_registry(
         entries: &[crate::state::SpawnEntry],
     ) -> std::collections::BTreeSet<String> {

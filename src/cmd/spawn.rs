@@ -1438,12 +1438,6 @@ pub(crate) enum SeatEventsEffect {
         key: &'static str,
         value: String,
     },
-    ApplyLegacyOpencode {
-        token_path: std::path::PathBuf,
-    },
-    ApplyLegacyPi {
-        token_path: std::path::PathBuf,
-    },
 }
 
 fn sanitize_seat_segment(s: &str) -> String {
@@ -1579,23 +1573,8 @@ pub(crate) fn plan_seat_events(spec: &SeatEventsSpec) -> Vec<SeatEventsEffect> {
     let seat_config_path = seat_root.join("mcp-events.json");
 
     match spec.client {
-        EventsClient::None | EventsClient::ClaudeLegacyHook { .. } => Vec::new(),
+        EventsClient::None => Vec::new(),
         EventsClient::DaemonPump => vec![SeatEventsEffect::EnsureToken { token_path }],
-        EventsClient::LegacyBridge(EventsPlugin::OpencodeInline) => vec![
-            SeatEventsEffect::EnsureToken {
-                token_path: token_path.clone(),
-            },
-            SeatEventsEffect::ApplyLegacyOpencode { token_path },
-        ],
-        EventsClient::LegacyBridge(EventsPlugin::PiExtension) => vec![
-            SeatEventsEffect::EnsureToken {
-                token_path: token_path.clone(),
-            },
-            SeatEventsEffect::ApplyLegacyPi { token_path },
-        ],
-        EventsClient::LegacyBridge(EventsPlugin::ClaudePlugin { .. } | EventsPlugin::AgyBridge) => {
-            Vec::new()
-        }
         EventsClient::Plugin(plugin) => {
             let mut effects = vec![
                 SeatEventsEffect::EnsureToken {
@@ -1793,14 +1772,6 @@ pub(crate) fn interpret_seat_events<C: crate::events_tokens::TokenCli>(
             }
             SeatEventsEffect::SetEnv { key, value } => {
                 staged.insert((*key).to_string(), value.clone());
-            }
-            SeatEventsEffect::ApplyLegacyOpencode { token_path } => {
-                hc::apply_opencode_events_config(&mut staged, &spec.pin, token_path)
-                    .map_err(|e| format!("{e:#}"))?;
-            }
-            SeatEventsEffect::ApplyLegacyPi { token_path } => {
-                hc::apply_pi_events_config(&mut staged, &spec.project, &spec.pin, token_path)
-                    .map_err(|e| format!("{e:#}"))?;
             }
         }
     }
@@ -10403,7 +10374,7 @@ mod prepare_seat_events_tests {
             "pi strict schema forbids sessionDelivery"
         );
 
-        // DaemonPump + None/ClaudeLegacyHook
+        // DaemonPump and doorbell-only None are the only non-plugin rows.
         assert_eq!(
             plan_seat_events(&test_spec(&state, "SeatOne", EventsClient::DaemonPump)),
             vec![SeatEventsEffect::EnsureToken {
@@ -10411,16 +10382,6 @@ mod prepare_seat_events_tests {
             }]
         );
         assert!(plan_seat_events(&test_spec(&state, "SeatOne", EventsClient::None)).is_empty());
-        assert!(
-            plan_seat_events(&test_spec(
-                &state,
-                "SeatOne",
-                EventsClient::ClaudeLegacyHook {
-                    plugin_rel_dir: "flywheel/plugins/claude-flywheel"
-                }
-            ))
-            .is_empty()
-        );
     }
 
     #[test]

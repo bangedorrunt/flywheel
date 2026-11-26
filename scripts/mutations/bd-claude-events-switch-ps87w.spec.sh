@@ -16,9 +16,7 @@ mutation "C1  claude row reverts to ClaudeLegacyHook" \
     find='        events_client: EventsClient::Plugin(EventsPlugin::ClaudePlugin {
             plugin_rel_dir: CLAUDE_EVENTS_PLUGIN_REL,
         }),' \
-    replace='        events_client: EventsClient::ClaudeLegacyHook {
-            plugin_rel_dir: "flywheel/plugins/claude-flywheel",
-        },'
+    replace='        events_client: EventsClient::None,'
 
 mutation "C2  claude plan drops the split into two watches" \
     file=src/cmd/spawn.rs \

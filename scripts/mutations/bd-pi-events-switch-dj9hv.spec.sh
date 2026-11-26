@@ -12,7 +12,7 @@ mutation "P1  pi row reverts to LegacyBridge" \
     file=src/harness_registry.rs \
     expect=prepare_seat_events_claude_and_pi_live_registry_use_two_watches_without_session_delivery \
     find='        events_client: EventsClient::Plugin(EventsPlugin::PiExtension),' \
-    replace='        events_client: EventsClient::LegacyBridge(EventsPlugin::PiExtension),'
+    replace='        events_client: EventsClient::None,'
 
 mutation "P2  pi plan drops the split into two watches" \
     file=src/cmd/spawn.rs \

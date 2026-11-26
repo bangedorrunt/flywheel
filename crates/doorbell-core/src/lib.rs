@@ -1110,6 +1110,29 @@ pub enum DoorbellAction {
 /// checkpoint log in toron-core. Serialization is a CAPABILITY here, not a
 /// behaviour change: every field is a plain map/set of primitives, so a
 /// round trip is exact. The reducer stays pure and untouched.
+/// Why a drain was parked. `None` is a normal idle drain; `TimedOut` means the
+/// events door missed its ack bound and the wake must be typed on fallback.
+/// The wire form stays a bool so journals written before this split still load.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(from = "bool", into = "bool")]
+pub enum EventsFallback {
+    #[default]
+    None,
+    TimedOut,
+}
+
+impl From<bool> for EventsFallback {
+    fn from(value: bool) -> Self {
+        if value { Self::TimedOut } else { Self::None }
+    }
+}
+
+impl From<EventsFallback> for bool {
+    fn from(value: EventsFallback) -> Self {
+        matches!(value, EventsFallback::TimedOut)
+    }
+}
+
 /// A queue moved out of the normal slots at the idle edge, waiting for a
 /// toron READ taken at drain time (bd-ba4nl). `stamp_us` is the drain time.
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -1117,7 +1140,7 @@ pub struct Draining {
     pub stamp_us: u64,
     pub wakes: Vec<QueuedWake>,
     #[serde(default)]
-    pub events_fallback: bool,
+    pub events_fallback: EventsFallback,
 }
 
 /// How long a drain waits for the toron read before ringing toward delivery.
@@ -1529,12 +1552,14 @@ pub fn tick(model: &DoorbellModel, msg: &DoorbellMsg) -> (DoorbellModel, Vec<Doo
                     defer_events_door_mail(
                         &mut next,
                         &mut actions,
-                        &pin,
-                        key.clone(),
-                        queue_thread.clone(),
-                        line_out.clone(),
-                        watch_id(line),
-                        us,
+                        MailFoldInput::new(
+                            &pin,
+                            key.clone(),
+                            queue_thread.clone(),
+                            line_out.clone(),
+                            watch_id(line),
+                            Some(us),
+                        ),
                     );
                     continue;
                 }
@@ -1604,12 +1629,14 @@ pub fn tick(model: &DoorbellModel, msg: &DoorbellMsg) -> (DoorbellModel, Vec<Doo
                 route_or_queue(
                     &mut next,
                     &mut actions,
-                    &pin,
-                    key.clone(),
-                    queue_thread.clone(),
-                    line_out.clone(),
-                    watch_id(line),
-                    created_us,
+                    MailFoldInput::new(
+                        &pin,
+                        key.clone(),
+                        queue_thread.clone(),
+                        line_out.clone(),
+                        watch_id(line),
+                        created_us,
+                    ),
                 );
             }
         }
@@ -1625,12 +1652,14 @@ pub fn tick(model: &DoorbellModel, msg: &DoorbellMsg) -> (DoorbellModel, Vec<Doo
             route_or_queue(
                 &mut next,
                 &mut actions,
-                pin,
-                event_id.clone(),
-                None,
-                line.clone(),
-                Some(event_id.clone()),
-                None,
+                MailFoldInput::new(
+                    pin,
+                    event_id.clone(),
+                    None,
+                    line.clone(),
+                    Some(event_id.clone()),
+                    None,
+                ),
             );
         }
         DoorbellMsg::EventsGap { pin } => {
@@ -1732,7 +1761,11 @@ pub fn tick(model: &DoorbellModel, msg: &DoorbellMsg) -> (DoorbellModel, Vec<Doo
                         Draining {
                             stamp_us: *now_us,
                             wakes: taken,
-                            events_fallback: events_door,
+                            events_fallback: if events_door {
+                                EventsFallback::TimedOut
+                            } else {
+                                EventsFallback::None
+                            },
                         },
                     );
                 } else {
@@ -1779,7 +1812,7 @@ pub fn tick(model: &DoorbellModel, msg: &DoorbellMsg) -> (DoorbellModel, Vec<Doo
                     continue;
                 };
                 next.cursor_inflight.remove(&pin);
-                if slot.events_fallback
+                if slot.events_fallback == EventsFallback::TimedOut
                     && next.statuses.get(&pin).map(String::as_str) != Some("idle")
                 {
                     next.queues.entry(pin).or_default().extend(slot.wakes);
@@ -1797,7 +1830,7 @@ pub fn tick(model: &DoorbellModel, msg: &DoorbellMsg) -> (DoorbellModel, Vec<Doo
                 // pass an ordinary wake for the same pin through a lost claim.
                 let fallback_event_id = slot.wakes.iter().find_map(|w| w.event_id.clone());
                 ring_draining(&mut next, &mut actions, &pin, slot.wakes, None);
-                if events_fallback {
+                if events_fallback == EventsFallback::TimedOut {
                     actions.push(DoorbellAction::Audit {
                         kind: "events-ack-timeout".into(),
                         pin: pin.clone(),
@@ -1851,7 +1884,7 @@ pub fn tick(model: &DoorbellModel, msg: &DoorbellMsg) -> (DoorbellModel, Vec<Doo
                 if !expired.is_empty() {
                     let slot = next.draining.entry(pin.clone()).or_default();
                     slot.stamp_us = *now_us;
-                    slot.events_fallback = true;
+                    slot.events_fallback = EventsFallback::TimedOut;
                     slot.wakes.extend(expired);
                     if next.cursor_inflight.insert(pin.clone()) {
                         actions.push(DoorbellAction::ReadToronCursor { pin });
@@ -1955,7 +1988,7 @@ pub fn tick(model: &DoorbellModel, msg: &DoorbellMsg) -> (DoorbellModel, Vec<Doo
                     }
                 }
                 if !deliverable.is_empty() {
-                    if slot.events_fallback
+                    if slot.events_fallback == EventsFallback::TimedOut
                         && next.statuses.get(pin).map(String::as_str) != Some("idle")
                     {
                         next.queues
@@ -1972,7 +2005,7 @@ pub fn tick(model: &DoorbellModel, msg: &DoorbellMsg) -> (DoorbellModel, Vec<Doo
                         }
                         let fallback_event_id = deliverable.iter().find_map(|w| w.event_id.clone());
                         ring_draining(&mut next, &mut actions, pin, deliverable, None);
-                        if slot.events_fallback {
+                        if slot.events_fallback == EventsFallback::TimedOut {
                             actions.push(DoorbellAction::Audit {
                                 kind: "events-ack-timeout".into(),
                                 pin: pin.clone(),
@@ -1994,17 +2027,50 @@ pub fn tick(model: &DoorbellModel, msg: &DoorbellMsg) -> (DoorbellModel, Vec<Doo
     (next, actions)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn defer_events_door_mail(
-    next: &mut DoorbellModel,
-    actions: &mut Vec<DoorbellAction>,
-    pin: &str,
+/// The directed inputs of a mail fold, bundled once at the call site (FW-15).
+#[derive(Debug, Clone)]
+struct MailFoldInput {
+    pin: String,
     key: String,
     thread: Option<String>,
     line: String,
     event_id: Option<String>,
-    created_us: i64,
+    created_us: Option<i64>,
+}
+
+impl MailFoldInput {
+    fn new(
+        pin: &str,
+        key: String,
+        thread: Option<String>,
+        line: String,
+        event_id: Option<String>,
+        created_us: Option<i64>,
+    ) -> Self {
+        Self {
+            pin: pin.to_string(),
+            key,
+            thread,
+            line,
+            event_id,
+            created_us,
+        }
+    }
+}
+
+fn defer_events_door_mail(
+    next: &mut DoorbellModel,
+    actions: &mut Vec<DoorbellAction>,
+    input: MailFoldInput,
 ) {
+    let MailFoldInput {
+        pin,
+        key,
+        thread,
+        line,
+        event_id,
+        created_us,
+    } = input;
     let project = next.project.clone();
     if next.rung.contains(&key) && !key.is_empty() {
         actions.push(DoorbellAction::Audit {
@@ -2014,9 +2080,9 @@ fn defer_events_door_mail(
         });
         return;
     }
-    let queue = next.queues.entry(pin.to_string()).or_default();
+    let queue = next.queues.entry(pin.clone()).or_default();
     let fold = queue_line(queue, key, thread, line.clone(), event_id);
-    tag_source(queue, pin, &project, Some(created_us));
+    tag_source(queue, &pin, &project, created_us);
     actions.push(DoorbellAction::Audit {
         kind: match fold {
             Queued::Fresh => "events_deferred",
@@ -2053,10 +2119,18 @@ fn finish_inbox_item(
         && next.events_door_pins.contains(pin)
         && let Some(us) = created_us
     {
-        defer_events_door_mail(next, actions, pin, key, thread, line_out, None, us);
+        defer_events_door_mail(
+            next,
+            actions,
+            MailFoldInput::new(pin, key, thread, line_out, None, Some(us)),
+        );
         return;
     }
-    route_or_queue(next, actions, pin, key, thread, line_out, None, created_us);
+    route_or_queue(
+        next,
+        actions,
+        MailFoldInput::new(pin, key, thread, line_out, None, created_us),
+    );
 }
 
 /// Ring one composed line for a set of dequeued wakes (bd-ba4nl).
@@ -2086,24 +2160,23 @@ fn ring_draining(
 /// Idle/done panes get a Prompt now; blocked+act-now prompts while
 /// blocked+routine digests with a reason (bd-zawk G6); working panes queue
 /// (drained on the next working -> idle|done|blocked PlaneStatus).
-// The eight arguments are the fold's directed inputs (model, actions, pin,
-// key, thread, line, event id, created time); bundling them would allocate a
-// struct at every one of the eight call sites for no behavioural gain.
-#[allow(clippy::too_many_arguments)]
 fn route_or_queue(
     next: &mut DoorbellModel,
     actions: &mut Vec<DoorbellAction>,
-    pin: &str,
-    key: String,
-    thread: Option<String>,
-    line: String,
-    event_id: Option<String>,
-    created_us: Option<i64>,
+    input: MailFoldInput,
 ) {
+    let MailFoldInput {
+        pin,
+        key,
+        thread,
+        line,
+        event_id,
+        created_us,
+    } = input;
     let project = next.project.clone();
     let status = next
         .statuses
-        .get(pin)
+        .get(&pin)
         .map(String::as_str)
         .unwrap_or("unknown");
     if !key.is_empty() && next.rung.contains(&key) {
@@ -2141,18 +2214,18 @@ fn route_or_queue(
         // One plain-language notice per blocked episode: the captain learns
         // which seat is held and on what, without a notice on every ring.
         let kind = agent_text::blocked_kind(&line).to_string();
-        if !next.blocked_episode.contains_key(pin) {
+        if !next.blocked_episode.contains_key(&pin) {
             next.blocked_episode.insert(pin.to_string(), kind.clone());
             actions.push(DoorbellAction::Audit {
                 kind: "blocked_notice".into(),
                 pin: pin.to_string(),
-                detail: agent_text::blocked_notice(pin, &kind),
+                detail: agent_text::blocked_notice(&pin, &kind),
             });
         }
         let queue = next.queues.entry(pin.to_string()).or_default();
         queue_line(queue, key, thread, line.clone(), event_id.clone());
-        tag_source(queue, pin, &project, created_us);
-    } else if next.unroutable.contains(pin) {
+        tag_source(queue, &pin, &project, created_us);
+    } else if next.unroutable.contains(&pin) {
         actions.push(DoorbellAction::Digest {
             pin: pin.to_string(),
             line,
@@ -2175,7 +2248,7 @@ fn route_or_queue(
         }
         let queue = next.queues.entry(pin.to_string()).or_default();
         let fold = queue_line(queue, key, thread, line.clone(), event_id.clone());
-        tag_source(queue, pin, &project, created_us);
+        tag_source(queue, &pin, &project, created_us);
         actions.push(DoorbellAction::Audit {
             kind: match fold {
                 Queued::Fresh => "queued",
@@ -2361,7 +2434,7 @@ mod tests {
                 Draining {
                     stamp_us: now_us - DRAIN_CURSOR_BOUND_US - 1,
                     wakes: Vec::new(),
-                    events_fallback: true,
+                    events_fallback: EventsFallback::TimedOut,
                 },
             );
             let (next, actions) = tick(&m, &DoorbellMsg::Sweep { now_us });
@@ -2391,7 +2464,7 @@ mod tests {
                 Draining {
                     stamp_us: now_us - DRAIN_CURSOR_BOUND_US - 1,
                     wakes: Vec::new(),
-                    events_fallback: true,
+                    events_fallback: EventsFallback::TimedOut,
                 },
             );
             m
@@ -2919,12 +2992,14 @@ mod tests {
         route_or_queue(
             &mut model,
             &mut first,
-            "BlueRidge",
-            wake_key(line),
-            None,
-            line.to_string(),
-            None,
-            None,
+            MailFoldInput::new(
+                "BlueRidge",
+                wake_key(line),
+                None,
+                line.to_string(),
+                None,
+                None,
+            ),
         );
         let notices = |actions: &[DoorbellAction]| {
             actions
@@ -2947,12 +3022,14 @@ mod tests {
         route_or_queue(
             &mut model,
             &mut second,
-            "BlueRidge",
-            wake_key("[wake] more mail"),
-            None,
-            "[wake] more mail".to_string(),
-            None,
-            None,
+            MailFoldInput::new(
+                "BlueRidge",
+                wake_key("[wake] more mail"),
+                None,
+                "[wake] more mail".to_string(),
+                None,
+                None,
+            ),
         );
         assert_eq!(notices(&second), 0, "no notice on every ring: {second:?}");
 
@@ -2971,12 +3048,14 @@ mod tests {
         route_or_queue(
             &mut model,
             &mut third,
-            "BlueRidge",
-            wake_key("[wake] new episode"),
-            None,
-            "[wake] new episode".to_string(),
-            None,
-            None,
+            MailFoldInput::new(
+                "BlueRidge",
+                wake_key("[wake] new episode"),
+                None,
+                "[wake] new episode".to_string(),
+                None,
+                None,
+            ),
         );
         assert_eq!(notices(&third), 1, "a new episode notices again: {third:?}");
     }
@@ -3241,12 +3320,7 @@ mod tests {
         route_or_queue(
             &mut model,
             &mut actions,
-            "BlueRidge",
-            wake_key(&line),
-            None,
-            line,
-            None,
-            None,
+            MailFoldInput::new("BlueRidge", wake_key(&line), None, line, None, None),
         );
         let ring = super::composed_ring(&model.queues["BlueRidge"]);
         assert!(ring.contains("--project flywheel") && ring.contains("--as BlueRidge"));
@@ -4391,12 +4465,14 @@ mod tests {
         route_or_queue(
             &mut model,
             &mut actions,
-            "BlueRidge",
-            wake_key("[wake] Urgent mail. Read it with: toron next"),
-            None,
-            "[wake] Urgent mail. Read it with: toron next".to_string(),
-            None,
-            None,
+            MailFoldInput::new(
+                "BlueRidge",
+                wake_key("[wake] Urgent mail. Read it with: toron next"),
+                None,
+                "[wake] Urgent mail. Read it with: toron next".to_string(),
+                None,
+                None,
+            ),
         );
         assert!(
             matches!(&actions[..], [DoorbellAction::Prompt { pin, .. }] if pin == "BlueRidge"),
@@ -4419,16 +4495,18 @@ mod tests {
         route_or_queue(
             &mut model,
             &mut actions,
-            "BlueRidge",
-            wake_key(
-                "[wake] New message in the team room. Read it with: toron channel read"
-                    .to_string()
-                    .as_str(),
+            MailFoldInput::new(
+                "BlueRidge",
+                wake_key(
+                    "[wake] New message in the team room. Read it with: toron channel read"
+                        .to_string()
+                        .as_str(),
+                ),
+                None,
+                "[wake] New message in the team room. Read it with: toron channel read".to_string(),
+                None,
+                None,
             ),
-            None,
-            "[wake] New message in the team room. Read it with: toron channel read".to_string(),
-            None,
-            None,
         );
         assert!(
             actions
@@ -4447,12 +4525,14 @@ mod tests {
         route_or_queue(
             &mut model,
             &mut urgent,
-            "BlueRidge",
-            wake_key("[wake] Urgent mail. Read it with: toron next"),
-            None,
-            "[wake] Urgent mail. Read it with: toron next".to_string(),
-            None,
-            None,
+            MailFoldInput::new(
+                "BlueRidge",
+                wake_key("[wake] Urgent mail. Read it with: toron next"),
+                None,
+                "[wake] Urgent mail. Read it with: toron next".to_string(),
+                None,
+                None,
+            ),
         );
         assert!(
             !urgent
@@ -4464,16 +4544,18 @@ mod tests {
         route_or_queue(
             &mut model,
             &mut routine,
-            "BlueRidge",
-            wake_key(
-                "[wake] New message in the team room. Read it with: toron channel read"
-                    .to_string()
-                    .as_str(),
+            MailFoldInput::new(
+                "BlueRidge",
+                wake_key(
+                    "[wake] New message in the team room. Read it with: toron channel read"
+                        .to_string()
+                        .as_str(),
+                ),
+                None,
+                "[wake] New message in the team room. Read it with: toron channel read".to_string(),
+                None,
+                None,
             ),
-            None,
-            "[wake] New message in the team room. Read it with: toron channel read".to_string(),
-            None,
-            None,
         );
         assert!(
             !routine

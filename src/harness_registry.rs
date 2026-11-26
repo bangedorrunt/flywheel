@@ -86,24 +86,15 @@ pub enum EventsPlugin {
 
 /// How a harness receives MCP Events wakes (`HarnessSpec.events_client`).
 ///
-/// Live rows stay on `LegacyBridge`, `DaemonPump`, `ClaudeLegacyHook`, or
-/// `None` until the switch wave flips each row to `Plugin(...)`.
+/// Every in-seat door is a `Plugin(...)` row; `DaemonPump` is the shared pump
+/// and `None` means doorbell only.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EventsClient {
     /// No MCP Events door; doorbell only.
     None,
-    /// Claude's legacy `claude-flywheel` hook plugin (`--plugin-dir`, no events token).
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "legacy claude hook stays until FW-21 deletes it")
-    )]
-    ClaudeLegacyHook { plugin_rel_dir: &'static str },
     /// Daemon-side `events_source` pump (`gemini`, `grok`, `codex`).
     DaemonPump,
-    /// Legacy per-seat bridge (`opencode` `OPENCODE_CONFIG_CONTENT`, `pi` `PI_CODING_AGENT_DIR`).
-    #[expect(dead_code, reason = "legacy bridges stay until FW-21 deletes them")]
-    LegacyBridge(EventsPlugin),
-    /// Target MCP Events plugin.
+    /// Pinned MCP Events plugin installed into the seat.
     Plugin(EventsPlugin),
 }
 
@@ -111,10 +102,7 @@ impl EventsClient {
     /// True when seats of this harness get a per-pin toron events token at spawn.
     #[must_use]
     pub const fn has_events_door(self) -> bool {
-        matches!(
-            self,
-            Self::DaemonPump | Self::LegacyBridge(_) | Self::Plugin(_)
-        )
+        matches!(self, Self::DaemonPump | Self::Plugin(_))
     }
 
     /// True when the daemon-side `events_source` pump polls toron on the seat's behalf.
@@ -126,15 +114,14 @@ impl EventsClient {
     /// True when the harness runs an in-seat events client (so doorbell defers/tracks it in `events_door_pins`).
     #[must_use]
     pub const fn is_events_door_pin(self) -> bool {
-        matches!(self, Self::LegacyBridge(_) | Self::Plugin(_))
+        matches!(self, Self::Plugin(_))
     }
 
     /// Relative `--plugin-dir` path under `XDG_DATA_HOME`, if any.
     #[must_use]
     pub const fn plugin_rel_dir(self) -> Option<&'static str> {
         match self {
-            Self::ClaudeLegacyHook { plugin_rel_dir }
-            | Self::Plugin(EventsPlugin::ClaudePlugin { plugin_rel_dir }) => Some(plugin_rel_dir),
+            Self::Plugin(EventsPlugin::ClaudePlugin { plugin_rel_dir }) => Some(plugin_rel_dir),
             _ => None,
         }
     }
@@ -459,14 +446,13 @@ pub fn is_events_door_pin(name: &str) -> bool {
     events_client(name).is_events_door_pin()
 }
 
-/// True when `name` uses the legacy pi-style `PI_CODING_AGENT_DIR` events bridge.
+/// True when `name` uses the pi plugin's seat settings path.
 #[cfg(test)]
 #[must_use]
 pub fn is_pi_style_events(name: &str) -> bool {
     matches!(
         events_client(name),
-        EventsClient::LegacyBridge(EventsPlugin::PiExtension)
-            | EventsClient::Plugin(EventsPlugin::PiExtension)
+        EventsClient::Plugin(EventsPlugin::PiExtension)
     )
 }
 

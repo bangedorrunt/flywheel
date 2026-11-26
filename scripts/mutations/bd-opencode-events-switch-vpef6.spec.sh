@@ -12,7 +12,7 @@ mutation "O1  opencode HarnessSpec reverts to LegacyBridge" \
     file=src/harness_registry.rs \
     expect=prepare_seat_events_opencode_live_registry_uses_plugin_with_two_watches \
     find='        events_client: EventsClient::Plugin(EventsPlugin::OpencodeInline),' \
-    replace='        events_client: EventsClient::LegacyBridge(EventsPlugin::OpencodeInline),'
+    replace='        events_client: EventsClient::None,'
 
 mutation "O2  OpencodeInline plan drops urgent_steering (one watch)" \
     file=src/cmd/spawn.rs \

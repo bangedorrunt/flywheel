@@ -54,8 +54,8 @@ mutation "P6  verify_opencode_inline ignores non-empty lastError" \
 mutation "P7  harness_proof_specs drops plugin metadata from HarnessSpec" \
     file=$PROOF \
     expect=events_proof::tests::manifest_lists_target_harnesses_with_exact_plugin_metadata \
-    find='                    ("legacy_bridge", Some(kind), rel_dir, Some(record))' \
-    replace='                    ("legacy_bridge", None, None, None)'
+    find='                    ("plugin", Some(kind), rel_dir, Some(record))' \
+    replace='                    ("plugin", None, None, None)'
 
 mutation "P8  verify_pi_extension accepts a missing subscription id" \
     file=$PROOF \

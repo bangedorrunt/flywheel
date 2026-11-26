@@ -17,11 +17,8 @@ TEST_FILTER=(
 mutation "D1  has_events_door drops DaemonPump" \
     file=src/harness_registry.rs \
     expect=door_table_pins_api_and_events_client_for_all_rows \
-    find='        matches!(
-            self,
-            Self::DaemonPump | Self::LegacyBridge(_) | Self::Plugin(_)
-        )' \
-    replace='        matches!(self, Self::LegacyBridge(_) | Self::Plugin(_))'
+    find='        matches!(self, Self::DaemonPump | Self::Plugin(_))' \
+    replace='        matches!(self, Self::Plugin(_))'
 
 mutation "D2  is_events_only stops reading DaemonPump" \
     file=src/harness_registry.rs \
@@ -37,10 +34,10 @@ mutation "D3  is_events_door_pin includes DaemonPump" \
     file=src/harness_registry.rs \
     expect=events_door_pins_follows_harness_registry_door_table \
     find='    pub const fn is_events_door_pin(self) -> bool {
-        matches!(self, Self::LegacyBridge(_) | Self::Plugin(_))
+        matches!(self, Self::Plugin(_))
     }' \
     replace='    pub const fn is_events_door_pin(self) -> bool {
-        matches!(self, Self::DaemonPump | Self::LegacyBridge(_) | Self::Plugin(_))
+        matches!(self, Self::DaemonPump | Self::Plugin(_))
     }'
 
 mutation "D4  api_session_valid stops reading HarnessSpec.api" \
@@ -51,14 +48,14 @@ mutation "D4  api_session_valid stops reading HarnessSpec.api" \
     replace='    let crate::harness_registry::ApiDoor::Supported { session_prefix, .. } =
         crate::harness_registry::ApiDoor::None'
 
-mutation "D5  opencode legacy preparation drops OPENCODE_CONFIG_CONTENT" \
+mutation "D5  opencode plugin merge drops OPENCODE_CONFIG_CONTENT" \
     file=src/cmd/spawn.rs \
     expect=rex_preparation_mints_0600_token_and_points_seat_config \
-    find='            SeatEventsEffect::ApplyLegacyOpencode { token_path } => {
-                hc::apply_opencode_events_config(&mut staged, &spec.pin, token_path)
+    find='            SeatEventsEffect::MergeOpencodePlugin { package, options } => {
+                hc::apply_opencode_mcp_events_plugin(&mut staged, package, options)
                     .map_err(|e| format!("{e:#}"))?;
             }' \
-    replace='            SeatEventsEffect::ApplyLegacyOpencode { token_path: _ } => {}'
+    replace='            SeatEventsEffect::MergeOpencodePlugin { .. } => {}'
 
 mutation "D6  HC_INJECTABLE re-admits omp" \
     file=src/pane_keep.rs \
