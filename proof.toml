@@ -12,7 +12,7 @@
 
 [[sibling]]
 path = "../toron"
-rev = "e6e8c2e9a92ecbada73c395add55585772e90790"
+rev = "664552709cf3a4bbf13da169205f66ec3a853465"
 
 [[sibling]]
 path = "../elm-effect-rs"
