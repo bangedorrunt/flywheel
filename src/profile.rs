@@ -701,20 +701,7 @@ pub fn normalize_harness_alias(kind: &str) -> String {
 /// Compiled-in harness recipes (empty today — the default backends spawn
 /// known harnesses directly). Seam for `[harness.<name>]` additions.
 pub fn compiled_in_harnesses() -> BTreeMap<String, HarnessConfig> {
-    let mut m = BTreeMap::new();
-    m.insert(
-        "pa".to_string(),
-        HarnessConfig {
-            spawn_cmd: Some("prime-agent --offline".to_string()),
-        },
-    );
-    m.insert(
-        "jcode".to_string(),
-        HarnessConfig {
-            spawn_cmd: Some("jcode".to_string()),
-        },
-    );
-    m
+    BTreeMap::new()
 }
 
 /// One reader for a squad name. A user recipe overrides the compiled-in squad
@@ -1144,21 +1131,14 @@ behavior = "be terse"
             assert!(cat.get(removed).is_none(), "{removed} should be removed");
         }
         assert_eq!(cat.names().len(), 6, "6 job profiles");
+        assert!(cat.get("pa").is_none(), "pa is not a profile");
         assert!(
-            cat.get("pa").is_none(),
-            "pa is a harness recipe, not a profile"
+            cat.harness("pa").is_none(),
+            "pa compiled-in recipe was removed"
         );
-        let h = cat.harness("pa").expect("pa harness recipe");
-        assert_eq!(
-            h.spawn_cmd.as_deref(),
-            Some("prime-agent --offline"),
-            "pa spawn recipe launches the prime-agent TUI"
-        );
-        let jcode = cat.harness("jcode").expect("jcode harness recipe");
-        assert_eq!(
-            jcode.spawn_cmd.as_deref(),
-            Some("jcode"),
-            "jcode spawn recipe launches the jcode TUI"
+        assert!(
+            cat.harness("jcode").is_none(),
+            "jcode compiled-in recipe was removed"
         );
         for (name, expected_harness) in [
             ("oracle", "claude"),
@@ -1285,7 +1265,7 @@ effort = "max"
         let path = tmp_profiles_toml(
             r#"
 [profiles.coder]
-harness = "omp"
+harness = "pi"
 model = "glm-5.2"
 provider = "opencode-go"
 "#,
@@ -1366,7 +1346,7 @@ spawn_cmd = "customx --go"
             cat.canonical_harness("opencode").as_deref(),
             Some("opencode")
         );
-        assert_eq!(cat.canonical_harness("pa").as_deref(), Some("pa"));
+        assert!(cat.canonical_harness("pa").is_none());
         assert_eq!(cat.canonical_harness("customx").as_deref(), Some("customx"));
         assert!(cat.canonical_harness("bogus").is_none());
         let known = cat.known_harnesses();
@@ -1679,11 +1659,11 @@ model = "deepseek-v4.1-flash"
         let path = tmp_profiles_toml(
             r#"
 [profiles.coder]
-harness = "jcode"
+harness = "pi"
 model = "muse-spark-1.2-contributor"
 fallback = ["coder-backup", "ghost"]
 [profiles.coder-backup]
-harness = "jcode"
+harness = "pi"
 model = "muse-spark-1.2-contributor"
 "#,
         );
@@ -1695,7 +1675,7 @@ model = "muse-spark-1.2-contributor"
         let path = tmp_profiles_toml(
             r#"
 [profiles.coder]
-harness = "jcode"
+harness = "pi"
 model = "muse-spark-1.2-contributor"
 fallback = ["scout"]
 [profiles.scout]

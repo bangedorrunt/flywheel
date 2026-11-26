@@ -17,7 +17,7 @@ mutation "P2  the plugin manifest stops declaring its module" \
     replace='{ "modules": [] }'
 
 mutation "P3  spawn points --plugin-dir at the wrong path" \
-    file=src/cmd/spawn.rs \
+    file=src/harness_registry.rs \
     expect=proof_claude_plugin_loads_and_installs_to_plugin_dir \
-    find='        format!("{data_home}/flywheel/plugins/claude-flywheel"),' \
-    replace='        format!("{data_home}/flywheel/plugins/other"),'
+    find='            plugin_rel_dir: "flywheel/plugins/claude-flywheel",' \
+    replace='            plugin_rel_dir: "flywheel/plugins/other",'

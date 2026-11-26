@@ -6,11 +6,11 @@
 CARGO_ARGS=(-p flywheel --bin flywheel)
 TEST_FILTER=(only_events_door_harnesses_get_a_token spawn_mints_a_per_pin_token_before_launch respawning_one_seat_never_revokes_another_seat_token spawn_loop_provisions_a_token_through_the_seam rex_preparation_mints_0600_token_and_points_seat_config both_spawn_paths_call_events_preparation)
 
-mutation "T1  no harness gets an events token" \
-    file=src/cmd/spawn.rs \
+mutation "T1  opencode loses its events door" \
+    file=src/harness_registry.rs \
     expect=only_events_door_harnesses_get_a_token \
-    find='    || matches!(canonical.as_str(), "opencode" | "pi" | "omp")' \
-    replace='    || matches!(canonical.as_str(), "no-such-harness")'
+    find='        events_client: EventsClient::LegacyBridge(EventsPlugin::OpencodeInline),' \
+    replace='        events_client: EventsClient::None,'
 
 mutation "T2  an expired token is never rotated" \
     file=src/cmd/spawn.rs \

@@ -1248,12 +1248,12 @@ mod tests {
             assert!(degraded, "{harness}: plan must degrade");
         }
         for phase in ["resolve", "review", "ship"] {
-            let (_, degraded) = phase_launch_args("omp", phase);
-            assert!(degraded, "omp {phase}: no mechanic -> degraded");
+            let (_, degraded) = phase_launch_args("pi", phase);
+            assert!(degraded, "pi {phase}: no mechanic -> degraded");
             let (_, degraded) = phase_launch_args("opencode", phase);
             assert!(degraded, "opencode {phase}: no mechanic -> degraded");
         }
-        let (args, degraded) = phase_launch_args("omp", "brainstorm");
+        let (args, degraded) = phase_launch_args("pi", "brainstorm");
         assert_eq!(args, [] as [String; 0]);
         assert!(degraded);
     }

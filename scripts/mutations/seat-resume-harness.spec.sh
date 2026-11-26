@@ -28,8 +28,8 @@ mutation "R2  pi continues nothing" \
 mutation "R3  resume drops the Claude plugin" \
     file=src/seat_resume.rs \
     expect=claude_resume_keeps_the_seat_plugin \
-    find='    args.extend(crate::cmd::spawn::claude_plugin_args(harness));' \
-    replace='    let _ = crate::cmd::spawn::claude_plugin_args(harness);'
+    find='    args.extend(crate::harness_registry::plugin_dir_args(harness));' \
+    replace='    let _ = crate::harness_registry::plugin_dir_args(harness);'
 
 mutation "R4  gemini is no longer deprecated" \
     file=src/harness_registry.rs \

@@ -3326,9 +3326,9 @@ mod tests {
 
     #[test]
     fn spawn_registry_dedupe_keeps_a_live_identity_on_its_own_pane() {
-        let first = SpawnEntry::profiled("w1:p1", "one", "coder", "omp", Some("I1".into()));
-        let moved = SpawnEntry::profiled("w1:p2", "two", "coder", "omp", Some("I1".into()));
-        let final_row = SpawnEntry::profiled("w1:p2", "three", "coder", "omp", Some("I2".into()));
+        let first = SpawnEntry::profiled("w1:p1", "one", "coder", "pi", Some("I1".into()));
+        let moved = SpawnEntry::profiled("w1:p2", "two", "coder", "pi", Some("I1".into()));
+        let final_row = SpawnEntry::profiled("w1:p2", "three", "coder", "pi", Some("I2".into()));
         let kept = dedupe_spawn_entries(vec![first, moved, final_row]);
         assert!(
             kept.iter()
@@ -3354,18 +3354,13 @@ mod tests {
     fn spawn_registry_reads_the_current_row_for_a_pane() {
         let _g = crate::config::test_state_home();
         let project = "registry-dedupe";
-        let stale = SpawnEntry::profiled(
-            "w1:p1",
-            "old-name",
-            "coder",
-            "omp",
-            Some("stale-pin".into()),
-        );
+        let stale =
+            SpawnEntry::profiled("w1:p1", "old-name", "coder", "pi", Some("stale-pin".into()));
         let current = SpawnEntry::profiled(
             "w1:p1",
             "new-name",
             "coder",
-            "omp",
+            "pi",
             Some("current-pin".into()),
         );
         save_spawn_registry(project, &[stale, current]).expect("save registry");
@@ -3511,7 +3506,7 @@ mod tests {
         fn crew_recipients_identity_wins_sender_excluded_dedup() {
             let entries = vec![
                 entry("flywheel-flywheel-oc", Some("FoggyDesert")),
-                entry("flywheel-flywheel-omp", Some("NobleMoose")),
+                entry("flywheel-flywheel-pi", Some("NobleMoose")),
                 entry("flywheel-flywheel-oc2", Some("FoggyDesert")),
                 entry("legacy-no-id", None),
             ];
@@ -4604,7 +4599,7 @@ mod loops_sidecar_tests {
                 pane_id: "w2A:p1".into(),
                 name: "crew-wf-planner-1".into(),
                 profile: Some("planner".into()),
-                harness: Some("omp".into()),
+                harness: Some("pi".into()),
                 model: None,
                 model_pin: None,
                 effort: None,
@@ -4690,7 +4685,7 @@ mod loops_sidecar_tests {
         );
         assert_eq!(load_spawn_registry(&p), vec![e], "provenance round-trips");
 
-        let bare = SpawnEntry::profiled("w2B:p2", "crew-wf-coder-1", "coder", "omp", None);
+        let bare = SpawnEntry::profiled("w2B:p2", "crew-wf-coder-1", "coder", "pi", None);
         save_spawn_registry(&p, std::slice::from_ref(&bare)).unwrap();
         let raw = std::fs::read_to_string(spawn_registry_file(&p)).unwrap();
         assert!(!raw.contains("model_pin"), "None pin stays absent: {raw}");
@@ -4718,7 +4713,7 @@ mod loops_sidecar_tests {
         let path = spawn_registry_file(&p);
         std::fs::write(
             &path,
-            r#"[{"pane_id":"w9:p1","name":"flywheel-x-oc2","profile":"coder","harness":"omp"}]"#,
+            r#"[{"pane_id":"w9:p1","name":"flywheel-x-oc2","profile":"coder","harness":"pi"}]"#,
         )
         .unwrap();
         let loaded = load_spawn_registry(&p);

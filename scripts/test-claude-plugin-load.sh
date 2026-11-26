@@ -49,8 +49,9 @@ pass "stack.sh installs the plugin to the --plugin-dir path, dry-run is inert"
 
 # The spawn argv must use the SAME path constant, or a seat loads nothing.
 spawn="$ROOT/src/cmd/spawn.rs"
-grep -qF 'agent_args.extend(claude_plugin_args(&kind));' "$spawn" \
-  || fail "spawn does not pass --plugin-dir to Claude seats"
-grep -qF 'format!("{data_home}/flywheel/plugins/claude-flywheel"),' "$spawn" \
-  || fail "spawn's --plugin-dir path drifted from the installed path"
+registry="$ROOT/src/harness_registry.rs"
+grep -qF 'agent_args.extend(crate::harness_registry::plugin_dir_args(&kind));' "$spawn" \
+  || fail "spawn does not pass --plugin-dir via harness_registry"
+grep -qF 'plugin_rel_dir: "flywheel/plugins/claude-flywheel",' "$registry" \
+  || fail "harness_registry --plugin-dir path drifted from the installed path"
 pass "spawn --plugin-dir matches the installed plugin path"

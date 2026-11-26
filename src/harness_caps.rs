@@ -154,13 +154,11 @@ fn hc_pane_caps(harness: &'static str) -> HarnessCaps {
         hook: None,
         verified_by: None,
         inject: Capability::supported(SINK_WITNESS),
-        // bd-f888z: opencode rides session.prompt; bd-64qoy: antigravity rides
-        // `agy agentapi send-message` when a conversation id was captured at
-        // spawn. Every other hc pane still types.
-        api: match harness {
-            "opencode" => Capability::supported("opencode_wake_rides_the_session_api"),
-            "antigravity" => Capability::supported("antigravity_wake_rides_the_agentapi"),
-            _ => Capability::unsupported(Fallback::Explicit),
+        api: match crate::harness_registry::api_door(harness) {
+            crate::harness_registry::ApiDoor::Supported { verified_by, .. } => {
+                Capability::supported(verified_by)
+            }
+            crate::harness_registry::ApiDoor::None => Capability::unsupported(Fallback::Explicit),
         },
         interrupt: Capability::supported(SINK_SHAPE_WITNESS),
         steer: Capability::unsupported(Fallback::Mail),
@@ -306,14 +304,14 @@ pub fn wake_route(kind: &str, hook_installed: bool) -> WakeRoute {
 /// matches the harness that produced it (bd-f888z opencode `ses…`, bd-64qoy
 /// antigravity `agy:<conversation>`). A bogus value cannot hijack the route.
 pub fn api_session_valid(kind: &str, session: Option<&str>) -> bool {
-    let canonical = crate::harness_registry::canonical(kind);
+    let crate::harness_registry::ApiDoor::Supported { session_prefix, .. } =
+        crate::harness_registry::api_door(kind)
+    else {
+        return false;
+    };
     session.is_some_and(|s| {
         let s = s.trim();
-        match canonical.as_str() {
-            "opencode" => s.starts_with("ses") && s.len() > 3,
-            "antigravity" => s.starts_with("agy:") && s.len() > "agy:".len(),
-            _ => false,
-        }
+        s.starts_with(session_prefix) && s.len() > session_prefix.len()
     })
 }
 

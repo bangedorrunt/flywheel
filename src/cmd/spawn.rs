@@ -204,7 +204,7 @@ pub(crate) fn cmd_add_rex(
             }
             let identity = mail_identity.as_deref().unwrap_or(&name);
             let (mut add_args, env_model_pin) = add_model_launch(&kind, model)?;
-            add_args.extend(claude_plugin_args(&kind));
+            add_args.extend(crate::harness_registry::plugin_dir_args(&kind));
             add_args.extend(crew_card_args_for(
                 &kind,
                 default_crew_card_path().as_deref(),
@@ -1313,28 +1313,6 @@ pub(crate) fn with_recorded_harness(mut entry: state::SpawnEntry, kind: &str) ->
     entry
 }
 
-/// bd-f888z: opencode v2 accepts `--session/-s <id>` ("continue, or create if
-/// it does not exist"). Mint a unique session for each opencode seat so its
-/// wakes can ride `session.prompt` instead of typing into the TUI. bd-edva3:
-/// antigravity's conversation id is learned from the SEAT by a PreInvocation
-/// hook, never from the spawner's environment. Other seats get `None`.
-/// bd-4n2bn: harnesses whose seats take the pi-style per-seat agentDir
-/// events bridge. omp is a pi fork honoring PI_CODING_AGENT_DIR (verified
-/// in the omp 18.2.5 binary strings); opencode has its own config path.
-pub(crate) fn pi_style_events_kind(kind: &str) -> bool {
-    matches!(kind, "pi" | "omp")
-}
-
-/// bd-rrlo2: harnesses whose seats get a per-pin events token minted at
-/// spawn. Config-file bridges (opencode, pi/omp) and the pump's
-/// events-only seats (gemini/antigravity/grok/codex); every other kind
-/// keeps the doorbell fallback and no token file.
-pub(crate) fn has_events_door(kind: &str) -> bool {
-    let canonical = crate::harness_registry::canonical(kind);
-    crate::events_source::events_only_harness(&canonical)
-        || matches!(canonical.as_str(), "opencode" | "pi" | "omp")
-}
-
 /// bd-rrlo2: outcome of the spawn-time token ensure, for logs and tests.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SeatTokenOutcome {
@@ -1394,7 +1372,7 @@ pub(crate) fn provision_seat_events_token<C: crate::events_tokens::TokenCli>(
     pin: &str,
     now_us: i64,
 ) {
-    if !has_events_door(kind) {
+    if !crate::harness_registry::has_events_door(kind) {
         return;
     }
     if let Err(e) = ensure_seat_events_token(cli, state_dir, project, pin, now_us) {
@@ -1438,12 +1416,14 @@ pub(crate) fn prepare_seat_events_before_launch<C: crate::events_tokens::TokenCl
         );
         return;
     }
-    let configured = if kind == "opencode" {
-        hc::apply_opencode_events_config(pane_env, pin, &token_path)
-    } else if pi_style_events_kind(kind) {
-        hc::apply_pi_events_config(pane_env, project, pin, &token_path)
-    } else {
-        return;
+    let configured = match crate::harness_registry::events_client(kind) {
+        crate::harness_registry::EventsClient::LegacyBridge(
+            crate::harness_registry::EventsPlugin::OpencodeInline,
+        ) => hc::apply_opencode_events_config(pane_env, pin, &token_path),
+        crate::harness_registry::EventsClient::LegacyBridge(
+            crate::harness_registry::EventsPlugin::PiExtension,
+        ) => hc::apply_pi_events_config(pane_env, project, pin, &token_path),
+        _ => return,
     };
     if let Err(err) = configured {
         eprintln!("flywheel: warn: events config for {pin}: {err}; doorbell fallback");
@@ -1497,22 +1477,6 @@ fn session_seed() -> (u32, u128, u64) {
         .unwrap_or(0);
     let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     (std::process::id(), now, seq)
-}
-
-/// Claude's flywheel plugin rides each seat from the installed data dir
-/// (bd-9os20/bd-mdpfr); other harnesses take nothing.
-pub(crate) fn claude_plugin_args(kind: &str) -> Vec<String> {
-    if crate::harness_registry::canonical(kind) != "claude" {
-        return vec![];
-    }
-    let data_home = std::env::var("XDG_DATA_HOME").unwrap_or_else(|_| {
-        let home = std::env::var("HOME").unwrap_or_default();
-        format!("{home}/.local/share")
-    });
-    vec![
-        "--plugin-dir".to_string(),
-        format!("{data_home}/flywheel/plugins/claude-flywheel"),
-    ]
 }
 
 /// Deliver `crew-card.md` via each harness's system-prompt carrier so crew
@@ -2378,7 +2342,7 @@ projects available: {}",
                     &mut pane_env,
                 );
             }
-            agent_args.extend(claude_plugin_args(&kind));
+            agent_args.extend(crate::harness_registry::plugin_dir_args(&kind));
             agent_args.extend(crew_card_args_for(
                 &kind,
                 default_crew_card_path().as_deref(),
@@ -3771,15 +3735,12 @@ mod spawn_profile_plan_tests {
         assert_eq!(args, vec!["--session-id", sid.as_str()]);
     }
 
-    /// bd-4n2bn: omp seats ride the pi-style agentDir bridge (same env the
-    /// fork honors); every other kind keeps the doorbell fallback.
     #[test]
-    fn omp_seats_take_the_pi_style_events_bridge() {
-        assert!(super::pi_style_events_kind("pi"));
-        assert!(super::pi_style_events_kind("omp"));
+    fn pi_seats_take_the_pi_style_events_bridge() {
+        assert!(crate::harness_registry::is_pi_style_events("pi"));
         for kind in ["opencode", "oc", "claude", "codex", "grok", ""] {
             assert!(
-                !super::pi_style_events_kind(kind),
+                !crate::harness_registry::is_pi_style_events(kind),
                 "{kind} keeps its own path"
             );
         }
@@ -3807,17 +3768,19 @@ mod spawn_profile_plan_tests {
             "opencode",
             "oc",
             "pi",
-            "omp",
             "gemini",
             "antigravity",
             "grok",
             "codex",
         ] {
-            assert!(super::has_events_door(kind), "{kind} has an events door");
+            assert!(
+                crate::harness_registry::has_events_door(kind),
+                "{kind} has an events door"
+            );
         }
         for kind in ["claude", "codex-unknown", "", "Muse"] {
             assert!(
-                !super::has_events_door(kind),
+                !crate::harness_registry::has_events_door(kind),
                 "{kind} keeps the doorbell fallback"
             );
         }
@@ -3842,7 +3805,7 @@ mod spawn_profile_plan_tests {
             ("gemini", "GemSeat"),
             ("claude", "ClaudeSeat"),
         ] {
-            if !super::has_events_door(kind) {
+            if !crate::harness_registry::has_events_door(kind) {
                 continue;
             }
             let outcome =
@@ -4201,80 +4164,6 @@ mod spawn_profile_plan_tests {
         let (args, pin) = (&plan.args, &plan.model);
         assert_eq!(pin, "zai/glm-5.3");
         assert_eq!(*args, vec!["--model", "zai/glm-5.3"]);
-    }
-
-    /// bd-t2z0b: an omp spawn plan with no version names the pinned pi-fork
-    /// build (18.2.5), and the repo's `mise.toml` pins that same build so the
-    /// shim resolves it for the live seat. A drift between the two is a bug:
-    /// the seat would launch a build whose PI_CODING_AGENT_DIR support was
-    /// never verified.
-    #[test]
-    fn omp_with_no_version_uses_the_pinned_default() {
-        let _g = lock_env();
-        let dir = tempfile::TempDir::new().expect("temp dir");
-        unsafe { std::env::set_var("XDG_CONFIG_HOME", dir.path()) };
-        let plan =
-            profile_launch_plan("omp", &profile("omp", "zai/glm-5.3"), None).expect("omp plan");
-        assert_eq!(
-            plan.version.as_deref(),
-            Some(crate::harness_registry::OMP_DEFAULT_VERSION),
-            "a bare omp spawn must record the pinned default version"
-        );
-        let mise = std::fs::read_to_string(format!("{}/mise.toml", env!("CARGO_MANIFEST_DIR")))
-            .expect("repo mise.toml");
-        assert!(
-            mise.contains(&format!(
-                "github:can1357/oh-my-pi\" = \"{}\"",
-                crate::harness_registry::OMP_DEFAULT_VERSION
-            )),
-            "mise.toml must pin the same omp build OMP_DEFAULT_VERSION names"
-        );
-        // Other harnesses carry no tool-version pin.
-        let pi = profile_launch_plan("pi", &profile("pi", "zai/glm-5.3"), None).expect("pi plan");
-        assert!(
-            pi.version.is_none(),
-            "no guessed version for an unpinned harness"
-        );
-    }
-
-    /// bd-omp-pin-wrong-cwd-ivool: the verify names this test. The pinned build
-    /// travels in the launch command, independent of the seat's cwd.
-    #[test]
-    fn omp_version_pin_survives_a_foreign_cwd() {
-        let binary = crate::harness_launch_binary("omp");
-        assert!(
-            binary.contains(&format!(
-                "github:can1357/oh-my-pi@{}",
-                crate::harness_registry::OMP_DEFAULT_VERSION
-            )),
-            "the omp launch must name the verified build: {binary}"
-        );
-        let cmd = crate::pane::rex_env_command(&Default::default(), "omp", &[]);
-        assert!(
-            cmd.contains(crate::harness_registry::OMP_DEFAULT_VERSION),
-            "the rex launch path must carry the pin too: {cmd}"
-        );
-    }
-
-    /// bd-omp-pin: a seat launched from ANY project dir names the pinned omp
-    /// build explicitly, so mise never falls back to a cwd-less PATH omp.
-    #[test]
-    fn omp_pin_survives_a_foreign_project_cwd() {
-        let binary = crate::harness_launch_binary("omp");
-        assert!(
-            binary.contains(&format!(
-                "github:can1357/oh-my-pi@{}",
-                crate::harness_registry::OMP_DEFAULT_VERSION
-            )),
-            "the launch names the verified build, not a bare `omp`: {binary}"
-        );
-        let cmd = crate::pane::rex_env_command(&Default::default(), "omp", &["--flag".into()]);
-        assert!(
-            cmd.contains(crate::harness_registry::OMP_DEFAULT_VERSION),
-            "the rex launch carries the pin too: {cmd}"
-        );
-        // Other harnesses keep their plain binary name.
-        assert_eq!(crate::harness_launch_binary("pi"), "pi");
     }
 
     /// STRICT routing: a profile model that is NOT a registry id fails the

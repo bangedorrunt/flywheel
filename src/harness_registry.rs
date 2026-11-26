@@ -55,18 +55,86 @@ pub const SLOT_CHEAP: &str = "cheap";
 pub const SLOT_STANDARD: &str = "standard";
 pub const SLOT_PREMIUM: &str = "premium";
 
-/// bd-t2z0b: the pinned omp build. 18.2.5 is the pi fork whose binary was
-/// verified to honour `PI_CODING_AGENT_DIR`, which the events bridge rides.
-/// `mise.toml` pins the same version so the shim resolves it for a live seat.
-pub const OMP_DEFAULT_VERSION: &str = "18.2.5";
+/// Fallback API wake door for a harness (used when primary MCP Events
+/// is absent or unacknowledged).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApiDoor {
+    None,
+    Supported {
+        /// Test function name in `harness_caps.rs` or `pane_write.rs` proving this API door.
+        verified_by: &'static str,
+        /// Required prefix of a valid recorded session id.
+        session_prefix: &'static str,
+    },
+}
 
-/// The pinned tool version a harness launches when its profile names none.
-/// `None` for every harness without a verified pin — never a guessed default.
-#[must_use]
-pub fn pinned_version(harness: &str) -> Option<&'static str> {
-    match harness {
-        "omp" => Some(OMP_DEFAULT_VERSION),
-        _ => None,
+/// Real plugin config shape for a harness's MCP Events client.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EventsPlugin {
+    /// opencode: inline `OPENCODE_CONFIG_CONTENT.plugins[{package, options}]`.
+    OpencodeInline,
+    /// claude: `--plugin-dir` + `MCP_EVENTS_CONFIG` + `MCP_EVENTS_STATE_DIR`.
+    #[allow(dead_code)] // constructed by switch wave (bd-claude-events-switch-ps87w)
+    ClaudePlugin {
+        /// Relative plugin dir under `XDG_DATA_HOME`.
+        plugin_rel_dir: &'static str,
+    },
+    /// antigravity: `MCP_EVENTS_CONFIG` + per-seat `MCP_EVENTS_STATE_DIR` / `MCP_EVENTS_DATA_DIR`.
+    #[allow(dead_code)] // constructed by switch wave (bd-agy-events-switch-9l3su)
+    AgyBridge,
+    /// pi: `PI_MCP_EVENTS_CONFIG` + per-seat `stateDir`.
+    PiExtension,
+}
+
+/// How a harness receives MCP Events wakes (`HarnessSpec.events_client`).
+///
+/// Live rows stay on `LegacyBridge`, `DaemonPump`, `ClaudeLegacyHook`, or
+/// `None` until the switch wave flips each row to `Plugin(...)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EventsClient {
+    /// No MCP Events door; doorbell only.
+    None,
+    /// Claude's legacy `claude-flywheel` hook plugin (`--plugin-dir`, no events token).
+    ClaudeLegacyHook { plugin_rel_dir: &'static str },
+    /// Daemon-side `events_source` pump (`gemini`, `antigravity`, `grok`, `codex`).
+    DaemonPump,
+    /// Legacy per-seat bridge (`opencode` `OPENCODE_CONFIG_CONTENT`, `pi` `PI_CODING_AGENT_DIR`).
+    LegacyBridge(EventsPlugin),
+    /// Target MCP Events plugin (next wave — no live row selects this yet).
+    #[allow(dead_code)] // constructed by switch wave (bd-*-events-switch-*)
+    Plugin(EventsPlugin),
+}
+
+impl EventsClient {
+    /// True when seats of this harness get a per-pin toron events token at spawn.
+    #[must_use]
+    pub const fn has_events_door(self) -> bool {
+        matches!(
+            self,
+            Self::DaemonPump | Self::LegacyBridge(_) | Self::Plugin(_)
+        )
+    }
+
+    /// True when the daemon-side `events_source` pump polls toron on the seat's behalf.
+    #[must_use]
+    pub const fn is_events_only(self) -> bool {
+        matches!(self, Self::DaemonPump)
+    }
+
+    /// True when the harness runs an in-seat events client (so doorbell defers/tracks it in `events_door_pins`).
+    #[must_use]
+    pub const fn is_events_door_pin(self) -> bool {
+        matches!(self, Self::LegacyBridge(_) | Self::Plugin(_))
+    }
+
+    /// Relative `--plugin-dir` path under `XDG_DATA_HOME`, if any.
+    #[must_use]
+    pub const fn plugin_rel_dir(self) -> Option<&'static str> {
+        match self {
+            Self::ClaudeLegacyHook { plugin_rel_dir }
+            | Self::Plugin(EventsPlugin::ClaudePlugin { plugin_rel_dir }) => Some(plugin_rel_dir),
+            _ => None,
+        }
     }
 }
 
@@ -108,6 +176,10 @@ pub struct HarnessSpec {
     pub session: SessionResume,
     /// The harness that replaces this one. A launch warns once.
     pub deprecated_for: Option<&'static str>,
+    /// Fallback API wake door when primary MCP Events is absent or unacked.
+    pub api: ApiDoor,
+    /// Primary MCP Events client shape and live routing tier.
+    pub events_client: EventsClient,
 }
 
 /// How a seat's harness session survives a move to a new pane.
@@ -161,6 +233,11 @@ pub const REGISTRY: &[HarnessSpec] = &[
         hc_target: Some("opencode"),
         phase_plan: (&["--agent", "plan"], false),
         phase_implement: (&["--agent", "build"], false),
+        api: ApiDoor::Supported {
+            verified_by: "opencode_wake_rides_the_session_api",
+            session_prefix: "ses",
+        },
+        events_client: EventsClient::LegacyBridge(EventsPlugin::OpencodeInline),
     },
     HarnessSpec {
         canonical: "pi",
@@ -177,6 +254,8 @@ pub const REGISTRY: &[HarnessSpec] = &[
         hc_target: Some("pi"),
         phase_plan: (&[], true),
         phase_implement: (&[], false),
+        api: ApiDoor::None,
+        events_client: EventsClient::LegacyBridge(EventsPlugin::PiExtension),
     },
     HarnessSpec {
         canonical: "grok",
@@ -193,6 +272,8 @@ pub const REGISTRY: &[HarnessSpec] = &[
         hc_target: Some("grok"),
         phase_plan: (&["--permission-mode", "plan"], false),
         phase_implement: (&[], false),
+        api: ApiDoor::None,
+        events_client: EventsClient::DaemonPump,
     },
     HarnessSpec {
         canonical: "codex",
@@ -209,6 +290,8 @@ pub const REGISTRY: &[HarnessSpec] = &[
         hc_target: Some("codex"),
         phase_plan: (&[], true),
         phase_implement: (&[], false),
+        api: ApiDoor::None,
+        events_client: EventsClient::DaemonPump,
     },
     HarnessSpec {
         canonical: "claude",
@@ -228,6 +311,10 @@ pub const REGISTRY: &[HarnessSpec] = &[
         hc_target: Some("claude"),
         phase_plan: (&[], true),
         phase_implement: (&[], false),
+        api: ApiDoor::None,
+        events_client: EventsClient::ClaudeLegacyHook {
+            plugin_rel_dir: "flywheel/plugins/claude-flywheel",
+        },
     },
     HarnessSpec {
         canonical: "fx",
@@ -244,6 +331,8 @@ pub const REGISTRY: &[HarnessSpec] = &[
         hc_target: None,
         phase_plan: (&[], true),
         phase_implement: (&[], false),
+        api: ApiDoor::None,
+        events_client: EventsClient::None,
     },
     HarnessSpec {
         canonical: "antigravity",
@@ -262,6 +351,11 @@ pub const REGISTRY: &[HarnessSpec] = &[
         hc_target: Some("antigravity-cli"),
         phase_plan: (&["--mode", "plan"], false),
         phase_implement: (&[], false),
+        api: ApiDoor::Supported {
+            verified_by: "antigravity_wake_rides_the_agentapi",
+            session_prefix: "agy:",
+        },
+        events_client: EventsClient::DaemonPump,
     },
     HarnessSpec {
         canonical: "gemini",
@@ -281,6 +375,8 @@ pub const REGISTRY: &[HarnessSpec] = &[
         hc_target: None,
         phase_plan: (&[], true),
         phase_implement: (&[], false),
+        api: ApiDoor::None,
+        events_client: EventsClient::DaemonPump,
     },
 ];
 
@@ -329,6 +425,68 @@ pub fn implied_slot(name: &str) -> Option<&'static str> {
 #[must_use]
 pub fn is_coupled(name: &str) -> bool {
     spec(name).is_some_and(|s| s.coupled)
+}
+
+/// Fallback API door for `name` (or `ApiDoor::None` when unknown).
+#[must_use]
+pub fn api_door(name: &str) -> ApiDoor {
+    spec(&canonical(name)).map_or(ApiDoor::None, |s| s.api)
+}
+
+/// Primary MCP Events client shape for `name` (or `EventsClient::None` when unknown).
+#[must_use]
+pub fn events_client(name: &str) -> EventsClient {
+    spec(&canonical(name)).map_or(EventsClient::None, |s| s.events_client)
+}
+
+/// True when seats of `name` get a per-pin toron events token at spawn.
+#[must_use]
+pub fn has_events_door(name: &str) -> bool {
+    events_client(name).has_events_door()
+}
+
+/// True when `name` receives events via the daemon-side `events_source` pump.
+#[must_use]
+pub fn is_events_only(name: &str) -> bool {
+    events_client(name).is_events_only()
+}
+
+/// True when `name` runs an in-seat events client (recorded in `events_door_pins`).
+#[must_use]
+pub fn is_events_door_pin(name: &str) -> bool {
+    events_client(name).is_events_door_pin()
+}
+
+/// True when `name` uses the legacy pi-style `PI_CODING_AGENT_DIR` events bridge.
+#[cfg(test)]
+#[must_use]
+pub fn is_pi_style_events(name: &str) -> bool {
+    matches!(
+        events_client(name),
+        EventsClient::LegacyBridge(EventsPlugin::PiExtension)
+    )
+}
+
+/// `--plugin-dir` launch args for `name`, resolved against `data_home`.
+#[must_use]
+pub fn plugin_dir_args_with_data_home(name: &str, data_home: &str) -> Vec<String> {
+    let Some(rel) = events_client(name).plugin_rel_dir() else {
+        return Vec::new();
+    };
+    vec!["--plugin-dir".to_string(), format!("{data_home}/{rel}")]
+}
+
+/// `--plugin-dir` launch args for `name` using `XDG_DATA_HOME` or `$HOME/.local/share`.
+#[must_use]
+pub fn plugin_dir_args(name: &str) -> Vec<String> {
+    if events_client(name).plugin_rel_dir().is_none() {
+        return Vec::new();
+    }
+    let data_home = std::env::var("XDG_DATA_HOME").unwrap_or_else(|_| {
+        let home = std::env::var("HOME").unwrap_or_default();
+        format!("{home}/.local/share")
+    });
+    plugin_dir_args_with_data_home(name, &data_home)
 }
 
 /// Every spelling the registry accepts, canonical names first.
@@ -699,29 +857,110 @@ mod tests {
         );
     }
 
-    /// bd-6setu.1, second relationship: `profile::compiled_in_harnesses` holds
-    /// RECIPE spawn commands for harnesses the registry does not declare. That
-    /// is a different domain, so the pin is "no duplicate truth": a name with a
-    /// compiled-in recipe must not also be a registry row.
+    /// bd-6setu.1, second relationship: `profile::compiled_in_harnesses` is
+    /// empty after removing `jcode` and `pa`, and any user-added recipe must
+    /// not duplicate a registry row.
     #[test]
     fn compiled_in_recipe_harnesses_are_not_registry_rows() {
         let recipes = crate::profile::compiled_in_harnesses();
         assert!(
-            !recipes.is_empty(),
-            "the recipe set is the point of the test"
+            recipes.is_empty(),
+            "jcode and pa compiled-in recipes were removed: {recipes:?}"
         );
-        for (name, config) in &recipes {
+        for spec in REGISTRY {
             assert!(
-                spec(name).is_none(),
-                "{name}: a recipe row and a registry row would be two truths"
-            );
-            assert!(
-                config
-                    .spawn_cmd
-                    .as_deref()
-                    .is_some_and(|c| !c.trim().is_empty()),
-                "{name}: a compiled-in harness without a spawn command launches nothing"
+                !recipes.contains_key(spec.canonical),
+                "{}: compiled-in recipe must not duplicate registry row",
+                spec.canonical
             );
         }
+    }
+
+    #[test]
+    fn door_table_pins_api_and_events_client_for_all_rows() {
+        let expected_events: Vec<(&str, bool, bool, bool, bool, bool)> = vec![
+            // (canonical, has_events_door, is_events_only, is_events_door_pin, is_pi_style, has_plugin_dir)
+            ("opencode", true, false, true, false, false),
+            ("pi", true, false, true, true, false),
+            ("grok", true, true, false, false, false),
+            ("codex", true, true, false, false, false),
+            ("claude", false, false, false, false, true),
+            ("fx", false, false, false, false, false),
+            ("antigravity", true, true, false, false, false),
+            ("gemini", true, true, false, false, false),
+        ];
+        for (name, door, only, pin, pi_style, plugin_dir) in expected_events {
+            assert_eq!(has_events_door(name), door, "{name}.has_events_door");
+            assert_eq!(is_events_only(name), only, "{name}.is_events_only");
+            assert_eq!(is_events_door_pin(name), pin, "{name}.is_events_door_pin");
+            assert_eq!(
+                is_pi_style_events(name),
+                pi_style,
+                "{name}.is_pi_style_events"
+            );
+            let args = plugin_dir_args_with_data_home(name, "/data");
+            assert_eq!(
+                !args.is_empty(),
+                plugin_dir,
+                "{name}.plugin_dir_args: {args:?}"
+            );
+            if plugin_dir {
+                assert_eq!(
+                    args,
+                    vec!["--plugin-dir", "/data/flywheel/plugins/claude-flywheel"]
+                );
+            }
+        }
+        // Aliases resolve through canonical before checking doors.
+        assert!(has_events_door("oc"));
+        assert!(is_events_door_pin("oc"));
+        assert!(is_events_only("agy"));
+        assert_eq!(
+            plugin_dir_args_with_data_home("cc", "/data"),
+            vec!["--plugin-dir", "/data/flywheel/plugins/claude-flywheel"]
+        );
+        assert!(!has_events_door("unknown-harness"));
+        assert!(!is_events_only("unknown-harness"));
+        assert!(!is_events_door_pin("unknown-harness"));
+    }
+
+    #[test]
+    fn every_api_door_witness_is_a_real_test() {
+        let caps_src = include_str!("harness_caps.rs");
+        for spec in REGISTRY {
+            match spec.api {
+                ApiDoor::None => {}
+                ApiDoor::Supported {
+                    verified_by,
+                    session_prefix,
+                } => {
+                    assert!(
+                        caps_src.contains(&format!("fn {verified_by}(")),
+                        "{}: api witness {verified_by} not found",
+                        spec.canonical
+                    );
+                    assert!(
+                        !session_prefix.is_empty(),
+                        "{}: api session prefix must be non-empty",
+                        spec.canonical
+                    );
+                }
+            }
+        }
+        assert_eq!(
+            api_door("oc"),
+            ApiDoor::Supported {
+                verified_by: "opencode_wake_rides_the_session_api",
+                session_prefix: "ses",
+            }
+        );
+        assert_eq!(
+            api_door("agy"),
+            ApiDoor::Supported {
+                verified_by: "antigravity_wake_rides_the_agentapi",
+                session_prefix: "agy:",
+            }
+        );
+        assert_eq!(api_door("pi"), ApiDoor::None);
     }
 }

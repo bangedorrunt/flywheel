@@ -1176,29 +1176,27 @@ mod tests {
         let _g = with_config_dir();
         let reg = ModelRegistry::load().expect("load with no file");
         assert!(reg.models.is_empty());
-        assert_eq!(reg.resolve("gpt-5.2", "omp"), "gpt-5.2");
+        assert_eq!(reg.resolve("gpt-5.2", "pi"), "gpt-5.2");
     }
 
-    /// Per-harness injection forms (bd-42fs): opencode + pi + omp get
-    /// the full `provider/model` key (omp's provider catalog needs the
-    /// prefix — verified 2026-08-10); grok gets the bare model id.
+    /// Per-harness injection forms (bd-42fs): opencode + pi get
+    /// the full `provider/model` key; grok gets the bare model id.
     #[test]
     fn flag_for_injects_per_harness() {
         let e = sample_entry();
         let key = "anthropic/claude-sonnet-4";
         assert_eq!(e.flag_for(key, "opencode"), key);
         assert_eq!(e.flag_for(key, "pi"), key);
-        assert_eq!(e.flag_for(key, "omp"), key, "omp needs the provider prefix");
         assert_eq!(e.flag_for(key, "grok"), "claude-sonnet-4");
     }
 
-    /// bd-42fs: an unknown model passes through for omp (no provider entry)
+    /// bd-42fs: an unknown model passes through for pi (no provider entry)
     /// — never blocks, and the effort field is advisory-optional.
     #[test]
     fn effort_field_is_optional_and_resolve_unknown_passes_through() {
         let _g = with_config_dir();
         let reg = ModelRegistry::default();
-        assert_eq!(reg.resolve("no-such-model", "omp"), "no-such-model");
+        assert_eq!(reg.resolve("no-such-model", "pi"), "no-such-model");
         let e = ModelEntry {
             cost_in_per_mtok: 0.0,
             cost_out_per_mtok: 0.0,
@@ -1211,7 +1209,7 @@ mod tests {
         };
         assert_eq!(e.effort.as_deref(), Some("high"));
         assert_eq!(e.fallback.as_deref(), Some("grok/grok-4.5"));
-        assert_eq!(e.flag_for("zai/glm-5.2", "omp"), "zai/glm-5.2");
+        assert_eq!(e.flag_for("zai/glm-5.2", "pi"), "zai/glm-5.2");
     }
 
     /// Known registry id resolves to the injected form — via its full
@@ -1227,7 +1225,7 @@ mod tests {
             "anthropic/claude-sonnet-4"
         );
         assert_eq!(
-            reg.resolve("claude-sonnet-4", "omp"),
+            reg.resolve("claude-sonnet-4", "pi"),
             "anthropic/claude-sonnet-4",
             "bare id falls back to the default provider (bd-1t3j)"
         );
@@ -1295,7 +1293,7 @@ mod tests {
             ModelEntry {
                 cost_in_per_mtok: 2.0,
                 cost_out_per_mtok: 10.0,
-                caps: vec!["omp".into()],
+                caps: vec!["pi".into()],
                 fallback: None,
                 effort: None,
                 tier: None,
@@ -1552,28 +1550,28 @@ mod tests {
 
         let reg = ModelRegistry::load_routing().expect("routing registry");
         assert_eq!(
-            reg.resolve("opencode-go/deepseek-v4.1-flash", "omp"),
+            reg.resolve("opencode-go/deepseek-v4.1-flash", "pi"),
             "opencode-go/deepseek-v4.1-flash",
             "compiled-in deepseek routes zero-config (composite key)"
         );
         assert_eq!(
-            reg.resolve("deepseek-v4.1-flash", "omp"),
+            reg.resolve("deepseek-v4.1-flash", "pi"),
             "opencode-go/deepseek-v4.1-flash",
             "bare id falls back to the compiled-in default provider"
         );
-        assert_eq!(reg.resolve("glm-5.3", "omp"), "zai/glm-5.3");
+        assert_eq!(reg.resolve("glm-5.3", "pi"), "zai/glm-5.3");
         assert_eq!(reg.resolve("big-pickle", "opencode"), "opencode/big-pickle");
         std::fs::create_dir_all(path.parent().expect("parent")).expect("config dir");
         fs::write(&path, "[models.\"my-gateway/deepseek-v4.1-flash\"]\n")
             .expect("write user models.toml");
         let reg = ModelRegistry::load_routing().expect("reload routing");
         assert_eq!(
-            reg.resolve("deepseek-v4.1-flash", "omp"),
+            reg.resolve("deepseek-v4.1-flash", "pi"),
             "my-gateway/deepseek-v4.1-flash",
             "user entry wins over compiled-in"
         );
         assert_eq!(
-            reg.resolve("glm-5.3", "omp"),
+            reg.resolve("glm-5.3", "pi"),
             "zai/glm-5.3",
             "other default intact"
         );
@@ -1748,19 +1746,19 @@ mod tests {
         let _ = fs::remove_file(&path);
         let reg = ModelRegistry::load_routing().expect("reg");
 
-        assert_eq!(reg.resolve_strict("", "omp").expect("empty ok"), "");
+        assert_eq!(reg.resolve_strict("", "pi").expect("empty ok"), "");
         assert_eq!(
-            reg.resolve_strict("deepseek-v4.1-flash", "omp")
+            reg.resolve_strict("deepseek-v4.1-flash", "pi")
                 .expect("known ok"),
             "opencode-go/deepseek-v4.1-flash"
         );
         assert_eq!(
-            reg.resolve_strict("no-such-model", "omp")
+            reg.resolve_strict("no-such-model", "pi")
                 .expect("unknown passes through"),
             "no-such-model"
         );
         let err = reg
-            .resolve_strict("big-pickle", "omp")
+            .resolve_strict("big-pickle", "pi")
             .expect_err("caps-excluded must fail");
         assert!(
             err.to_string().contains("not routable"),
@@ -1777,12 +1775,12 @@ mod tests {
         std::fs::create_dir_all(path.parent().expect("parent")).expect("config dir");
         fs::write(
             &path,
-            "[models.\"p/flagship\"]\ncaps = [\"omp\"]\nfallback = \"zai/glm-5.3\"\n",
+            "[models.\"p/flagship\"]\ncaps = [\"pi\"]\nfallback = \"zai/glm-5.3\"\n",
         )
         .expect("write");
         let reg = ModelRegistry::load_routing().expect("reg");
         assert_eq!(
-            reg.resolve_strict("p/flagship", "omp").expect("caps allow"),
+            reg.resolve_strict("p/flagship", "pi").expect("caps allow"),
             "p/flagship"
         );
         assert_eq!(
@@ -1793,7 +1791,7 @@ mod tests {
         );
         fs::write(
             &path,
-            "[models.\"p/flagship\"]\ncaps = [\"omp\"]\nfallback = \"ghost\"\n",
+            "[models.\"p/flagship\"]\ncaps = [\"pi\"]\nfallback = \"ghost\"\n",
         )
         .expect("rewrite");
         let reg = ModelRegistry::load_routing().expect("reg");
@@ -1826,7 +1824,7 @@ mod tests {
             Some("opencode".into())
         );
         assert_eq!(
-            reg.resolve("flash", "omp"),
+            reg.resolve("flash", "pi"),
             "alpha/flash",
             "bare id -> default provider, injected form"
         );
@@ -1872,7 +1870,7 @@ mod tests {
     fn resolve_strict_unknown_provider_passes_through() {
         let reg = reg_with_keys(&["deepseek/deepseek-v4"]);
         assert_eq!(
-            reg.resolve_strict("ghost/deepseek-v4", "omp")
+            reg.resolve_strict("ghost/deepseek-v4", "pi")
                 .expect("unknown provider passes through"),
             "ghost/deepseek-v4"
         );
@@ -2142,7 +2140,7 @@ mod tests {
         let _g = with_config_dir();
         let mut reg = ModelRegistry::load_routing().expect("routing");
         if let Some(e) = reg.models.get_mut("zai/glm-5.3") {
-            e.caps = vec!["omp".into()];
+            e.caps = vec!["fx".into()];
         }
         let (h, m, step) = reg
             .resolve_profile_route_full("pi", "@premium", &[])
@@ -2192,7 +2190,7 @@ mod tests {
         let family_available = reg
             .models
             .keys()
-            .any(|id| reg.caps_permit(id, "pa") && reg.family_of(id) == wanted);
+            .any(|id| reg.caps_permit(id, "fx") && reg.family_of(id) == wanted);
         if family_available {
             assert_eq!(
                 reg.family_of(&model),
@@ -2212,7 +2210,7 @@ mod tests {
         let _g = with_config_dir();
         let reg = ModelRegistry::load_routing().expect("routing");
         assert!(
-            !reg.caps_permit("provider/model-that-was-never-registered", "pa"),
+            !reg.caps_permit("provider/model-that-was-never-registered", "fx"),
             "an unknown id must not be offered as routable by the default rungs"
         );
     }
@@ -2287,7 +2285,7 @@ mod tests {
         let _g = with_config_dir();
         let mut reg = ModelRegistry::load_routing().expect("routing");
         if let Some(e) = reg.models.get_mut("opencode/big-pickle") {
-            e.caps = vec!["omp".into()];
+            e.caps = vec!["fx".into()];
             e.fallback = Some("opencode-go/deepseek-v4.1-flash".into());
         }
         let (h, m, route) = reg
@@ -2668,7 +2666,7 @@ model = "opencode/big-pickle"
             "a non-grok id keeps the caller's harness"
         );
         assert_eq!(
-            reg.route_for("grok/grok-4", "omp"),
+            reg.route_for("grok/grok-4", "pi"),
             FallbackRoute {
                 model_id: "grok/grok-4".into(),
                 harness: "grok".into(),

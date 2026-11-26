@@ -351,7 +351,7 @@ pub(crate) fn tokenless_events_seats(
 ) -> Vec<(String, String, String)> {
     rows.iter()
         .filter(|(_, pin, harness)| {
-            !token_pins.contains(pin) && crate::cmd::spawn::has_events_door(harness)
+            !token_pins.contains(pin) && crate::harness_registry::has_events_door(harness)
         })
         .cloned()
         .collect()
@@ -416,9 +416,6 @@ fn stack_status(cfg: &Config, json_output: bool, check: bool) -> Result<()> {
         probe_bin("flywheel"),
         probe_bin("doorbell"),
         probe_bin("toron"),
-        // bd-t2z0b: report the pinned omp (pi-fork) build. Seats launch from the
-        // project dir, whose mise.toml pins it, so the shim resolves it here.
-        probe_bin("omp"),
     ];
     let installed_hash = binaries[0]
         .path

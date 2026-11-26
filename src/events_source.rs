@@ -86,16 +86,6 @@ pub fn fold_page(
     fold_page_for(deduper, cursor, page, "", pin)
 }
 
-/// Harnesses whose only inbound door is toron events (ADR-0039 D8). Canonical
-/// names; the operator list is gemini, antigravity, grok, codex until each
-/// gains a native door.
-pub fn events_only_harness(kind: &str) -> bool {
-    matches!(
-        crate::harness_registry::canonical(kind).as_str(),
-        "gemini" | "antigravity" | "grok" | "codex"
-    )
-}
-
 /// A journal port for one pump tick: the host appends a file row, a test
 /// records the order in memory.
 pub trait PumpJournal {
@@ -141,7 +131,7 @@ pub fn seats_to_pump(enabled: bool, seats: &[(String, Option<String>, bool)]) ->
     seats
         .iter()
         .filter_map(|(harness, pin, has_token)| {
-            (events_only_harness(harness) && *has_token)
+            (crate::harness_registry::is_events_only(harness) && *has_token)
                 .then(|| pin.clone())
                 .flatten()
         })
@@ -154,6 +144,7 @@ mod tests {
     //! No socket, clock, env or live daemon — a fake Page drives every case.
     use super::*;
     use crate::events_bridge::{BridgeEvent, ChannelNotice, Page};
+    use crate::harness_registry::is_events_only as events_only_harness;
     use doorbell_core::{DoorbellAction, DoorbellModel};
 
     fn page(id: &str, cursor: &str) -> Page {

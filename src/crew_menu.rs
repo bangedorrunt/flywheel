@@ -287,10 +287,10 @@ mod tests {
     #[test]
     fn every_configured_harness_appears() {
         let m = harness_menu(
-            &catalog(&[("a", "oc"), ("b", "gk"), ("c", "pi"), ("d", "omp")]),
+            &catalog(&[("a", "oc"), ("b", "gk"), ("c", "pi"), ("d", "claude")]),
             2,
         );
-        for h in ["opencode", "grok", "pi"] {
+        for h in ["opencode", "grok", "pi", "claude"] {
             assert!(m.offers(h), "{h} is configured and must be offered");
         }
     }

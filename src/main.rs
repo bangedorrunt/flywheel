@@ -5076,7 +5076,7 @@ pub(crate) fn profile_launch_plan(
         args,
         model,
         env_model_pin,
-        version: crate::harness_registry::pinned_version(&harness).map(str::to_string),
+        version: None,
     })
 }
 
@@ -8354,13 +8354,7 @@ fn shell_quote(s: &str) -> String {
 /// from any other project dir would run whatever omp happens to be on PATH.
 /// Resolve the verified build explicitly here, independent of cwd.
 pub(crate) fn harness_launch_binary(kind: &str) -> String {
-    match kind {
-        "omp" => format!(
-            "mise exec github:can1357/oh-my-pi@{} -- omp",
-            crate::harness_registry::OMP_DEFAULT_VERSION
-        ),
-        _ => kind.to_string(),
-    }
+    kind.to_string()
 }
 
 /// Render a `[harness.<name>] spawn_cmd` recipe + launch args into a single

@@ -40,7 +40,7 @@ pub fn resume_launch_args_with_card(
     card_path: Option<&std::path::Path>,
 ) -> Result<Vec<String>> {
     let mut args = resume_args(harness, recorded)?;
-    args.extend(crate::cmd::spawn::claude_plugin_args(harness));
+    args.extend(crate::harness_registry::plugin_dir_args(harness));
     args.extend(crate::cmd::spawn::crew_card_args_for(harness, card_path));
     Ok(args)
 }

@@ -525,9 +525,8 @@ impl RtHost {
             .into_iter()
             .filter_map(|entry| {
                 let pin = entry.mail_identity?;
-                let harness =
-                    crate::harness_registry::canonical(entry.harness.as_deref().unwrap_or(""));
-                matches!(harness.as_str(), "opencode" | "pi").then_some(pin)
+                let harness = entry.harness.as_deref().unwrap_or("");
+                crate::harness_registry::is_events_door_pin(harness).then_some(pin)
             })
             .collect();
         if let Some(pin) = state::load_captain_alias(project) {
@@ -5140,6 +5139,56 @@ mod events_pump_arming_tests {
         assert!(
             window.contains(&expected),
             "the daemon must arm events pumps with the project key"
+        );
+    }
+
+    #[test]
+    fn events_door_pins_follows_harness_registry_door_table() {
+        let _home = crate::config::test_state_home();
+        let project = "events-door-pins-table";
+        let entries = vec![
+            crate::state::SpawnEntry::profiled(
+                "w1:p1",
+                "oc",
+                "coder",
+                "opencode",
+                Some("OcPin".into()),
+            ),
+            crate::state::SpawnEntry::profiled("w1:p2", "pi", "scout", "pi", Some("PiPin".into())),
+            crate::state::SpawnEntry::profiled(
+                "w1:p3",
+                "cc",
+                "planner",
+                "claude",
+                Some("CcPin".into()),
+            ),
+            crate::state::SpawnEntry::profiled(
+                "w1:p4",
+                "gk",
+                "reviewer",
+                "grok",
+                Some("GkPin".into()),
+            ),
+            crate::state::SpawnEntry::profiled(
+                "w1:p5",
+                "ag",
+                "coder",
+                "antigravity",
+                Some("AgPin".into()),
+            ),
+        ];
+        crate::state::save_spawn_registry(project, &entries).expect("save registry");
+        let pins: std::collections::BTreeSet<String> = crate::state::load_spawn_registry(project)
+            .into_iter()
+            .filter_map(|entry| {
+                let pin = entry.mail_identity?;
+                let harness = entry.harness.as_deref().unwrap_or("");
+                crate::harness_registry::is_events_door_pin(harness).then_some(pin)
+            })
+            .collect();
+        assert_eq!(
+            pins,
+            ["OcPin", "PiPin"].into_iter().map(String::from).collect()
         );
     }
 }
