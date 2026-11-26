@@ -299,12 +299,6 @@ const ALLOW: &[(&str, &str, usize, &str)] = &[
         1,
         "cron.rs:529 now_ts helper; callers :118 upsert and :1780 cron_status via CLI list/status are one-shot (OUT)",
     ),
-    (
-        "src/cron.rs",
-        "SystemTime::now",
-        1,
-        "cron.rs:1325 unix_ms helper body (OUT)",
-    ),
 ];
 
 fn repo_root() -> std::path::PathBuf {
