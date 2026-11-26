@@ -5358,7 +5358,7 @@ mod events_pump_arming_tests {
         );
         assert_eq!(
             pins,
-            ["AgPin", "OcPin", "PiPin"]
+            ["AgPin", "CcPin", "OcPin", "PiPin"]
                 .into_iter()
                 .map(String::from)
                 .collect()
