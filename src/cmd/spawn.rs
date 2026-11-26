@@ -1407,9 +1407,9 @@ pub(crate) struct SeatEventsSpec {
     pub toron_mcp_url: String,
     pub opencode_plugin_package: String,
     /// Operator pi settings, read at the edge; the plan stays pure.
-    /// Read at the spawn edge: Ok({}) means no operator settings file, Err is
-    /// an unset HOME, an IO error or a parse error and fails the seat open.
-    pub pi_operator_settings: Result<serde_json::Value, String>,
+    /// Read at the spawn edge for pi seats only. Ok({}) means no operator
+    /// settings file; Err fails that seat open. Other harnesses get None.
+    pub pi_operator_settings: Option<Result<serde_json::Value, String>>,
     /// Live-proof only: per-seat opt-in delivery log. Fleet seats get None.
     pub delivery_log: Option<std::path::PathBuf>,
 }
@@ -1564,8 +1564,12 @@ fn split_mail_watches_without_session_delivery(content: &mut serde_json::Value) 
 pub(crate) fn plan_seat_events(spec: &SeatEventsSpec) -> Vec<SeatEventsEffect> {
     use crate::harness_registry::{EventsClient, EventsPlugin};
 
-    // A bad operator settings read is decided at the edge; no door is wired.
-    if spec.pi_operator_settings.is_err() {
+    // Only a pi seat carries a settings read; a bad one wires no door.
+    if spec
+        .pi_operator_settings
+        .as_ref()
+        .is_some_and(|settings| settings.is_err())
+    {
         return Vec::new();
     }
 
@@ -1685,7 +1689,11 @@ pub(crate) fn plan_seat_events(spec: &SeatEventsSpec) -> Vec<SeatEventsEffect> {
                     });
                     effects.push(SeatEventsEffect::WritePiSeatSettings {
                         agent_dir: agent_dir.clone(),
-                        operator: spec.pi_operator_settings.clone().unwrap_or_default(),
+                        operator: spec
+                            .pi_operator_settings
+                            .clone()
+                            .and_then(Result::ok)
+                            .unwrap_or_default(),
                         plugin: crate::harness_registry::pi_plugin_path(&spec.data_home),
                     });
                     effects.push(SeatEventsEffect::SetEnv {
@@ -1794,7 +1802,7 @@ pub(crate) fn prepare_seat_events<C: crate::events_tokens::TokenCli>(
     now_us: i64,
     pane_env: &mut BTreeMap<String, String>,
 ) {
-    if let Err(err) = &spec.pi_operator_settings {
+    if let Some(Err(err)) = &spec.pi_operator_settings {
         eprintln!(
             "flywheel: warn: seat events preparation for {} failed: {err}; using doorbell fallback",
             spec.pin
@@ -1808,6 +1816,15 @@ pub(crate) fn prepare_seat_events<C: crate::events_tokens::TokenCli>(
             spec.pin
         );
     }
+}
+
+/// Only the pi plugin reads the operator's `~/.pi/agent/settings.json`; other
+/// harnesses must keep their events door even if that file is corrupt.
+fn uses_pi_settings(kind: &str) -> bool {
+    crate::harness_registry::events_client(kind)
+        == crate::harness_registry::EventsClient::Plugin(
+            crate::harness_registry::EventsPlugin::PiExtension,
+        )
 }
 
 /// One preparation step for BOTH spawn paths: mint the per-pin token, then
@@ -1848,13 +1865,16 @@ pub(crate) fn prepare_seat_events_before_launch<C: crate::events_tokens::TokenCl
                 sanitize_seat_segment(pin)
             ))
         });
-    let pi_settings_path = std::path::Path::new(&home).join(".pi/agent/settings.json");
-    let pi_operator_settings = match std::fs::read_to_string(&pi_settings_path) {
-        Ok(text) => serde_json::from_str(&text)
-            .map_err(|e| format!("parse {}: {e}", pi_settings_path.display())),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(serde_json::json!({})),
-        Err(e) => Err(format!("read {}: {e}", pi_settings_path.display())),
-    };
+    let pi_operator_settings = uses_pi_settings(kind).then(|| {
+        let path = std::path::Path::new(&home).join(".pi/agent/settings.json");
+        match std::fs::read_to_string(&path) {
+            Ok(text) => {
+                serde_json::from_str(&text).map_err(|e| format!("parse {}: {e}", path.display()))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(serde_json::json!({})),
+            Err(e) => Err(format!("read {}: {e}", path.display())),
+        }
+    });
     let spec = SeatEventsSpec {
         project: project.to_string(),
         pin: pin.to_string(),
@@ -10183,10 +10203,10 @@ mod prepare_seat_events_tests {
             data_home: PathBuf::from("/data"),
             toron_mcp_url: "http://127.0.0.1:18080/mcp".to_string(),
             opencode_plugin_package: "/data/flywheel/plugins/opencode-mcp-events".to_string(),
-            pi_operator_settings: Ok(serde_json::json!({
+            pi_operator_settings: Some(Ok(serde_json::json!({
                 "model": "seat-model",
                 "packages": ["npm:@sanity-labs/pi-mcp-events"],
-            })),
+            }))),
             delivery_log: None,
         }
     }
@@ -10655,6 +10675,20 @@ mod prepare_seat_events_tests {
         assert!(
             corrupt_env.is_empty(),
             "a corrupt settings file fails open with no events env: {corrupt_env:?}"
+        );
+
+        let mut claude_env = BTreeMap::new();
+        super::prepare_seat_events_before_launch(
+            &cli,
+            &state,
+            "claude",
+            "demo",
+            Some("CcCorrupt"),
+            &mut claude_env,
+        );
+        assert!(
+            claude_env.contains_key("MCP_EVENTS_CONFIG"),
+            "a corrupt pi settings file must not cut events for claude: {claude_env:?}"
         );
     }
 

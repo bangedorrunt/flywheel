@@ -47,9 +47,21 @@ mutation "C7  non-array packages returns Ok instead of an error" \
 mutation "C8  a corrupt settings file maps back to {}" \
     file=src/cmd/spawn.rs \
     expect=pi_settings_read_errors_fail_open_without_events_env \
-    find='        Ok(text) => serde_json::from_str(&text)
-            .map_err(|e| format!("parse {}: {e}", pi_settings_path.display())),' \
-    replace='        Ok(text) => Ok(serde_json::from_str(&text).unwrap_or_else(|_| serde_json::json!({}))),'
+    find='                serde_json::from_str(&text).map_err(|e| format!("parse {}: {e}", path.display()))' \
+    replace='                Ok(serde_json::from_str(&text).unwrap_or_else(|_| serde_json::json!({})))'
+
+mutation "C9  pi settings gate applies to every harness" \
+    file=src/cmd/spawn.rs \
+    expect=pi_settings_read_errors_fail_open_without_events_env \
+    find='fn uses_pi_settings(kind: &str) -> bool {
+    crate::harness_registry::events_client(kind)
+        == crate::harness_registry::EventsClient::Plugin(
+            crate::harness_registry::EventsPlugin::PiExtension,
+        )
+}' \
+    replace='fn uses_pi_settings(_kind: &str) -> bool {
+    true
+}'
 
 mutation "C6  the pi seat agent dir effect is dropped" \
     file=src/cmd/spawn.rs \
