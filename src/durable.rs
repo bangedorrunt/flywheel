@@ -6931,6 +6931,40 @@ mod spawn_journal_tests {
 
 #[cfg(test)]
 mod spawn_marker_tests {
+    use super::*;
+    use std::sync::Arc;
+
+    #[test]
+    fn a_failed_marker_write_bumps_the_loop_counter() {
+        let _guard = crate::config::lock_env();
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("flywheel"), "blocker").expect("blocker");
+        let previous = std::env::var_os("XDG_STATE_HOME");
+        unsafe { std::env::set_var("XDG_STATE_HOME", dir.path()) };
+        let failures = Arc::new(AtomicUsize::new(0));
+        let mut invoked = HashSet::new();
+        let outcome = spawn_graph_vehicle(
+            "demo",
+            "bd-marker-fail",
+            "wf",
+            "marker failure",
+            Some("true"),
+            &mut invoked,
+            &failures,
+        );
+        if let Some(value) = previous {
+            unsafe { std::env::set_var("XDG_STATE_HOME", value) };
+        } else {
+            unsafe { std::env::remove_var("XDG_STATE_HOME") };
+        }
+        assert!(matches!(outcome.expect("spawn"), VehicleOutcome::Spawned));
+        assert_eq!(
+            failures.load(Ordering::Relaxed),
+            1,
+            "a failed marker write must reach the shared counter"
+        );
+    }
+
     #[test]
     fn graph_marker_is_written_after_a_successful_spawn() {
         let src = include_str!("durable.rs");

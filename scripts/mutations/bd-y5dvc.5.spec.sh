@@ -4,6 +4,7 @@
 CARGO_ARGS=(-p flywheel --bin flywheel)
 TEST_FILTER=(
     graph_marker_is_written_after_a_successful_spawn
+    a_failed_marker_write_bumps_the_loop_counter
     graph_spawn_effect_retries_with_a_new_ordinal_key
     graph_spawn_journal_decisions_live_in_the_loop
     b2_dispatch_only_starts_from_idle
@@ -33,6 +34,13 @@ mutation "FB2-R3  spawn effect answers without invoking the provider" \
 mutation "FB2-R2  marker write error discarded" \
     file=src/durable.rs \
     expect=graph_marker_is_written_after_a_successful_spawn \
+    find='        note_journal_failure(marker_failures, "graph marker", e);' \
+    replace='        let _ = e;'
+
+# The marker-write failure must reach the shared counter.
+mutation "FB2-R11  marker failure audit dropped" \
+    file=src/durable.rs \
+    expect=a_failed_marker_write_bumps_the_loop_counter \
     find='        note_journal_failure(marker_failures, "graph marker", e);' \
     replace='        let _ = e;'
 
