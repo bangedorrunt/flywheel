@@ -17,7 +17,7 @@ mutation "P1  a plaintext token env replaces the file path" \
 mutation "P3  a pi seat falls back to the doorbell" \
     file=src/harness_registry.rs \
     expect=pi_seats_take_the_pi_style_events_bridge \
-    find='        events_client: EventsClient::LegacyBridge(EventsPlugin::PiExtension),' \
+    find='        events_client: EventsClient::Plugin(EventsPlugin::PiExtension),' \
     replace='        events_client: EventsClient::None,'
 
 mutation "P2  the seat settings no longer load the extension" \

@@ -101,6 +101,7 @@ pub enum EventsClient {
     /// Daemon-side `events_source` pump (`gemini`, `grok`, `codex`).
     DaemonPump,
     /// Legacy per-seat bridge (`opencode` `OPENCODE_CONFIG_CONTENT`, `pi` `PI_CODING_AGENT_DIR`).
+    #[expect(dead_code, reason = "legacy bridges stay until FW-21 deletes them")]
     LegacyBridge(EventsPlugin),
     /// Target MCP Events plugin.
     Plugin(EventsPlugin),
@@ -256,7 +257,7 @@ pub const REGISTRY: &[HarnessSpec] = &[
         phase_plan: (&[], true),
         phase_implement: (&[], false),
         api: ApiDoor::None,
-        events_client: EventsClient::LegacyBridge(EventsPlugin::PiExtension),
+        events_client: EventsClient::Plugin(EventsPlugin::PiExtension),
     },
     HarnessSpec {
         canonical: "grok",
@@ -465,6 +466,7 @@ pub fn is_pi_style_events(name: &str) -> bool {
     matches!(
         events_client(name),
         EventsClient::LegacyBridge(EventsPlugin::PiExtension)
+            | EventsClient::Plugin(EventsPlugin::PiExtension)
     )
 }
 

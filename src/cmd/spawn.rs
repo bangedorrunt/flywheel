@@ -1666,14 +1666,15 @@ pub(crate) fn plan_seat_events(spec: &SeatEventsSpec) -> Vec<SeatEventsEffect> {
                     });
                 }
                 EventsPlugin::PiExtension => {
-                    let content = toron_events_config(
+                    let mut content = toron_events_config(
                         &spec.project,
                         &spec.toron_mcp_url,
                         &seat_state_dir,
-                        None,
+                        Some(&token_path),
                         false,
                         false,
                     );
+                    split_mail_watches_without_session_delivery(&mut content);
                     effects.push(SeatEventsEffect::WriteJsonConfig {
                         path: seat_config_path.clone(),
                         content,
@@ -10317,9 +10318,17 @@ mod prepare_seat_events_tests {
             content.get("payload").is_none(),
             "strict schema omits payload"
         );
+        assert_eq!(
+            content["servers"]["toron"]["tokenFile"],
+            expected_token.display().to_string()
+        );
+        let pi_watches = content["watches"].as_array().expect("pi watches");
+        assert_eq!(pi_watches.len(), 2, "{pi_watches:?}");
+        assert_eq!(pi_watches[0]["arguments"]["importance"], "urgent");
+        assert_eq!(pi_watches[1]["arguments"]["importance_not"], "urgent");
         assert!(
-            content["servers"]["toron"].get("tokenFile").is_none(),
-            "strict schema omits tokenFile"
+            pi_watches[0].get("sessionDelivery").is_none(),
+            "pi strict schema forbids sessionDelivery"
         );
 
         // DaemonPump + None/ClaudeLegacyHook
@@ -10456,6 +10465,8 @@ mod prepare_seat_events_tests {
         )
         .expect("parse pi config");
         assert_eq!(pi_cfg["watches"][0]["name"], "mail.addressed");
+        assert_eq!(pi_cfg["watches"].as_array().expect("pi watches").len(), 2);
+        assert!(pi_cfg["servers"]["toron"].get("tokenFile").is_some());
         assert!(pi_cfg.get("payload").is_none());
     }
 
@@ -10674,8 +10685,10 @@ mod prepare_seat_events_tests {
         let _home = crate::config::test_state_home();
         let state = crate::config::state_dir();
         let cli = FakeMint::ok();
-        {
-            let (kind, pin, key) = ("claude", "LiveClaudePlugin", "MCP_EVENTS_CONFIG");
+        for (kind, pin, key) in [
+            ("claude", "LiveClaudePlugin", "MCP_EVENTS_CONFIG"),
+            ("pi", "LivePiPlugin", "PI_MCP_EVENTS_CONFIG"),
+        ] {
             let mut env = BTreeMap::new();
             super::prepare_seat_events_before_launch(
                 &cli,
