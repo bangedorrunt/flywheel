@@ -15,6 +15,11 @@ use crate::config::Config;
 use crate::hc::{Client, StreamOutcome, Subscription};
 use crate::{config, doorbell, state, workspace};
 use doorbell_rt::{BrainMsg, Effect, FileStore, Host};
+
+#[cfg(test)]
+fn fixed_clock() -> Arc<dyn crate::authority::Clock> {
+    Arc::new(crate::authority::FixedClock { now: 1_700_000_000 })
+}
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -280,9 +285,13 @@ fn spawn_events_pumps(cfg: &Config, project: &str, tx: &mpsc::Sender<BrainMsg>) 
 
 /// Hook-reported turn state beats the plane's screen-derived status while it
 /// is fresh; a stale/missing report leaves the status untouched.
-fn apply_hook_turn_state(project: &str, updates: &mut [BrainMsg]) {
+fn apply_hook_turn_state(
+    project: &str,
+    updates: &mut [BrainMsg],
+    clock: &Arc<dyn crate::authority::Clock>,
+) {
     let state_dir = config::state_dir();
-    let now = crate::turn_hooks::now_us();
+    let now = clock.now_micros();
     for msg in updates.iter_mut() {
         if let BrainMsg::PlaneStatus { pin, status, .. } = msg
             && let Some(turn) = crate::turn_hooks::read_turn(&state_dir, project, pin)
@@ -490,7 +499,23 @@ impl RtHost {
         workspace: &str,
         brain_tx: mpsc::Sender<BrainMsg>,
     ) -> anyhow::Result<Self> {
-        let now = unix_now();
+        Self::new_with_clock(
+            cfg,
+            project,
+            workspace,
+            brain_tx,
+            Arc::new(crate::authority::SystemClock),
+        )
+    }
+
+    fn new_with_clock(
+        cfg: Config,
+        project: &str,
+        workspace: &str,
+        brain_tx: mpsc::Sender<BrainMsg>,
+        clock: Arc<dyn crate::authority::Clock>,
+    ) -> anyhow::Result<Self> {
+        let now = clock.now_unix();
         let mut model = workspace::WorkspaceModel::from_environment();
         model.project = Some(project.to_string());
         // bd-slt2n: an events-door plugin can move toron's read cursor without
@@ -553,7 +578,7 @@ impl RtHost {
             pending_conflict_prompts: Vec::new(),
             retry: std::sync::Arc::new(std::sync::Mutex::new(doorbell_rt::WatchRetry::default())),
             authority: crate::authority::RuntimeAuthority::resolve(),
-            clock: Arc::new(crate::authority::SystemClock),
+            clock,
             index_refreshed_at: now,
             index_pins,
             wake_task: std::sync::Arc::new(std::sync::Mutex::new(None)),
@@ -704,9 +729,10 @@ impl RtHost {
                     &mut pin_by_pane,
                     &pane_ids,
                 );
-                let (updates, unmapped) = Self::presence_updates_for(&agents, &pin_by_pane);
+                let (updates, unmapped) =
+                    Self::presence_updates_for(&agents, &pin_by_pane, &self.clock);
                 let mut updates = updates;
-                apply_hook_turn_state(&self.project, &mut updates);
+                apply_hook_turn_state(&self.project, &mut updates, &self.clock);
                 let live_pins: HashSet<String> = agents
                     .iter()
                     .filter_map(|a| pin_by_pane.get(&a.pane_id).cloned())
@@ -756,6 +782,7 @@ impl RtHost {
         let tx = self.status_lane();
         let cfg = self.cfg.clone();
         let project = self.project.clone();
+        let poll_clock = Arc::clone(&self.clock);
         // bd-sfxu1: push `program_status_changed` is authoritative when the
         // flag is on. The poll below stays as a slow reconciliation fallback;
         // with the flag off nothing here changes (byte-identical).
@@ -767,6 +794,7 @@ impl RtHost {
             let push_project = project.clone();
             let push_panes = pane_ids.clone();
             let alive = push_alive.clone();
+            let push_clock = Arc::clone(&self.clock);
             std::thread::spawn(move || {
                 let subscribe = || -> Result<Box<dyn toron_plane::backend::EventStream>, String> {
                     let panes: Vec<_> = {
@@ -805,7 +833,7 @@ impl RtHost {
                                 e.mail_identity.clone().map(|pin| (e.pane_id.clone(), pin))
                             })
                             .collect();
-                    match RtHost::program_status_to_brain(&ev, &pin_by_pane) {
+                    match RtHost::program_status_to_brain(&ev, &pin_by_pane, &push_clock) {
                         Some(msg) => push_tx.blocking_send(msg).is_ok(),
                         None => true,
                     }
@@ -841,8 +869,9 @@ impl RtHost {
                     .collect();
                 let pane_ids: Vec<String> = agents.iter().map(|a| a.pane_id.clone()).collect();
                 RtHost::extend_with_pane_bindings(&cfg, &project, &mut pin_by_pane, &pane_ids);
-                let (mut updates, _) = RtHost::presence_updates_for(&agents, &pin_by_pane);
-                apply_hook_turn_state(&project, &mut updates);
+                let (mut updates, _) =
+                    RtHost::presence_updates_for(&agents, &pin_by_pane, &poll_clock);
+                apply_hook_turn_state(&project, &mut updates, &poll_clock);
                 for msg in RtHost::changed_statuses(&mut last, updates) {
                     if tx.blocking_send(msg).is_err() {
                         return;
@@ -859,6 +888,7 @@ impl RtHost {
     pub(crate) fn program_status_to_brain(
         ev: &toron_plane::backend::BackendEvent,
         pin_by_pane: &HashMap<String, String>,
+        clock: &Arc<dyn crate::authority::Clock>,
     ) -> Option<BrainMsg> {
         match ev {
             toron_plane::backend::BackendEvent::ProgramStatusChanged {
@@ -875,7 +905,7 @@ impl RtHost {
                 Some(BrainMsg::PlaneStatus {
                     pin,
                     status,
-                    now_us: crate::doorbell::now_micros(),
+                    now_us: clock.now_micros() as u64,
                 })
             }
             _ => None,
@@ -989,6 +1019,7 @@ impl RtHost {
     fn presence_updates_for(
         agents: &[toron_core::pane_types::AgentInfo],
         pin_by_pane: &HashMap<String, String>,
+        clock: &Arc<dyn crate::authority::Clock>,
     ) -> (Vec<BrainMsg>, Vec<String>) {
         let mut updates = Vec::new();
         let mut unmapped = Vec::new();
@@ -997,7 +1028,7 @@ impl RtHost {
                 Some(pin) => updates.push(BrainMsg::PlaneStatus {
                     pin: pin.clone(),
                     status: ag.agent_status.as_str().to_string(),
-                    now_us: crate::doorbell::now_micros(),
+                    now_us: clock.now_micros() as u64,
                 }),
                 None => unmapped.push(ag.pane_id.clone()),
             }
@@ -1181,6 +1212,7 @@ impl RtHost {
                             &socket_for_reconcile,
                             &pin_by_pane,
                             &tx,
+                            &status_clock,
                         );
                     }
                     Ok(StreamOutcome::Closed) | Err(_) => {
@@ -1208,6 +1240,7 @@ fn reconcile_status_after_events_lost(
     socket: &str,
     pin_by_pane: &HashMap<String, String>,
     tx: &mpsc::Sender<BrainMsg>,
+    clock: &Arc<dyn crate::authority::Clock>,
 ) {
     let Ok(c) = Client::connect(Some(socket)) else {
         eprintln!("flywheel doorbell: events_lost reconcile — connect failed");
@@ -1230,7 +1263,7 @@ fn reconcile_status_after_events_lost(
         let msg = BrainMsg::PlaneStatus {
             pin: pin.clone(),
             status: ag.agent_status.as_str().to_string(),
-            now_us: crate::doorbell::now_micros(),
+            now_us: clock.now_micros() as u64,
         };
         if tx.blocking_send(msg).is_err() {
             break;
@@ -1268,13 +1301,6 @@ fn merge_index(into: &mut doorbell::SelfIndex, from: &doorbell::SelfIndex) {
     for pin in from.pin_names() {
         into.insert_pin(pin.to_string(), from.npub(pin).map(str::to_string));
     }
-}
-
-fn unix_now() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
 }
 
 /// bd-tdpix: a LOST atomic claim emits no Prompt. Pure over the effect list so
@@ -1828,6 +1854,7 @@ impl Host for RtHost {
         let counters = self.wake_counters.clone();
         let resume = self.wake_resume.clone();
         let died_bell = std::sync::Arc::clone(&self.died_bell);
+        let clock = Arc::clone(&self.clock);
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_secs(backoff)).await;
             if let Ok(mut g) = slot.lock()
@@ -1841,7 +1868,7 @@ impl Host for RtHost {
             let retry = retry.clone();
             let resume_from = Some(doorbell_rt::wake_brain::start_cursor(
                 resume.lock().ok().and_then(|g| g.clone()),
-                unix_now(),
+                clock.now_unix(),
             ));
             if let Some(from) = &resume_from {
                 counters.note_resume();
@@ -1982,7 +2009,7 @@ pub fn run_embedded(cfg: &Config, project: &str, workspace: &str) -> anyhow::Res
     // Always capture THIS host's binary. Reusing a gen left by a pre-install
     // spawn made the liveness check see a stale binary and exit-loop under
     // launchd (the host itself is the current binary).
-    let generation = doorbell::WatcherGen::capture(&exe_path, unix_now());
+    let generation = doorbell::WatcherGen::capture(&exe_path, clock.now_unix());
     doorbell::write_state(
         &doorbell::state_file(&config::state_dir(), workspace),
         &doorbell::DoorbellState {
@@ -2114,7 +2141,7 @@ async fn run_embedded_async(
             &config::state_dir(),
             Some(doorbell_rt::wake_brain::start_cursor(
                 doorbell_rt::wake_brain::read_cursor(&config::state_dir(), workspace),
-                unix_now(),
+                clock.now_unix(),
             )),
             retired,
             move |out| {
@@ -2863,7 +2890,7 @@ mod parity_tests {
         let ws = "pw";
         let key = crate::state::spawn_registry_key(&project);
         let role_key = crate::state::state_key(&project);
-        let now = unix_now();
+        let now = 1_700_000_000u64;
         std::fs::write(
             toron_dir.join("presence.jsonl"),
             format!(
@@ -3127,12 +3154,62 @@ mod presence_producer_tests {
     use toron_core::pane_types::{AgentInfo, AgentStatus};
 
     #[test]
+    fn bd_y5dvc8_lanea_program_status_stamp_uses_the_held_clock() {
+        let line = r#"{"type":"session_event","payload":{"event":{"type":"program_status_changed","payload":{"block_id":"block:seat","label":"BoldCliff","record":{"state":"blocked","kind":"permission","id":"opencode-1"}}}}}"#;
+        let ev = toron_plane::backend::rex_cli::rex_map::event_from_line(line);
+        let mut panes = HashMap::new();
+        panes.insert("block:seat".to_string(), "BoldCliff".to_string());
+        let clock: Arc<dyn crate::authority::Clock> =
+            Arc::new(crate::authority::FixedClock { now: 1_700_000_000 });
+        let msg = RtHost::program_status_to_brain(&ev, &panes, &clock).expect("mapped");
+        match msg {
+            BrainMsg::PlaneStatus { now_us, .. } => {
+                assert_eq!(now_us, 1_700_000_000_000_000);
+            }
+            other => panic!("expected a status, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn bd_y5dvc8_lanea_presence_stamp_uses_the_held_clock() {
+        let clock: Arc<dyn crate::authority::Clock> =
+            Arc::new(crate::authority::FixedClock { now: 1_700_000_000 });
+        let (updates, _) = RtHost::presence_updates_for(
+            &[row("pane-idle", AgentStatus::Idle)],
+            &pin_map(),
+            &clock,
+        );
+        assert_eq!(updates.len(), 1);
+        match &updates[0] {
+            BrainMsg::PlaneStatus { now_us, .. } => {
+                assert_eq!(*now_us, 1_700_000_000_000_000);
+            }
+            other => panic!("expected a status, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn bd_y5dvc8_lanea_new_uses_the_held_clock() {
+        let (tx, _rx) = mpsc::channel(8);
+        let host = RtHost::new_with_clock(
+            Config::default(),
+            "clock-seed",
+            "clock-seed",
+            tx,
+            Arc::new(crate::authority::FixedClock { now: 1_700_000_000 }),
+        )
+        .expect("host");
+        assert_eq!(host.model.last_now, 1_700_000_000);
+    }
+
+    #[test]
     fn a_program_status_changed_event_flips_status_without_a_poll_and_gates_blocked_typing() {
         let line = r#"{"type":"session_event","payload":{"event":{"type":"program_status_changed","payload":{"block_id":"block:seat","label":"BoldCliff","record":{"state":"blocked","kind":"permission","id":"opencode-1"}}}}}"#;
         let ev = toron_plane::backend::rex_cli::rex_map::event_from_line(line);
         let mut panes = HashMap::new();
         panes.insert("block:seat".to_string(), "BoldCliff".to_string());
-        let msg = RtHost::program_status_to_brain(&ev, &panes).expect("mapped push event");
+        let msg = RtHost::program_status_to_brain(&ev, &panes, &fixed_clock())
+            .expect("mapped push event");
         match &msg {
             BrainMsg::PlaneStatus { pin, status, .. } => {
                 assert_eq!(pin, "BoldCliff");
@@ -3170,7 +3247,8 @@ mod presence_producer_tests {
         let ev = toron_plane::backend::rex_cli::rex_map::event_from_line(line);
         let mut panes = HashMap::new();
         panes.insert("block:seat".to_string(), "BoldCliff".to_string());
-        let msg = RtHost::program_status_to_brain(&ev, &panes).expect("mapped error event");
+        let msg = RtHost::program_status_to_brain(&ev, &panes, &fixed_clock())
+            .expect("mapped error event");
         match msg {
             BrainMsg::PlaneStatus { status, .. } => {
                 assert_eq!(status, "error", "an OSC error is never done or idle");
@@ -3212,7 +3290,7 @@ mod presence_producer_tests {
     #[test]
     fn idle_maps_to_an_injectable_plane_status() {
         let agents = vec![row("pane-idle", AgentStatus::Idle)];
-        let (updates, unmapped) = RtHost::presence_updates_for(&agents, &pin_map());
+        let (updates, unmapped) = RtHost::presence_updates_for(&agents, &pin_map(), &fixed_clock());
         assert!(unmapped.is_empty(), "mapped pins never audit: {unmapped:?}");
         assert_eq!(updates.len(), 1, "one row in, one PlaneStatus out");
         match &updates[0] {
@@ -3231,7 +3309,7 @@ mod presence_producer_tests {
     #[test]
     fn working_maps_to_a_queued_not_dropped_status() {
         let agents = vec![row("pane-working", AgentStatus::Working)];
-        let (updates, unmapped) = RtHost::presence_updates_for(&agents, &pin_map());
+        let (updates, unmapped) = RtHost::presence_updates_for(&agents, &pin_map(), &fixed_clock());
         assert!(unmapped.is_empty());
         match &updates[0] {
             BrainMsg::PlaneStatus { pin, status, .. } => {
@@ -3259,8 +3337,12 @@ mod presence_producer_tests {
             RtHost::new(Config::default(), "lane-routing", "lane-routing", mail_tx).expect("host");
         host.set_status_tx(status_tx);
 
-        let updates =
-            RtHost::presence_updates_for(&[row("pane-idle", AgentStatus::Idle)], &pin_map()).0;
+        let updates = RtHost::presence_updates_for(
+            &[row("pane-idle", AgentStatus::Idle)],
+            &pin_map(),
+            &fixed_clock(),
+        )
+        .0;
         assert_eq!(updates.len(), 1, "one mapped pin: {updates:?}");
         // The same send the poll thread performs, through the same choice.
         let tx = host.status_lane();
@@ -3283,7 +3365,7 @@ mod presence_producer_tests {
             row("pane-idle", AgentStatus::Idle),
             row("pane-ghost", AgentStatus::Idle),
         ];
-        let (updates, unmapped) = RtHost::presence_updates_for(&agents, &pin_map());
+        let (updates, unmapped) = RtHost::presence_updates_for(&agents, &pin_map(), &fixed_clock());
         assert_eq!(updates.len(), 1, "only the mapped pin emits");
         assert_eq!(unmapped, vec!["pane-ghost".to_string()]);
     }
@@ -3297,8 +3379,9 @@ mod presence_producer_tests {
     #[test]
     fn only_a_status_change_reaches_the_brain() {
         let mut last = HashMap::new();
-        let status =
-            |st: AgentStatus| RtHost::presence_updates_for(&[row("pane-idle", st)], &pin_map()).0;
+        let status = |st: AgentStatus| {
+            RtHost::presence_updates_for(&[row("pane-idle", st)], &pin_map(), &fixed_clock()).0
+        };
 
         let first = RtHost::changed_statuses(&mut last, status(AgentStatus::Working));
         assert_eq!(first.len(), 1, "the first answer is news: {first:?}");
@@ -4911,7 +4994,7 @@ mod bd_346jl_binding_tests {
             site_agent_for("block:01a1c323-captain", "idle"),
             site_agent_for("block:unknown", "idle"),
         ];
-        let (updates, unmapped) = RtHost::presence_updates_for(&agents, &map);
+        let (updates, unmapped) = RtHost::presence_updates_for(&agents, &map, &fixed_clock());
         assert_eq!(
             updates.len(),
             1,
