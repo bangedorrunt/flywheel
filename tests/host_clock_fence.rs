@@ -182,32 +182,20 @@ const ALLOW: &[(&str, &str, usize, &str)] = &[
     (
         "src/doorbell_host.rs",
         "now_us(",
-        4,
-        "doorbell_host.rs:171 row, :185 now_us helper, :218 run_events_pump — pending lane A, bd-y5dvc.8 follow-up",
+        3,
+        "doorbell_host.rs:171 row, :185 now_us helper, :218 run_events_pump (OUT)",
     ),
     (
         "src/doorbell_host.rs",
         "SystemTime::now",
-        2,
-        "doorbell_host.rs:186 now_us helper, :1275 unix_now helper — pending lane A, bd-y5dvc.8 follow-up",
-    ),
-    (
-        "src/doorbell_host.rs",
-        "unix_now(",
-        5,
-        "doorbell_host.rs:494 new, :1274 helper, :1845 restart_wake, :1986/:2118 edge — pending lane A, bd-y5dvc.8 follow-up",
-    ),
-    (
-        "src/doorbell_host.rs",
-        "now_micros(",
-        3,
-        "doorbell_host.rs:879 program_status_to_brain, :1001 presence_updates_for, :1234 reconcile_status_after_events_lost — pending lane A, bd-y5dvc.8 follow-up",
+        1,
+        "doorbell_host.rs:186 now_us helper body (OUT)",
     ),
     (
         "src/doorbell_host.rs",
         "now_unix(",
         1,
-        "doorbell_host.rs:1661 Host::now_unix impl — pending lane A, bd-y5dvc.8 follow-up",
+        "doorbell_host.rs Host::now_unix trait impl signature; body uses self.clock",
     ),
     (
         "src/doorbell_host.rs",
@@ -310,12 +298,6 @@ const ALLOW: &[(&str, &str, usize, &str)] = &[
         "Utc::now",
         1,
         "cron.rs:529 now_ts helper; callers :118 upsert and :1780 cron_status via CLI list/status are one-shot (OUT)",
-    ),
-    (
-        "src/cron.rs",
-        "unix_ms(",
-        2,
-        "cron.rs:1324 unix_ms helper definition, :1395 run_elm_cron_host resident-loop tick decision — pending, bd-y5dvc.8 follow-up (not OUT)",
     ),
     (
         "src/cron.rs",

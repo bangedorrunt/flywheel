@@ -16,7 +16,9 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
+use crate::authority::{Clock, SystemClock};
 use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -1070,6 +1072,7 @@ pub async fn start_loops(cfg: &crate::config::Config, project: Option<&str>) -> 
             plan.durable,
             store,
             project.map(str::to_string),
+            Arc::new(SystemClock),
         ))),
         None => None,
     };
@@ -1321,11 +1324,8 @@ fn save_cron_checkpoints(map: &BTreeMap<String, u64>) -> Result<()> {
 }
 
 /// Host time, unix millis.
-fn unix_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis().min(u128::from(u64::MAX)) as u64)
-        .unwrap_or(0)
+fn held_cron_ms(clock: &Arc<dyn Clock>) -> u64 {
+    (clock.now_micros() / 1000) as u64
 }
 
 /// The ElmCron host loop (bd-flywheel-cron-elm-cn7p): tick every 30s,
@@ -1342,6 +1342,7 @@ async fn run_elm_cron_host(
     bodies: Vec<CronBody>,
     store: toron_core::index::workflow_effects::WorkflowEffectStore,
     project: Option<String>,
+    clock: Arc<dyn Clock>,
 ) {
     use toron_core::index::durable_engine::ToronEngineStore;
     use toron_core::journal::{JournalDb, ToronJournal};
@@ -1392,7 +1393,7 @@ async fn run_elm_cron_host(
         Default::default();
     let spawn_ctx = project.clone().map(|project| (cfg.clone(), project));
     loop {
-        let now_ms = unix_ms();
+        let now_ms = held_cron_ms(&clock);
         let joined = tokio::task::spawn_blocking(move || {
             let fires = elm.tick(now_ms);
             (elm, fires)
@@ -3169,6 +3170,22 @@ owner = "housekeeper"
             detect_project_in(&outside, &cwd, None),
             None,
             "a directory outside the workspace root has no derivable slug"
+        );
+    }
+    #[test]
+    fn cron_pass_fire_decision_follows_the_held_clock() {
+        use crate::authority::SubSecondFixedClock;
+        let clock: Arc<dyn Clock> = Arc::new(SubSecondFixedClock {
+            now: 1_700_000_000,
+            nanos: 1_700_000_000_987_654_321,
+        });
+        let now_ms = super::held_cron_ms(&clock);
+        assert_eq!(now_ms, 1_700_000_000_987);
+        let mut elm = ElmCron::default();
+        let fires = elm.tick(now_ms).expect("tick at injected instant");
+        assert!(
+            fires.is_empty(),
+            "the injected instant is what the pass feeds to the tick"
         );
     }
 }
