@@ -442,3 +442,126 @@ mod cas_tests {
         }
     }
 }
+
+/// Ordered effect-journal recording for the WakeClaim model (bd-svw08).
+/// One wake id is tracked (`w1`); `w2` stays at its initial state. Each
+/// journal decision becomes the model actions it implies, in order.
+pub struct WakeClaimTrace {
+    pub observations: Vec<Value>,
+    stage: &'static str,
+    double_ring: bool,
+    id: &'static str,
+    owner: &'static str,
+    pin: String,
+    line: String,
+    terminal: &'static str,
+    ring: u64,
+}
+
+impl WakeClaimTrace {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::with_double_ring(false)
+    }
+
+    #[must_use]
+    pub fn with_double_ring(double_ring: bool) -> Self {
+        let mut this = Self {
+            observations: Vec::new(),
+            stage: "free",
+            double_ring,
+            id: "w1",
+            owner: "none",
+            pin: String::new(),
+            line: String::new(),
+            terminal: "none",
+            ring: 0,
+        };
+        this.push(None);
+        this
+    }
+
+    fn state(&self) -> Value {
+        let other = "w2";
+        let phase = |s: &str| json!({ self.id: s, other: "free" });
+        let owner = |s: &str| json!({ self.id: s, other: "none" });
+        let flag = |b: bool| json!({ self.id: b, other: false });
+        let num = |n: u64| json!({ self.id: n, other: 0 });
+        let terminal = |s: &str| json!({ self.id: s, other: "none" });
+        json!({
+            "phase": phase(self.stage),
+            "owner": owner(self.owner),
+            "hadIntent": flag(self.stage != "free"),
+            "sent": flag(matches!(self.stage, "queued" | "done")),
+            "terminal": terminal(self.terminal),
+            "age": num(0),
+            "ring": num(self.ring),
+            "ourRing": flag(self.ring > 0),
+            "theirRing": flag(false),
+        })
+    }
+
+    fn push(&mut self, action: Option<&str>) {
+        let mut obs = self.state();
+        if let Some(action) = action {
+            obs["action"] = json!(action);
+        }
+        self.observations.push(obs);
+    }
+
+    /// Convert one ordered journal row into model observations.
+    pub fn observe(&mut self, row: &Value) {
+        let stage = row["executed"]["stage"].as_str().unwrap_or("");
+        match stage {
+            "claim_intent" => {
+                self.pin = row["executed"]["pin"].as_str().unwrap_or("p").to_string();
+                self.line = row["executed"]["line"]
+                    .as_str()
+                    .unwrap_or("wake")
+                    .to_string();
+                self.stage = "intent";
+                self.push(Some("WatchIntent"));
+            }
+            "decided" => {
+                self.stage = "claimed";
+                self.owner = "ours";
+                self.push(Some("Claim"));
+                self.stage = "decided";
+                self.push(Some("Journal"));
+                self.stage = "durable";
+                self.push(Some("Fsync"));
+            }
+            "delivered" => {
+                self.stage = "queued";
+                self.push(Some("Queue"));
+                self.ring += 1;
+                self.push(Some("OurRing"));
+                if self.double_ring {
+                    // Doctored regression: a second ring for the same wake.
+                    self.ring += 1;
+                    self.push(Some("OurRing"));
+                }
+                self.stage = "done";
+                self.terminal = "Delivered";
+                self.push(Some("RecordDelivered"));
+            }
+            _ => self.push(Some("Idle")),
+        }
+    }
+
+    #[must_use]
+    pub fn jsonl(&self) -> String {
+        self.observations
+            .iter()
+            .map(|obs| obs.to_string())
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n"
+    }
+}
+
+impl Default for WakeClaimTrace {
+    fn default() -> Self {
+        Self::new()
+    }
+}
