@@ -74,10 +74,6 @@ pub enum EventsPlugin {
     /// opencode: inline `OPENCODE_CONFIG_CONTENT.plugins[{package, options}]`.
     OpencodeInline,
     /// claude: `--plugin-dir` + `MCP_EVENTS_CONFIG` + `MCP_EVENTS_STATE_DIR`.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "constructed by bd-claude-events-switch-ps87w")
-    )]
     ClaudePlugin {
         /// Relative plugin dir under `XDG_DATA_HOME`.
         plugin_rel_dir: &'static str,
@@ -97,6 +93,10 @@ pub enum EventsClient {
     /// No MCP Events door; doorbell only.
     None,
     /// Claude's legacy `claude-flywheel` hook plugin (`--plugin-dir`, no events token).
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "legacy claude hook stays until FW-21 deletes it")
+    )]
     ClaudeLegacyHook { plugin_rel_dir: &'static str },
     /// Daemon-side `events_source` pump (`gemini`, `grok`, `codex`).
     DaemonPump,
@@ -313,9 +313,9 @@ pub const REGISTRY: &[HarnessSpec] = &[
         phase_plan: (&[], true),
         phase_implement: (&[], false),
         api: ApiDoor::None,
-        events_client: EventsClient::ClaudeLegacyHook {
-            plugin_rel_dir: "flywheel/plugins/claude-flywheel",
-        },
+        events_client: EventsClient::Plugin(EventsPlugin::ClaudePlugin {
+            plugin_rel_dir: "flywheel/plugins/claude-mcp-events",
+        }),
     },
     HarnessSpec {
         canonical: "fx",
@@ -885,7 +885,7 @@ mod tests {
             ("pi", true, false, true, true, false),
             ("grok", true, true, false, false, false),
             ("codex", true, true, false, false, false),
-            ("claude", false, false, false, false, true),
+            ("claude", true, false, true, false, true),
             ("fx", false, false, false, false, false),
             ("antigravity", true, false, true, false, false),
             ("gemini", true, true, false, false, false),
@@ -908,7 +908,7 @@ mod tests {
             if plugin_dir {
                 assert_eq!(
                     args,
-                    vec!["--plugin-dir", "/data/flywheel/plugins/claude-flywheel"]
+                    vec!["--plugin-dir", "/data/flywheel/plugins/claude-mcp-events"]
                 );
             }
         }
@@ -921,7 +921,7 @@ mod tests {
         assert!(!is_events_only("antigravity"));
         assert_eq!(
             plugin_dir_args_with_data_home("cc", "/data"),
-            vec!["--plugin-dir", "/data/flywheel/plugins/claude-flywheel"]
+            vec!["--plugin-dir", "/data/flywheel/plugins/claude-mcp-events"]
         );
         assert!(!has_events_door("unknown-harness"));
         assert!(!is_events_only("unknown-harness"));

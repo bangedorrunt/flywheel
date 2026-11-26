@@ -1536,6 +1536,26 @@ fn toron_events_config(
     doc
 }
 
+// pi/claude watch schemas are strictObject: sessionDelivery is rejected.
+fn split_mail_watches_without_session_delivery(content: &mut serde_json::Value) {
+    let Some(base) = content["watches"]
+        .as_array()
+        .and_then(|w| w.first().cloned())
+    else {
+        return;
+    };
+    let mut urgent = base.clone();
+    urgent["id"] = serde_json::json!("mail-addressed-urgent");
+    urgent["arguments"]["importance"] = serde_json::json!("urgent");
+    let mut queue = base;
+    queue["id"] = serde_json::json!("mail-addressed-normal");
+    if let Some(args) = queue["arguments"].as_object_mut() {
+        args.remove("importance");
+        args.insert("importance_not".into(), serde_json::json!("urgent"));
+    }
+    content["watches"] = serde_json::json!([urgent, queue]);
+}
+
 /// Pure plan: map a seat's [`SeatEventsSpec`] to the ordered effects needed
 /// to prepare its events door. Performs no I/O, clock, or env reads.
 pub(crate) fn plan_seat_events(spec: &SeatEventsSpec) -> Vec<SeatEventsEffect> {
@@ -1623,14 +1643,15 @@ pub(crate) fn plan_seat_events(spec: &SeatEventsSpec) -> Vec<SeatEventsEffect> {
                     });
                 }
                 EventsPlugin::ClaudePlugin { .. } => {
-                    let content = toron_events_config(
+                    let mut content = toron_events_config(
                         &spec.project,
                         &spec.toron_mcp_url,
                         &seat_state_dir,
-                        None,
+                        Some(&token_path),
                         false,
                         false,
                     );
+                    split_mail_watches_without_session_delivery(&mut content);
                     effects.push(SeatEventsEffect::WriteJsonConfig {
                         path: seat_config_path.clone(),
                         content,
@@ -10263,14 +10284,18 @@ mod prepare_seat_events_tests {
             content.get("payload").is_none(),
             "strict schema omits payload"
         );
-        assert!(
-            content["servers"]["toron"].get("tokenFile").is_none(),
-            "strict schema omits tokenFile"
+        assert_eq!(
+            content["servers"]["toron"]["tokenFile"],
+            expected_token.display().to_string()
         );
         assert!(
             content["watches"][0].get("payload").is_none(),
             "strict schema omits watch payload"
         );
+        let cc_watches = content["watches"].as_array().expect("claude watches");
+        assert_eq!(cc_watches.len(), 2, "{cc_watches:?}");
+        assert_eq!(cc_watches[0]["arguments"]["importance"], "urgent");
+        assert_eq!(cc_watches[1]["arguments"]["importance_not"], "urgent");
 
         // 4. pi: PI_MCP_EVENTS_CONFIG, strict schema (no payload/tokenFile)
         let pi = plan_seat_events(&test_spec(
@@ -10411,7 +10436,8 @@ mod prepare_seat_events_tests {
         )
         .expect("parse cc config");
         assert!(cc_cfg.get("payload").is_none());
-        assert!(cc_cfg["servers"]["toron"].get("tokenFile").is_none());
+        assert!(cc_cfg["servers"]["toron"].get("tokenFile").is_some());
+        assert_eq!(cc_cfg["watches"].as_array().expect("cc watches").len(), 2);
 
         // pi
         let mut pi_env = BTreeMap::new();
@@ -10644,6 +10670,47 @@ mod prepare_seat_events_tests {
     }
 
     #[test]
+    fn prepare_seat_events_claude_and_pi_live_registry_use_two_watches_without_session_delivery() {
+        let _home = crate::config::test_state_home();
+        let state = crate::config::state_dir();
+        let cli = FakeMint::ok();
+        {
+            let (kind, pin, key) = ("claude", "LiveClaudePlugin", "MCP_EVENTS_CONFIG");
+            let mut env = BTreeMap::new();
+            super::prepare_seat_events_before_launch(
+                &cli,
+                &state,
+                kind,
+                "demo",
+                Some(pin),
+                &mut env,
+            );
+            assert!(env.contains_key(key), "{kind}: {env:?}");
+            let token = crate::events_tokens::token_path(&state, "demo", pin);
+            assert!(token.is_file(), "{kind}: token file");
+            let raw = std::fs::read_to_string(&env[key]).expect("read plugin config");
+            let cfg: serde_json::Value = serde_json::from_str(&raw).expect("parse plugin config");
+            assert!(cfg.get("payload").is_none(), "{kind}: strict schema");
+            assert_eq!(
+                cfg["servers"]["toron"]["tokenFile"],
+                token.display().to_string()
+            );
+            let watches = cfg["watches"].as_array().expect("watches");
+            assert_eq!(watches.len(), 2, "{kind}: {watches:?}");
+            assert_eq!(watches[0]["arguments"]["importance"], "urgent");
+            assert_eq!(watches[1]["arguments"]["importance_not"], "urgent");
+            assert!(
+                watches[0].get("sessionDelivery").is_none(),
+                "{kind}: strict schema"
+            );
+            assert!(
+                watches[1].get("sessionDelivery").is_none(),
+                "{kind}: strict schema"
+            );
+        }
+    }
+
+    #[test]
     fn prepare_seat_events_live_registry_stays_unswitched() {
         let _home = crate::config::test_state_home();
         let state = crate::config::state_dir();
@@ -10658,8 +10725,17 @@ mod prepare_seat_events_tests {
             Some("LiveClaude"),
             &mut claude_env,
         );
-        assert!(!claude_env.contains_key("MCP_EVENTS_CONFIG"));
-        assert!(!crate::events_tokens::token_path(&state, "demo", "LiveClaude").exists());
+        assert!(claude_env.contains_key("MCP_EVENTS_CONFIG"));
+        assert!(claude_env.contains_key("MCP_EVENTS_STATE_DIR"));
+        assert!(crate::events_tokens::token_path(&state, "demo", "LiveClaude").is_file());
+        let cfg: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(&claude_env["MCP_EVENTS_CONFIG"]).expect("read claude config"),
+        )
+        .expect("parse claude config");
+        let watches = cfg["watches"].as_array().expect("claude watches");
+        assert_eq!(watches.len(), 2, "{watches:?}");
+        assert_eq!(watches[0]["arguments"]["importance"], "urgent");
+        assert_eq!(watches[1]["arguments"]["importance_not"], "urgent");
 
         let mut agy_a_env = BTreeMap::new();
         super::prepare_seat_events_before_launch(
