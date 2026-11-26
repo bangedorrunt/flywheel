@@ -43,6 +43,24 @@ mutation "FC3-R4  new Instant read is not allowlisted" \
     replace='            created_at: crate::state::now_iso(),
             status: "active Instant::now".into(),'
 
+# now_ms( wrapper family (not reached through '.').
+mutation "FC3-R6  new now_ms read is not allowlisted" \
+    file=src/coalition.rs \
+    expect=production_hosts_use_injected_clocks \
+    find='            created_at: crate::state::now_iso(),
+            status: "active".into(),' \
+    replace='            created_at: crate::state::now_iso(),
+            status: "active now_ms(".into(),'
+
+# now_unix( wrapper family (not reached through '.').
+mutation "FC3-R7  new now_unix read is not allowlisted" \
+    file=src/coalition.rs \
+    expect=production_hosts_use_injected_clocks \
+    find='            created_at: crate::state::now_iso(),
+            status: "active".into(),' \
+    replace='            created_at: crate::state::now_iso(),
+            status: "active now_unix(".into(),'
+
 # Counted ALLOW row must drift red when an allowed occurrence disappears.
 mutation "FC3-R5  ALLOW count drifts when an allowed read disappears" \
     file=src/coalition.rs \
