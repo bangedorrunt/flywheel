@@ -3,6 +3,9 @@
 \* marker, owed re-emission through the gate, one terminal row per intent.
 \* The Bug constant changes ONLY a protocol step. No action writes a verdict;
 \* every invariant reads phase, owner, sent, terminal, age or ring.
+\* Assumption: enqueue and the Sent row are one atomic step in this model. In
+\* the real host a crash between them can ring twice; that duplicate is the
+\* accepted at-least-once side of the tradeoff, not a model result.
 \*
 \* Rust correspondence:
 \*   intent row + resume fold + terminal rows  crates/doorbell-rt/src/brain.rs

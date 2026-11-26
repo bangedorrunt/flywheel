@@ -63,6 +63,7 @@ Hand-written `WakeClaim.tla`, run with everystate 0.4.1 through `bash scripts/ve
 
 - [ ] `bash scripts/verify-formal.sh` passes positives and all four broken configs fail with their named invariant.
 - [ ] `flywheel workflow verify` registers the new statechart and reports it reachable and able to finish.
+- [ ] The TLA+ model header states that enqueue and the Sent row are one atomic step there; the real duplicate window is accepted at-least-once, not a model result. The crash-injection test asserts 1..=2 rings at the send step, never exactly one.
 - [ ] `everystate conform` passes on one real converted journal trace.
 - [ ] `mbx test -p doorbell-rt claim_crash_window` passes at all four crash points and the foreign-marker case.
 - [ ] `mbx test -p doorbell-rt` shows no dropped assertion; A1 and restart equivalence stay green.

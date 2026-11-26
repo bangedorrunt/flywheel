@@ -58,6 +58,14 @@ pub trait Host: Send {
     fn claim_wake(&self, _id: Option<&str>) -> bool {
         true
     }
+    /// Record our identity in a marker this host just won, so a restarted
+    /// host can tell its own owed wakes from a foreign claimer's.
+    fn mark_wake_owner(&mut self, _id: &str) {}
+    /// Owner recorded in the marker by our dead predecessor, used to decide
+    /// whether an owed wake may be re-emitted. `None` means foreign or absent.
+    fn wake_marker_owner(&self, _id: &str) -> Option<String> {
+        None
+    }
     /// Bound the shared claim store on a sweep. Returns the number removed.
     fn sweep_wake_rungs(&self, _now_secs: u64) -> usize {
         0
@@ -217,6 +225,8 @@ pub struct MockHost {
     /// Event ids whose claim is lost, so a test can prove the gate drops the
     /// Prompt before the budget and journal.
     pub lost_claims: std::collections::BTreeSet<String>,
+    /// Wake markers held by this host, keyed by event id (ADR-0024).
+    pub wake_owners: BTreeMap<String, String>,
     /// Test-only pin index returned by `Host::doorbell_index` so watch lines
     /// target real pins in the simulation.
     #[cfg(test)]
@@ -243,6 +253,7 @@ impl MockHost {
             npubs: Default::default(),
             toron_cursor: None,
             lost_claims: std::collections::BTreeSet::new(),
+            wake_owners: BTreeMap::new(),
             fetch_calls: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
             index: doorbell_core::SelfIndex::default(),
@@ -265,7 +276,15 @@ impl MockHost {
 
 impl Host for MockHost {
     fn claim_wake(&self, id: Option<&str>) -> bool {
-        id.is_none_or(|id| !self.lost_claims.contains(id))
+        id.is_none_or(|id| !self.lost_claims.contains(id) && !self.wake_owners.contains_key(id))
+    }
+
+    fn mark_wake_owner(&mut self, id: &str) {
+        self.wake_owners.insert(id.to_string(), "w".to_string());
+    }
+
+    fn wake_marker_owner(&self, id: &str) -> Option<String> {
+        self.wake_owners.get(id).cloned()
     }
 
     fn tick(&mut self, msg: &BrainMsg) -> Vec<Effect> {

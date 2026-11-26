@@ -1406,6 +1406,14 @@ impl Host for RtHost {
         }
     }
 
+    fn mark_wake_owner(&mut self, id: &str) {
+        let _ = crate::wake_rung::write_owner(&self.state_dir, id, &self.workspace);
+    }
+
+    fn wake_marker_owner(&self, id: &str) -> Option<String> {
+        crate::wake_rung::owner_of(&self.state_dir, id)
+    }
+
     fn sweep_wake_rungs(&self, now_secs: u64) -> usize {
         crate::wake_rung::sweep(
             &self.state_dir,
@@ -3740,6 +3748,7 @@ mod off_runtime_tests {
             .rows;
         assert!(
             rows.iter()
+                .filter(|row| row["executed"]["stage"].as_str() != Some("claim_intent"))
                 .all(|row| !row.to_string().contains("evt-conflict-claimed")),
             "a lost claim must not be journaled as a decided Prompt"
         );

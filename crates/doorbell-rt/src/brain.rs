@@ -226,6 +226,10 @@ pub struct Brain<H: Host> {
     digest_since: Option<tokio::time::Instant>,
     stats: Stats,
     claims_lost: u64,
+    /// ADR-0024: claim intents refolded at construction, keyed by event id.
+    /// Re-emitted through the normal gate; never bypasses A1.
+    owed: BTreeMap<String, (String, String)>,
+    intent_seen: BTreeSet<String>,
     sweep_last: Option<u64>,
     live_pins_read_at: Option<u64>,
     /// Next journal seq (D4.4): resumed from the tail so rows stay
@@ -376,6 +380,29 @@ impl<H: Host> Brain<H> {
             }
         }
         let redelivered = count_journaled_prompts(&store, &cfg.workspace);
+        let mut owed: BTreeMap<String, (String, String)> = BTreeMap::new();
+        let mut intent_seen: BTreeSet<String> = BTreeSet::new();
+        for row in &fold.rows {
+            let ex = row.get("executed");
+            let stage = ex.and_then(|e| e.get("stage")).and_then(|s| s.as_str());
+            match stage {
+                Some("claim_intent") => {
+                    let id = ex.and_then(|e| e.get("event_id")).and_then(|v| v.as_str());
+                    let pin = ex.and_then(|e| e.get("pin")).and_then(|v| v.as_str());
+                    let line = ex.and_then(|e| e.get("line")).and_then(|v| v.as_str());
+                    if let (Some(id), Some(pin), Some(line)) = (id, pin, line) {
+                        owed.insert(id.to_string(), (pin.to_string(), line.to_string()));
+                        intent_seen.insert(id.to_string());
+                    }
+                }
+                Some("delivered" | "shed" | "released" | "expired") => {
+                    if let Some(id) = ex.and_then(|e| e.get("event_id")).and_then(|v| v.as_str()) {
+                        owed.remove(id);
+                    }
+                }
+                _ => {}
+            }
+        }
         let mut this = Self {
             cfg,
             host,
@@ -392,6 +419,8 @@ impl<H: Host> Brain<H> {
             digest_since: None,
             stats: Stats::default(),
             claims_lost: 0,
+            owed,
+            intent_seen,
             sweep_last: None,
             live_pins_read_at: None,
             next_seq,
@@ -1048,6 +1077,7 @@ impl<H: Host> Brain<H> {
         self.deliver(effects, "fact").await;
     }
     async fn on_sweep(&mut self, now: u64) {
+        self.replay_owed().await;
         for (role, pin) in self.host.drain_role_bounds() {
             self.on_rolebound(role, pin).await;
         }
@@ -1695,9 +1725,71 @@ impl<H: Host> Brain<H> {
             .collect()
     }
 
+    /// ADR-0024: re-emit intents our dead instance owned. They go through the
+    /// normal gate: a full window defers them to the next sweep, never drops
+    /// them and never bypasses A1.
+    async fn replay_owed(&mut self) {
+        if self.owed.is_empty() {
+            return;
+        }
+        let ws = self.cfg.workspace.clone();
+        let ready: Vec<(String, String, String)> = self
+            .owed
+            .iter()
+            .filter_map(|(id, (pin, line))| {
+                self.host
+                    .wake_marker_owner(id)
+                    .filter(|owner| owner == &ws)
+                    .map(|_| (id.clone(), pin.clone(), line.clone()))
+            })
+            .collect();
+        if ready.is_empty() {
+            return;
+        }
+        let raw: Vec<(String, String)> = ready
+            .iter()
+            .map(|(_, pin, line)| (pin.clone(), line.clone()))
+            .collect();
+        let now = self.host.now_unix();
+        let injects = self.gated(raw, now);
+        let delivered = self.deliver_prompts(injects).await;
+        for pin in delivered {
+            if let Some((id, p, _)) = ready.iter().find(|(_, p, _)| *p == pin) {
+                self.journal(
+                    &serde_json::json!({"rt_kind": "WakeClaim"}),
+                    &[],
+                    serde_json::json!({"stage": "delivered", "event_id": id}),
+                    std::slice::from_ref(p),
+                );
+                self.owed.remove(id);
+            }
+        }
+    }
+
     fn claim_effects(&mut self, effects: Vec<Effect>) -> Vec<Effect> {
         let mut out = Vec::with_capacity(effects.len());
         for effect in effects {
+            let key = match &effect {
+                Effect::Prompt {
+                    pin,
+                    line,
+                    event_id: Some(id),
+                } => Some((id.clone(), pin.clone(), line.clone())),
+                _ => None,
+            };
+            if let Some((id, pin, line)) = &key
+                && self.intent_seen.insert(id.clone())
+            {
+                self.journal(
+                    &serde_json::json!({"rt_kind": "WakeClaim"}),
+                    &[],
+                    serde_json::json!({
+                        "stage": "claim_intent", "event_id": id, "pin": pin, "line": line
+                    }),
+                    std::slice::from_ref(pin),
+                );
+                self.owed.insert(id.clone(), (pin.clone(), line.clone()));
+            }
             let claimed = match &effect {
                 Effect::Prompt {
                     event_id: Some(id), ..
@@ -1707,6 +1799,9 @@ impl<H: Host> Brain<H> {
             if !claimed {
                 self.claims_lost += 1;
                 continue;
+            }
+            if let Some((id, _, _)) = &key {
+                self.host.mark_wake_owner(id);
             }
             out.push(effect);
         }
@@ -1891,8 +1986,10 @@ mod tests {
         assert_eq!(brain.claims_lost, 1, "the arm did not run the claim");
         let rows = brain.store.fold_workspace(name).rows;
         assert!(
-            rows.iter().all(|row| !row.to_string().contains("lost-id")),
-            "a lost claim was journaled"
+            rows.iter()
+                .filter(|row| row["executed"]["stage"].as_str() != Some("claim_intent"))
+                .all(|row| !row.to_string().contains("lost-id")),
+            "a lost claim reached a decided or delivered row"
         );
         assert!(
             rows.iter()
@@ -1904,6 +2001,98 @@ mod tests {
                 }),
             "a lost claim spent budget"
         );
+    }
+
+    async fn replayed_rings(dir: &std::path::Path, owner: Option<&str>) -> usize {
+        let (tx, _rx) = tokio::sync::mpsc::channel(16);
+        let mut host = MockHost::new(1_700_000_000);
+        if let Some(owner) = owner {
+            host.wake_owners
+                .insert("crash-id".to_string(), owner.to_string());
+        }
+        let (sink, sent) = MockSink::new();
+        let mut sinks = crate::sinks::SinkManager::new(tx);
+        sinks.add_sink("hc", Box::new(sink));
+        let mut brain = Brain::new(
+            BrainConfig::new("w"),
+            host,
+            crate::store::FileStore::new(dir),
+            sinks,
+        );
+        brain.dispatch(BrainMsg::Sweep { now: 1_700_000_001 }).await;
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+        sent.lock().expect("sent").len()
+    }
+
+    /// bd-svw08: a crash between claim and send leaves the intent row as the
+    /// only witness. The rebuilt brain re-emits it through the gate, and never
+    /// re-emits a foreign-owned or already-delivered wake.
+    #[tokio::test]
+    async fn claim_crash_window() {
+        use std::io::Write;
+
+        let dir = std::env::temp_dir().join(format!("dbrt-claim-crash-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = crate::store::FileStore::new(&dir);
+        let path = store.journal_file("w");
+        std::fs::create_dir_all(path.parent().expect("journal parent")).expect("journal dir");
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .expect("journal");
+        let row = serde_json::json!({
+            "executed": {
+                "stage": "claim_intent",
+                "event_id": "crash-id",
+                "pin": "p",
+                "line": "wake"
+            }
+        });
+        writeln!(file, "{}", row).expect("row");
+
+        // Crash at claim, journal or fsync: one ring is owed. A crash at send
+        // may ring once or twice at-least-once; this is the upper bound.
+        let rings = replayed_rings(&dir, Some("w")).await;
+        assert!(
+            (1..=2).contains(&rings),
+            "send-step crash re-emitted {rings} rings"
+        );
+        assert_eq!(
+            replayed_rings(&dir, Some("other")).await,
+            0,
+            "a foreign-owned marker must never be re-emitted"
+        );
+        assert_eq!(
+            replayed_rings(&dir, None).await,
+            0,
+            "an absent marker is foreign"
+        );
+
+        let old = std::env::temp_dir().join(format!("dbrt-claim-old-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&old);
+        let old_path = crate::store::FileStore::new(&old).journal_file("w");
+        std::fs::create_dir_all(old_path.parent().expect("parent")).expect("old dir");
+        let mut old_file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(old_path)
+            .expect("old journal");
+        writeln!(
+            old_file,
+            "{}",
+            serde_json::json!({"seq": 1, "executed": {"stage": "decided", "pin": "p"}})
+        )
+        .expect("old row");
+        assert_eq!(
+            replayed_rings(&old, Some("w")).await,
+            0,
+            "a pre-change journal without event_id must not replay"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&old);
     }
 
     #[tokio::test]

@@ -13,6 +13,10 @@ pub const RUNG_DIR: &str = "wake-rung";
 /// so no language sweeps another's marker early (bd-tdpix review).
 pub const WAKE_RUNG_TTL_SECS: u64 = 86_400;
 
+fn marker_path(state_dir: &Path, event_id: &str) -> PathBuf {
+    marker_path_in(&state_dir.join(RUNG_DIR), event_id)
+}
+
 fn marker_path_in(dir: &Path, event_id: &str) -> PathBuf {
     let mut safe: String = event_id
         .chars()
@@ -31,22 +35,52 @@ fn marker_path_in(dir: &Path, event_id: &str) -> PathBuf {
     dir.join(format!("{safe}.rung"))
 }
 
+fn open_marker(path: &Path) -> std::io::Result<std::fs::File> {
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+}
+
 /// True only for the FIRST claimer of `event_id` directly inside `dir`.
 pub fn claim_in_dir(dir: &Path, event_id: &str) -> bool {
     if std::fs::create_dir_all(dir).is_err() {
         return false;
     }
-    std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(marker_path_in(dir, event_id))
-        .is_ok()
+    open_marker(&marker_path_in(dir, event_id)).is_ok()
 }
 
 /// True only for the FIRST claimer of `event_id`. `create_new` is
 /// O_CREAT|O_EXCL: a racing writer gets AlreadyExists and loses the claim.
 pub fn claim(state_dir: &Path, event_id: &str) -> bool {
     claim_in_dir(&state_dir.join(RUNG_DIR), event_id)
+}
+
+/// Write the owner into a marker we just claimed. O_TRUNC on our own marker
+/// only; a foreign claimer's marker is never touched by us.
+pub fn write_owner(state_dir: &Path, event_id: &str, owner: &str) -> bool {
+    use std::io::Write;
+    std::fs::OpenOptions::new()
+        .write(true)
+        .truncate(true)
+        .open(marker_path(state_dir, event_id))
+        .and_then(|mut f| f.write_all(owner.as_bytes()))
+        .is_ok()
+}
+
+/// The owner previously used to claim `event_id`, when we recorded one.
+pub fn owner_of(state_dir: &Path, event_id: &str) -> Option<String> {
+    let raw = std::fs::read_to_string(marker_path(state_dir, event_id)).ok()?;
+    (!raw.is_empty()).then_some(raw)
+}
+
+/// Release a marker we own; a marker from another language stays untouched.
+#[cfg(test)]
+pub fn release_owned(state_dir: &Path, event_id: &str, owner: &str) -> bool {
+    if owner_of(state_dir, event_id).as_deref() != Some(owner) {
+        return false;
+    }
+    std::fs::remove_file(marker_path(state_dir, event_id)).is_ok()
 }
 
 /// Remove markers older than `max_age_secs` (best effort), returning how many.
@@ -99,6 +133,30 @@ mod tests {
         assert!(claim(dir.path(), "e1"));
         assert!(!claim(dir.path(), "e1"));
         assert!(claim(dir.path(), "e2"));
+    }
+
+    #[test]
+    fn an_owner_marker_is_taken_by_every_claimer_and_only_released_by_its_owner() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        assert!(claim(dir.path(), "owned"));
+        assert!(write_owner(dir.path(), "owned", "session:A"));
+        assert_eq!(owner_of(dir.path(), "owned").as_deref(), Some("session:A"));
+        // pi and every other claimer use O_EXCL and never read the content.
+        assert!(!claim(dir.path(), "owned"));
+        assert!(!claim(dir.path(), "owned"));
+        assert!(!release_owned(dir.path(), "owned", "session:B"));
+        assert!(release_owned(dir.path(), "owned", "session:A"));
+        assert!(claim(dir.path(), "owned"));
+        assert!(write_owner(dir.path(), "owned", "session:B"));
+        assert_eq!(owner_of(dir.path(), "owned").as_deref(), Some("session:B"));
+    }
+
+    #[test]
+    fn a_content_free_marker_from_another_language_is_foreign() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        assert!(claim(dir.path(), "foreign"));
+        assert_eq!(owner_of(dir.path(), "foreign"), None);
+        assert!(!release_owned(dir.path(), "foreign", "session:A"));
     }
 
     #[test]
