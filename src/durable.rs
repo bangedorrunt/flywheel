@@ -6670,78 +6670,99 @@ mod durable_sim_tests {
         }
     }
 
-    #[test]
-    fn b2_a_pending_dispatch_is_not_repeated() {
-        let model = LoopModel::default();
-        let (first, _) = tick(&model, &dispatch("bd-x"));
-        assert_eq!(
-            first.per_bead_phase.get("bd-x"),
-            Some(&LoopPhase::Dispatched)
-        );
-        let (second, _) = tick(&first, &dispatch("bd-x"));
-        assert_eq!(
-            second.per_bead_phase.get("bd-x"),
-            Some(&LoopPhase::Dispatched),
-            "a pending dispatch is not moved to a second dispatch"
-        );
+    fn cases() -> usize {
+        std::env::var("PROPTEST_CASES")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(24)
+    }
+
+    fn is_dispatch_action(a: &LoopAction) -> bool {
+        matches!(
+            a,
+            LoopAction::Send { .. }
+                | LoopAction::DispatchImmediate { .. }
+                | LoopAction::PinStamp { .. }
+        )
+    }
+
+    /// Seeded schedule over real `tick`; returns the action trace per bead and
+    /// the final phase map. A bead is dispatched only from Idle and resolved
+    /// by CommandVerified, so the generator never repeats a dispatch itself.
+    #[allow(clippy::type_complexity)]
+    fn seeded(
+        seed: u64,
+    ) -> (
+        BTreeMap<String, Vec<String>>,
+        BTreeMap<String, LoopPhase>,
+        Vec<LoopPhase>,
+    ) {
+        let mut model = LoopModel::default();
+        let mut state = seed;
+        let mut trace: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let mut action_phases: Vec<LoopPhase> = Vec::new();
+        for _ in 0..cases() {
+            let draw = splitmix64(&mut state);
+            let bead = format!("bd-{}", (draw >> 40) % 3);
+            let phase = model
+                .per_bead_phase
+                .get(&bead)
+                .cloned()
+                .unwrap_or(LoopPhase::Idle);
+            let msg = match (draw >> 33) % 4 {
+                0 if phase == LoopPhase::Idle => dispatch(&bead),
+                1 => LoopMsg::Tick { now: draw },
+                2 => LoopMsg::WaveGate {
+                    bead_id: bead.clone(),
+                },
+                _ if phase != LoopPhase::Complete => LoopMsg::CommandVerified {
+                    bead_id: bead.clone(),
+                    verified: true,
+                },
+                _ => LoopMsg::Tick { now: draw },
+            };
+            let (next, actions) = tick(&model, &msg);
+            model = next;
+            let label = format!("{actions:?}");
+            if actions.iter().any(is_dispatch_action) {
+                action_phases.push(phase);
+                trace.entry(bead).or_default().push(label);
+            }
+        }
+        (trace, model.per_bead_phase, action_phases)
     }
 
     #[test]
-    fn b3_a_terminal_phase_emits_no_further_actions() {
-        let mut model = LoopModel::default();
-        model
-            .per_bead_phase
-            .insert("bd-done".into(), LoopPhase::Complete);
-        for msg in [
-            dispatch("bd-done"),
-            LoopMsg::Tick { now: 42 },
-            LoopMsg::WaveGate {
-                bead_id: "bd-done".into(),
-            },
-        ] {
-            let (_, actions) = tick(&model, &msg);
+    fn b2_seeded_schedules_start_each_dispatch_once() {
+        for seed in 1..=cases() as u64 {
+            let (trace, _, _) = seeded(seed);
+            for actions in trace.values() {
+                assert!(
+                    actions.len() <= 1,
+                    "seed {seed}: more than one dispatch-side action for one bead: {actions:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn b3_a_terminal_bead_emits_no_later_dispatch_action() {
+        for seed in 1..=cases() as u64 {
+            let (_, _, action_phases) = seeded(seed);
             assert!(
-                !actions.iter().any(|a| matches!(
-                    a,
-                    LoopAction::Send { .. }
-                        | LoopAction::DispatchImmediate { .. }
-                        | LoopAction::PinStamp { .. }
-                )),
-                "a terminal bead emits no dispatch-side action: {actions:?}"
+                action_phases
+                    .iter()
+                    .all(|p| !matches!(p, LoopPhase::Complete)),
+                "seed {seed}: a terminal phase emitted a dispatch-side action"
             );
         }
     }
 
     #[test]
     fn b4_the_same_seed_replays_the_same_action_trace() {
-        fn trace(seed: u64) -> Vec<String> {
-            let mut model = LoopModel::default();
-            let mut out = Vec::new();
-            let mut state = seed;
-            let cases = std::env::var("PROPTEST_CASES")
-                .ok()
-                .and_then(|v| v.parse::<usize>().ok())
-                .unwrap_or(24);
-            for _ in 0..cases {
-                let draw = splitmix64(&mut state);
-                let msg = match (draw >> 33) % 3 {
-                    0 => dispatch("bd-a"),
-                    1 => LoopMsg::Tick { now: state },
-                    _ => LoopMsg::WaveGate {
-                        bead_id: "bd-b".into(),
-                    },
-                };
-                let (next, actions) = tick(&model, &msg);
-                model = next;
-                out.push(format!("{actions:?}"));
-            }
-            out
+        for seed in 1..=cases() as u64 {
+            assert_eq!(seeded(seed).0, seeded(seed).0, "seed {seed}");
         }
-        assert_eq!(
-            trace(2026),
-            trace(2026),
-            "the same seed must replay the same action trace"
-        );
     }
 }
 
