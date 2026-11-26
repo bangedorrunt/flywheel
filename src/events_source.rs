@@ -416,11 +416,21 @@ mod tests {
     }
 
     #[test]
+    fn antigravity_is_dropped_from_daemon_pump() {
+        let seats = vec![
+            ("grok".to_string(), Some("GrokPin".to_string()), true),
+            ("antigravity".to_string(), Some("AgPin".to_string()), true),
+            ("agy".to_string(), Some("AgAliasPin".to_string()), true),
+        ];
+        assert_eq!(seats_to_pump(true, &seats), vec!["GrokPin".to_string()]);
+    }
+
+    #[test]
     fn only_the_named_no_door_harnesses_get_an_events_pump() {
-        for kind in ["gemini", "antigravity", "grok", "codex", "gk", "cx"] {
+        for kind in ["gemini", "grok", "codex", "gk", "cx"] {
             assert!(events_only_harness(kind), "{kind} has no inbound door");
         }
-        for kind in ["opencode", "oc", "claude", "pi"] {
+        for kind in ["opencode", "oc", "claude", "pi", "antigravity", "agy"] {
             assert!(!events_only_harness(kind), "{kind} has a native door");
         }
     }

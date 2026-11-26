@@ -10447,6 +10447,40 @@ mod prepare_seat_events_tests {
     }
 
     #[test]
+    fn prepare_seat_events_agy_gets_single_unfiltered_mail_watch() {
+        let state = PathBuf::from("/state");
+        let effects = plan_seat_events(&test_spec(
+            &state,
+            "AgyWatchSeat",
+            EventsClient::Plugin(EventsPlugin::AgyBridge),
+        ));
+        let Some(SeatEventsEffect::WriteJsonConfig { content, .. }) = effects
+            .iter()
+            .find(|e| matches!(e, SeatEventsEffect::WriteJsonConfig { .. }))
+        else {
+            panic!("expected WriteJsonConfig for agy");
+        };
+        let watches = content["watches"]
+            .as_array()
+            .expect("agy watches must be a JSON array");
+        assert_eq!(
+            watches.len(),
+            1,
+            "agy-mcp-events gets exactly one unfiltered mail.addressed watch: {watches:?}"
+        );
+        let watch = &watches[0];
+        assert_eq!(watch["id"], "mail-addressed");
+        assert_eq!(watch["name"], "mail.addressed");
+        assert_eq!(watch["mode"], "push");
+        assert_eq!(watch["payload"], "full");
+        assert_eq!(watch["arguments"], serde_json::json!({ "project": "proj" }));
+        assert!(
+            watch.get("sessionDelivery").is_none(),
+            "agy-mcp-events watchConfigSchema is strictObject and forbids sessionDelivery: {watch:?}"
+        );
+    }
+
+    #[test]
     fn prepare_seat_events_live_registry_stays_unswitched() {
         let _home = crate::config::test_state_home();
         let state = crate::config::state_dir();
@@ -10464,17 +10498,52 @@ mod prepare_seat_events_tests {
         assert!(!claude_env.contains_key("MCP_EVENTS_CONFIG"));
         assert!(!crate::events_tokens::token_path(&state, "demo", "LiveClaude").exists());
 
-        let mut agy_env = BTreeMap::new();
+        let mut agy_a_env = BTreeMap::new();
         super::prepare_seat_events_before_launch(
             &cli,
             &state,
             "antigravity",
             "demo",
-            Some("LiveAgy"),
-            &mut agy_env,
+            Some("LiveAgyA"),
+            &mut agy_a_env,
         );
-        assert!(!agy_env.contains_key("MCP_EVENTS_CONFIG"));
-        assert!(!agy_env.contains_key("MCP_EVENTS_DATA_DIR"));
-        assert!(crate::events_tokens::token_path(&state, "demo", "LiveAgy").is_file());
+        let mut agy_b_env = BTreeMap::new();
+        super::prepare_seat_events_before_launch(
+            &cli,
+            &state,
+            "agy",
+            "demo",
+            Some("LiveAgyB"),
+            &mut agy_b_env,
+        );
+        for (pin, env) in [("LiveAgyA", &agy_a_env), ("LiveAgyB", &agy_b_env)] {
+            assert!(env.contains_key("MCP_EVENTS_CONFIG"), "{pin}: {env:?}");
+            assert!(env.contains_key("MCP_EVENTS_STATE_DIR"), "{pin}: {env:?}");
+            assert!(env.contains_key("MCP_EVENTS_DATA_DIR"), "{pin}: {env:?}");
+            let cfg_raw =
+                std::fs::read_to_string(&env["MCP_EVENTS_CONFIG"]).expect("read agy config");
+            let cfg: serde_json::Value = serde_json::from_str(&cfg_raw).expect("parse agy config");
+            assert_eq!(cfg["payload"], "full");
+            let watches = cfg["watches"].as_array().expect("watches array");
+            assert_eq!(watches.len(), 1, "{pin}: {watches:?}");
+            assert_eq!(
+                watches[0]["arguments"],
+                serde_json::json!({ "project": "demo" })
+            );
+            assert!(watches[0].get("sessionDelivery").is_none());
+            assert!(crate::events_tokens::token_path(&state, "demo", pin).is_file());
+        }
+        assert_ne!(
+            agy_a_env["MCP_EVENTS_CONFIG"],
+            agy_b_env["MCP_EVENTS_CONFIG"]
+        );
+        assert_ne!(
+            agy_a_env["MCP_EVENTS_STATE_DIR"],
+            agy_b_env["MCP_EVENTS_STATE_DIR"]
+        );
+        assert_ne!(
+            agy_a_env["MCP_EVENTS_DATA_DIR"],
+            agy_b_env["MCP_EVENTS_DATA_DIR"]
+        );
     }
 }

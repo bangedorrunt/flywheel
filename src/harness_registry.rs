@@ -83,10 +83,6 @@ pub enum EventsPlugin {
         plugin_rel_dir: &'static str,
     },
     /// antigravity: `MCP_EVENTS_CONFIG` + per-seat `MCP_EVENTS_STATE_DIR` / `MCP_EVENTS_DATA_DIR`.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "constructed by bd-agy-events-switch-9l3su")
-    )]
     AgyBridge,
     /// pi: `PI_MCP_EVENTS_CONFIG` + per-seat `stateDir`.
     PiExtension,
@@ -102,15 +98,11 @@ pub enum EventsClient {
     None,
     /// Claude's legacy `claude-flywheel` hook plugin (`--plugin-dir`, no events token).
     ClaudeLegacyHook { plugin_rel_dir: &'static str },
-    /// Daemon-side `events_source` pump (`gemini`, `antigravity`, `grok`, `codex`).
+    /// Daemon-side `events_source` pump (`gemini`, `grok`, `codex`).
     DaemonPump,
     /// Legacy per-seat bridge (`opencode` `OPENCODE_CONFIG_CONTENT`, `pi` `PI_CODING_AGENT_DIR`).
     LegacyBridge(EventsPlugin),
-    /// Target MCP Events plugin (next wave — no live row selects this yet).
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "constructed by switch wave bd-*-events-switch-*")
-    )]
+    /// Target MCP Events plugin.
     Plugin(EventsPlugin),
 }
 
@@ -364,7 +356,7 @@ pub const REGISTRY: &[HarnessSpec] = &[
             verified_by: "antigravity_wake_rides_the_agentapi",
             session_prefix: "agy:",
         },
-        events_client: EventsClient::DaemonPump,
+        events_client: EventsClient::Plugin(EventsPlugin::AgyBridge),
     },
     HarnessSpec {
         canonical: "gemini",
@@ -895,7 +887,7 @@ mod tests {
             ("codex", true, true, false, false, false),
             ("claude", false, false, false, false, true),
             ("fx", false, false, false, false, false),
-            ("antigravity", true, true, false, false, false),
+            ("antigravity", true, false, true, false, false),
             ("gemini", true, true, false, false, false),
         ];
         for (name, door, only, pin, pi_style, plugin_dir) in expected_events {
@@ -923,7 +915,10 @@ mod tests {
         // Aliases resolve through canonical before checking doors.
         assert!(has_events_door("oc"));
         assert!(is_events_door_pin("oc"));
-        assert!(is_events_only("agy"));
+        assert!(is_events_door_pin("agy"));
+        assert!(!is_events_only("agy"));
+        assert!(is_events_door_pin("antigravity-cli"));
+        assert!(!is_events_only("antigravity"));
         assert_eq!(
             plugin_dir_args_with_data_home("cc", "/data"),
             vec!["--plugin-dir", "/data/flywheel/plugins/claude-flywheel"]
