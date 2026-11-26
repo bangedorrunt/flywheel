@@ -6785,6 +6785,163 @@ mod durable_sim_tests {
 }
 
 #[cfg(test)]
+mod durable_phase_sim_tests {
+    use super::*;
+
+    fn splitmix64(state: &mut u64) -> u64 {
+        *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = *state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    fn cases() -> usize {
+        std::env::var("PROPTEST_CASES")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(64)
+    }
+
+    fn phases() -> [LoopPhase; 8] {
+        [
+            LoopPhase::Idle,
+            LoopPhase::Dispatched,
+            LoopPhase::ClaimWatch,
+            LoopPhase::Verify,
+            LoopPhase::Complete,
+            LoopPhase::WaveHeld,
+            LoopPhase::Blocked,
+            LoopPhase::Reclaim,
+        ]
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn seeded(
+        seed: u64,
+    ) -> (
+        Vec<(
+            String,
+            BTreeMap<String, LoopPhase>,
+            BTreeMap<String, LoopPhase>,
+        )>,
+        [usize; 8],
+    ) {
+        let mut model = LoopModel::default();
+        for (i, phase) in phases().into_iter().enumerate() {
+            model.per_bead_phase.insert(format!("bd-{i}"), phase);
+        }
+        let mut state = seed;
+        let mut trace = Vec::new();
+        let mut dispatch_hits = [0usize; 8];
+        for _ in 0..cases() {
+            let draw = splitmix64(&mut state);
+            let idx = ((draw >> 40) % 8) as usize;
+            let bead = format!("bd-{idx}");
+            let msg = match (draw >> 33) % 5 {
+                0 => LoopMsg::Dispatch {
+                    bead_id: bead.clone(),
+                    agent_status: if draw & 1 == 0 { "idle" } else { "working" }.into(),
+                    force: draw & 2 != 0,
+                },
+                1 => LoopMsg::Tick { now: draw },
+                2 => LoopMsg::WaveGate {
+                    bead_id: bead.clone(),
+                },
+                3 => LoopMsg::Reclaim {
+                    bead_id: bead.clone(),
+                    holder_pin: "old".into(),
+                    claimant_pin: "new".into(),
+                    is_live: draw & 4 == 0,
+                },
+                _ => LoopMsg::CommandVerified {
+                    bead_id: bead.clone(),
+                    verified: draw & 8 == 0,
+                },
+            };
+            if matches!(msg, LoopMsg::Dispatch { .. }) {
+                dispatch_hits[idx] += 1;
+            }
+            let before = model.per_bead_phase.clone();
+            let (next, _) = tick(&model, &msg);
+            model = next;
+            let after = model.per_bead_phase.clone();
+            trace.push((
+                format!("{msg:?}")
+                    .split(' ')
+                    .next()
+                    .unwrap_or("?")
+                    .to_string(),
+                before,
+                after,
+            ));
+        }
+        (trace, dispatch_hits)
+    }
+
+    #[test]
+    fn b2_dispatch_only_starts_from_idle() {
+        for seed in 1..=cases() as u64 {
+            let (trace, _) = seeded(seed);
+            for (label, before, after) in trace {
+                if !label.starts_with("Dispatch") {
+                    continue;
+                }
+                for (i, _) in phases().into_iter().enumerate() {
+                    let bead = format!("bd-{i}");
+                    if before.get(&bead) != after.get(&bead)
+                        && after.get(&bead) == Some(&LoopPhase::Dispatched)
+                    {
+                        assert_eq!(
+                            before.get(&bead),
+                            Some(&LoopPhase::Idle),
+                            "seed {seed}: Dispatch moved a non-Idle bead to Dispatched"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn b3_a_complete_bead_stays_complete() {
+        for seed in 1..=cases() as u64 {
+            let (trace, _) = seeded(seed);
+            for (_, before, after) in trace {
+                if before.get("bd-4") == Some(&LoopPhase::Complete) {
+                    assert_eq!(
+                        after.get("bd-4"),
+                        Some(&LoopPhase::Complete),
+                        "seed {seed}: a Complete bead left its terminal phase"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn b4_the_same_seed_replays_the_same_phase_trace() {
+        for seed in 1..=cases() as u64 {
+            assert_eq!(seeded(seed).0, seeded(seed).0, "seed {seed}");
+        }
+    }
+
+    #[test]
+    fn seeded_generator_hits_every_non_idle_phase_with_dispatch() {
+        let mut hits = [0usize; 8];
+        for seed in 1..=cases() as u64 {
+            let (_, h) = seeded(seed);
+            for i in 0..8 {
+                hits[i] += h[i];
+            }
+        }
+        for (i, count) in hits.iter().enumerate().skip(1) {
+            assert!(*count > 0, "no Dispatch hit phase index {i}");
+        }
+    }
+}
+
+#[cfg(test)]
 mod spawn_journal_tests {
     use super::*;
     use toron_core::index::workflow_effects::WorkflowEffectStore;

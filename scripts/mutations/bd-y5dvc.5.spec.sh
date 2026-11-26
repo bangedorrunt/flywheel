@@ -6,6 +6,10 @@ TEST_FILTER=(
     graph_marker_is_written_after_a_successful_spawn
     graph_spawn_effect_retries_with_a_new_ordinal_key
     graph_spawn_journal_decisions_live_in_the_loop
+    b2_dispatch_only_starts_from_idle
+    b3_a_complete_bead_stays_complete
+    b4_the_same_seed_replays_the_same_phase_trace
+    b1_a_failed_effect_keeps_one_key_and_is_never_reinvoked
     throttle_holds_across_successive_polls
     journal_failure_counter_lives_outside_the_poll_loop
 )
@@ -31,6 +35,21 @@ mutation "FB2-R2  marker write error discarded" \
     expect=graph_marker_is_written_after_a_successful_spawn \
     find='        note_journal_failure(marker_failures, "graph marker", e);' \
     replace='        let _ = e;'
+
+# B2: widening Dispatch to every phase must break the phase-transition invariant.
+mutation "FB2-R7  dispatch accepted from any phase" \
+    file=src/durable_transition.rs \
+    expect=b2_dispatch_only_starts_from_idle \
+    find='        (LoopPhase::Idle, LoopEvent::Dispatch { .. }) => Ok(LoopPhase::Dispatched),' \
+    replace='        (_, LoopEvent::Dispatch { .. }) => Ok(LoopPhase::Dispatched),'
+
+# B3: adding a Complete->Dispatch transition must break terminality.
+mutation "FB2-R8  a completed bead can be dispatched again" \
+    file=src/durable_transition.rs \
+    expect=b3_a_complete_bead_stays_complete \
+    find='        (LoopPhase::Idle, LoopEvent::Dispatch { .. }) => Ok(LoopPhase::Dispatched),' \
+    replace='        (LoopPhase::Idle, LoopEvent::Dispatch { .. }) => Ok(LoopPhase::Dispatched),
+        (LoopPhase::Complete, LoopEvent::Dispatch { .. }) => Ok(LoopPhase::Dispatched),'
 
 # The effect store must be opened once, not on every spawn.
 mutation "FB2-R4  effect store opened per spawn" \
