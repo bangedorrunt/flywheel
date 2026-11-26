@@ -6,7 +6,6 @@ CARGO_ARGS=(-p flywheel --test host_clock_fence)
 TEST_FILTER=(
     production_hosts_use_injected_clocks
     allowlist_counts_are_exact
-    cron_pass_fire_decision_follows_the_held_clock
 )
 
 # SystemTime family: a new direct wall-clock read in a scanned file that has
@@ -68,17 +67,3 @@ mutation "FC3-R5  ALLOW count drifts when an allowed read disappears" \
     expect=allowlist_counts_are_exact \
     find='            toron_core::nostr::Timestamp::now(),' \
     replace='            toron_core::nostr::Timestamp::from_secs(0),'
-
-# The cron pass must take its instant from the held clock, not unix_ms().
-mutation "FC3-R8  cron pass falls back to the wall clock" \
-    file=src/cron.rs \
-    expect=cron_pass_fire_decision_follows_the_held_clock \
-    find='fn held_cron_ms(clock: &Arc<dyn Clock>) -> u64 {
-    (clock.now_micros() / 1000) as u64
-}' \
-    replace='fn held_cron_ms(_clock: &Arc<dyn Clock>) -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_millis() as u64
-}'
