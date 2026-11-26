@@ -1747,12 +1747,19 @@ pub fn tick(model: &DoorbellModel, msg: &DoorbellMsg) -> (DoorbellModel, Vec<Doo
                     detail: "no drain-time toron read; ringing toward delivery".into(),
                 });
                 let events_fallback = slot.events_fallback;
+                // The fallback mark rides the event id so the brain cannot
+                // pass an ordinary wake for the same pin through a lost claim.
+                let fallback_event_id = slot.wakes.iter().find_map(|w| w.event_id.clone());
                 ring_draining(&mut next, &mut actions, &pin, slot.wakes, None);
                 if events_fallback {
                     actions.push(DoorbellAction::Audit {
                         kind: "events-ack-timeout".into(),
                         pin: pin.clone(),
-                        detail: "events pump did not deliver; typed the wake".into(),
+                        detail: serde_json::json!({
+                            "reason": "events pump did not deliver; typed the wake",
+                            "event_id": fallback_event_id,
+                        })
+                        .to_string(),
                     });
                 }
             }
@@ -1909,12 +1916,17 @@ pub fn tick(model: &DoorbellModel, msg: &DoorbellMsg) -> (DoorbellModel, Vec<Doo
                                 detail: "toron could not answer; ringing toward delivery".into(),
                             });
                         }
+                        let fallback_event_id = deliverable.iter().find_map(|w| w.event_id.clone());
                         ring_draining(&mut next, &mut actions, pin, deliverable, None);
                         if slot.events_fallback {
                             actions.push(DoorbellAction::Audit {
                                 kind: "events-ack-timeout".into(),
                                 pin: pin.clone(),
-                                detail: "events pump did not deliver; typed the wake".into(),
+                                detail: serde_json::json!({
+                                    "reason": "events pump did not deliver; typed the wake",
+                                    "event_id": fallback_event_id,
+                                })
+                                .to_string(),
                             });
                         }
                     }

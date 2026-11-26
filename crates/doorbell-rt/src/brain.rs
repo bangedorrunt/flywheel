@@ -1837,14 +1837,21 @@ impl<H: Host> Brain<H> {
     }
 
     fn claim_effects(&mut self, effects: Vec<Effect>) -> Vec<Effect> {
-        // bd-doorbell-read-fallback-cnwtr: an events-ack-timeout fallback Prompt
-        // fires only after EVENTS_ACK_BOUND_US + a fresh unread cursor check,
-        // so a foreign wake-rung claim no longer gates it.
-        let fallback_pins: BTreeSet<String> = effects
+        // bd-doorbell-read-fallback-cnwtr: the fallback mark rides the event
+        // id, not the pin, so an ordinary wake for the same pin in the same
+        // batch cannot borrow a fallback's pass through a foreign claim.
+        let fallback_events: BTreeSet<String> = effects
             .iter()
             .filter_map(|e| match e {
-                Effect::Audit { kind, pin, .. } if kind == "events-ack-timeout" => {
-                    Some(pin.clone())
+                Effect::Audit { kind, detail, .. } if kind == "events-ack-timeout" => {
+                    let detail: serde_json::Value = detail
+                        .as_str()
+                        .and_then(|s| serde_json::from_str(s).ok())
+                        .unwrap_or_else(|| detail.clone());
+                    detail
+                        .get("event_id")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string)
                 }
                 _ => None,
             })
@@ -1861,7 +1868,7 @@ impl<H: Host> Brain<H> {
             };
             let is_fallback = key
                 .as_ref()
-                .is_some_and(|(_, pin, _)| fallback_pins.contains(pin));
+                .is_some_and(|(id, _, _)| fallback_events.contains(id));
             if let Some((id, pin, line)) = &key
                 && self.intent_seen.insert(id.clone())
             {
@@ -1882,35 +1889,28 @@ impl<H: Host> Brain<H> {
                 } => self.host.claim_wake(Some(id)),
                 _ => true,
             };
-            if !claimed {
+            if !claimed && !is_fallback {
                 if let Some((id, pin, _)) = &key {
-                    let released = if is_fallback {
-                        serde_json::json!({
-                            "stage": "released",
-                            "event_id": id,
-                            "reason": "foreign-fallback"
-                        })
-                    } else {
-                        serde_json::json!({
-                            "stage": "released", "event_id": id, "reason": "foreign"
-                        })
-                    };
                     self.journal(
                         &serde_json::json!({"rt_kind": "WakeClaim"}),
                         &[],
-                        released,
+                        serde_json::json!({
+                            "stage": "released", "event_id": id, "reason": "foreign"
+                        }),
                         std::slice::from_ref(pin),
                     );
                     self.owed.remove(id);
                     self.owed_at.remove(id);
                 }
-                if !is_fallback {
-                    self.claims_lost += 1;
-                    continue;
-                }
-            } else if let Some((id, _, _)) = &key {
+                self.claims_lost += 1;
+                continue;
+            }
+            if claimed && let Some((id, _, _)) = &key {
                 self.host.mark_wake_owner(id);
             }
+            // A lost claim on a fallback keeps its intent owed. No terminal row
+            // before the ring: a crash here must replay it, and only a real
+            // Delivered / Shed / Expired receipt closes it.
             out.push(effect);
         }
         out
@@ -2413,7 +2413,7 @@ mod tests {
             Effect::Audit {
                 kind: "events-ack-timeout".into(),
                 pin: "p".into(),
-                detail: serde_json::json!({}),
+                detail: serde_json::json!({"event_id": "lost-id"}),
             },
         ]);
         let (sink, sent) = MockSink::new();
@@ -2463,7 +2463,7 @@ mod tests {
             Effect::Audit {
                 kind: "events-ack-timeout".into(),
                 pin: "p".into(),
-                detail: serde_json::json!({}),
+                detail: serde_json::json!({"event_id": "fb-1"}),
             },
         ]);
         let (sink, sent) = MockSink::new();
@@ -2483,6 +2483,131 @@ mod tests {
             sent.lock().unwrap().as_slice(),
             &[("p".to_string(), "wake-fb".to_string())],
             "sweep must answer ReadToronCursor and deliver fallback even on unreachable cursor + foreign claim"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn fallback_mark_rides_the_event_id_not_the_pin() {
+        let dir = std::env::temp_dir().join(format!("dbrt-cnwtr-perid-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (tx, _rx) = tokio::sync::mpsc::channel(16);
+        let mut host = MockHost::new(1_700_000_031);
+        host.lost_claims.insert("fallback-id".into());
+        host.lost_claims.insert("ordinary-id".into());
+        host.script.push_back(vec![
+            Effect::Prompt {
+                pin: "p".into(),
+                line: "fallback-wake".into(),
+                event_id: Some("fallback-id".into()),
+            },
+            Effect::Prompt {
+                pin: "p".into(),
+                line: "ordinary-wake".into(),
+                event_id: Some("ordinary-id".into()),
+            },
+            Effect::Audit {
+                kind: "events-ack-timeout".into(),
+                pin: "p".into(),
+                detail: serde_json::json!({"event_id": "fallback-id"}),
+            },
+        ]);
+        let (sink, sent) = MockSink::new();
+        let mut sinks = crate::sinks::SinkManager::new(tx);
+        sinks.add_sink("hc", Box::new(sink));
+        let mut brain = Brain::new(
+            BrainConfig::new("cnwtr-perid"),
+            host,
+            crate::store::FileStore::new(&dir),
+            sinks,
+        );
+        brain
+            .dispatch(BrainMsg::ToronCursor {
+                pin: "p".into(),
+                cursor_us: Some(0),
+                read_at_secs: 1_700_000_031,
+            })
+            .await;
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            sent.lock().unwrap().as_slice(),
+            &[("p".to_string(), "fallback-wake".to_string())],
+            "only the fallback event id rings; an ordinary wake for the same pin must stay dropped"
+        );
+        assert_eq!(brain.claims_lost, 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn fallback_lost_claim_stays_owed_until_a_real_receipt() {
+        let dir = std::env::temp_dir().join(format!("dbrt-cnwtr-owed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (tx, _rx) = tokio::sync::mpsc::channel(16);
+        let mut host = MockHost::new(1_700_000_000);
+        host.lost_claims.insert("crash-id".into());
+        host.script.push_back(vec![
+            Effect::Prompt {
+                pin: "p".into(),
+                line: "fallback-wake".into(),
+                event_id: Some("crash-id".into()),
+            },
+            Effect::Audit {
+                kind: "events-ack-timeout".into(),
+                pin: "p".into(),
+                detail: serde_json::json!({"event_id": "crash-id"}),
+            },
+        ]);
+        let (sink, sent) = MockSink::new();
+        let mut sinks = crate::sinks::SinkManager::new(tx);
+        sinks.add_sink("hc", Box::new(sink));
+        let mut brain = Brain::new(
+            BrainConfig::new("w"),
+            host,
+            crate::store::FileStore::new(&dir),
+            sinks,
+        );
+        brain
+            .dispatch(BrainMsg::ToronCursor {
+                pin: "p".into(),
+                cursor_us: Some(0),
+                read_at_secs: 1_700_000_000,
+            })
+            .await;
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(sent.lock().unwrap().len(), 1, "the ring passes");
+        assert!(
+            brain.owed.contains_key("crash-id"),
+            "no terminal row before the ring: the intent stays owed"
+        );
+
+        let (tx2, _rx2) = tokio::sync::mpsc::channel(16);
+        let (sink2, sent2) = MockSink::new();
+        let mut sinks2 = crate::sinks::SinkManager::new(tx2);
+        sinks2.add_sink("hc", Box::new(sink2));
+        let mut restarted_host = MockHost::new(1_700_000_001);
+        restarted_host
+            .wake_owners
+            .insert("crash-id".into(), "w".into());
+        let mut restarted = Brain::new(
+            BrainConfig::new("w"),
+            restarted_host,
+            crate::store::FileStore::new(&dir),
+            sinks2,
+        );
+        restarted
+            .dispatch(BrainMsg::Sweep { now: 1_700_000_002 })
+            .await;
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            sent2.lock().unwrap().len(),
+            1,
+            "crash before the receipt replays the owed fallback once"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

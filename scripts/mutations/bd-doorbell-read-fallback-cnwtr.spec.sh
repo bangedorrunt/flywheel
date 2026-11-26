@@ -15,6 +15,8 @@ TEST_FILTER=(
     events_door_inbox_rows_during_ack_window_defer_silently
     foreign_claim_never_gates_events_ack_timeout_fallback
     sweep_answers_read_toron_cursor_for_events_fallback
+    fallback_mark_rides_the_event_id_not_the_pin
+    fallback_lost_claim_stays_owed_until_a_real_receipt
 )
 
 CORE=crates/doorbell-core/src/lib.rs
@@ -97,11 +99,34 @@ mutation "F9  Brain::on_sweep stops answering ReadToronCursor effects" \
 mutation "F10  Brain::claim_effects lets foreign claim gate events-ack-timeout fallback" \
     file=$BRAIN \
     expect=foreign_claim_never_gates_events_ack_timeout_fallback \
-    find='                if !is_fallback {
-                    self.claims_lost += 1;
-                    continue;
-                }' \
-    replace='                if true {
-                    self.claims_lost += 1;
-                    continue;
-                }'
+    find='            if !claimed && !is_fallback {' \
+    replace='            if !claimed {'
+
+mutation "F11  fallback mark is batch-wide again, not keyed by event id" \
+    file=$BRAIN \
+    expect=fallback_mark_rides_the_event_id_not_the_pin \
+    find='            let is_fallback = key
+                .as_ref()
+                .is_some_and(|(id, _, _)| fallback_events.contains(id));' \
+    replace='            let is_fallback = !fallback_events.is_empty();'
+
+mutation "F12  fallback arm journals terminal row before the ring" \
+    file=$BRAIN \
+    expect=fallback_lost_claim_stays_owed_until_a_real_receipt \
+    find='            // A lost claim on a fallback keeps its intent owed. No terminal row
+            // before the ring: a crash here must replay it, and only a real
+            // Delivered / Shed / Expired receipt closes it.
+            out.push(effect);' \
+    replace='            if !claimed && is_fallback && let Some((id, pin, _)) = &key {
+                self.journal(
+                    &serde_json::json!({"rt_kind": "WakeClaim"}),
+                    &[],
+                    serde_json::json!({
+                        "stage": "released", "event_id": id, "reason": "foreign-fallback"
+                    }),
+                    std::slice::from_ref(pin),
+                );
+                self.owed.remove(id);
+                self.owed_at.remove(id);
+            }
+            out.push(effect);'
