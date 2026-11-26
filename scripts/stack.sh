@@ -11,6 +11,7 @@
 #   scripts/stack.sh status [--check]
 #   scripts/stack.sh install [--dry-run] [--no-codesign] [--no-restart]
 #                            [--skip-toron] [--operator]
+#   scripts/stack.sh plugins [--dry-run]
 #
 # status is read-only. `--check` exits 1 when a binary is missing, the
 # doorbell health endpoint is down, a live host generation differs from the
@@ -27,6 +28,8 @@ set -euo pipefail
 RESTART_FAILURES=""
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+# shellcheck source=plugin-pins.sh
+. "$ROOT/scripts/plugin-pins.sh"
 FLYWHEEL_SOURCE="${FLYWHEEL_SOURCE:-$ROOT}"
 if [ -n "${TORON_SOURCE:-}" ]; then
   TORON_SOURCE_RESOLVED="$TORON_SOURCE"
@@ -389,6 +392,25 @@ require_fleet_authority() {
     || die "refused: replacing the installed binaries is captain-only (an operator passes --operator)"
 }
 
+# bd-events-plugin-pins-5h110: seats load the pinned plugin builds from the
+# data home. This writes no binaries and needs no fleet authority, so it can be
+# exercised against a temp XDG_DATA_HOME.
+do_plugins() {
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --dry-run) DRY_RUN=1; shift ;;
+      -h|--help) usage 0 ;;
+      *) die "unknown plugins arg: $1" ;;
+    esac
+  done
+  local root="${XDG_DATA_HOME:-$HOME/.local/share}"
+  if [ "$DRY_RUN" -eq 1 ]; then
+    printf 'dry-run: build pinned events plugins into %s\n' "$root"
+    return 0
+  fi
+  build_plugin_pins "$root"
+}
+
 do_install() {
   while [ $# -gt 0 ]; do
     case "$1" in
@@ -442,6 +464,10 @@ do_install() {
     run rm -rf "$ext_dir"
     run cp -R "$ext_src" "$ext_dir"
   fi
+
+  # bd-events-plugin-pins-5h110: build and install the four reviewed events
+  # plugin revs beside the other data-home plugins.
+  do_plugins
 
   rewrite_logrotate_plist
 
@@ -501,6 +527,7 @@ main() {
   case "$cmd" in
     status) do_status "$@" ;;
     install) do_install "$@" ;;
+    plugins) do_plugins "$@" ;;
     -h|--help|help) usage 0 ;;
     *) die "unknown command: $cmd" ;;
   esac
