@@ -542,12 +542,13 @@ fn harness_session_for_target(project: &str, pane_id: &str, name: Option<&str>) 
         .and_then(|e| e.harness_session)
 }
 
-/// The send answer's identity + rumor timestamp. Both are optional: an absent
-/// field fails toward delivery, never toward a stale cursor match.
+/// The send answer's identity + rumor timestamp. `fallback_us` is read once,
+/// right after a successful send, for an older toron that omits the stamp.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct SentMail {
     id: Option<String>,
     created_us: Option<i64>,
+    fallback_us: Option<i64>,
 }
 
 impl SentMail {
@@ -555,6 +556,7 @@ impl SentMail {
         Self {
             id: None,
             created_us: None,
+            fallback_us: None,
         }
     }
 }
@@ -582,7 +584,11 @@ fn toron_mail_send(dispatch: &PromptDispatch) -> Result<SentMail> {
             }
         );
     }
-    Ok(parse_toron_send_answer(&out.stdout))
+    let mut sent = parse_toron_send_answer(&out.stdout);
+    // One clock read, immediately after the send; only used if the answer has
+    // no rumor stamp (an older toron). Never read elsewhere.
+    sent.fallback_us = Some(crate::doorbell::now_micros() as i64);
+    Ok(sent)
 }
 
 /// `deliveries[].payload.event_id` is the rumor id, not the wrap id (checked
@@ -604,6 +610,7 @@ fn parse_toron_send_answer(raw: &[u8]) -> SentMail {
             .and_then(|p| p.get("event_id"))
             .and_then(serde_json::Value::as_str)
             .map(str::to_string),
+        fallback_us: None,
         created_us: answer
             .get("created_ts_us")
             .and_then(serde_json::Value::as_i64)
@@ -615,11 +622,19 @@ fn parse_toron_send_answer(raw: &[u8]) -> SentMail {
     }
 }
 
-/// The mail reference deferred with a refused wake. No clock is read here:
-/// the stamp comes from the send answer, so a slow send cannot skip a second.
+/// The mail reference deferred with a refused wake. The sent rumor stamp wins;
+/// an older toron without it falls back to the once-read, floored local stamp.
 fn sent_mail_ref(sent: &SentMail) -> crate::doorbell::DeferredMailRef {
+    let created_us = sent.created_us.or_else(|| {
+        let us = sent.fallback_us?;
+        eprintln!(
+            "flywheel: toron send answer has no created_ts_us; using the floored local stamp \
+             (older toron) — a same-second pull may ring once more"
+        );
+        Some(us / 1_000_000 * 1_000_000)
+    });
     crate::doorbell::DeferredMailRef {
-        created_us: sent.created_us,
+        created_us,
         id: sent.id.clone().unwrap_or_default(),
     }
 }
@@ -1727,52 +1742,65 @@ mod tests {
     use super::*;
     use clap::Parser;
 
-    /// bd-doorbell-deferred-highwater-1yzgl: the send answer carries the rumor
-    /// id that `toron inbox cursor --json` puts in cursor_ids.
+    /// A real capture of `toron mail send --json` from the reviewed toron rev.
+    const SEND_ANSWER: &str = include_str!("../../tests/toron-mail-send-answer-captured.json");
+
     #[test]
-    fn a_deferred_wake_carries_the_sent_rumor_id() {
-        let answer = br#"{"corr":"q-1","count":1,"deliveries":[{"payload":{"event_id":"rumor-a","recipient":"Reader"},"project":"demo"}],"delivery":"delivered","verified_sender":true}"#;
-        let sent = super::parse_toron_send_answer(answer);
-        assert_eq!(sent.id.as_deref(), Some("rumor-a"));
+    fn a_deferred_wake_carries_the_sent_rumor_id_and_stamp() {
+        let sent = super::parse_toron_send_answer(SEND_ANSWER.as_bytes());
         let mail = super::sent_mail_ref(&sent);
-        assert_eq!(mail.id, "rumor-a");
-        assert_eq!(mail.created_us, None, "no stamp in this answer");
+        let answer: serde_json::Value = serde_json::from_str(SEND_ANSWER).expect("fixture JSON");
+        assert_eq!(
+            mail.id,
+            answer["deliveries"][0]["payload"]["event_id"]
+                .as_str()
+                .unwrap()
+        );
+        assert_eq!(
+            mail.created_us,
+            answer["deliveries"][0]["payload"]["created_ts_us"].as_i64()
+        );
         let none = super::sent_mail_ref(&SentMail::none());
         assert_eq!(none.id, "", "an absent id fails toward delivery");
     }
 
     /// bd-deferred-send-stamp: the cursor comes from the rumor stamp in the
-    /// send answer, never from a clock read after the send.
+    /// real send answer, never from a clock read after the send.
     #[test]
     fn a_send_answer_rumor_stamp_drives_the_cursor_match() {
-        const RUMOR_US: i64 = 1_700_000_000_000_000;
-        let answer = format!(
-            r#"{{"created_ts_us":{RUMOR_US},"deliveries":[{{"payload":{{"event_id":"rumor-a","recipient":"Reader"}}}}]}}"#
-        );
-        let sent = super::parse_toron_send_answer(answer.as_bytes());
-        assert_eq!(sent.created_us, Some(RUMOR_US));
+        let sent = super::parse_toron_send_answer(SEND_ANSWER.as_bytes());
+        let stamp = sent.created_us.expect("captured rumor stamp");
         let mail = super::sent_mail_ref(&sent);
         let cursor = crate::doorbell::PullCursor {
-            cursor_us: RUMOR_US,
-            cursor_ids: vec!["rumor-a".into()],
+            cursor_us: stamp,
+            cursor_ids: vec![mail.id.clone()],
         };
         assert!(
             crate::doorbell::deferred_mail_consumed(Some(&cursor), &mail),
-            "the send answer's rumor second matches the pull cursor"
+            "the captured rumor second matches the pull cursor"
         );
         let other = crate::doorbell::PullCursor {
-            cursor_us: RUMOR_US,
-            cursor_ids: vec!["rumor-b".into()],
+            cursor_us: stamp,
+            cursor_ids: vec!["not-the-sent-id".into()],
         };
         assert!(!crate::doorbell::deferred_mail_consumed(
             Some(&other),
             &mail
         ));
-        let blank = super::parse_toron_send_answer(br#"{"deliveries":[]}"#);
-        assert_eq!(
-            blank.created_us, None,
-            "a missing stamp fails toward delivery"
-        );
+    }
+
+    /// An older toron omits created_ts_us: fall back to the once-read floored
+    /// stamp so the wake can still be suppressed after a real pull.
+    #[test]
+    fn a_missing_rumor_stamp_uses_the_floored_fallback() {
+        let sent = SentMail {
+            id: Some("rumor-a".into()),
+            created_us: None,
+            fallback_us: Some(1_700_000_000_999_000),
+        };
+        let mail = super::sent_mail_ref(&sent);
+        assert_eq!(mail.created_us, Some(1_700_000_000_000_000));
+        assert_eq!(mail.id, "rumor-a");
     }
 
     #[test]
