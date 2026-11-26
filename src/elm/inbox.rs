@@ -578,7 +578,7 @@ mod tests {
             &DoorbellMsg::ToronCursor {
                 pin: "BlueRidge".into(),
                 cursor_us: Some(1_700_000_000_000_000),
-                cursor_ids: Vec::new(),
+                cursor_ids: vec!["msg-pulled-elm-1".into()],
                 read_at_secs: 1_700_000_000,
             },
         );
@@ -595,6 +595,39 @@ mod tests {
                 DoorbellAction::Audit { kind, .. } if kind == "already-pulled"
             )),
             "the skipped wake is audited, never silent: {decided_pulled:?}"
+        );
+    }
+
+    #[test]
+    fn same_second_without_membership_still_rings() {
+        let npub = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
+        let mut index = SelfIndex::default();
+        index.insert_pin("BlueRidge".into(), Some(npub.into()));
+        let watch = format!(
+            r#"{{"kind":9,"id":"wake-unread-elm-1","pubkey":"senderpk","created_at":1700000000,"tags":[["p","{npub}"],["t","flywheel"],["h","thread-1"],["toron-kind","mail-delivered"],["thread","thread-1"],["importance","normal"],["from","SlateHarbor"],["mid","msg-unread-elm-1"]],"content":"mail"}}"#
+        );
+        let edge = DoorbellMsg::WatchNdjson { line: watch };
+        let mut model = DoorbellModel {
+            index,
+            ..DoorbellModel::default()
+        };
+        model.statuses.insert("BlueRidge".into(), "idle".into());
+        let (parked, _) = InboxProgram::fold(&model, &edge);
+        let (_, cmds) = InboxProgram::fold(
+            &parked,
+            &DoorbellMsg::ToronCursor {
+                pin: "BlueRidge".into(),
+                cursor_us: Some(1_700_000_000_000_000),
+                cursor_ids: Vec::new(),
+                read_at_secs: 1_700_000_000,
+            },
+        );
+        assert!(
+            cmds.iter().any(|c| matches!(
+                &c.action,
+                DoorbellAction::Prompt { pin, .. } if pin == "BlueRidge"
+            )),
+            "bd-686h: same second without id membership is unread and rings: {cmds:?}"
         );
     }
 
@@ -668,7 +701,7 @@ mod tests {
             "BlueRidge".into(),
             doorbell_core::ToronRead {
                 cursor_us: Some(1_700_000_000_000_000),
-                cursor_ids: Vec::new(),
+                cursor_ids: vec!["msg-interrupt-1".into()],
                 read_at_secs: 1_700_000_000,
             },
         );
@@ -685,6 +718,44 @@ mod tests {
                 DoorbellAction::Audit { kind, pin, .. } if kind == "already-pulled" && pin == "BlueRidge"
             )),
             "consumed events-door mail must audit already-pulled: {cmds:?}"
+        );
+    }
+
+    #[test]
+    fn same_second_without_membership_still_defers_events_door() {
+        let npub = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
+        let mut index = SelfIndex::default();
+        index.insert_pin("BlueRidge".into(), Some(npub.into()));
+        let watch = format!(
+            r#"{{"kind":9,"id":"wake-unread-door-1","pubkey":"senderpk","created_at":1700000000,"tags":[["p","{npub}"],["t","flywheel"],["h","thread-1"],["toron-kind","mail-delivered"],["thread","thread-1"],["importance","normal"],["from","SlateHarbor"],["mid","msg-unread-door-1"]],"content":"mail"}}"#
+        );
+        let mut model = DoorbellModel {
+            index,
+            statuses: [("BlueRidge".into(), "idle".into())].into(),
+            ..DoorbellModel::default()
+        };
+        model.toron_cursor.insert(
+            "BlueRidge".into(),
+            doorbell_core::ToronRead {
+                cursor_us: Some(1_700_000_000_000_000),
+                cursor_ids: Vec::new(),
+                read_at_secs: 1_700_000_000,
+            },
+        );
+        model.events_door_pins.insert("BlueRidge".into());
+        let (_, cmds) = InboxProgram::fold(&model, &DoorbellMsg::WatchNdjson { line: watch });
+        assert!(
+            cmds.iter()
+                .all(|c| !matches!(&c.action, DoorbellAction::Prompt { .. })),
+            "bd-686h: same second without id membership stays deferred: {cmds:?}"
+        );
+        assert!(
+            cmds.iter().any(|c| matches!(
+                &c.action,
+                DoorbellAction::Audit { kind, pin, .. }
+                    if kind == "events_deferred" && pin == "BlueRidge"
+            )),
+            "the deferred wake is audited, never silent: {cmds:?}"
         );
     }
 
