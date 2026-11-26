@@ -1,27 +1,35 @@
-# Sourced by scripts/verify-mutations.sh. bd-slt2n: a plugin's toron cursor
-# read must not suppress the wake for an idle events-door pane.
+# Sourced by scripts/verify-mutations.sh.
+# bd-doorbell-read-fallback-cnwtr (inverts bd-slt2n): an events-door pin
+# defers silently during EVENTS_ACK_BOUND_US, drops mail already passed by
+# inbox_cursor, and asks for a fresh cursor read when idle after the bound.
 
 CARGO_ARGS=(-p doorbell-core --lib)
 TEST_FILTER=(
+    events_door_defers_silently_during_ack_window_even_when_idle
     events_door_cursor_read_still_rings_the_idle_pane
     events_pump_unarmed_falls_back_to_a_typed_wake
-    events_door_cursor_read_carries_an_explicit_read_command
 )
 
-mutation "C1  an events-door pin is treated as already pulled" \
-    file=crates/doorbell-core/src/lib.rs \
+LIB=crates/doorbell-core/src/lib.rs
+
+mutation "C1  events-door pin skips silent deferral during EVENTS_ACK_BOUND_US" \
+    file=$LIB \
+    expect=events_door_defers_silently_during_ack_window_even_when_idle \
+    find='                if mail
+                    && next.events_door_pins.contains(&pin)
+                    && let Some(us) = created_us' \
+    replace='                if false && let Some(us) = created_us'
+
+mutation "R1  events-door pin ignores fresh already-pulled toron cursor on arrival" \
+    file=$LIB \
     expect=events_door_cursor_read_still_rings_the_idle_pane \
-    find='                    && !next.events_door_pins.contains(&pin)' \
-    replace='                    && true'
+    find='                    if mail_consumed(&next, &pin, Some(us)) {' \
+    replace='                    if false {'
 
-mutation "R1  a consumed cursor still says toron next" \
-    file=crates/doorbell-core/src/lib.rs \
-    expect=events_door_cursor_read_carries_an_explicit_read_command \
-    find='                        &mail_since_hint(created_us.expect("cursor_past implies a time")),' \
-    replace='                        &(hint.to_string()),'
-
-mutation "A1  a dead events pump never falls back to a typed wake" \
-    file=crates/doorbell-core/src/lib.rs \
+mutation "A1  idle events-door pin skips fresh cursor read after EVENTS_ACK_BOUND_US" \
+    file=$LIB \
     expect=events_pump_unarmed_falls_back_to_a_typed_wake \
-    find='                    next.events_door_pins.contains(*pin)' \
-    replace='                    false'
+    find='                    next.events_door_pins.contains(*pin)
+                        && next.statuses.get(*pin).map(String::as_str) == Some("idle")' \
+    replace='                    false
+                        && next.statuses.get(*pin).map(String::as_str) == Some("idle")'

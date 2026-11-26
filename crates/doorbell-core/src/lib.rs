@@ -603,6 +603,7 @@ pub fn doorbell_line_with_preview(
 /// bd-slt2n: an events-door plugin reads mail with the pin's token, which
 /// commits the pin's cursor. A plain `toron next` is then empty for that mail,
 /// so the wake names an explicit time to read from instead.
+#[deprecated(note = "bd-doorbell-read-fallback-cnwtr: events-door reads use toron next")]
 pub fn mail_since_hint(created_us: i64) -> String {
     let when = chrono::DateTime::from_timestamp_micros(created_us)
         .map(|dt| dt.to_rfc3339())
@@ -1112,6 +1113,8 @@ pub enum DoorbellAction {
 pub struct Draining {
     pub stamp_us: u64,
     pub wakes: Vec<QueuedWake>,
+    #[serde(default)]
+    pub events_fallback: bool,
 }
 
 /// How long a drain waits for the toron read before ringing toward delivery.
@@ -1168,9 +1171,10 @@ pub struct DoorbellModel {
     #[serde(default)]
     pub pulled_us: BTreeMap<String, i64>,
     /// Pins whose harness reads mail over its own events door (opencode/pi).
-    /// Their plugin can advance toron's read cursor without putting the mail
-    /// in front of the agent, so a cursor below this pin does NOT mean the
-    /// agent saw the mail: an idle pane still gets rung (bd-slt2n).
+    /// During `EVENTS_ACK_BOUND_US` doorbell defers silently (`waking == 0`
+    /// means never connected, not crashed); after the bound it falls back to
+    /// ringing an idle pane only if a fresh `inbox_cursor` read shows the mail
+    /// unread (bd-doorbell-read-fallback-cnwtr).
     #[serde(default)]
     pub events_door_pins: std::collections::BTreeSet<String>,
     /// Pins with an unanswered toron-cursor read (bd-yc6jf): a burst of
@@ -1201,12 +1205,6 @@ pub fn already_pulled(pulled_us: &BTreeMap<String, i64>, pin: &str, created_us: 
 /// never dropped by a pull cursor.
 #[must_use]
 pub fn mail_consumed(model: &DoorbellModel, pin: &str, created_us: Option<i64>) -> bool {
-    // bd-slt2n: an events-door plugin reads mail with the pin's token and
-    // advances toron's cursor without showing it to the agent. A cursor read
-    // is not proof the agent saw the mail; ring toward delivery instead.
-    if model.events_door_pins.contains(pin) {
-        return false;
-    }
     let Some(us) = created_us else {
         return false;
     };
@@ -1455,23 +1453,47 @@ pub fn tick(model: &DoorbellModel, msg: &DoorbellMsg) -> (DoorbellModel, Vec<Doo
             };
             let created_us = watch_created_at(line).map(|s| (s as i64).saturating_mul(1_000_000));
             for pin in watch_targets(line, &next.index) {
-                let cursor_past = mail
-                    && created_us.is_some_and(|us| {
-                        next.toron_cursor.get(&pin).is_some_and(|t| {
-                            toron_read_is_fresh(t, (us / 1_000_000).max(0) as u64)
-                                && t.cursor_us.is_some_and(|c| us <= c)
-                        })
-                    });
-                let line_out = if next.events_door_pins.contains(&pin) && cursor_past {
-                    doorbell_line_for(
-                        class,
-                        &mail_since_hint(created_us.expect("cursor_past implies a time")),
-                        &next.project,
+                let line_out = doorbell_line_for(class, &hint, &next.project, &pin);
+                // bd-doorbell-read-fallback-cnwtr (inverts bd-slt2n): for an
+                // events-door pin, defer silently during EVENTS_ACK_BOUND_US
+                // (`waking == 0` means never connected, not crashed), unless a
+                // fresh toron cursor read already shows `inbox_cursor` past it.
+                if mail
+                    && next.events_door_pins.contains(&pin)
+                    && let Some(us) = created_us
+                {
+                    if mail_consumed(&next, &pin, Some(us)) {
+                        actions.push(DoorbellAction::Audit {
+                            kind: "already-pulled".into(),
+                            pin: pin.clone(),
+                            detail: format!(
+                                "mail at {created_us:?} is at or below the toron cursor"
+                            ),
+                        });
+                        continue;
+                    }
+                    if unidentified_mail {
+                        actions.push(DoorbellAction::Audit {
+                            kind: "unidentified_mail_wake".into(),
+                            pin: pin.clone(),
+                            detail: format!(
+                                "event {event_id} carries no message id; the inbox fetch owns this mail"
+                            ),
+                        });
+                        continue;
+                    }
+                    defer_events_door_mail(
+                        &mut next,
+                        &mut actions,
                         &pin,
-                    )
-                } else {
-                    doorbell_line_for(class, &hint, &next.project, &pin)
-                };
+                        key.clone(),
+                        queue_thread.clone(),
+                        line_out.clone(),
+                        watch_id(line),
+                        us,
+                    );
+                    continue;
+                }
                 // bd-yc6jf: the pull cursor is the one notion of consumed. A
                 // mail event at or below it was already pulled by toron next —
                 // no wake for an empty inbox. Ack-SLA and other urgent kinds
@@ -1486,10 +1508,7 @@ pub fn tick(model: &DoorbellModel, msg: &DoorbellMsg) -> (DoorbellModel, Vec<Doo
                 // bd-cursor-reask: a decide-only re-fold never parks — the
                 // answer in hand is the freshest possible read, so it
                 // decides by max(host, toron) even when stale.
-                if mail
-                    && let Some(us) = created_us
-                    && !next.events_door_pins.contains(&pin)
-                {
+                if mail && let Some(us) = created_us {
                     let created_secs = (us / 1_000_000).max(0) as u64;
                     let fresh = next
                         .toron_cursor
@@ -1597,29 +1616,7 @@ pub fn tick(model: &DoorbellModel, msg: &DoorbellMsg) -> (DoorbellModel, Vec<Doo
                     continue;
                 };
                 let line_out = doorbell_line_for(class, &hint, &next.project, pin);
-                let key = row_key(item, &line_out);
-                let thread = row_thread(item);
-                let created_us = row_created_us(item);
-                if class == EventClass::PlanePMail && mail_consumed(&next, pin, created_us) {
-                    actions.push(DoorbellAction::Audit {
-                        kind: "already-pulled".into(),
-                        pin: pin.clone(),
-                        detail: format!(
-                            "inbox mail at {created_us:?} is at or below the pull cursor"
-                        ),
-                    });
-                    continue;
-                }
-                route_or_queue(
-                    &mut next,
-                    &mut actions,
-                    pin,
-                    key,
-                    thread,
-                    line_out,
-                    None,
-                    created_us,
-                );
+                finish_inbox_item(&mut next, &mut actions, pin, item, class, line_out);
             }
         }
         DoorbellMsg::InboxRows { rows, pin } => {
@@ -1628,29 +1625,7 @@ pub fn tick(model: &DoorbellModel, msg: &DoorbellMsg) -> (DoorbellModel, Vec<Doo
                     continue;
                 };
                 let line_out = doorbell_line_for(class, &hint, &next.project, pin);
-                let key = row_key(item, &line_out);
-                let thread = row_thread(item);
-                let created_us = row_created_us(item);
-                if class == EventClass::PlanePMail && mail_consumed(&next, pin, created_us) {
-                    actions.push(DoorbellAction::Audit {
-                        kind: "already-pulled".into(),
-                        pin: pin.clone(),
-                        detail: format!(
-                            "inbox mail at {created_us:?} is at or below the pull cursor"
-                        ),
-                    });
-                    continue;
-                }
-                route_or_queue(
-                    &mut next,
-                    &mut actions,
-                    pin,
-                    key,
-                    thread,
-                    line_out,
-                    None,
-                    created_us,
-                );
+                finish_inbox_item(&mut next, &mut actions, pin, item, class, line_out);
             }
         }
         DoorbellMsg::PlaneStatus {
@@ -1667,11 +1642,37 @@ pub fn tick(model: &DoorbellModel, msg: &DoorbellMsg) -> (DoorbellModel, Vec<Doo
                 next.blocked_episode.remove(pin);
             }
             if is_drain_transition(&from, status) {
-                let taken = next
+                let mut stay_deferred = Vec::new();
+                let raw_taken = next
                     .queues
                     .get_mut(pin)
                     .map(std::mem::take)
                     .unwrap_or_default();
+                let events_door = next.events_door_pins.contains(pin);
+                let taken = if events_door {
+                    let mut drainable = Vec::new();
+                    for w in raw_taken {
+                        let within_ack = is_mail_wake(&w.line)
+                            && w.created_us.is_some_and(|t| {
+                                now_us.saturating_sub(t.max(0) as u64) <= EVENTS_ACK_BOUND_US
+                            });
+                        if within_ack {
+                            stay_deferred.push(w);
+                        } else {
+                            drainable.push(w);
+                        }
+                    }
+                    drainable
+                } else {
+                    raw_taken
+                };
+                let kept_deferred = !stay_deferred.is_empty();
+                if kept_deferred {
+                    next.queues
+                        .entry(pin.clone())
+                        .or_default()
+                        .extend(stay_deferred);
+                }
                 // bd-ba4nl: a read taken when the mail ARRIVED is stale at the
                 // idle edge. Park the queue, ask toron for a READ NOW, and
                 // decide on that answer (or the sweep timeout).
@@ -1687,19 +1688,22 @@ pub fn tick(model: &DoorbellModel, msg: &DoorbellMsg) -> (DoorbellModel, Vec<Doo
                         Draining {
                             stamp_us: *now_us,
                             wakes: taken,
+                            events_fallback: events_door,
                         },
                     );
                 } else {
                     let deferred = taken;
                     let total: u32 = deferred.iter().map(|w| w.count).sum();
-                    if deferred.is_empty() {
+                    if deferred.is_empty() && !kept_deferred {
                         actions.push(DoorbellAction::FetchInbox);
                     } else if deferred.iter().all(|w| w.kind == WakeKind::Notice) {
-                        actions.push(DoorbellAction::Audit {
-                            kind: "silent".into(),
-                            pin: pin.clone(),
-                            detail: format!("{total} system notice(s) dropped at prompt"),
-                        });
+                        if !deferred.is_empty() {
+                            actions.push(DoorbellAction::Audit {
+                                kind: "silent".into(),
+                                pin: pin.clone(),
+                                detail: format!("{total} system notice(s) dropped at prompt"),
+                            });
+                        }
                     } else {
                         ring_draining(&mut next, &mut actions, pin, deferred, None);
                         actions.push(DoorbellAction::Audit {
@@ -1731,16 +1735,31 @@ pub fn tick(model: &DoorbellModel, msg: &DoorbellMsg) -> (DoorbellModel, Vec<Doo
                     continue;
                 };
                 next.cursor_inflight.remove(&pin);
+                if slot.events_fallback
+                    && next.statuses.get(&pin).map(String::as_str) != Some("idle")
+                {
+                    next.queues.entry(pin).or_default().extend(slot.wakes);
+                    continue;
+                }
                 actions.push(DoorbellAction::Audit {
                     kind: "toron-cursor-unavailable".into(),
                     pin: pin.clone(),
                     detail: "no drain-time toron read; ringing toward delivery".into(),
                 });
+                let events_fallback = slot.events_fallback;
                 ring_draining(&mut next, &mut actions, &pin, slot.wakes, None);
+                if events_fallback {
+                    actions.push(DoorbellAction::Audit {
+                        kind: "events-ack-timeout".into(),
+                        pin: pin.clone(),
+                        detail: "events pump did not deliver; typed the wake".into(),
+                    });
+                }
             }
-            // bd-slt2n: a pump that never arms or never delivers cannot be
-            // waited on forever. An idle events-door seat with a mail wake
-            // older than the ack window gets the typed fallback now.
+            // bd-doorbell-read-fallback-cnwtr: after EVENTS_ACK_BOUND_US, an
+            // idle events-door seat asks toron for a fresh cursor read instead
+            // of ringing blindly; ToronCursor drops consumed wakes or emits the
+            // typed fallback when unread or unreachable.
             let due: Vec<String> = next
                 .queues
                 .iter()
@@ -1757,31 +1776,33 @@ pub fn tick(model: &DoorbellModel, msg: &DoorbellMsg) -> (DoorbellModel, Vec<Doo
                 .map(|(pin, _)| pin.clone())
                 .collect();
             for pin in due {
-                if let Some(wakes) = next.queues.get_mut(&pin) {
-                    let mut keep = Vec::new();
-                    for wake in wakes.drain(..) {
-                        if !matches!(wake.kind, WakeKind::Notice)
-                            && wake.created_us.is_some_and(|t| {
-                                now_us.saturating_sub(t.max(0) as u64) > EVENTS_ACK_BOUND_US
-                            })
-                            && !next.rung.contains(&wake.key)
-                        {
-                            next.rung.insert(wake.key.clone());
-                            actions.push(DoorbellAction::Prompt {
-                                pin: pin.clone(),
-                                line: wake.line.clone(),
-                                event_id: wake.event_id.clone(),
-                            });
-                            actions.push(DoorbellAction::Audit {
-                                kind: "events-ack-timeout".into(),
-                                pin: pin.clone(),
-                                detail: "events pump did not deliver; typed the wake".into(),
-                            });
-                        } else {
-                            keep.push(wake);
+                let Some(wakes) = next.queues.get_mut(&pin) else {
+                    continue;
+                };
+                let mut keep = Vec::new();
+                let mut expired = Vec::new();
+                for wake in wakes.drain(..) {
+                    if !matches!(wake.kind, WakeKind::Notice)
+                        && wake.created_us.is_some_and(|t| {
+                            now_us.saturating_sub(t.max(0) as u64) > EVENTS_ACK_BOUND_US
+                        })
+                    {
+                        if !next.rung.contains(&wake.key) {
+                            expired.push(wake);
                         }
+                    } else {
+                        keep.push(wake);
                     }
-                    *wakes = keep;
+                }
+                *wakes = keep;
+                if !expired.is_empty() {
+                    let slot = next.draining.entry(pin.clone()).or_default();
+                    slot.stamp_us = *now_us;
+                    slot.events_fallback = true;
+                    slot.wakes.extend(expired);
+                    if next.cursor_inflight.insert(pin.clone()) {
+                        actions.push(DoorbellAction::ReadToronCursor { pin });
+                    }
                 }
             }
         }
@@ -1859,7 +1880,6 @@ pub fn tick(model: &DoorbellModel, msg: &DoorbellMsg) -> (DoorbellModel, Vec<Doo
                     if wake
                         .created_us
                         .is_some_and(|us| cursor_us.is_some_and(|cursor| us <= cursor))
-                        && !next.events_door_pins.contains(pin)
                     {
                         actions.push(DoorbellAction::Audit {
                             kind: "already-pulled".into(),
@@ -1873,7 +1893,32 @@ pub fn tick(model: &DoorbellModel, msg: &DoorbellMsg) -> (DoorbellModel, Vec<Doo
                         deliverable.push(wake);
                     }
                 }
-                ring_draining(&mut next, &mut actions, pin, deliverable, None);
+                if !deliverable.is_empty() {
+                    if slot.events_fallback
+                        && next.statuses.get(pin).map(String::as_str) != Some("idle")
+                    {
+                        next.queues
+                            .entry(pin.clone())
+                            .or_default()
+                            .extend(deliverable);
+                    } else {
+                        if cursor_us.is_none() {
+                            actions.push(DoorbellAction::Audit {
+                                kind: "toron-cursor-unavailable".into(),
+                                pin: pin.clone(),
+                                detail: "toron could not answer; ringing toward delivery".into(),
+                            });
+                        }
+                        ring_draining(&mut next, &mut actions, pin, deliverable, None);
+                        if slot.events_fallback {
+                            actions.push(DoorbellAction::Audit {
+                                kind: "events-ack-timeout".into(),
+                                pin: pin.clone(),
+                                detail: "events pump did not deliver; typed the wake".into(),
+                            });
+                        }
+                    }
+                }
             }
         }
         DoorbellMsg::WatchDied => {
@@ -1881,6 +1926,71 @@ pub fn tick(model: &DoorbellModel, msg: &DoorbellMsg) -> (DoorbellModel, Vec<Doo
         }
     }
     (next, actions)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn defer_events_door_mail(
+    next: &mut DoorbellModel,
+    actions: &mut Vec<DoorbellAction>,
+    pin: &str,
+    key: String,
+    thread: Option<String>,
+    line: String,
+    event_id: Option<String>,
+    created_us: i64,
+) {
+    let project = next.project.clone();
+    if next.rung.contains(&key) && !key.is_empty() {
+        actions.push(DoorbellAction::Audit {
+            kind: "already_rung".into(),
+            pin: pin.to_string(),
+            detail: line,
+        });
+        return;
+    }
+    let queue = next.queues.entry(pin.to_string()).or_default();
+    let fold = queue_line(queue, key, thread, line.clone(), event_id);
+    tag_source(queue, pin, &project, Some(created_us));
+    actions.push(DoorbellAction::Audit {
+        kind: match fold {
+            Queued::Fresh => "events_deferred",
+            Queued::Merged => "merged",
+            Queued::Duplicate => "dedup",
+            Queued::Superseded => "superseded",
+        }
+        .into(),
+        pin: pin.to_string(),
+        detail: format!("{line} (events defer during ack window)"),
+    });
+}
+
+fn finish_inbox_item(
+    next: &mut DoorbellModel,
+    actions: &mut Vec<DoorbellAction>,
+    pin: &str,
+    item: &serde_json::Value,
+    class: EventClass,
+    line_out: String,
+) {
+    let key = row_key(item, &line_out);
+    let thread = row_thread(item);
+    let created_us = row_created_us(item);
+    if class == EventClass::PlanePMail && mail_consumed(next, pin, created_us) {
+        actions.push(DoorbellAction::Audit {
+            kind: "already-pulled".into(),
+            pin: pin.to_string(),
+            detail: format!("inbox mail at {created_us:?} is at or below the pull cursor"),
+        });
+        return;
+    }
+    if class == EventClass::PlanePMail
+        && next.events_door_pins.contains(pin)
+        && let Some(us) = created_us
+    {
+        defer_events_door_mail(next, actions, pin, key, thread, line_out, None, us);
+        return;
+    }
+    route_or_queue(next, actions, pin, key, thread, line_out, None, created_us);
 }
 
 /// Ring one composed line for a set of dequeued wakes (bd-ba4nl).
@@ -2176,10 +2286,9 @@ mod tests {
         );
     }
 
-    /// bd-slt2n: the opencode plugin reads mail with the pin's token, which
-    /// moves toron's cursor without putting the mail in front of the agent.
-    /// Feed exactly that log shape: cursor past the mail, pin has an events
-    /// door. The idle pane must still get a wake line.
+    /// bd-doorbell-read-fallback-cnwtr (inverts bd-slt2n): inbox_cursor is the
+    /// one truth of consumption for events-door pins too. Once toron next has
+    /// advanced inbox_cursor past the mail, the doorbell must not double-ring.
     #[test]
     fn events_door_cursor_read_still_rings_the_idle_pane() {
         let npub = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
@@ -2201,23 +2310,25 @@ mod tests {
             },
         );
         model.events_door_pins.insert("BlueRidge".into());
-        let (_, actions) = tick(&model, &DoorbellMsg::WatchNdjson { line: watch });
+        let (next, actions) = tick(&model, &DoorbellMsg::WatchNdjson { line: watch });
         assert!(
             actions
                 .iter()
-                .any(|a| matches!(a, DoorbellAction::Prompt { pin, .. } if pin == "BlueRidge")),
-            "a plugin's cursor read is not the agent seeing the mail: {actions:?}"
+                .all(|a| !matches!(a, DoorbellAction::Prompt { .. })),
+            "events-door pin past inbox_cursor must not double-ring: {actions:?}"
         );
         assert!(
-            !actions.iter().any(
+            actions.iter().any(
                 |a| matches!(a, DoorbellAction::Audit { kind, .. } if kind == "already-pulled")
             ),
-            "no already-pulled audit for an events-door pin: {actions:?}"
+            "already-pulled audit emitted when inbox_cursor passed mail: {actions:?}"
         );
+        assert!(next.queues.get("BlueRidge").is_none_or(Vec::is_empty));
     }
 
-    /// bd-slt2n: after a plugin-style cursor read, `toron next` is empty for
-    /// this mail. The wake must name an explicit time to read from.
+    /// bd-doorbell-read-fallback-cnwtr (inverts bd-slt2n): events-door seats
+    /// read with `toron next`, so after silent deferral over EVENTS_ACK_BOUND_US
+    /// an idle unread fallback wake carries `toron next`, not `--since`.
     #[test]
     fn events_door_cursor_read_carries_an_explicit_read_command() {
         let npub = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
@@ -2228,38 +2339,49 @@ mod tests {
         );
         let mut model = DoorbellModel {
             index,
+            project: "flywheel".into(),
             statuses: [("BlueRidge".into(), "idle".into())].into(),
             ..Default::default()
         };
-        model.toron_cursor.insert(
-            "BlueRidge".into(),
-            ToronRead {
-                cursor_us: Some(1_700_000_000_000_000),
-                read_at_secs: 1_700_000_000,
+        model.events_door_pins.insert("BlueRidge".into());
+        let (deferred, watch_actions) = tick(&model, &DoorbellMsg::WatchNdjson { line: watch });
+        assert!(
+            watch_actions
+                .iter()
+                .all(|a| !matches!(a, DoorbellAction::Prompt { .. })),
+            "arrival stays silent during EVENTS_ACK_BOUND_US: {watch_actions:?}"
+        );
+        let past_bound = 1_700_000_000_000_000 + EVENTS_ACK_BOUND_US + 1;
+        let (parked, _) = tick(&deferred, &DoorbellMsg::Sweep { now_us: past_bound });
+        let (_, actions) = tick(
+            &parked,
+            &DoorbellMsg::ToronCursor {
+                pin: "BlueRidge".into(),
+                cursor_us: Some(0),
+                read_at_secs: past_bound / 1_000_000,
             },
         );
-        model.events_door_pins.insert("BlueRidge".into());
-        let (_, actions) = tick(&model, &DoorbellMsg::WatchNdjson { line: watch });
         let line = actions
             .iter()
             .find_map(|a| match a {
                 DoorbellAction::Prompt { line, .. } => Some(line.as_str()),
                 _ => None,
             })
-            .expect("the idle pane gets a wake");
+            .expect("idle unread seat rings after EVENTS_ACK_BOUND_US");
         assert!(
-            line.contains("toron mail inbox --since"),
-            "the wake must name a read that still shows the mail: {line}"
+            line.contains("toron next"),
+            "fallback wake names `toron next`: {line}"
         );
         assert!(
-            !line.contains("Read it with: toron next"),
-            "`toron next` is empty after a plugin cursor read: {line}"
+            !line.contains("toron mail inbox --since"),
+            "plugin no longer pollutes cursor so `--since` workaround is gone: {line}"
         );
     }
 
-    /// bd-slt2n: the events pump never armed, so no fetch row ever arrived.
-    /// An idle events-door seat still gets the wake typed after the ack
-    /// window — fail toward delivery, never wait on a dead pump forever.
+    /// bd-doorbell-read-fallback-cnwtr (inverts bd-slt2n): during
+    /// EVENTS_ACK_BOUND_US, a queued events-door wake stays silent (`waking==0`
+    /// means never connected); after the bound, an idle pane asks a fresh
+    /// cursor read and falls back to Prompt when unread.
     #[test]
     fn events_pump_unarmed_falls_back_to_a_typed_wake() {
         let mut model = DoorbellModel {
@@ -2270,13 +2392,38 @@ mod tests {
         let mut wake = QueuedWake::new(WakeKind::AtIdle, "m-unarmed", "[wake] a task for you");
         wake.created_us = Some(1_700_000_000_000_000);
         model.queues.insert("BlueRidge".into(), vec![wake]);
-        let now_us = 1_700_000_000_000_000 + EVENTS_ACK_BOUND_US + 1;
-        let (_, actions) = tick(&model, &DoorbellMsg::Sweep { now_us });
+
+        let at_bound = 1_700_000_000_000_000 + EVENTS_ACK_BOUND_US;
+        let (still_quiet, quiet_actions) = tick(&model, &DoorbellMsg::Sweep { now_us: at_bound });
+        assert!(
+            quiet_actions
+                .iter()
+                .all(|a| !matches!(a, DoorbellAction::Prompt { .. })),
+            "must stay silent during EVENTS_ACK_BOUND_US: {quiet_actions:?}"
+        );
+
+        let now_us = at_bound + 1;
+        let (parked, sweep_actions) = tick(&still_quiet, &DoorbellMsg::Sweep { now_us });
+        assert!(
+            matches!(
+                &sweep_actions[..],
+                [DoorbellAction::ReadToronCursor { pin }] if pin == "BlueRidge"
+            ),
+            "idle pane past ack bound asks fresh cursor first: {sweep_actions:?}"
+        );
+        let (_, actions) = tick(
+            &parked,
+            &DoorbellMsg::ToronCursor {
+                pin: "BlueRidge".into(),
+                cursor_us: Some(0),
+                read_at_secs: now_us / 1_000_000,
+            },
+        );
         assert!(
             actions
                 .iter()
                 .any(|a| matches!(a, DoorbellAction::Prompt { pin, .. } if pin == "BlueRidge")),
-            "a dead pump must fall back to the typed wake: {actions:?}"
+            "an unread idle seat falls back to the typed wake: {actions:?}"
         );
         assert!(
             actions.iter().any(
@@ -4485,5 +4632,222 @@ mod tests {
             matches!(actions[0], super::DoorbellAction::Digest { .. }),
             "{actions:?}"
         );
+    }
+
+    // ---- bd-doorbell-read-fallback-cnwtr: silent defer + fresh-cursor fallback ----
+
+    fn events_door_watch_setup() -> (DoorbellModel, String, i64) {
+        let npub = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
+        let mut index = SelfIndex::default();
+        index.insert_pin("BlueRidge".into(), Some(npub.into()));
+        let mut model = DoorbellModel {
+            index,
+            project: "flywheel".into(),
+            statuses: [("BlueRidge".into(), "idle".into())].into(),
+            ..Default::default()
+        };
+        model.events_door_pins.insert("BlueRidge".into());
+        let watch = format!(
+            r#"{{"kind":9,"id":"wake-fallback-1","pubkey":"senderpk","created_at":1700000000,"tags":[["p","{npub}"],["t","flywheel"],["h","thread-fb"],["toron-kind","mail-delivered"],["thread","thread-fb"],["importance","normal"],["from","SlateHarbor"],["mid","msg-fb-1"]],"content":"mail"}}"#
+        );
+        (model, watch, 1_700_000_000_000_000)
+    }
+
+    #[test]
+    fn events_door_defers_silently_during_ack_window_even_when_idle() {
+        let (model, watch, t0) = events_door_watch_setup();
+        let (next, actions) = tick(&model, &DoorbellMsg::WatchNdjson { line: watch });
+        assert!(
+            actions.iter().all(|a| !matches!(
+                a,
+                DoorbellAction::Prompt { .. } | DoorbellAction::Digest { .. }
+            )),
+            "events-door pin must defer silently during EVENTS_ACK_BOUND_US: {actions:?}"
+        );
+        assert_eq!(next.queues.get("BlueRidge").map_or(0, Vec::len), 1);
+
+        let (at_bound, bound_actions) = tick(
+            &next,
+            &DoorbellMsg::Sweep {
+                now_us: (t0 as u64) + EVENTS_ACK_BOUND_US,
+            },
+        );
+        assert!(
+            bound_actions.iter().all(|a| !matches!(
+                a,
+                DoorbellAction::Prompt { .. } | DoorbellAction::ReadToronCursor { .. }
+            )),
+            "at the ack bound, fallback still waits: {bound_actions:?}"
+        );
+        assert_eq!(at_bound.queues.get("BlueRidge").map_or(0, Vec::len), 1);
+    }
+
+    #[test]
+    fn events_door_working_to_idle_inside_ack_window_stays_silent() {
+        let (mut model, watch, t0) = events_door_watch_setup();
+        model.statuses.insert("BlueRidge".into(), "working".into());
+        let (after_watch, watch_actions) = tick(&model, &DoorbellMsg::WatchNdjson { line: watch });
+        assert!(
+            watch_actions
+                .iter()
+                .all(|a| !matches!(a, DoorbellAction::Prompt { .. }))
+        );
+        let (after_idle, idle_actions) = tick(
+            &after_watch,
+            &DoorbellMsg::PlaneStatus {
+                pin: "BlueRidge".into(),
+                status: "idle".into(),
+                now_us: (t0 as u64) + 5_000_000,
+            },
+        );
+        assert!(
+            idle_actions.iter().all(|a| !matches!(
+                a,
+                DoorbellAction::Prompt { .. } | DoorbellAction::ReadToronCursor { .. }
+            )),
+            "working->idle within EVENTS_ACK_BOUND_US must keep mail deferred: {idle_actions:?}"
+        );
+        assert_eq!(after_idle.queues.get("BlueRidge").map_or(0, Vec::len), 1);
+    }
+
+    #[test]
+    fn events_door_after_ack_window_when_idle_checks_fresh_cursor_and_drops_after_toron_next() {
+        let (model, watch, t0) = events_door_watch_setup();
+        let (after_watch, _) = tick(&model, &DoorbellMsg::WatchNdjson { line: watch });
+        let past_bound = (t0 as u64) + EVENTS_ACK_BOUND_US + 1;
+        let (after_sweep, sweep_actions) =
+            tick(&after_watch, &DoorbellMsg::Sweep { now_us: past_bound });
+        assert!(
+            matches!(
+                &sweep_actions[..],
+                [DoorbellAction::ReadToronCursor { pin }] if pin == "BlueRidge"
+            ),
+            "idle seat past EVENTS_ACK_BOUND_US must request a fresh cursor read first: {sweep_actions:?}"
+        );
+        let (after_read, read_actions) = tick(
+            &after_sweep,
+            &DoorbellMsg::ToronCursor {
+                pin: "BlueRidge".into(),
+                cursor_us: Some(t0),
+                read_at_secs: past_bound / 1_000_000,
+            },
+        );
+        assert!(
+            read_actions
+                .iter()
+                .all(|a| !matches!(a, DoorbellAction::Prompt { .. })),
+            "toron next already passed the mail, must not double ring: {read_actions:?}"
+        );
+        assert!(
+            read_actions.iter().any(
+                |a| matches!(a, DoorbellAction::Audit { kind, .. } if kind == "already-pulled")
+            ),
+            "consumed fallback must be audited as already-pulled: {read_actions:?}"
+        );
+        assert!(after_read.queues.get("BlueRidge").is_none_or(Vec::is_empty));
+    }
+
+    #[test]
+    fn events_door_after_ack_window_rings_when_idle_and_unread_or_cursor_unreachable() {
+        let (model, watch, t0) = events_door_watch_setup();
+        let (mut after_watch, _) = tick(&model, &DoorbellMsg::WatchNdjson { line: watch });
+        let past_bound = (t0 as u64) + EVENTS_ACK_BOUND_US + 1;
+
+        // While working, Sweep past bound neither reads cursor nor rings.
+        after_watch
+            .statuses
+            .insert("BlueRidge".into(), "working".into());
+        let (still_busy, busy_actions) =
+            tick(&after_watch, &DoorbellMsg::Sweep { now_us: past_bound });
+        assert!(
+            busy_actions.iter().all(|a| !matches!(
+                a,
+                DoorbellAction::Prompt { .. } | DoorbellAction::ReadToronCursor { .. }
+            )),
+            "busy pane past ack bound must not ring or check cursor: {busy_actions:?}"
+        );
+
+        // Once idle, Sweep asks fresh cursor; an unreachable cursor (None) fails open to Prompt.
+        let mut idle_again = still_busy;
+        idle_again
+            .statuses
+            .insert("BlueRidge".into(), "idle".into());
+        let (parked, sweep_actions) = tick(&idle_again, &DoorbellMsg::Sweep { now_us: past_bound });
+        assert!(matches!(
+            &sweep_actions[..],
+            [DoorbellAction::ReadToronCursor { pin }] if pin == "BlueRidge"
+        ));
+        let (rung_unreachable, fail_actions) = tick(
+            &parked,
+            &DoorbellMsg::ToronCursor {
+                pin: "BlueRidge".into(),
+                cursor_us: None,
+                read_at_secs: past_bound / 1_000_000,
+            },
+        );
+        assert!(
+            fail_actions.iter().any(|a| matches!(
+                a,
+                DoorbellAction::Prompt { pin, line, .. } if pin == "BlueRidge" && line.contains("toron next")
+            )),
+            "unreachable cursor must fail toward delivery: {fail_actions:?}"
+        );
+        assert!(
+            fail_actions.iter().any(
+                |a| matches!(a, DoorbellAction::Audit { kind, .. } if kind == "events-ack-timeout")
+            ),
+            "fallback ring emits events-ack-timeout audit: {fail_actions:?}"
+        );
+        assert!(
+            rung_unreachable
+                .queues
+                .get("BlueRidge")
+                .is_none_or(Vec::is_empty)
+        );
+
+        // Unread cursor (older than mail) also rings once.
+        let (unread_actions_model, unread_actions) = tick(
+            &parked,
+            &DoorbellMsg::ToronCursor {
+                pin: "BlueRidge".into(),
+                cursor_us: Some(t0 - 1),
+                read_at_secs: past_bound / 1_000_000,
+            },
+        );
+        assert!(unread_actions.iter().any(|a| matches!(
+            a,
+            DoorbellAction::Prompt { pin, line, .. } if pin == "BlueRidge" && line.contains("toron next")
+        )));
+        assert!(unread_actions.iter().any(
+            |a| matches!(a, DoorbellAction::Audit { kind, .. } if kind == "events-ack-timeout")
+        ));
+        assert!(unread_actions_model.rung.contains("msg-fb-1"));
+    }
+
+    #[test]
+    fn events_door_inbox_rows_during_ack_window_defer_silently() {
+        let (model, _, t0) = events_door_watch_setup();
+        let row = serde_json::json!({
+            "id": "msg-inbox-fb-1",
+            "thread_id": "t-1",
+            "subject": "hello",
+            "sender": "SlateHarbor",
+            "importance": "normal",
+            "created_ts_us": t0,
+        });
+        let (next, actions) = tick(
+            &model,
+            &DoorbellMsg::InboxRows {
+                pin: "BlueRidge".into(),
+                rows: vec![row],
+            },
+        );
+        assert!(
+            actions
+                .iter()
+                .all(|a| !matches!(a, DoorbellAction::Prompt { .. })),
+            "InboxRows inside ack window must not bypass events deferral: {actions:?}"
+        );
+        assert_eq!(next.queues.get("BlueRidge").map_or(0, Vec::len), 1);
     }
 }

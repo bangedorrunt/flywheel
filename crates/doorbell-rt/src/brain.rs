@@ -1125,7 +1125,20 @@ impl<H: Host> Brain<H> {
             );
         }
         let _ = self.store.touch_sweep(&self.cfg.workspace, now);
-        self.deliver(effects, "sweep").await;
+        self.deliver(effects.clone(), "sweep").await;
+        // bd-doorbell-read-fallback-cnwtr: journal Sweep before asking toron for
+        // a fresh cursor read, then feed answers back into on_toron_cursor.
+        for answer in self.answer_cursor_reads(&effects) {
+            let BrainMsg::ToronCursor {
+                pin,
+                cursor_us,
+                read_at_secs,
+            } = answer
+            else {
+                continue;
+            };
+            self.on_toron_cursor(pin, cursor_us, read_at_secs).await;
+        }
         for pin in self.hear.expire(now, doorbell_core::UNANSWERED_SECS) {
             *self.deaf_attempts.entry(pin).or_insert(0) += 1;
         }
@@ -1824,6 +1837,18 @@ impl<H: Host> Brain<H> {
     }
 
     fn claim_effects(&mut self, effects: Vec<Effect>) -> Vec<Effect> {
+        // bd-doorbell-read-fallback-cnwtr: an events-ack-timeout fallback Prompt
+        // fires only after EVENTS_ACK_BOUND_US + a fresh unread cursor check,
+        // so a foreign wake-rung claim no longer gates it.
+        let fallback_pins: BTreeSet<String> = effects
+            .iter()
+            .filter_map(|e| match e {
+                Effect::Audit { kind, pin, .. } if kind == "events-ack-timeout" => {
+                    Some(pin.clone())
+                }
+                _ => None,
+            })
+            .collect();
         let mut out = Vec::with_capacity(effects.len());
         for effect in effects {
             let key = match &effect {
@@ -1834,6 +1859,9 @@ impl<H: Host> Brain<H> {
                 } => Some((id.clone(), pin.clone(), line.clone())),
                 _ => None,
             };
+            let is_fallback = key
+                .as_ref()
+                .is_some_and(|(_, pin, _)| fallback_pins.contains(pin));
             if let Some((id, pin, line)) = &key
                 && self.intent_seen.insert(id.clone())
             {
@@ -1856,21 +1884,31 @@ impl<H: Host> Brain<H> {
             };
             if !claimed {
                 if let Some((id, pin, _)) = &key {
+                    let released = if is_fallback {
+                        serde_json::json!({
+                            "stage": "released",
+                            "event_id": id,
+                            "reason": "foreign-fallback"
+                        })
+                    } else {
+                        serde_json::json!({
+                            "stage": "released", "event_id": id, "reason": "foreign"
+                        })
+                    };
                     self.journal(
                         &serde_json::json!({"rt_kind": "WakeClaim"}),
                         &[],
-                        serde_json::json!({
-                            "stage": "released", "event_id": id, "reason": "foreign"
-                        }),
+                        released,
                         std::slice::from_ref(pin),
                     );
                     self.owed.remove(id);
                     self.owed_at.remove(id);
                 }
-                self.claims_lost += 1;
-                continue;
-            }
-            if let Some((id, _, _)) = &key {
+                if !is_fallback {
+                    self.claims_lost += 1;
+                    continue;
+                }
+            } else if let Some((id, _, _)) = &key {
                 self.host.mark_wake_owner(id);
             }
             out.push(effect);
@@ -2357,6 +2395,96 @@ mod tests {
             1,
             "an id-less boot drain keeps today's pass-through"
         );
+    }
+
+    #[tokio::test]
+    async fn foreign_claim_never_gates_events_ack_timeout_fallback() {
+        let dir = std::env::temp_dir().join(format!("dbrt-cnwtr-fk-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (tx, _rx) = tokio::sync::mpsc::channel(16);
+        let mut host = MockHost::new(1_700_000_031);
+        host.lost_claims.insert("lost-id".into());
+        host.script.push_back(vec![
+            Effect::Prompt {
+                pin: "p".into(),
+                line: "fallback-wake".into(),
+                event_id: Some("lost-id".into()),
+            },
+            Effect::Audit {
+                kind: "events-ack-timeout".into(),
+                pin: "p".into(),
+                detail: serde_json::json!({}),
+            },
+        ]);
+        let (sink, sent) = MockSink::new();
+        let mut sinks = crate::sinks::SinkManager::new(tx);
+        sinks.add_sink("hc", Box::new(sink));
+        let mut brain = Brain::new(
+            BrainConfig::new("cnwtr-fk"),
+            host,
+            crate::store::FileStore::new(&dir),
+            sinks,
+        );
+        brain
+            .dispatch(BrainMsg::ToronCursor {
+                pin: "p".into(),
+                cursor_us: Some(0),
+                read_at_secs: 1_700_000_031,
+            })
+            .await;
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            sent.lock().unwrap().as_slice(),
+            &[("p".to_string(), "fallback-wake".to_string())],
+            "foreign wake-rung claim must never gate events-ack-timeout fallback"
+        );
+        assert_eq!(brain.claims_lost, 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn sweep_answers_read_toron_cursor_for_events_fallback() {
+        let dir = std::env::temp_dir().join(format!("dbrt-cnwtr-sw-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (tx, _rx) = tokio::sync::mpsc::channel(16);
+        let mut host = MockHost::new(1_700_000_031);
+        host.toron_cursor = None;
+        host.lost_claims.insert("fb-1".into());
+        host.script
+            .push_back(vec![Effect::ReadToronCursor { pin: "p".into() }]);
+        host.script.push_back(vec![
+            Effect::Prompt {
+                pin: "p".into(),
+                line: "wake-fb".into(),
+                event_id: Some("fb-1".into()),
+            },
+            Effect::Audit {
+                kind: "events-ack-timeout".into(),
+                pin: "p".into(),
+                detail: serde_json::json!({}),
+            },
+        ]);
+        let (sink, sent) = MockSink::new();
+        let mut sinks = crate::sinks::SinkManager::new(tx);
+        sinks.add_sink("hc", Box::new(sink));
+        let mut brain = Brain::new(
+            BrainConfig::new("cnwtr-sw"),
+            host,
+            crate::store::FileStore::new(&dir),
+            sinks,
+        );
+        brain.dispatch(BrainMsg::Sweep { now: 1_700_000_031 }).await;
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            sent.lock().unwrap().as_slice(),
+            &[("p".to_string(), "wake-fb".to_string())],
+            "sweep must answer ReadToronCursor and deliver fallback even on unreachable cursor + foreign claim"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Death on the bell restarts before a watch that was already queued.

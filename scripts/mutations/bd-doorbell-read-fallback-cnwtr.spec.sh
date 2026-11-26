@@ -1,0 +1,107 @@
+# Sourced by scripts/verify-mutations.sh.
+# bd-doorbell-read-fallback-cnwtr: events-door pins defer silently during
+# EVENTS_ACK_BOUND_US (waking == 0 means never connected, not crashed), ask a
+# fresh toron cursor read when idle past the bound, drop mail passed by
+# inbox_cursor, fail toward delivery when cursor is unread or unreachable, and
+# never gate the fallback on foreign wake-rung claims.
+
+CARGO_ARGS=(-p doorbell-core -p doorbell-rt --lib)
+TEST_FILTER=(
+    events_door_defers_silently_during_ack_window_even_when_idle
+    events_door_cursor_read_still_rings_the_idle_pane
+    events_door_working_to_idle_inside_ack_window_stays_silent
+    events_door_after_ack_window_when_idle_checks_fresh_cursor_and_drops_after_toron_next
+    events_door_after_ack_window_rings_when_idle_and_unread_or_cursor_unreachable
+    events_door_inbox_rows_during_ack_window_defer_silently
+    foreign_claim_never_gates_events_ack_timeout_fallback
+    sweep_answers_read_toron_cursor_for_events_fallback
+)
+
+CORE=crates/doorbell-core/src/lib.rs
+BRAIN=crates/doorbell-rt/src/brain.rs
+
+mutation "F1  WatchNdjson stops deferring events-door pins silently inside EVENTS_ACK_BOUND_US" \
+    file=$CORE \
+    expect=events_door_defers_silently_during_ack_window_even_when_idle \
+    find='                if mail
+                    && next.events_door_pins.contains(&pin)
+                    && let Some(us) = created_us' \
+    replace='                if false && let Some(us) = created_us'
+
+mutation "F2  mail_consumed gate is skipped on events-door watch arrival" \
+    file=$CORE \
+    expect=events_door_cursor_read_still_rings_the_idle_pane \
+    find='                    if mail_consumed(&next, &pin, Some(us)) {' \
+    replace='                    if false {'
+
+mutation "F3  PlaneStatus working->idle drains events-door mail early inside EVENTS_ACK_BOUND_US" \
+    file=$CORE \
+    expect=events_door_working_to_idle_inside_ack_window_stays_silent \
+    find='                        let within_ack = is_mail_wake(&w.line)
+                            && w.created_us.is_some_and(|t| {
+                                now_us.saturating_sub(t.max(0) as u64) <= EVENTS_ACK_BOUND_US
+                            });' \
+    replace='                        let within_ack = false;'
+
+mutation "F4  InboxRows bypasses silent events deferral during EVENTS_ACK_BOUND_US" \
+    file=$CORE \
+    expect=events_door_inbox_rows_during_ack_window_defer_silently \
+    find='    if class == EventClass::PlanePMail
+        && next.events_door_pins.contains(pin)
+        && let Some(us) = created_us' \
+    replace='    if false
+        && let Some(us) = created_us'
+
+mutation "F5  Sweep fallback ignores whether the pane is idle" \
+    file=$CORE \
+    expect=events_door_after_ack_window_rings_when_idle_and_unread_or_cursor_unreachable \
+    find='                    next.events_door_pins.contains(*pin)
+                        && next.statuses.get(*pin).map(String::as_str) == Some("idle")' \
+    replace='                    next.events_door_pins.contains(*pin)
+                        && true'
+
+mutation "F6  Sweep skips asking ReadToronCursor before fallback" \
+    file=$CORE \
+    expect=events_door_after_ack_window_when_idle_checks_fresh_cursor_and_drops_after_toron_next \
+    find='                    if next.cursor_inflight.insert(pin.clone()) {
+                        actions.push(DoorbellAction::ReadToronCursor { pin });
+                    }' \
+    replace='                    if false {
+                        actions.push(DoorbellAction::ReadToronCursor { pin });
+                    }'
+
+mutation "F7  ToronCursor drops already-pulled check on drain" \
+    file=$CORE \
+    expect=events_door_after_ack_window_when_idle_checks_fresh_cursor_and_drops_after_toron_next \
+    find='                    if wake
+                        .created_us
+                        .is_some_and(|us| cursor_us.is_some_and(|cursor| us <= cursor))' \
+    replace='                    if false'
+
+mutation "F8  ToronCursor stays silent when cursor_us is None (unreachable)" \
+    file=$CORE \
+    expect=events_door_after_ack_window_rings_when_idle_and_unread_or_cursor_unreachable \
+    find='                        .is_some_and(|us| cursor_us.is_some_and(|cursor| us <= cursor))' \
+    replace='                        .is_some_and(|us| cursor_us.is_none_or(|cursor| us <= cursor))'
+
+mutation "F9  Brain::on_sweep stops answering ReadToronCursor effects" \
+    file=$BRAIN \
+    expect=sweep_answers_read_toron_cursor_for_events_fallback \
+    find='        self.deliver(effects.clone(), "sweep").await;
+        // bd-doorbell-read-fallback-cnwtr: journal Sweep before asking toron for
+        // a fresh cursor read, then feed answers back into on_toron_cursor.
+        for answer in self.answer_cursor_reads(&effects) {' \
+    replace='        self.deliver(effects.clone(), "sweep").await;
+        for answer in Vec::<BrainMsg>::new() {'
+
+mutation "F10  Brain::claim_effects lets foreign claim gate events-ack-timeout fallback" \
+    file=$BRAIN \
+    expect=foreign_claim_never_gates_events_ack_timeout_fallback \
+    find='                if !is_fallback {
+                    self.claims_lost += 1;
+                    continue;
+                }' \
+    replace='                if true {
+                    self.claims_lost += 1;
+                    continue;
+                }'

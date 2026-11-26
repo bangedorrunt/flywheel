@@ -646,8 +646,8 @@ mod tests {
         );
     }
 
-    /// bd-slt2n: the log shape from the live doorbell — a cursor past the mail
-    /// and an events-door pin that never saw it. The idle pane still rings.
+    /// bd-doorbell-read-fallback-cnwtr (inverted bd-slt2n): an events-door pin
+    /// whose fresh inbox_cursor already passed the mail must not double-ring.
     #[test]
     fn wake_fires_after_interrupt() {
         let npub = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
@@ -671,11 +671,16 @@ mod tests {
         model.events_door_pins.insert("BlueRidge".into());
         let (_, cmds) = InboxProgram::fold(&model, &DoorbellMsg::WatchNdjson { line: watch });
         assert!(
+            cmds.iter()
+                .all(|c| !matches!(&c.action, DoorbellAction::Prompt { .. })),
+            "events-door pin past inbox_cursor must not double-ring: {cmds:?}"
+        );
+        assert!(
             cmds.iter().any(|c| matches!(
                 &c.action,
-                DoorbellAction::Prompt { pin, .. } if pin == "BlueRidge"
+                DoorbellAction::Audit { kind, pin, .. } if kind == "already-pulled" && pin == "BlueRidge"
             )),
-            "an idle events-door pane must be rung after a plugin cursor read: {cmds:?}"
+            "consumed events-door mail must audit already-pulled: {cmds:?}"
         );
     }
 
