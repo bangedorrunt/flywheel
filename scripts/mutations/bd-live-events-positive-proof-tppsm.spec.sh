@@ -7,6 +7,8 @@ TEST_FILTER=(
     events_proof::tests::manifest_lists_target_harnesses_with_exact_plugin_metadata
     events_proof::tests::agy_verifier_enforces_pid_health_watch_and_optional_cursor
     events_proof::tests::claude_opencode_and_pi_verifiers_reject_inactive_and_accept_positive
+    delivery_log_reads_plugin_event_ids_not_a_doorbell_journal
+    delivery_log_flag_is_set_only_for_the_live_seat
 )
 
 PROOF=src/events_proof.rs
@@ -65,3 +67,17 @@ mutation "P8  verify_pi_extension accepts a missing subscription id" \
             )
         })?;' \
     replace='        let sub_id = "sub-present".to_string();'
+
+mutation "L1  live count reads the doorbell journal again" \
+    file=$PROOF \
+    expect=delivery_log_reads_plugin_event_ids_not_a_doorbell_journal \
+    find='    let raw = fs::read_to_string(path)
+        .with_context(|| format!("missing or unreadable delivery log: {}", path.display()))?;' \
+    replace='    let raw = fs::read_to_string("/tmp/doorbell-journal.jsonl")
+        .with_context(|| format!("missing or unreadable delivery log: {}", path.display()))?;'
+
+mutation "F2  delivery-log flag leaks to fleet seats" \
+    file=src/cmd/spawn.rs \
+    expect=delivery_log_flag_is_set_only_for_the_live_seat \
+    find='            if let Some(path) = &spec.delivery_log {' \
+    replace='            if let Some(path) = Some(std::path::PathBuf::from("/tmp/fleet.jsonl")).as_ref() {'

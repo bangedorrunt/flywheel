@@ -196,8 +196,12 @@ pub fn collect_delivery_ids(path: &Path) -> Result<Vec<String>> {
         }
         let doc: Value = serde_json::from_str(line)
             .with_context(|| format!("invalid delivery log row {} in {}", i + 1, path.display()))?;
-        if let Some(mid) = non_empty_str(doc.get("mid")) {
-            ids.push(mid);
+        let id = doc
+            .get("mid")
+            .or_else(|| doc.get("event_id"))
+            .and_then(|value| non_empty_str(Some(value)));
+        if let Some(id) = id {
+            ids.push(id);
         }
     }
     Ok(ids)
@@ -449,6 +453,22 @@ mod tests {
         assert_eq!(find("pi").plugin_kind, Some("pi_extension"));
         assert!(find("claude").plugin_rel_dir.is_some());
         assert!(find("antigravity").is_events_door_pin);
+    }
+
+    #[test]
+    fn delivery_log_reads_plugin_event_ids_not_a_doorbell_journal() {
+        let dir = TempDir::new().unwrap();
+        let log = dir.path().join("deliveries.jsonl");
+        fs::write(
+            &log,
+            "{\"ts\":\"now\",\"watch\":\"w1\",\"name\":\"mail.addressed\",\"event_id\":\"evt-1\",\"cursor\":\"7\"}\n",
+        )
+        .unwrap();
+        assert_eq!(
+            collect_delivery_ids(&log).unwrap(),
+            vec!["evt-1".to_string()],
+            "the named delivery log is the count source"
+        );
     }
 
     #[test]

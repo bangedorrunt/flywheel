@@ -1406,6 +1406,8 @@ pub(crate) struct SeatEventsSpec {
     pub data_home: std::path::PathBuf,
     pub toron_mcp_url: String,
     pub opencode_plugin_package: String,
+    /// Live-proof only: per-seat opt-in delivery log. Fleet seats get None.
+    pub delivery_log: Option<std::path::PathBuf>,
 }
 
 /// Ordered side-effect plan produced by [`plan_seat_events`].
@@ -1500,13 +1502,19 @@ fn toron_events_config(
                 Some("steer"),
                 with_payload_full,
             ),
-            toron_events_watch(
-                "mail-addressed-normal",
-                project,
-                Some("normal"),
-                Some("queue"),
-                with_payload_full,
-            ),
+            {
+                let mut watch = toron_events_watch(
+                    "mail-addressed-normal",
+                    project,
+                    Some("normal"),
+                    Some("queue"),
+                    with_payload_full,
+                );
+                let args = watch["arguments"].as_object_mut().expect("watch arguments");
+                args.remove("importance");
+                args.insert("importance_not".into(), serde_json::json!("urgent"));
+                watch
+            },
         ]
     } else {
         vec![toron_events_watch(
@@ -1655,6 +1663,12 @@ pub(crate) fn plan_seat_events(spec: &SeatEventsSpec) -> Vec<SeatEventsEffect> {
                     });
                 }
             }
+            if let Some(path) = &spec.delivery_log {
+                effects.push(SeatEventsEffect::SetEnv {
+                    key: "MCP_EVENTS_DELIVERY_LOG",
+                    value: path.display().to_string(),
+                });
+            }
             effects
         }
     }
@@ -1770,6 +1784,18 @@ pub(crate) fn prepare_seat_events_before_launch<C: crate::events_tokens::TokenCl
         .join("flywheel/plugins/opencode-mcp-events")
         .display()
         .to_string();
+    // Live proof only: the gated test exports a directory; fleet seats never
+    // see this flag, so no plugin writes a delivery log in normal operation.
+    let delivery_log = std::env::var("FLYWHEEL_TEST_DELIVERY_LOG_DIR")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .map(|dir| {
+            std::path::PathBuf::from(dir).join(format!(
+                "{}-{}.jsonl",
+                sanitize_seat_segment(project),
+                sanitize_seat_segment(pin)
+            ))
+        });
     let spec = SeatEventsSpec {
         project: project.to_string(),
         pin: pin.to_string(),
@@ -1778,6 +1804,7 @@ pub(crate) fn prepare_seat_events_before_launch<C: crate::events_tokens::TokenCl
         data_home,
         toron_mcp_url,
         opencode_plugin_package,
+        delivery_log,
     };
     prepare_seat_events(cli, &spec, now_us, pane_env);
 }
@@ -10075,7 +10102,33 @@ mod prepare_seat_events_tests {
             data_home: PathBuf::from("/data"),
             toron_mcp_url: "http://127.0.0.1:18080/mcp".to_string(),
             opencode_plugin_package: "/data/flywheel/plugins/opencode-mcp-events".to_string(),
+            delivery_log: None,
         }
+    }
+
+    #[test]
+    fn delivery_log_flag_is_set_only_for_the_live_seat() {
+        let fleet = test_spec(
+            &PathBuf::from("/state"),
+            "FleetPin",
+            EventsClient::Plugin(EventsPlugin::OpencodeInline),
+        );
+        let has_flag = |spec: &SeatEventsSpec| {
+            plan_seat_events(spec).iter().any(|effect| {
+                matches!(
+                    effect,
+                    SeatEventsEffect::SetEnv {
+                        key: "MCP_EVENTS_DELIVERY_LOG",
+                        ..
+                    }
+                )
+            })
+        };
+        assert!(!has_flag(&fleet), "a fleet seat never opts into the log");
+
+        let mut live = fleet.clone();
+        live.delivery_log = Some(PathBuf::from("/logs/proj-FleetPin.jsonl"));
+        assert!(has_flag(&live), "the live proof seat opts in");
     }
 
     #[test]
@@ -10135,7 +10188,11 @@ mod prepare_seat_events_tests {
         assert_eq!(watches[1]["payload"], "full");
         assert_eq!(watches[1]["sessionDelivery"], "queue");
         assert_eq!(watches[1]["arguments"]["project"], "proj");
-        assert_eq!(watches[1]["arguments"]["importance"], "normal");
+        assert_eq!(watches[1]["arguments"]["importance_not"], "urgent");
+        assert!(
+            watches[1]["arguments"].get("importance").is_none(),
+            "the queue watch must not filter importance by equality"
+        );
 
         // 2. agy: MCP_EVENTS_CONFIG + per-seat state/data dirs (supports payload: full + tokenFile)
         let agy = plan_seat_events(&test_spec(
@@ -10481,6 +10538,50 @@ mod prepare_seat_events_tests {
     }
 
     #[test]
+    fn queue_watch_matches_a_high_importance_mail() {
+        use toron_core::events::Fact;
+        use toron_core::events::dispatcher::match_subscription;
+        use toron_core::events::store::Subscription;
+
+        let effects = plan_seat_events(&test_spec(
+            &PathBuf::from("/state"),
+            "QueueSeat",
+            EventsClient::Plugin(EventsPlugin::OpencodeInline),
+        ));
+        let Some(SeatEventsEffect::MergeOpencodePlugin { options, .. }) = effects
+            .iter()
+            .find(|e| matches!(e, SeatEventsEffect::MergeOpencodePlugin { .. }))
+        else {
+            panic!("expected MergeOpencodePlugin: {effects:?}");
+        };
+        let watch = &options["watches"][1];
+        let sub = Subscription {
+            id: "queue".into(),
+            principal: "QueueSeat".into(),
+            delivery: "push".into(),
+            name: "mail.addressed".into(),
+            args_hash: String::new(),
+            args: watch["arguments"].clone(),
+            cursor: 0,
+            created_us: 0,
+            expires_us: None,
+            state: "active".into(),
+        };
+        let fact = Fact {
+            id: "high-mail".into(),
+            kind: 1059,
+            subject_pin: Some("QueueSeat".into()),
+            project: Some("proj".into()),
+            importance: Some("high".into()),
+            ..Fact::default()
+        };
+        assert!(
+            match_subscription(&fact, &sub).is_some(),
+            "a high-importance mail must reach the queue watch: {watch:?}"
+        );
+    }
+
+    #[test]
     fn prepare_seat_events_opencode_live_registry_uses_plugin_with_two_watches() {
         let _home = crate::config::test_state_home();
         let state = crate::config::state_dir();
@@ -10530,7 +10631,11 @@ mod prepare_seat_events_tests {
         assert_eq!(watches[0]["arguments"]["importance"], "urgent");
         assert_eq!(watches[0]["sessionDelivery"], "steer");
         assert_eq!(watches[1]["id"], "mail-addressed-normal");
-        assert_eq!(watches[1]["arguments"]["importance"], "normal");
+        assert_eq!(watches[1]["arguments"]["importance_not"], "urgent");
+        assert!(
+            watches[1]["arguments"].get("importance").is_none(),
+            "the queue watch must not filter importance by equality"
+        );
         assert_eq!(watches[1]["sessionDelivery"], "queue");
         for watch in watches {
             assert_eq!(watch["arguments"]["project"], "demo");

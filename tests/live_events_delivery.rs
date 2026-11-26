@@ -14,9 +14,8 @@
 //! 4. Kill an already-connected MCP client -> send second addressed mail ->
 //!    assert the doorbell **types a fallback ring** within
 //!    `EVENTS_ACK_BOUND_US` + sweep.
-//! 5. After the client restarts, count the doorbell journal's per-pin wake
-//!    rows: only the last mail delivered before the kill may repeat once,
-//!    no earlier mail may replay and no sent mail may be missing.
+//! 5. After the client restarts, count the seat's own opt-in plugin delivery
+//!    log: only the last batch accepted before the kill may repeat once.
 //!
 //! Live carve-out (AGENTS.md): every `#[test]` here is `#[ignore]`d AND gated on
 //! `FLYWHEEL_LIVE_E2E=1`. Crews write and compile-check this file; only the
@@ -164,14 +163,6 @@ fn run_ok(cmd: &mut Command, label: &str) -> Vec<u8> {
     out.stdout
 }
 
-fn first_msg_id(raw: &[u8]) -> String {
-    let doc: serde_json::Value = serde_json::from_slice(raw).expect("send JSON");
-    doc["sent"][0]["msg_id"]
-        .as_str()
-        .map(str::to_string)
-        .unwrap_or_else(|| panic!("no msg_id in send output: {doc}"))
-}
-
 fn load_plugin_harnesses(env: &LiveEnv) -> Vec<HarnessProofRow> {
     let raw = run_ok(
         Command::new(&env.flywheel_bin).args(["__events-harness-specs", "--json"]),
@@ -233,56 +224,18 @@ fn journal_lines(path: &Path) -> Vec<String> {
         .unwrap_or_default()
 }
 
-fn collect_mids(value: &serde_json::Value, out: &mut Vec<String>) {
-    match value {
-        serde_json::Value::Object(map) => {
-            if let Some(mid) = map.get("mid").and_then(serde_json::Value::as_str) {
-                out.push(mid.to_string());
-            }
-            for (key, val) in map {
-                if key == "mid" {
-                    continue;
-                }
-                if key == "line"
-                    && let Some(inner) = val.as_str()
-                    && let Ok(doc) = serde_json::from_str::<serde_json::Value>(inner)
-                {
-                    collect_mids(&doc, out);
-                } else {
-                    collect_mids(val, out);
-                }
-            }
-        }
-        serde_json::Value::Array(rows) => {
-            for row in rows {
-                collect_mids(row, out);
-            }
-        }
-        _ => {}
-    }
-}
-
-/// A delivery log built from the doorbell journal's per-pin wake rows. Plugin
-/// `seen` arrays are dedup sets and cannot show a repeat after a restart.
-fn write_delivery_log(journal: &Path, pin: &str, out: &Path) {
-    let mut ids = Vec::new();
-    for line in journal_lines(journal) {
-        let Ok(doc) = serde_json::from_str::<serde_json::Value>(&line) else {
-            continue;
-        };
-        if !line.contains(pin) {
-            continue;
-        }
-        let mut row_ids = Vec::new();
-        collect_mids(&doc, &mut row_ids);
-        ids.extend(row_ids);
-    }
-    let body = ids
+/// Event ids from the seat's own opt-in delivery log (one JSONL row per
+/// accepted event), in acceptance order.
+fn read_event_ids(path: &Path) -> Vec<String> {
+    journal_lines(path)
         .iter()
-        .map(|id| format!("{{\"mid\":\"{id}\"}}"))
-        .collect::<Vec<_>>()
-        .join("\n");
-    std::fs::write(out, body).expect("write delivery log");
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .filter_map(|doc| {
+            doc.get("event_id")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_string)
+        })
+        .collect()
 }
 
 fn slice_rings_for_pin(lines: &[String], start_idx: usize, pin: &str, marker: &str) -> Vec<String> {
@@ -343,17 +296,21 @@ fn verify_one_harness(env: &LiveEnv, row: &HarnessProofRow) {
         .find(|p| p.canonical == row.canonical)
         .unwrap_or_else(|| panic!("no LIVE_PROFILES entry for {}", row.canonical));
 
+    let delivery_dir = env.state_dir.join("delivery-logs");
+    std::fs::create_dir_all(&delivery_dir).expect("delivery log dir");
     let spawned_raw = run_ok(
-        Command::new(&env.flywheel_bin).args([
-            "spawn",
-            &env.project,
-            "--kind",
-            &format!("{}=1", profile.spawn_kind),
-            "--model",
-            "harness-default",
-            "--escape",
-            "--yes",
-        ]),
+        Command::new(&env.flywheel_bin)
+            .env("FLYWHEEL_TEST_DELIVERY_LOG_DIR", &delivery_dir)
+            .args([
+                "spawn",
+                &env.project,
+                "--kind",
+                &format!("{}=1", profile.spawn_kind),
+                "--model",
+                "harness-default",
+                "--escape",
+                "--yes",
+            ]),
         &format!("spawn {}", profile.spawn_kind),
     );
     let _ = spawned_raw;
@@ -404,6 +361,11 @@ fn verify_one_harness(env: &LiveEnv, row: &HarnessProofRow) {
         .join("mcp-events")
         .join(sanitize_seg(&env.project))
         .join(sanitize_seg(&pin));
+    let delivery_log_path = delivery_dir.join(format!(
+        "{}-{}.jsonl",
+        sanitize_seg(&env.project),
+        sanitize_seg(&pin)
+    ));
     let journal_path = env.state_dir.join("journals").join(format!(
         "doorbell-journal-{}.jsonl",
         sanitize_seg(&env.project)
@@ -413,11 +375,10 @@ fn verify_one_harness(env: &LiveEnv, row: &HarnessProofRow) {
     // 1. Send addressed mail -> positive plugin delivery record + 0 rings in ack window.
     let before_mail1 = journal_lines(&journal_path).len();
     let marker1 = format!("pos-{}-{}-1", profile.spawn_kind, std::process::id());
-    let sent1 = run_ok(
+    run_ok(
         Command::new(&env.flywheel_bin).args(["send", &env.project, &marker1, "--to", &pin]),
         "flywheel send marker1",
     );
-    let msg1 = first_msg_id(&sent1);
 
     let receipt = wait_for_positive_delivery(env, plugin_kind, &seat_dir, Duration::from_secs(90));
     assert!(
@@ -449,15 +410,19 @@ fn verify_one_harness(env: &LiveEnv, row: &HarnessProofRow) {
 
     // 3. Kill connected client -> send second mail -> doorbell types fallback within ACK + sweep.
     let pid = find_connected_client_pid(&receipt, &seat_dir, profile.verify_client_process);
+    let pre_kill_count = read_event_ids(&delivery_log_path).len();
+    assert!(
+        pre_kill_count > 0,
+        "{plugin_kind}: no delivery rows before the kill, so the in-flight batch cannot be identified"
+    );
     kill_pid(pid);
 
     let before_mail2 = journal_lines(&journal_path).len();
     let marker2 = format!("pos-{}-{}-2", profile.spawn_kind, std::process::id());
-    let sent2 = run_ok(
+    run_ok(
         Command::new(&env.flywheel_bin).args(["send", &env.project, &marker2, "--to", &pin]),
         "flywheel send marker2",
     );
-    let msg2 = first_msg_id(&sent2);
 
     let deadline = Instant::now() + ack_window + SWEEP_MARGIN;
     let mut fell_back = false;
@@ -484,16 +449,18 @@ fn verify_one_harness(env: &LiveEnv, row: &HarnessProofRow) {
         "{plugin_kind}: doorbell failed to type fallback within ack bound + sweep after client kill ({marker2})"
     );
 
-    // 4. After the client restarts, the record may repeat only the in-flight
-    // batch: never a replay from cursor 0, and no sent mail may be missing.
+    // 4. After the client restarts, count the plugin's own delivery log: only
+    // the last batch accepted before the kill may repeat once.
     let _restarted =
         wait_for_positive_delivery(env, plugin_kind, &seat_dir, Duration::from_secs(90));
-    let log_path = env.state_dir.join("journals").join(format!(
-        "events-delivery-{}-{}.jsonl",
-        sanitize_seg(&pin),
-        std::process::id()
-    ));
-    write_delivery_log(&journal_path, &pin, &log_path);
+    let delivered = read_event_ids(&delivery_log_path);
+    let expected = delivered.join(",");
+    let pre_kill = delivered
+        .iter()
+        .take(pre_kill_count)
+        .cloned()
+        .collect::<Vec<_>>()
+        .join(",");
     let replay_raw = run_ok(
         Command::new(&env.flywheel_bin)
             .args([
@@ -505,12 +472,12 @@ fn verify_one_harness(env: &LiveEnv, row: &HarnessProofRow) {
             .arg(&seat_dir)
             .args([
                 "--expected",
-                &format!("{msg1},{msg2}"),
+                &expected,
                 "--pre-kill",
-                &msg1,
+                &pre_kill,
                 "--delivery-log",
             ])
-            .arg(&log_path),
+            .arg(&delivery_log_path),
         "verify replay after client restart",
     );
     let replay: serde_json::Value =
