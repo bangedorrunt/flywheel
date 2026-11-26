@@ -6677,6 +6677,15 @@ mod durable_sim_tests {
             .unwrap_or(24)
     }
 
+    fn action_bead(a: &LoopAction) -> Option<&str> {
+        match a {
+            LoopAction::Reclaim { bead_id, .. } | LoopAction::PinStamp { bead_id, .. } => {
+                Some(bead_id)
+            }
+            _ => None,
+        }
+    }
+
     fn is_dispatch_action(a: &LoopAction) -> bool {
         matches!(
             a,
@@ -6704,29 +6713,38 @@ mod durable_sim_tests {
         for _ in 0..cases() {
             let draw = splitmix64(&mut state);
             let bead = format!("bd-{}", (draw >> 40) % 3);
-            let phase = model
-                .per_bead_phase
-                .get(&bead)
-                .cloned()
-                .unwrap_or(LoopPhase::Idle);
-            let msg = match (draw >> 33) % 4 {
-                0 if phase == LoopPhase::Idle => dispatch(&bead),
+            let msg = match (draw >> 33) % 5 {
+                0 => dispatch(&bead),
                 1 => LoopMsg::Tick { now: draw },
                 2 => LoopMsg::WaveGate {
                     bead_id: bead.clone(),
                 },
-                _ if phase != LoopPhase::Complete => LoopMsg::CommandVerified {
+                3 => LoopMsg::CommandVerified {
                     bead_id: bead.clone(),
                     verified: true,
                 },
-                _ => LoopMsg::Tick { now: draw },
+                _ => LoopMsg::Reclaim {
+                    bead_id: bead.clone(),
+                    holder_pin: "old".into(),
+                    claimant_pin: "new".into(),
+                    is_live: false,
+                },
             };
             let (next, actions) = tick(&model, &msg);
             model = next;
-            let label = format!("{actions:?}");
-            if actions.iter().any(is_dispatch_action) {
-                action_phases.push(phase);
-                trace.entry(bead).or_default().push(label);
+            for action in actions.iter().filter(|a| is_dispatch_action(a)) {
+                if let Some(named) = action_bead(action) {
+                    let named_phase = model
+                        .per_bead_phase
+                        .get(named)
+                        .cloned()
+                        .unwrap_or(LoopPhase::Idle);
+                    action_phases.push(named_phase);
+                    trace
+                        .entry(named.to_string())
+                        .or_default()
+                        .push(format!("{action:?}"));
+                }
             }
         }
         (trace, model.per_bead_phase, action_phases)
