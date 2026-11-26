@@ -17,6 +17,8 @@ TEST_FILTER=(
     sweep_answers_read_toron_cursor_for_events_fallback
     fallback_mark_rides_the_event_id_not_the_pin
     fallback_lost_claim_stays_owed_until_a_real_receipt
+    events_door_same_second_mail_fails_toward_delivery
+    events_door_asks_for_a_cursor_once_over_many_sweeps
 )
 
 CORE=crates/doorbell-core/src/lib.rs
@@ -75,16 +77,16 @@ mutation "F6  Sweep skips asking ReadToronCursor before fallback" \
 mutation "F7  ToronCursor drops already-pulled check on drain" \
     file=$CORE \
     expect=events_door_after_ack_window_when_idle_checks_fresh_cursor_and_drops_after_toron_next \
-    find='                    if wake
-                        .created_us
-                        .is_some_and(|us| cursor_us.is_some_and(|cursor| us <= cursor))' \
-    replace='                    if false'
+    find='                    if wake.created_us.is_some_and(|us| {
+                        cursor_us.is_some_and(|cursor| cursor_passed_mail(&next, pin, us, cursor))
+                    }) {' \
+    replace='                    if false {'
 
 mutation "F8  ToronCursor stays silent when cursor_us is None (unreachable)" \
     file=$CORE \
     expect=events_door_after_ack_window_rings_when_idle_and_unread_or_cursor_unreachable \
-    find='                        .is_some_and(|us| cursor_us.is_some_and(|cursor| us <= cursor))' \
-    replace='                        .is_some_and(|us| cursor_us.is_none_or(|cursor| us <= cursor))'
+    find='                        cursor_us.is_some_and(|cursor| cursor_passed_mail(&next, pin, us, cursor))' \
+    replace='                        cursor_us.is_none_or(|cursor| cursor_passed_mail(&next, pin, us, cursor))'
 
 mutation "F9  Brain::on_sweep stops answering ReadToronCursor effects" \
     file=$BRAIN \
@@ -130,3 +132,19 @@ mutation "F12  fallback arm journals terminal row before the ring" \
                 self.owed_at.remove(id);
             }
             out.push(effect);'
+
+mutation "F13  events-door cursor compare loses the same-second stopgap" \
+    file=$CORE \
+    expect=events_door_same_second_mail_fails_toward_delivery \
+    find='        created_us.div_euclid(1_000_000) < cursor_us.div_euclid(1_000_000)' \
+    replace='        created_us <= cursor_us'
+
+mutation "F14  sweep asks toron on every sweep instead of once per decision" \
+    file=$CORE \
+    expect=events_door_asks_for_a_cursor_once_over_many_sweeps \
+    find='                    if next.cursor_inflight.insert(pin.clone()) {
+                        actions.push(DoorbellAction::ReadToronCursor { pin });
+                    }' \
+    replace='                    if true {
+                        actions.push(DoorbellAction::ReadToronCursor { pin });
+                    }'
