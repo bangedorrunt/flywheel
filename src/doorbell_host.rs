@@ -296,6 +296,9 @@ fn apply_hook_turn_state(project: &str, updates: &mut [BrainMsg]) {
 /// capability the brain orchestrates.
 pub struct RtHost {
     cfg: Config,
+    /// bd-y5dvc.9: the one state dir every claim and sweep uses, injected so
+    /// a test can count markers without reading the live directory.
+    state_dir: PathBuf,
     project: String,
     workspace: String,
     model: workspace::WorkspaceModel,
@@ -444,6 +447,13 @@ impl RtHost {
         self
     }
 
+    /// Inject the state dir used by wake claims and sweeps (tests use a temp dir).
+    #[cfg(test)]
+    pub fn with_state_dir(mut self, state_dir: PathBuf) -> Self {
+        self.state_dir = state_dir;
+        self
+    }
+
     /// Deferrals whose pin has no pane this host can observe: a stuck wake
     /// must be visible, never a quiet queue (bd-346jl). One audit row per pin.
     fn stalled_deferrals(&mut self) -> Vec<Effect> {
@@ -527,6 +537,7 @@ impl RtHost {
             .collect();
         Ok(Self {
             cfg,
+            state_dir: config::state_dir(),
             project: project.to_string(),
             workspace: workspace.to_string(),
             model,
@@ -1297,6 +1308,8 @@ pub(crate) fn claim_and_gate(
 /// Every Prompt that carries a bus event id claims before delivery —
 /// immediate, deferred, stalled or boot-drained. A lost claim drops only that
 /// Prompt; other effects and id-less Prompts pass through (bd-tdpix).
+/// The live path is `RtHost::claim_wake`; this pure form stays for its tests.
+#[cfg(test)]
 pub(crate) fn claim_all_prompts(state_dir: &std::path::Path, effects: Vec<Effect>) -> Vec<Effect> {
     effects
         .into_iter()
@@ -1359,6 +1372,21 @@ impl Host for RtHost {
         let agents = backend.agent_list().ok()?;
         let panes: Vec<String> = agents.into_iter().map(|a| a.pane_id).collect();
         Some(Self::live_pins_from(&registry, &panes))
+    }
+
+    fn claim_wake(&self, id: Option<&str>) -> bool {
+        match id {
+            Some(id) => crate::wake_rung::claim(&self.state_dir, id),
+            None => true,
+        }
+    }
+
+    fn sweep_wake_rungs(&self, now_secs: u64) -> usize {
+        crate::wake_rung::sweep(
+            &self.state_dir,
+            crate::wake_rung::WAKE_RUNG_TTL_SECS,
+            now_secs,
+        )
     }
 
     fn tick(&mut self, msg: &BrainMsg) -> Vec<Effect> {
@@ -1610,34 +1638,20 @@ impl Host for RtHost {
             eprintln!("flywheel: run-state boundary not recorded: {refusal}");
         }
         let mut effects = cmds_to_effects(cmds);
-        // bd-tdpix: claim the shared bus-event marker BEFORE any Prompt is
-        // emitted; a lost claim drops the Prompt from this tick. The boot drain
-        // carries no event id and is appended after the gate.
+        // bd-tdpix: the boot drain carries no event id and joins the list as
+        // it did before; claims now happen in the rt delivery path (bd-y5dvc.9).
         effects.extend(boot_drain_effects);
         if matches!(msg, BrainMsg::Sweep { .. }) {
-            // bd-tdpix: a conflict Prompt can carry a bus event id, so it must
-            // join the list BEFORE the claim or it bypasses the gate entirely.
+            // A conflict Prompt can carry a bus event id, so it must join the
+            // list before the rt claim step or it would bypass the gate.
             effects.extend(
                 self.pending_conflict_prompts
                     .drain(..)
                     .map(|(pin, line, event_id)| Effect::Prompt {
-                        // bd-tdpix: the id is typed data, never parsed from
-                        // the plain-language wake text (bd-ofa1s).
                         event_id,
                         pin,
                         line,
                     }),
-            );
-        }
-        // bd-tdpix: claim at delivery time for EVERY path, including deferred,
-        // boot-drained and conflict Prompts that arrive outside the Watch arm.
-        effects = claim_all_prompts(&config::state_dir(), effects);
-        if let BrainMsg::Sweep { now } = msg {
-            // bd-tdpix: bound the shared claim directory on every sweep.
-            let _ = crate::wake_rung::sweep(
-                &config::state_dir(),
-                crate::wake_rung::WAKE_RUNG_TTL_SECS,
-                *now,
             );
             effects.extend(self.stalled_deferrals());
         }
@@ -2528,6 +2542,82 @@ mod parity_tests {
             1,
             "one event -> one ring"
         );
+    }
+
+    /// bd-y5dvc.9: both host hooks use the injected state dir, so a test can
+    /// count claim markers and sweeps without touching the live directory.
+    #[test]
+    fn bd_y5dvc9_hooks_use_the_injected_state_dir() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (tx, _rx) = mpsc::channel(8);
+        let host = RtHost::new(Config::default(), "claim-hooks", "claim-hooks", tx)
+            .expect("host")
+            .with_state_dir(dir.path().to_path_buf());
+
+        assert!(
+            host.claim_wake(Some("free-id")),
+            "a free marker must allow the prompt"
+        );
+        assert!(crate::wake_rung::claim(dir.path(), "taken-id"));
+        assert!(
+            !host.claim_wake(Some("taken-id")),
+            "a lost claim must yield no prompt"
+        );
+        assert!(
+            host.claim_wake(None),
+            "an id-less boot drain keeps today's pass-through"
+        );
+        assert!(
+            dir.path().join("wake-rung").join("free-id.rung").exists(),
+            "a won claim writes its marker into the injected dir"
+        );
+
+        let stale = dir.path().join("wake-rung").join("stale.rung");
+        std::fs::create_dir_all(stale.parent().expect("parent")).expect("dir");
+        let file = std::fs::File::create(&stale).expect("stale marker");
+        let old = 1_700_000_000u64;
+        file.set_modified(std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(old))
+            .expect("stale mtime");
+        let removed = host.sweep_wake_rungs(old + crate::wake_rung::WAKE_RUNG_TTL_SECS + 10);
+        assert_eq!(removed, 1, "the sweep must use the injected dir once");
+        assert!(!stale.exists());
+    }
+
+    /// bd-y5dvc.9: the sweep hook is driven from the brain's Sweep arm, not
+    /// from RtHost::tick, and still bounds the claim store once per sweep.
+    #[tokio::test]
+    async fn bd_y5dvc9_sweep_hook_runs_from_on_sweep() {
+        let state = tempfile::tempdir().expect("tempdir");
+        let stale = state.path().join("wake-rung").join("stale.rung");
+        std::fs::create_dir_all(stale.parent().expect("parent")).expect("dir");
+        let file = std::fs::File::create(&stale).expect("stale marker");
+        let old = 1_700_000_000u64;
+        file.set_modified(std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(old))
+            .expect("stale mtime");
+
+        let (tx, rx) = mpsc::channel(8);
+        let host = RtHost::new(Config::default(), "sweep-hook", "sweep-hook", tx.clone())
+            .expect("host")
+            .with_state_dir(state.path().to_path_buf());
+        let (sink, _sent) = MockSink::new();
+        let mut sinks = SinkManager::new(tx.clone());
+        sinks.add_sink("hc", Box::new(sink));
+        let journal = tempfile::tempdir().expect("journal dir");
+        let brain = Brain::new(
+            BrainConfig::new("sweep-hook"),
+            host,
+            FileStore::new(journal.path()),
+            sinks,
+        );
+        let run = tokio::spawn(brain.run(rx));
+        tx.send(BrainMsg::Sweep {
+            now: old + crate::wake_rung::WAKE_RUNG_TTL_SECS + 10,
+        })
+        .await
+        .unwrap();
+        tx.send(BrainMsg::Shutdown).await.unwrap();
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), run).await;
+        assert!(!stale.exists(), "on_sweep must bound the claim store");
     }
 
     #[test]
@@ -3505,19 +3595,26 @@ mod off_runtime_tests {
 
     /// bd-tdpix follow-up: a conflict Prompt raised during a Sweep must claim
     /// its event before delivery, not after — the native path may have won.
-    #[test]
-    fn a_sweep_conflict_prompt_claims_before_delivery() {
-        let _home = crate::config::test_state_home();
+    /// Driven through the real Brain so host tick, claim, gate and journal all
+    /// run (bd-y5dvc.9 Test-Change).
+    #[tokio::test]
+    async fn a_sweep_conflict_prompt_claims_before_delivery() {
+        let state = tempfile::tempdir().expect("tempdir");
         let project = format!("sweep-conflict-{}", std::process::id());
         let workspace = format!("session:sweep-conflict-{}", std::process::id());
-        let state_dir = crate::config::state_dir();
         let claimed =
             doorbell_core::doorbell_line(doorbell_core::EventClass::RequestRelease, "toron next");
         let free =
             doorbell_core::doorbell_line(doorbell_core::EventClass::RequestRelease, "toron next");
-        assert!(crate::wake_rung::claim(&state_dir, "evt-conflict-claimed"));
-        let (tx, _rx) = mpsc::channel(8);
-        let mut host = RtHost::new(Config::default(), &project, &workspace, tx).expect("host");
+        assert!(crate::wake_rung::claim(
+            state.path(),
+            "evt-conflict-claimed"
+        ));
+
+        let (tx, rx) = mpsc::channel(8);
+        let mut host = RtHost::new(Config::default(), &project, &workspace, tx.clone())
+            .expect("host")
+            .with_state_dir(state.path().to_path_buf());
         host.pending_conflict_prompts.push((
             "BlueRidge".into(),
             claimed,
@@ -3528,25 +3625,60 @@ mod off_runtime_tests {
             free,
             Some("evt-conflict-free".into()),
         ));
-        let effects = host.tick(&BrainMsg::Sweep { now: 1 });
-        let prompt_ids: Vec<Option<String>> = effects
+        let (sink, sent) = doorbell_rt::MockSink::new();
+        let mut sinks = doorbell_rt::SinkManager::new(tx.clone());
+        sinks.add_sink("hc", Box::new(sink));
+        let journal_dir = tempfile::tempdir().expect("journal dir");
+        let brain = doorbell_rt::Brain::new(
+            doorbell_rt::BrainConfig::new(&workspace),
+            host,
+            FileStore::new(journal_dir.path()),
+            sinks,
+        );
+        let run = tokio::spawn(brain.run(rx));
+        tx.send(BrainMsg::Sweep { now: 1 }).await.unwrap();
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+        tx.send(BrainMsg::Shutdown).await.unwrap();
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), run).await;
+
+        let rings = sent.lock().expect("sent").clone();
+        assert!(
+            !rings.iter().any(|(pin, _)| pin == "BlueRidge"),
+            "native already claimed this conflict event: {rings:?}"
+        );
+        assert_eq!(
+            rings.iter().filter(|(pin, _)| pin == "LilacChapel").count(),
+            1,
+            "a free conflict marker must ring exactly once: {rings:?}"
+        );
+        let rows = FileStore::new(journal_dir.path())
+            .fold_workspace(&workspace)
+            .rows;
+        assert!(
+            rows.iter()
+                .all(|row| !row.to_string().contains("evt-conflict-claimed")),
+            "a lost claim must not be journaled as a decided Prompt"
+        );
+        let grants: Vec<String> = rows
             .iter()
-            .filter_map(|e| match e {
-                Effect::Prompt { event_id, .. } => Some(event_id.clone()),
-                _ => None,
+            .filter(|row| row["executed"]["stage"].as_str() == Some("budget"))
+            .flat_map(|row| {
+                row["executed"]["grants"]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default()
             })
+            .filter_map(|v| v.as_str().map(str::to_string))
             .collect();
         assert!(
-            !prompt_ids
-                .iter()
-                .any(|id| id.as_deref() == Some("evt-conflict-claimed")),
-            "native already claimed this conflict event: {prompt_ids:?}"
+            !grants.iter().any(|pin| pin == "BlueRidge"),
+            "a lost claim must spend no budget: {grants:?}"
         );
         assert!(
-            prompt_ids
-                .iter()
-                .any(|id| id.as_deref() == Some("evt-conflict-free")),
-            "a free conflict marker must still ring: {prompt_ids:?}"
+            grants.iter().any(|pin| pin == "LilacChapel"),
+            "a won claim must spend its budget: {grants:?}"
         );
     }
 

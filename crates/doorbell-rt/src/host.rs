@@ -52,6 +52,16 @@ pub enum Effect {
 pub trait Host: Send {
     /// Host step: gather state, fold the pure cores, and emit effect intents.
     fn tick(&mut self, msg: &BrainMsg) -> Vec<Effect>;
+    /// Claim a wake id before its Prompt is journaled or budgeted. A lost
+    /// claim (`false`) drops that Prompt on every path. Default allows, so a
+    /// host without a shared rung keeps its old behaviour.
+    fn claim_wake(&self, _id: Option<&str>) -> bool {
+        true
+    }
+    /// Bound the shared claim store on a sweep. Returns the number removed.
+    fn sweep_wake_rungs(&self, _now_secs: u64) -> usize {
+        0
+    }
     /// Wall-clock unix secs (enters tick only as payload, replayable).
     fn now_unix(&self) -> u64;
     /// Doorbell index for watch-line analysis (classification/targeting). Used
@@ -204,6 +214,9 @@ pub struct MockHost {
     /// Scripted toron cursor answer for `read_toron_cursor` (bd-yc6jf tests).
     /// None models toron not answering (fail-open: ring anyway).
     pub toron_cursor: Option<i64>,
+    /// Event ids whose claim is lost, so a test can prove the gate drops the
+    /// Prompt before the budget and journal.
+    pub lost_claims: std::collections::BTreeSet<String>,
     /// Test-only pin index returned by `Host::doorbell_index` so watch lines
     /// target real pins in the simulation.
     #[cfg(test)]
@@ -229,6 +242,7 @@ impl MockHost {
             unroutable: Default::default(),
             npubs: Default::default(),
             toron_cursor: None,
+            lost_claims: std::collections::BTreeSet::new(),
             fetch_calls: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
             index: doorbell_core::SelfIndex::default(),
@@ -250,6 +264,10 @@ impl MockHost {
 }
 
 impl Host for MockHost {
+    fn claim_wake(&self, id: Option<&str>) -> bool {
+        id.is_none_or(|id| !self.lost_claims.contains(id))
+    }
+
     fn tick(&mut self, msg: &BrainMsg) -> Vec<Effect> {
         self.tick_log.push(format!("{msg:?}"));
         if let BrainMsg::PlaneStatus { pin, status, .. } = msg {
