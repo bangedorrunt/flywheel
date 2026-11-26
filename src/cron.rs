@@ -3175,17 +3175,35 @@ owner = "housekeeper"
     #[test]
     fn cron_pass_fire_decision_follows_the_held_clock() {
         use crate::authority::SubSecondFixedClock;
-        let clock: Arc<dyn Clock> = Arc::new(SubSecondFixedClock {
-            now: 1_700_000_000,
-            nanos: 1_700_000_000_987_654_321,
-        });
-        let now_ms = super::held_cron_ms(&clock);
-        assert_eq!(now_ms, 1_700_000_000_987);
-        let mut elm = ElmCron::default();
-        let fires = elm.tick(now_ms).expect("tick at injected instant");
+        const DUE_MS: u128 = 1_800_000_000_000;
+        let make_clock = |at_ms: u128| -> Arc<dyn Clock> {
+            Arc::new(SubSecondFixedClock {
+                now: (at_ms / 1_000) as u64,
+                nanos: at_ms * 1_000_000,
+            })
+        };
+        let make_elm = || {
+            let mut elm = ElmCron::new();
+            elm.add("cron:test", "* * * * *", DUE_MS as u64)
+                .expect("schedule");
+            elm
+        };
+
+        let before = make_clock(DUE_MS - 1);
+        let now_ms = super::held_cron_ms(&before);
+        assert_eq!(now_ms as u128, DUE_MS - 1);
         assert!(
-            fires.is_empty(),
-            "the injected instant is what the pass feeds to the tick"
+            make_elm().tick(now_ms).expect("tick before due").is_empty(),
+            "one millisecond before the boundary nothing is due"
+        );
+
+        let at = make_clock(DUE_MS + 60_000);
+        let now_ms = super::held_cron_ms(&at);
+        assert_eq!(now_ms as u128, DUE_MS + 60_000);
+        assert_eq!(
+            make_elm().tick(now_ms).expect("tick at due").len(),
+            1,
+            "the injected instant decides the fire"
         );
     }
 }

@@ -77,5 +77,8 @@ mutation "FC3-R8  cron pass falls back to the wall clock" \
     (clock.now_micros() / 1000) as u64
 }' \
     replace='fn held_cron_ms(_clock: &Arc<dyn Clock>) -> u64 {
-    unix_ms()
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64
 }'
