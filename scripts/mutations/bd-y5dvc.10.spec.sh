@@ -11,7 +11,10 @@ mutation "A1  the host clock seam is bypassed" \
         self.clock.now_unix()
     }' \
     replace='    fn now_unix(&self) -> u64 {
-        unix_now()
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0)
     }'
 
 mutation "A2  the boot refold stamp rounds to whole seconds" \
