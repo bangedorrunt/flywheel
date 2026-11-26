@@ -17,7 +17,7 @@ TEST_FILTER=(
     sweep_answers_read_toron_cursor_for_events_fallback
     fallback_mark_rides_the_event_id_not_the_pin
     fallback_lost_claim_stays_owed_until_a_real_receipt
-    events_door_same_second_mail_fails_toward_delivery
+    cursor_ids_decide_same_second_consumption
     events_door_asks_for_a_cursor_once_over_many_sweeps
     ordinary_owed_with_foreign_owner_still_does_not_replay
     events_door_busy_pane_past_ack_window_does_not_ask_for_a_cursor
@@ -39,7 +39,7 @@ mutation "F1  WatchNdjson stops deferring events-door pins silently inside EVENT
 mutation "F2  mail_consumed gate is skipped on events-door watch arrival" \
     file=$CORE \
     expect=events_door_cursor_read_still_rings_the_idle_pane \
-    find='                    if mail_consumed(&next, &pin, Some(us)) {' \
+    find='                    if mail_consumed(&next, &pin, Some(us), &mail_id) {' \
     replace='                    if false {'
 
 mutation "F3  PlaneStatus working->idle drains events-door mail early inside EVENTS_ACK_BOUND_US" \
@@ -82,15 +82,17 @@ mutation "F7  ToronCursor drops already-pulled check on drain" \
     file=$CORE \
     expect=events_door_after_ack_window_when_idle_checks_fresh_cursor_and_drops_after_toron_next \
     find='                    if wake.created_us.is_some_and(|us| {
-                        cursor_us.is_some_and(|cursor| cursor_passed_mail(&next, pin, us, cursor))
+                        cursor_us.is_some_and(|cursor| {
+                            cursor_passed_mail(&next, pin, us, cursor, &wake.key)
+                        })
                     }) {' \
     replace='                    if false {'
 
 mutation "F8  ToronCursor stays silent when cursor_us is None (unreachable)" \
     file=$CORE \
     expect=events_door_after_ack_window_rings_when_idle_and_unread_or_cursor_unreachable \
-    find='                        cursor_us.is_some_and(|cursor| cursor_passed_mail(&next, pin, us, cursor))' \
-    replace='                        cursor_us.is_none_or(|cursor| cursor_passed_mail(&next, pin, us, cursor))'
+    find='                        cursor_us.is_some_and(|cursor| {' \
+    replace='                        cursor_us.is_none_or(|cursor| {'
 
 mutation "F9  Brain::on_sweep stops answering ReadToronCursor effects" \
     file=$BRAIN \
@@ -137,11 +139,11 @@ mutation "F12  fallback arm journals terminal row before the ring" \
             }
             out.push(effect);'
 
-mutation "F13  events-door cursor compare loses the same-second stopgap" \
+mutation "F13  cursor_ids membership is dropped from the exact rule" \
     file=$CORE \
-    expect=events_door_same_second_mail_fails_toward_delivery \
-    find='        created_us.div_euclid(1_000_000) < cursor_us.div_euclid(1_000_000)' \
-    replace='        created_us <= cursor_us'
+    expect=cursor_ids_decide_same_second_consumption \
+    find='    created_us < cursor_us || (created_us == cursor_us && ids.iter().any(|x| x == id))' \
+    replace='    created_us <= cursor_us'
 
 mutation "F14  sweep asks toron on every sweep instead of once per decision" \
     file=$CORE \

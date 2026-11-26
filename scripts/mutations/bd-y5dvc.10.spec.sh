@@ -17,10 +17,19 @@ mutation "A1  the host clock seam is bypassed" \
             .unwrap_or(0)
     }'
 
-mutation "A2  the boot refold stamp rounds to whole seconds" \
+# Test-Change: boot_refold_stamp_keeps_microsecond_precision — the boot refold
+# no longer restamps at take time; the send-time mail reference is preserved.
+mutation "A2  the boot refold loses the send-time subsecond stamp" \
     file=src/doorbell_host.rs \
     expect=boot_refold_stamp_keeps_microsecond_precision \
     find='                        &cmds,
-                        Some(self.clock.now_micros() as u64),' \
+                        &mail,
+                    ) {
+                        eprintln!("flywheel: boot refold journal failed: {e}");' \
     replace='                        &cmds,
-                        Some(1_700_000_000_000_000),'
+                        &crate::doorbell::DeferredMailRef {
+                            created_us: Some(1_700_000_000_000_000),
+                            id: mail.id.clone(),
+                        },
+                    ) {
+                        eprintln!("flywheel: boot refold journal failed: {e}");'

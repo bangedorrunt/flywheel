@@ -684,9 +684,11 @@ impl<H: Host> Brain<H> {
             BrainMsg::ToronCursor {
                 pin,
                 cursor_us,
+                cursor_ids,
                 read_at_secs,
             } => {
-                self.on_toron_cursor(pin, cursor_us, read_at_secs).await;
+                self.on_toron_cursor(pin, cursor_us, cursor_ids, read_at_secs)
+                    .await;
             }
             BrainMsg::InboxFetched { pin, rows } => self.on_inbox_fetched(pin, rows).await,
             BrainMsg::SlaFired { posts } => self.on_sla_fired(posts).await,
@@ -760,20 +762,27 @@ impl<H: Host> Brain<H> {
     /// mail by max(host cursor, toron cursor), journal the decision, then
     /// deliver. Shared by the watch hook and `dispatch` so the decision is
     /// journaled with the same value on replay either way.
-    async fn on_toron_cursor(&mut self, pin: String, cursor_us: Option<i64>, read_at_secs: u64) {
+    async fn on_toron_cursor(
+        &mut self,
+        pin: String,
+        cursor_us: Option<i64>,
+        cursor_ids: Vec<String>,
+        read_at_secs: u64,
+    ) {
         // bd-cursor-reask-dropped-15ail: an answer can itself emit a re-ask
         // (a second mail landing after the read was taken). Execute it
         // through the same reader as the watch hook — deliver only routes
         // Digest/Prompt, so dropping the effect wedged the pin behind
         // cursor_inflight forever. Bound at two rounds so a broken reader
         // cannot spin, and make the cut-off loud.
-        let mut answer = Some((pin, cursor_us, read_at_secs));
+        let mut answer = Some((pin, cursor_us, cursor_ids, read_at_secs));
         let mut rounds = 0u8;
-        while let Some((answer_pin, cursor_us, read_at_secs)) = answer.take() {
+        while let Some((answer_pin, cursor_us, cursor_ids, read_at_secs)) = answer.take() {
             rounds += 1;
             let effects = self.host.tick(&BrainMsg::ToronCursor {
                 pin: answer_pin.clone(),
                 cursor_us,
+                cursor_ids,
                 read_at_secs,
             });
             self.journal(
@@ -790,8 +799,9 @@ impl<H: Host> Brain<H> {
                     BrainMsg::ToronCursor {
                         pin,
                         cursor_us,
+                        cursor_ids,
                         read_at_secs,
-                    } => Some((pin, cursor_us, read_at_secs)),
+                    } => Some((pin, cursor_us, cursor_ids, read_at_secs)),
                     _ => None,
                 });
             if answer.is_some() && rounds >= 2 {
@@ -818,11 +828,12 @@ impl<H: Host> Brain<H> {
                 _ => None,
             })
             .map(|pin| {
-                let cursor_us = self.host.read_toron_cursor(&pin);
+                let (cursor_us, cursor_ids) = self.host.read_toron_cursor(&pin);
                 let read_at_secs = self.host.now_unix();
                 BrainMsg::ToronCursor {
                     pin,
                     cursor_us,
+                    cursor_ids,
                     read_at_secs,
                 }
             })
@@ -881,12 +892,14 @@ impl<H: Host> Brain<H> {
             let BrainMsg::ToronCursor {
                 pin,
                 cursor_us,
+                cursor_ids,
                 read_at_secs,
             } = answer
             else {
                 continue;
             };
-            self.on_toron_cursor(pin, cursor_us, read_at_secs).await;
+            self.on_toron_cursor(pin, cursor_us, cursor_ids, read_at_secs)
+                .await;
         }
         self.absorb_digests(&effects);
         let raw: Vec<(String, String)> = effects
@@ -996,9 +1009,9 @@ impl<H: Host> Brain<H> {
             let Effect::ReadToronCursor { pin } = effect else {
                 continue;
             };
-            if let Some(cursor_us) = self.host.read_toron_cursor(pin) {
+            if let (Some(cursor_us), cursor_ids) = self.host.read_toron_cursor(pin) {
                 let read_at_secs = self.host.now_unix();
-                self.on_toron_cursor(pin.clone(), Some(cursor_us), read_at_secs)
+                self.on_toron_cursor(pin.clone(), Some(cursor_us), cursor_ids, read_at_secs)
                     .await;
             }
         }
@@ -1144,12 +1157,14 @@ impl<H: Host> Brain<H> {
             let BrainMsg::ToronCursor {
                 pin,
                 cursor_us,
+                cursor_ids,
                 read_at_secs,
             } = answer
             else {
                 continue;
             };
-            self.on_toron_cursor(pin, cursor_us, read_at_secs).await;
+            self.on_toron_cursor(pin, cursor_us, cursor_ids, read_at_secs)
+                .await;
         }
         for pin in self.hear.expire(now, doorbell_core::UNANSWERED_SECS) {
             *self.deaf_attempts.entry(pin).or_insert(0) += 1;
@@ -2457,6 +2472,7 @@ mod tests {
             .dispatch(BrainMsg::ToronCursor {
                 pin: "p".into(),
                 cursor_us: Some(0),
+                cursor_ids: Vec::new(),
                 read_at_secs: 1_700_000_031,
             })
             .await;
@@ -2553,6 +2569,7 @@ mod tests {
             .dispatch(BrainMsg::ToronCursor {
                 pin: "p".into(),
                 cursor_us: Some(0),
+                cursor_ids: Vec::new(),
                 read_at_secs: 1_700_000_031,
             })
             .await;
@@ -2600,6 +2617,7 @@ mod tests {
             .dispatch(BrainMsg::ToronCursor {
                 pin: "p".into(),
                 cursor_us: Some(0),
+                cursor_ids: Vec::new(),
                 read_at_secs: 1_700_000_000,
             })
             .await;
@@ -3892,7 +3910,7 @@ mod tests {
             }]],
         );
         brain
-            .on_toron_cursor("BlueRidge".into(), Some(0), 1_700_000_000)
+            .on_toron_cursor("BlueRidge".into(), Some(0), Vec::new(), 1_700_000_000)
             .await;
         assert_eq!(
             brain.host.tick_log.len(),
@@ -3931,7 +3949,7 @@ mod tests {
             ],
         );
         brain
-            .on_toron_cursor("BlueRidge".into(), Some(0), 1_700_000_000)
+            .on_toron_cursor("BlueRidge".into(), Some(0), Vec::new(), 1_700_000_000)
             .await;
         assert_eq!(
             brain.host.tick_log.len(),
@@ -3992,10 +4010,12 @@ mod tests {
                 BrainMsg::ToronCursor {
                     pin,
                     cursor_us,
+                    cursor_ids,
                     read_at_secs,
                 } => M::ToronCursor {
                     pin: pin.clone(),
                     cursor_us: *cursor_us,
+                    cursor_ids: cursor_ids.clone(),
                     read_at_secs: *read_at_secs,
                 },
                 BrainMsg::InboxFetched { pin, rows } => M::InboxRows {
@@ -4041,8 +4061,8 @@ mod tests {
         fn now_unix(&self) -> u64 {
             self.now_secs
         }
-        fn read_toron_cursor(&self, _pin: &str) -> Option<i64> {
-            self.cursor
+        fn read_toron_cursor(&self, _pin: &str) -> (Option<i64>, Vec<String>) {
+            (self.cursor, Vec::new())
         }
         fn fetch_inbox(&self, _pin: &str, _since: &str) -> Vec<serde_json::Value> {
             Vec::new()

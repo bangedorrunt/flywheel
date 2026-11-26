@@ -19,5 +19,5 @@ mutation "H1  the drain parks the queue but never asks toron" \
 mutation "H2  the brain journals the drain ask but never answers it" \
     file=crates/doorbell-rt/src/brain.rs \
     expect=host_drain_read_past_the_row_drops_the_mail_wake \
-    find='if let Some(cursor_us) = self.host.read_toron_cursor(pin) {' \
-    replace='if let Some(cursor_us) = self.host.read_toron_cursor(pin).filter(|_| false) {'
+    find='if let (Some(cursor_us), cursor_ids) = self.host.read_toron_cursor(pin) {' \
+    replace='if let (Some(cursor_us), _cursor_ids) = self.host.read_toron_cursor(pin).filter(|_| false) {'

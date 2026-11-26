@@ -38,6 +38,8 @@ pub enum BrainMsg {
     ToronCursor {
         pin: String,
         cursor_us: Option<i64>,
+        /// Ids consumed at `cursor_us` (toron bd-686h).
+        cursor_ids: Vec<String>,
         read_at_secs: u64,
     },
     /// Fault-as-data: sensor/sink death, never fatal to the runtime.

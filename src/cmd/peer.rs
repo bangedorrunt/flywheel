@@ -179,12 +179,15 @@ fn defer_busy_p2p_wake(
         eprintln!("note: pane wake failed ({err}); directive delivered to inbox");
         return Ok(());
     }
-    crate::doorbell::append_deferred_wake_with_wm(
+    crate::doorbell::append_deferred_wake_with_mail(
         &crate::config::state_dir(),
         &directive.project,
         pin,
         line,
-        Some(crate::doorbell::now_micros()),
+        &crate::doorbell::DeferredMailRef {
+            created_us: i64::try_from(crate::doorbell::now_micros()).ok(),
+            id: String::new(),
+        },
         Some(directive.verb),
     )
     .map_err(|e| anyhow::anyhow!("record the deferred p2p wake: {e}"))?;

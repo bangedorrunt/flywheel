@@ -543,6 +543,7 @@ mod tests {
             &DoorbellMsg::ToronCursor {
                 pin: "BlueRidge".into(),
                 cursor_us: Some(0),
+                cursor_ids: Vec::new(),
                 read_at_secs: 1_700_000_000,
             },
         );
@@ -577,6 +578,7 @@ mod tests {
             &DoorbellMsg::ToronCursor {
                 pin: "BlueRidge".into(),
                 cursor_us: Some(1_700_000_000_000_000),
+                cursor_ids: Vec::new(),
                 read_at_secs: 1_700_000_000,
             },
         );
@@ -628,6 +630,7 @@ mod tests {
             &DoorbellMsg::ToronCursor {
                 pin: "BlueRidge".into(),
                 cursor_us: Some(1_700_000_000_000_000),
+                cursor_ids: Vec::new(),
                 read_at_secs: 1_700_000_000,
             },
         );
@@ -665,6 +668,7 @@ mod tests {
             "BlueRidge".into(),
             doorbell_core::ToronRead {
                 cursor_us: Some(1_700_000_000_000_000),
+                cursor_ids: Vec::new(),
                 read_at_secs: 1_700_000_000,
             },
         );

@@ -298,10 +298,12 @@ pub fn replay_msg(v: &serde_json::Value) -> Option<crate::workspace::Msg> {
             crate::doorbell_tick::DoorbellMsg::ToronCursor {
                 pin,
                 cursor_us,
+                cursor_ids,
                 read_at_secs,
             } => Msg::ToronCursor {
                 pin,
                 cursor_us,
+                cursor_ids,
                 read_at_secs,
             },
             crate::doorbell_tick::DoorbellMsg::AckSlaTick { now } => Msg::AckSlaTick { now },

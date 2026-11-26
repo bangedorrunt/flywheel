@@ -1710,10 +1710,12 @@ pub(crate) fn cmd_doorbell_why(
                 doorbell_tick::DoorbellMsg::ToronCursor {
                     pin,
                     cursor_us,
+                    cursor_ids,
                     read_at_secs,
                 } => workspace::Msg::ToronCursor {
                     pin,
                     cursor_us,
+                    cursor_ids,
                     read_at_secs,
                 },
                 doorbell_tick::DoorbellMsg::AckSlaTick { now } => {

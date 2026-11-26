@@ -542,7 +542,10 @@ fn harness_session_for_target(project: &str, pane_id: &str, name: Option<&str>) 
         .and_then(|e| e.harness_session)
 }
 
-fn toron_mail_send(dispatch: &PromptDispatch) -> Result<()> {
+/// Send one prompt and return the rumor id from `deliveries[].payload.event_id`.
+/// That id is `InboxMessage.id` in toron's inbox answer, so it is the right id
+/// for the pull cursor's same-second set (bd-doorbell-deferred-highwater-1yzgl).
+fn toron_mail_send(dispatch: &PromptDispatch) -> Result<Option<String>> {
     let args = dispatch.mail_args();
     let out = Command::new("toron")
         .args(&args)
@@ -562,7 +565,31 @@ fn toron_mail_send(dispatch: &PromptDispatch) -> Result<()> {
             }
         );
     }
-    Ok(())
+    Ok(rumor_id_from_send_answer(&out.stdout))
+}
+
+/// `deliveries[].payload.event_id` is the rumor id, not the wrap id (checked
+/// against `toron mail inbox --json` on a clean embedded store).
+fn rumor_id_from_send_answer(raw: &[u8]) -> Option<String> {
+    let answer: serde_json::Value = serde_json::from_slice(raw).ok()?;
+    answer
+        .get("deliveries")
+        .and_then(serde_json::Value::as_array)
+        .and_then(|rows| rows.first())
+        .and_then(|row| row.get("payload"))
+        .and_then(|payload| payload.get("event_id"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_string)
+}
+
+/// The mail reference deferred with a refused wake. `created_us` is the
+/// send-time clock reading (at or after the rumor time); an absent id fails
+/// toward delivery in the cursor's own second.
+fn sent_mail_ref(id: Option<String>) -> crate::doorbell::DeferredMailRef {
+    crate::doorbell::DeferredMailRef {
+        created_us: i64::try_from(crate::doorbell::now_micros()).ok(),
+        id: id.unwrap_or_default(),
+    }
 }
 
 fn recipient_wm(project: &str, pin: &str) -> u64 {
@@ -730,13 +757,17 @@ const QUEUED_WAKE: &str = "mail delivered; the doorbell rings at the next prompt
 
 /// Record the refused wake for the project's dispatcher, in the one line shape
 /// the fold treats as a mail wake.
-fn defer_busy_wake(project: &str, pin: &str) -> Result<()> {
-    crate::doorbell::append_deferred_wake_with_wm(
+fn defer_busy_wake(
+    project: &str,
+    pin: &str,
+    mail: &crate::doorbell::DeferredMailRef,
+) -> Result<()> {
+    crate::doorbell::append_deferred_wake_with_mail(
         &crate::config::state_dir(),
         project,
         pin,
         &crate::doorbell::deferred_wake_line_for(project, pin),
-        Some(crate::doorbell::now_micros()),
+        mail,
         None,
     )
     .map_err(|e| anyhow!("record the deferred wake: {e}"))
@@ -1140,7 +1171,9 @@ fn cmd_crew_done(
             || {
                 let delivered = deliver_prompt_wake(cfg, project, &captain, false, wm)
                     .map_err(|e| format!("{e:#}"));
-                finish_prompt(delivered, || defer_busy_wake(project, &captain))
+                finish_prompt(delivered, || {
+                    defer_busy_wake(project, &captain, &sent_mail_ref(None))
+                })
             },
             || done_reply_via_mail(cfg, project, &captain, brief, &receipt, &reporter),
         )?;
@@ -1411,11 +1444,13 @@ pub(crate) fn cmd_crew_prompt(
         bead: bead.map(str::to_string),
     };
 
-    toron_mail_send(&dispatch)?;
+    let sent_id = toron_mail_send(&dispatch)?;
+    let mail_ref = sent_mail_ref(sent_id);
     let wm = recipient_wm(project, pin);
     let delivered =
         deliver_prompt_wake(cfg, project, pin, urgent, wm).map_err(|e| format!("{e:#}"));
-    let (wake, deferred_reason) = finish_prompt(delivered, || defer_busy_wake(project, pin))?;
+    let (wake, deferred_reason) =
+        finish_prompt(delivered, || defer_busy_wake(project, pin, &mail_ref))?;
     let queued = wake == QUEUED_WAKE;
 
     crate::log(
@@ -1659,6 +1694,20 @@ mod bd_9nck5_tests {
 mod tests {
     use super::*;
     use clap::Parser;
+
+    /// bd-doorbell-deferred-highwater-1yzgl: the send answer carries the rumor
+    /// id that `toron inbox cursor --json` puts in cursor_ids.
+    #[test]
+    fn a_deferred_wake_carries_the_sent_rumor_id() {
+        let answer = br#"{"corr":"q-1","count":1,"deliveries":[{"payload":{"event_id":"rumor-a","recipient":"Reader"},"project":"demo"}],"delivery":"delivered","verified_sender":true}"#;
+        let id = super::rumor_id_from_send_answer(answer).expect("rumor id");
+        assert_eq!(id, "rumor-a");
+        let mail = super::sent_mail_ref(Some(id));
+        assert_eq!(mail.id, "rumor-a");
+        assert!(mail.created_us.is_some(), "send-time stamp is kept");
+        let no_id = super::sent_mail_ref(None);
+        assert_eq!(no_id.id, "", "an absent id fails toward delivery");
+    }
 
     #[test]
     fn crew_done_witnesses_are_written_to_the_store() {
@@ -2032,7 +2081,7 @@ mod tests {
         let project = format!("landing-defer-{}", std::process::id());
         let out = finish_prompt(
             Err(wake_not_landed("block:p1", Duration::from_secs(8))),
-            || defer_busy_wake(&project, "BlueRidge"),
+            || defer_busy_wake(&project, "BlueRidge", &sent_mail_ref(None)),
         )
         .expect("an unconsumed wake must not fail the whole prompt");
         assert_eq!(out.0, QUEUED_WAKE);
@@ -2107,7 +2156,7 @@ mod tests {
                 "wake line delivery to BlueRidge (block:p1) failed: pane busy: not at a prompt"
                     .into(),
             ),
-            || defer_busy_wake(&project, "BlueRidge"),
+            || defer_busy_wake(&project, "BlueRidge", &sent_mail_ref(None)),
         )
         .expect("a busy pane must not fail the prompt");
         assert_eq!(out.0, QUEUED_WAKE);

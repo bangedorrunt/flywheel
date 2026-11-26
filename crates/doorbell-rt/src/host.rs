@@ -85,8 +85,8 @@ pub trait Host: Send {
     /// caller rings anyway and audits the miss. Default is None — a host
     /// without a toron subprocess never suppresses a wake it cannot prove
     /// consumed.
-    fn read_toron_cursor(&self, _pin: &str) -> Option<i64> {
-        None
+    fn read_toron_cursor(&self, _pin: &str) -> (Option<i64>, Vec<String>) {
+        (None, Vec::new())
     }
     fn scan_ack_sla(&mut self) -> Vec<String>;
     /// Fetch the inbox rows for `pins` and hand them to the brain.
@@ -222,6 +222,8 @@ pub struct MockHost {
     /// Scripted toron cursor answer for `read_toron_cursor` (bd-yc6jf tests).
     /// None models toron not answering (fail-open: ring anyway).
     pub toron_cursor: Option<i64>,
+    /// Ids consumed at `toron_cursor`, for the bd-686h exact rule.
+    pub toron_cursor_ids: Vec<String>,
     /// Event ids whose claim is lost, so a test can prove the gate drops the
     /// Prompt before the budget and journal.
     pub lost_claims: std::collections::BTreeSet<String>,
@@ -252,6 +254,7 @@ impl MockHost {
             unroutable: Default::default(),
             npubs: Default::default(),
             toron_cursor: None,
+            toron_cursor_ids: Vec::new(),
             lost_claims: std::collections::BTreeSet::new(),
             wake_owners: BTreeMap::new(),
             fetch_calls: std::sync::atomic::AtomicUsize::new(0),
@@ -323,8 +326,8 @@ impl Host for MockHost {
             .unwrap_or_default()
     }
 
-    fn read_toron_cursor(&self, _pin: &str) -> Option<i64> {
-        self.toron_cursor
+    fn read_toron_cursor(&self, _pin: &str) -> (Option<i64>, Vec<String>) {
+        (self.toron_cursor, self.toron_cursor_ids.clone())
     }
 
     fn pins(&self) -> Vec<String> {
@@ -397,10 +400,12 @@ impl CoreReducer {
             BrainMsg::ToronCursor {
                 pin,
                 cursor_us,
+                cursor_ids,
                 read_at_secs,
             } => DoorbellMsg::ToronCursor {
                 pin: pin.clone(),
                 cursor_us: *cursor_us,
+                cursor_ids: cursor_ids.clone(),
                 read_at_secs: *read_at_secs,
             },
             BrainMsg::Sweep { now } => DoorbellMsg::Sweep {

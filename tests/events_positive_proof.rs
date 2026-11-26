@@ -441,6 +441,7 @@ fn doorbell_core_models_ack_silence_toron_next_no_ring_and_kill_fallback() {
         &DoorbellMsg::ToronCursor {
             pin: "SeatA".into(),
             cursor_us: Some(read_cursor),
+            cursor_ids: Vec::new(),
             read_at_secs: past_1 / 1_000_000,
         },
     );
@@ -462,6 +463,7 @@ fn doorbell_core_models_ack_silence_toron_next_no_ring_and_kill_fallback() {
         &DoorbellMsg::ToronCursor {
             pin: "SeatA".into(),
             cursor_us: Some(t0),
+            cursor_ids: Vec::new(),
             read_at_secs: past_2 / 1_000_000,
         },
     );

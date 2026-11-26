@@ -788,6 +788,7 @@ pub enum Msg {
     ToronCursor {
         pin: String,
         cursor_us: Option<i64>,
+        cursor_ids: Vec<String>,
         read_at_secs: u64,
     },
     /// Write-through of one durable receipt: inserts the assignment cache
@@ -2054,6 +2055,7 @@ pub fn tick(model: &WorkspaceModel, msg: &Msg) -> (WorkspaceModel, Vec<Cmd>) {
         Msg::ToronCursor {
             pin,
             cursor_us,
+            cursor_ids,
             read_at_secs,
         } => {
             let (dm, c) = doorbell_slice(
@@ -2061,6 +2063,7 @@ pub fn tick(model: &WorkspaceModel, msg: &Msg) -> (WorkspaceModel, Vec<Cmd>) {
                 crate::doorbell_tick::DoorbellMsg::ToronCursor {
                     pin: pin.clone(),
                     cursor_us: *cursor_us,
+                    cursor_ids: cursor_ids.clone(),
                     read_at_secs: *read_at_secs,
                 },
             );

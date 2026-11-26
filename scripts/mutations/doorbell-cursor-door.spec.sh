@@ -23,7 +23,7 @@ mutation "C1  events-door pin skips silent deferral during EVENTS_ACK_BOUND_US" 
 mutation "R1  events-door pin ignores fresh already-pulled toron cursor on arrival" \
     file=$LIB \
     expect=events_door_cursor_read_still_rings_the_idle_pane \
-    find='                    if mail_consumed(&next, &pin, Some(us)) {' \
+    find='                    if mail_consumed(&next, &pin, Some(us), &mail_id) {' \
     replace='                    if false {'
 
 mutation "A1  idle events-door pin skips fresh cursor read after EVENTS_ACK_BOUND_US" \

@@ -81,6 +81,7 @@ fn msg_for(op: &Op) -> BrainMsg {
         Op::Cursor { cursor_us } => BrainMsg::ToronCursor {
             pin: PINS[0].into(),
             cursor_us: Some(*cursor_us),
+            cursor_ids: Vec::new(),
             read_at_secs: BASE,
         },
     }
@@ -132,7 +133,7 @@ impl Host for SimHost {
     fn fetch_inbox(&self, pin: &str, since: &str) -> Vec<serde_json::Value> {
         self.inner.fetch_inbox(pin, since)
     }
-    fn read_toron_cursor(&self, pin: &str) -> Option<i64> {
+    fn read_toron_cursor(&self, pin: &str) -> (Option<i64>, Vec<String>) {
         self.inner.read_toron_cursor(pin)
     }
     fn scan_ack_sla(&mut self) -> Vec<String> {

@@ -197,11 +197,22 @@ fn now_us() -> i64 {
 /// Parse `toron inbox cursor` stdout into rumor-time micros (bd-yc6jf).
 /// None on any shape failure — the caller rings anyway (fail-open), so a
 /// broken read degrades to the old behavior, never to a dropped wake.
-fn parse_toron_cursor(raw: &[u8]) -> Option<i64> {
-    serde_json::from_slice::<serde_json::Value>(raw)
-        .ok()?
-        .get("cursor_us")?
-        .as_i64()
+fn parse_toron_cursor(raw: &[u8]) -> (Option<i64>, Vec<String>) {
+    let value: serde_json::Value = match serde_json::from_slice(raw) {
+        Ok(value) => value,
+        Err(_) => return (None, Vec::new()),
+    };
+    let cursor_us = value.get("cursor_us").and_then(|v| v.as_i64());
+    let cursor_ids = value
+        .get("cursor_ids")
+        .and_then(|v| v.as_array())
+        .map(|ids| {
+            ids.iter()
+                .filter_map(|id| id.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    (cursor_us, cursor_ids)
 }
 
 /// Stop flag shared by every events pump; set on graceful shutdown.
@@ -303,6 +314,8 @@ fn apply_hook_turn_state(
 
 /// The embedded host: owns the reducer model and every flywheel-shaped
 /// capability the brain orchestrates.
+type PullCursorReader = Arc<dyn Fn(&str) -> Option<crate::doorbell::PullCursor> + Send + Sync>;
+
 pub struct RtHost {
     cfg: Config,
     /// The one state dir used by wake claims and sweeps.
@@ -374,6 +387,9 @@ pub struct RtHost {
     /// ManagedRuntime here would drop a tokio Runtime inside the async
     /// Brain. One arm today (Audit); later arms share this runtime.
     durable_services: &'static ManagedRuntime,
+    /// bd-doorbell-deferred-highwater-1yzgl: injected for tests. The live path
+    /// reads `toron inbox cursor --json` once per pin per sweep.
+    pull_cursor: Option<PullCursorReader>,
 }
 
 /// Map one wake-sock outcome onto `BrainMsg`. Single owner for the twin
@@ -595,6 +611,46 @@ impl RtHost {
             state_log,
             state_log_writer,
             durable_services: durable_services(),
+            pull_cursor: None,
+        })
+    }
+
+    #[cfg(test)]
+    pub fn with_pull_cursor(
+        mut self,
+        reader: impl Fn(&str) -> Option<crate::doorbell::PullCursor> + Send + Sync + 'static,
+    ) -> Self {
+        self.pull_cursor = Some(Arc::new(reader));
+        self
+    }
+
+    /// bd-doorbell-deferred-highwater-1yzgl: the full pull position, including
+    /// the ids consumed at the cursor's own second. One process per pin per
+    /// decision; the caller caches the answer across one sweep. None on any
+    /// failure, so a broken read always fails toward delivery.
+    fn read_toron_pull_cursor(&self, pin: &str) -> Option<crate::doorbell::PullCursor> {
+        if let Some(reader) = &self.pull_cursor {
+            return reader(pin);
+        }
+        let output = std::process::Command::new("toron")
+            .args([
+                "inbox",
+                "cursor",
+                "--project",
+                &self.project,
+                "--as",
+                pin,
+                "--json",
+            ])
+            .output()
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let (cursor_us, cursor_ids) = parse_toron_cursor(&output.stdout);
+        cursor_us.map(|cursor_us| crate::doorbell::PullCursor {
+            cursor_us,
+            cursor_ids,
         })
     }
 
@@ -1485,11 +1541,13 @@ impl Host for RtHost {
             BrainMsg::ToronCursor {
                 pin,
                 cursor_us,
+                cursor_ids,
                 read_at_secs,
             } => (
                 workspace::Msg::ToronCursor {
                     pin: pin.clone(),
                     cursor_us: *cursor_us,
+                    cursor_ids: cursor_ids.clone(),
                     read_at_secs: *read_at_secs,
                 },
                 false,
@@ -1543,15 +1601,22 @@ impl Host for RtHost {
         if matches!(msg, BrainMsg::Sweep { .. }) {
             let hosted: std::collections::BTreeSet<String> =
                 self.model.presence.keys().cloned().collect();
+            let pull_cursors: std::collections::HashMap<
+                String,
+                Option<crate::doorbell::PullCursor>,
+            > = hosted
+                .iter()
+                .map(|pin| (pin.clone(), self.read_toron_pull_cursor(pin)))
+                .collect();
             let state_dir = crate::config::state_dir();
             if !self.boot_refolded {
                 self.boot_refolded = true;
                 let mut idle_pins: std::collections::BTreeSet<String> =
                     std::collections::BTreeSet::new();
-                for (pin, line) in crate::doorbell::unrung_deferrals_after(
+                for (pin, line, mail) in crate::doorbell::unrung_deferrals_after(
                     &state_dir,
                     std::iter::once(self.workspace.clone()),
-                    &|pin| crate::doorbell::pin_cursor_us(&state_dir, &self.workspace, pin),
+                    &|pin| pull_cursors.get(pin).cloned().unwrap_or_default(),
                 ) {
                     // bd-evuag: a pin already idle during the restart gap never
                     // produces the working->idle edge the drain relies on. Feed
@@ -1571,13 +1636,13 @@ impl Host for RtHost {
                         },
                     );
                     self.model = next;
-                    if let Err(e) = crate::doorbell::journal_deferred_wake_with_wm(
+                    if let Err(e) = crate::doorbell::journal_deferred_wake_mail(
                         &state_dir,
                         &self.workspace,
                         &pin,
                         &line,
                         &cmds,
-                        Some(self.clock.now_micros() as u64),
+                        &mail,
                     ) {
                         eprintln!("flywheel: boot refold journal failed: {e}");
                     }
@@ -1599,11 +1664,11 @@ impl Host for RtHost {
                 }
             }
             let mut journaled = true;
-            for (pin, line, event_id) in crate::doorbell::take_deferred_wakes_after(
+            for (pin, line, event_id, mail, _verb) in crate::doorbell::take_deferred_wakes_after(
                 &state_dir,
                 &self.project,
                 &hosted,
-                &|pin| crate::doorbell::pin_cursor_us(&state_dir, &self.workspace, pin),
+                &|pin| pull_cursors.get(pin).cloned().unwrap_or_default(),
             ) {
                 let (next, cmds) = workspace::tick(
                     &self.model,
@@ -1614,13 +1679,13 @@ impl Host for RtHost {
                     },
                 );
                 self.model = next;
-                if let Err(e) = crate::doorbell::journal_deferred_wake_with_wm(
+                if let Err(e) = crate::doorbell::journal_deferred_wake_mail(
                     &state_dir,
                     &self.workspace,
                     &pin,
                     &line,
                     &cmds,
-                    Some(self.clock.now_micros() as u64),
+                    &mail,
                 ) {
                     eprintln!("flywheel: deferred wake journal failed: {e}");
                     journaled = false;
@@ -1726,7 +1791,7 @@ impl Host for RtHost {
     /// any spawn, exit, or shape failure — the fold rings anyway and audits
     /// the miss, so a broken read degrades to the old behavior, never to
     /// a dropped wake.
-    fn read_toron_cursor(&self, pin: &str) -> Option<i64> {
+    fn read_toron_cursor(&self, pin: &str) -> (Option<i64>, Vec<String>) {
         let output = std::process::Command::new("toron")
             .args([
                 "inbox",
@@ -1738,9 +1803,12 @@ impl Host for RtHost {
                 "--json",
             ])
             .output()
-            .ok()?;
+            .ok();
+        let Some(output) = output else {
+            return (None, Vec::new());
+        };
         if !output.status.success() {
-            return None;
+            return (None, Vec::new());
         }
         parse_toron_cursor(&output.stdout)
     }
@@ -2455,7 +2523,15 @@ mod toron_cursor_parse_tests {
             super::parse_toron_cursor(
                 br#"{"project":"flywheel","agent":"BlueRidge","cursor_us":1700000000000000}"#
             ),
-            Some(1_700_000_000_000_000)
+            (Some(1_700_000_000_000_000), Vec::new())
+        );
+    }
+
+    #[test]
+    fn cursor_ids_parse_from_the_toron_answer() {
+        assert_eq!(
+            super::parse_toron_cursor(br#"{"cursor_us":42,"cursor_ids":["bbbb","aaaa"]}"#),
+            (Some(42), vec!["bbbb".to_string(), "aaaa".to_string()])
         );
     }
 
@@ -2468,7 +2544,11 @@ mod toron_cursor_parse_tests {
             br#"{"cursor_us": 1.5}"#,
             br#"{"other": 1}"#,
         ] {
-            assert_eq!(super::parse_toron_cursor(raw), None, "fail-open");
+            assert_eq!(
+                super::parse_toron_cursor(raw),
+                (None, Vec::new()),
+                "fail-open"
+            );
         }
     }
 }
@@ -3643,28 +3723,39 @@ mod off_runtime_tests {
         let workspace = format!("session:pulled-{}", std::process::id());
         let state_dir = crate::config::state_dir();
         let pin = "BlueRidge";
-        let wm = 1_700_000_000_000_000u64;
-        crate::doorbell::append_deferred_wake_with_wm(
+        let wm = 1_700_000_000_000_000i64;
+        crate::doorbell::append_deferred_wake_with_mail(
             &state_dir,
             &project,
             pin,
             &crate::doorbell::deferred_wake_line(),
-            Some(wm),
+            &crate::doorbell::DeferredMailRef {
+                created_us: Some(wm),
+                id: "rumor-a".into(),
+            },
             None,
         )
         .expect("queue the deferral");
-        // The recipient pulled mail AFTER the ring was queued.
+        // The doorbell's own fetch has passed the mail. That is NOT a read:
+        // only the injected toron pull cursor decides the ring.
         let mut st = crate::doorbell::WakeState::default();
         st.since_by_pin
-            .insert(pin.to_string(), "2023-11-14T22:14:00.000000Z".to_string());
+            .insert(pin.to_string(), "2033-11-14T22:14:00.000000Z".to_string());
         crate::doorbell::save_wake_state(
             &crate::doorbell::wake_state_file(&state_dir, &workspace),
             &st,
         )
-        .expect("save pulled cursor");
+        .expect("save fetch high-water");
 
         let (tx, _rx) = mpsc::channel(8);
-        let mut host = RtHost::new(Config::default(), &project, &workspace, tx).expect("host");
+        let mut host = RtHost::new(Config::default(), &project, &workspace, tx)
+            .expect("host")
+            .with_pull_cursor(move |_pin| {
+                Some(crate::doorbell::PullCursor {
+                    cursor_us: wm + 1,
+                    cursor_ids: Vec::new(),
+                })
+            });
         host.tick(&BrainMsg::PlaneStatus {
             pin: pin.to_string(),
             status: "working".into(),
@@ -3688,6 +3779,56 @@ mod off_runtime_tests {
         ));
         let raw = std::fs::read_to_string(audit).expect("already-pulled journal");
         assert!(raw.contains(pin) && raw.contains("already-pulled"), "{raw}");
+    }
+
+    /// bd-doorbell-deferred-highwater-1yzgl: a foreign id in the cursor's own
+    /// second is not a pull of this mail, so the idle edge still rings.
+    #[test]
+    fn a_same_second_foreign_cursor_id_still_rings() {
+        let _home = crate::config::test_state_home();
+        let project = format!("same-second-host-{}", std::process::id());
+        let workspace = format!("session:same-second-{}", std::process::id());
+        let state_dir = crate::config::state_dir();
+        let pin = "BlueRidge";
+        let created = 1_700_000_000_000_000i64;
+        crate::doorbell::journal_deferred_wake_mail(
+            &state_dir,
+            &workspace,
+            pin,
+            &crate::doorbell::deferred_wake_line(),
+            &[],
+            &crate::doorbell::DeferredMailRef {
+                created_us: Some(created),
+                id: "rumor-a".into(),
+            },
+        )
+        .expect("journal the deferral");
+        let (tx, _rx) = mpsc::channel(8);
+        let mut host = RtHost::new(Config::default(), &project, &workspace, tx)
+            .expect("host")
+            .with_pull_cursor(move |_pin| {
+                Some(crate::doorbell::PullCursor {
+                    cursor_us: created,
+                    cursor_ids: vec!["rumor-b".into()],
+                })
+            });
+        host.tick(&BrainMsg::PlaneStatus {
+            pin: pin.to_string(),
+            status: "working".into(),
+            now_us: created as u64,
+        });
+        host.tick(&BrainMsg::Sweep { now: 1 });
+        let effects = host.tick(&BrainMsg::PlaneStatus {
+            pin: pin.to_string(),
+            status: "idle".into(),
+            now_us: created as u64 + 1,
+        });
+        assert!(
+            effects
+                .iter()
+                .any(|e| matches!(e, Effect::Prompt { pin: p, .. } if p == pin)),
+            "a different mail in the cursor's own second must ring: {effects:?}"
+        );
     }
 
     /// bd-tdpix follow-up: a conflict Prompt raised during a Sweep must claim
@@ -4213,13 +4354,16 @@ mod boot_drain_tests {
         let workspace = format!("session:sweep-clock-{}", std::process::id());
         let state_dir = crate::config::state_dir();
         let pin = "ClockProbe";
-        crate::doorbell::journal_deferred_wake_with_wm(
+        crate::doorbell::journal_deferred_wake_mail(
             &state_dir,
             &workspace,
             pin,
             &crate::doorbell::deferred_wake_line(),
             &[],
-            Some(u64::MAX),
+            &crate::doorbell::DeferredMailRef {
+                created_us: Some(1_700_000_000_900_000),
+                id: "rumor-clock".into(),
+            },
         )
         .expect("deferred wake");
         state::save_spawn_registry(
@@ -4243,32 +4387,45 @@ mod boot_drain_tests {
 
         let journal = doorbell_rt::FileStore::new(&state_dir).journal_file(&workspace);
         let raw = std::fs::read_to_string(journal).expect("journal");
-        let stamped = raw
+        let rows: Vec<serde_json::Value> = raw
             .lines()
             .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
-            .any(|row| {
-                row.get("executed")
-                    .and_then(|e| e.get("wm"))
-                    .and_then(|w| w.as_u64())
-                    == Some(1_700_000_000_900_000)
-            });
+            .collect();
         assert!(
-            stamped,
-            "the deferral stamp must come from the Sweep instant, not the wall clock"
+            rows.len() >= 2,
+            "the refold journals its own handoff row: {raw}"
         );
+        let executed = &rows.last().expect("refold row")["executed"];
+        assert_eq!(
+            executed["created_us"], 1_700_000_000_900_000i64,
+            "the send-time stamp must survive the boot refold"
+        );
+        assert_eq!(executed["id"], "rumor-clock", "the rumor id must survive");
     }
 
     #[test]
     fn subsecond_stamp_survives_a_partial_cursor() {
         let cursor = 1_700_000_000_400_000u64;
         let stamped = 1_700_000_000_900_000u64;
+        let mail = crate::doorbell::DeferredMailRef {
+            created_us: Some(stamped as i64),
+            id: "rumor-a".into(),
+        };
+        let behind = crate::doorbell::PullCursor {
+            cursor_us: cursor as i64,
+            cursor_ids: Vec::new(),
+        };
         assert!(
-            !crate::doorbell::ring_is_already_pulled(Some(cursor), Some(stamped)),
-            "a cursor at T+0.4s must not drop a ring stamped at T+0.9s"
+            !crate::doorbell::deferred_mail_consumed(Some(&behind), &mail),
+            "a pull cursor at T+0.4s must not drop a mail stamped at T+0.9s"
         );
+        let past = crate::doorbell::PullCursor {
+            cursor_us: 1_700_000_001_000_000,
+            cursor_ids: Vec::new(),
+        };
         assert!(
-            crate::doorbell::ring_is_already_pulled(Some(cursor), Some(1_700_000_000_000_000)),
-            "the rounded-to-seconds stamp is the regression being prevented"
+            crate::doorbell::deferred_mail_consumed(Some(&past), &mail),
+            "a pull past the mail's second drops it"
         );
     }
 
@@ -4342,13 +4499,16 @@ mod boot_drain_tests {
             &st,
         )
         .expect("save pulled cursor");
-        crate::doorbell::journal_deferred_wake_with_wm(
+        crate::doorbell::journal_deferred_wake_mail(
             &state_dir,
             &workspace,
             pin,
             &crate::doorbell::deferred_wake_line(),
             &[],
-            Some(1),
+            &crate::doorbell::DeferredMailRef {
+                created_us: Some(10),
+                id: "rumor-a".into(),
+            },
         )
         .expect("journal the handoff deferral");
         state::save_spawn_registry(
@@ -4362,7 +4522,14 @@ mod boot_drain_tests {
         .expect("map pin to a pane");
 
         let (tx, _rx) = mpsc::channel(8);
-        let mut host = RtHost::new(Config::default(), &project, &workspace, tx).expect("host");
+        let mut host = RtHost::new(Config::default(), &project, &workspace, tx)
+            .expect("host")
+            .with_pull_cursor(|_pin| {
+                Some(crate::doorbell::PullCursor {
+                    cursor_us: 11,
+                    cursor_ids: Vec::new(),
+                })
+            });
         host.tick(&BrainMsg::PlaneStatus {
             pin: pin.to_string(),
             status: "idle".into(),
@@ -4373,7 +4540,7 @@ mod boot_drain_tests {
             !effects
                 .iter()
                 .any(|e| matches!(e, Effect::Prompt { pin: p, .. } if p == pin)),
-            "a pulled deferral must not ring at boot: {effects:?}"
+            "a deferral past the pull cursor must not ring at boot: {effects:?}"
         );
     }
 }

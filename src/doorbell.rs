@@ -1010,14 +1010,58 @@ fn inject_budget_path(state_dir: &Path, project: &str) -> PathBuf {
     ))
 }
 
-/// bd-fwt8r: a deferred ring is stale when the recipient's inbox cursor has
-/// already passed the mail that queued it. `None` on either side is inconclusive
-/// — never drop a ring we cannot prove was pulled.
-pub fn ring_is_already_pulled(current_wm: Option<u64>, ring_wm: Option<u64>) -> bool {
-    match (current_wm, ring_wm) {
-        (Some(current), Some(wm)) => current >= wm,
-        _ => false,
+/// The recipient's toron pull cursor, as answered by `toron inbox cursor --json`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PullCursor {
+    pub cursor_us: i64,
+    pub cursor_ids: Vec<String>,
+}
+
+/// The mail a deferred wake refers to. `created_us` is the send-time clock
+/// reading (at or after the rumor's own time); `id` is the rumor id reported by
+/// `toron mail send --json` as `deliveries[].payload.event_id`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DeferredMailRef {
+    pub created_us: Option<i64>,
+    pub id: String,
+}
+
+impl DeferredMailRef {
+    pub fn from_row(row: &serde_json::Value) -> Self {
+        Self {
+            created_us: row
+                .get("created_us")
+                .and_then(serde_json::Value::as_i64)
+                .or_else(|| {
+                    row.get("wm")
+                        .and_then(serde_json::Value::as_u64)
+                        .and_then(|w| i64::try_from(w).ok())
+                }),
+            id: row
+                .get("id")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
+        }
     }
+
+    pub fn to_json(&self) -> serde_json::Value {
+        serde_json::json!({ "created_us": self.created_us, "id": self.id })
+    }
+}
+
+/// bd-doorbell-deferred-highwater-1yzgl: a deferred mail is consumed only when
+/// the recipient's PULL cursor passed it. The doorbell's own fetch high-water
+/// is not a read. An unanswered cursor, no reference, or an empty id in the
+/// cursor's own second all fail toward delivery.
+pub fn deferred_mail_consumed(cursor: Option<&PullCursor>, mail: &DeferredMailRef) -> bool {
+    let (Some(cursor), Some(created_us)) = (cursor, mail.created_us) else {
+        return false;
+    };
+    created_us < cursor.cursor_us
+        || (created_us == cursor.cursor_us
+            && !mail.id.is_empty()
+            && cursor.cursor_ids.iter().any(|id| id == &mail.id))
 }
 
 /// A refused wake waiting for a live dispatcher. Keyed by PROJECT: the CLI
@@ -1064,8 +1108,8 @@ pub fn append_deferred_wake(
     append_deferred_wake_with_wm(state_dir, project, pin, line, None, None)
 }
 
-/// bd-fwt8r: same handoff, but records the watermark the ring is about. A
-/// ring-time re-check drops it once the recipient's cursor has passed `wm`.
+/// Legacy scalar-watermark handoff, kept for tests of the old shape.
+#[cfg(test)]
 pub fn append_deferred_wake_with_wm(
     state_dir: &Path,
     project: &str,
@@ -1093,6 +1137,41 @@ pub fn append_deferred_wake_with_wm(
     })?
 }
 
+/// bd-doorbell-deferred-highwater-1yzgl: the mail reference goes into the
+/// handoff at send time and survives every round trip. No clock is read here.
+pub fn append_deferred_wake_with_mail(
+    state_dir: &Path,
+    project: &str,
+    pin: &str,
+    line: &str,
+    mail: &DeferredMailRef,
+    verb: Option<&str>,
+) -> std::io::Result<()> {
+    let path = deferred_wakes_path(state_dir, project);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let mut row = serde_json::json!({
+        "pin": pin,
+        "line": line,
+        "created_us": mail.created_us,
+        "id": mail.id,
+        "verb": verb,
+    })
+    .to_string();
+    row.push('\n');
+    let store = doorbell_rt::FileStore::new(state_dir);
+    store.with_file_lock(&path, |_| -> std::io::Result<()> {
+        use std::io::Write;
+        let mut f = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)?;
+        f.write_all(row.as_bytes())?;
+        f.flush()
+    })?
+}
+
 /// Journaled handoff rows that never rang: the dispatcher took (and journaled)
 /// a wake, but no later row drained or prompted that pin. The per-pin queue is
 /// memory-only, so a restart between the take and the idle status loses it
@@ -1103,18 +1182,22 @@ pub fn unrung_deferrals(
     workspaces: impl IntoIterator<Item = String>,
 ) -> Vec<(String, String)> {
     unrung_deferrals_after(state_dir, workspaces, &|_pin| None)
+        .into_iter()
+        .map(|(pin, line, _mail)| (pin, line))
+        .collect()
 }
 
-/// bd-fwt8r: journal rows without a watermark are legacy and always ring;
-/// a row whose `wm` has been passed by the pin's current cursor is dropped and
-/// journaled as `already-pulled`.
+/// bd-doorbell-deferred-highwater-1yzgl: boot refold and the captain watch
+/// drop a journaled handoff only when the recipient's PULL cursor passed the
+/// mail it names. An unanswered cursor fails toward delivery.
 pub fn unrung_deferrals_after(
     state_dir: &Path,
     workspaces: impl IntoIterator<Item = String>,
-    current_wm: &dyn Fn(&str) -> Option<u64>,
-) -> Vec<(String, String)> {
+    cursor: &dyn Fn(&str) -> Option<PullCursor>,
+) -> Vec<(String, String, DeferredMailRef)> {
     let wanted: std::collections::BTreeSet<String> = workspaces.into_iter().collect();
-    let mut pending: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
+    let mut pending: std::collections::BTreeMap<String, (String, DeferredMailRef)> =
+        std::collections::BTreeMap::new();
     for (ws, row) in journal_read_workspaces(state_dir, &wanted) {
         let executed = row.get("executed");
         let handoff = executed
@@ -1128,13 +1211,14 @@ pub fn unrung_deferrals_after(
                 m.get("line").and_then(|l| l.as_str()),
             )
         {
-            let wm = executed.and_then(|e| e.get("wm")).and_then(|w| w.as_u64());
-            if ring_is_already_pulled(current_wm(pin), wm) {
+            let mail = executed.map(DeferredMailRef::from_row).unwrap_or_default();
+            let answer = cursor(pin);
+            if deferred_mail_consumed(answer.as_ref(), &mail) {
                 journal_already_pulled(state_dir, &ws, pin);
                 pending.remove(pin);
                 continue;
             }
-            pending.insert(pin.to_string(), line.to_string());
+            pending.insert(pin.to_string(), (line.to_string(), mail));
         }
         for action in row
             .get("actions")
@@ -1157,7 +1241,10 @@ pub fn unrung_deferrals_after(
             }
         }
     }
-    pending.into_iter().collect()
+    pending
+        .into_iter()
+        .map(|(pin, (line, mail))| (pin, line, mail))
+        .collect()
 }
 
 /// Pending deferrals still in the handoff file, without taking them: the wakes
@@ -1192,6 +1279,9 @@ pub fn take_deferred_wakes(
     hosted: &std::collections::BTreeSet<String>,
 ) -> Vec<(String, String, Option<String>)> {
     take_deferred_wakes_after(state_dir, project, hosted, &|_pin| None)
+        .into_iter()
+        .map(|(pin, line, event_id, _mail, _verb)| (pin, line, event_id))
+        .collect()
 }
 
 /// A dropped ring leaves a durable audit row so a reader can tell "already
@@ -1221,19 +1311,30 @@ fn journal_already_pulled(state_dir: &Path, project: &str, pin: &str) {
     }
 }
 
-/// bd-fwt8r: at ring time, drop deferrals whose recorded watermark has already
-/// been passed by the recipient's cursor, journaling each as `already-pulled`.
+/// One taken handoff: the pin, the wake line, its event id and the mail
+/// reference that must survive the draining rewrite and the journal.
+type TakenWake = (
+    String,
+    String,
+    Option<String>,
+    DeferredMailRef,
+    Option<String>,
+);
+
+/// bd-doorbell-deferred-highwater-1yzgl: at ring time, drop a deferral only
+/// when the recipient's PULL cursor passed the mail it names. The mail
+/// reference travels with the row through `<handoff>.draining`.
 pub fn take_deferred_wakes_after(
     state_dir: &Path,
     project: &str,
     hosted: &std::collections::BTreeSet<String>,
-    current_wm: &dyn Fn(&str) -> Option<u64>,
-) -> Vec<(String, String, Option<String>)> {
+    cursor: &dyn Fn(&str) -> Option<PullCursor>,
+) -> Vec<TakenWake> {
     let path = deferred_wakes_path(state_dir, project);
     let draining = path.with_extension("draining");
     let store = doorbell_rt::FileStore::new(state_dir);
-    let taken = store.with_file_lock(&path, |_| -> std::io::Result<Vec<(String, String, Option<String>)>> {
-        let mut all: Vec<(String, String, Option<u64>, Option<String>)> = Vec::new();
+    let taken = store.with_file_lock(&path, |_| -> std::io::Result<Vec<TakenWake>> {
+        let mut all: Vec<TakenWake> = Vec::new();
         for source in [&draining, &path] {
             let Ok(raw) = fs::read_to_string(source) else {
                 continue;
@@ -1246,26 +1347,39 @@ pub fn take_deferred_wakes_after(
                     v.get("pin").and_then(|p| p.as_str()),
                     v.get("line").and_then(|l| l.as_str()),
                 ) {
-                    let wm = v.get("wm").and_then(|w| w.as_u64());
-                    let event_id = v.get("event_id").and_then(|e| e.as_str()).map(str::to_string);
-                    if ring_is_already_pulled(current_wm(pin), wm) {
+                    let mail = DeferredMailRef::from_row(&v);
+                    let event_id = v
+                        .get("event_id")
+                        .and_then(|e| e.as_str())
+                        .map(str::to_string);
+                    let verb = v.get("verb").and_then(|e| e.as_str()).map(str::to_string);
+                    let answer = cursor(pin);
+                    if deferred_mail_consumed(answer.as_ref(), &mail) {
                         journal_already_pulled(state_dir, project, pin);
                         continue;
                     }
-                    all.push((pin.to_string(), line.to_string(), wm, event_id));
+                    all.push((pin.to_string(), line.to_string(), event_id, mail, verb));
                 }
             }
             let _ = fs::remove_file(source);
         }
         let (mine, rest): (Vec<_>, Vec<_>) = all
             .into_iter()
-            .partition(|(pin, _, _, _)| hosted.contains(pin));
+            .partition(|(pin, _, _, _, _)| hosted.contains(pin));
+        let encode = |w: &TakenWake| {
+            let (pin, line, event_id, mail, verb) = w;
+            let mut row = mail.to_json();
+            let obj = row.as_object_mut().expect("mail ref is an object");
+            obj.insert("pin".into(), serde_json::json!(pin));
+            obj.insert("line".into(), serde_json::json!(line));
+            obj.insert("event_id".into(), serde_json::json!(event_id));
+            obj.insert("verb".into(), serde_json::json!(verb));
+            row.to_string()
+        };
         if !rest.is_empty() {
             let mut body = String::new();
-            for (pin, line, wm, event_id) in &rest {
-                body.push_str(
-                    &serde_json::json!({ "pin": pin, "line": line, "wm": wm, "event_id": event_id }).to_string(),
-                );
+            for w in &rest {
+                body.push_str(&encode(w));
                 body.push('\n');
             }
             fs::write(&path, body)?;
@@ -1274,12 +1388,12 @@ pub fn take_deferred_wakes_after(
             return Ok(Vec::new());
         }
         let mut body = String::new();
-        for (pin, line, wm, event_id) in &mine {
-            body.push_str(&serde_json::json!({ "pin": pin, "line": line, "wm": wm, "event_id": event_id }).to_string());
+        for w in &mine {
+            body.push_str(&encode(w));
             body.push('\n');
         }
         fs::write(&draining, body)?;
-        Ok(mine.into_iter().map(|(pin, line, _, event_id)| (pin, line, event_id)).collect())
+        Ok(mine)
     });
     match taken {
         Ok(Ok(entries)) => entries,
@@ -1304,8 +1418,8 @@ pub fn journal_deferred_wake(
     journal_deferred_wake_with_wm(state_dir, workspace, pin, line, cmds, None)
 }
 
-/// bd-fwt8r: carry the ring watermark into the journal so the host's boot
-/// refold can re-check it against the pin's current inbox cursor.
+/// Legacy scalar-watermark journal shape, kept for tests of the old shape.
+#[cfg(test)]
 pub fn journal_deferred_wake_with_wm(
     state_dir: &Path,
     workspace: &str,
@@ -1329,6 +1443,41 @@ pub fn journal_deferred_wake_with_wm(
             &serde_json::to_value(&msg).unwrap_or(serde_json::Value::Null),
             &serde_json::to_value(cmds).unwrap_or(serde_json::Value::Null),
             serde_json::json!({ "stage": "handoff", "pin": pin, "wm": wm, "event_id": event_id }),
+            std::slice::from_ref(&pin.to_string()),
+        )
+        .map_err(|e| std::io::Error::other(format!("journal the deferred wake: {e}")))
+}
+
+/// bd-doorbell-deferred-highwater-1yzgl: journal the mail reference exactly as
+/// it arrived in the handoff. No clock is read at take time.
+pub fn journal_deferred_wake_mail(
+    state_dir: &Path,
+    workspace: &str,
+    pin: &str,
+    line: &str,
+    cmds: &[crate::workspace::Cmd],
+    mail: &DeferredMailRef,
+) -> std::io::Result<()> {
+    let event_id = cmds.iter().find_map(|c| match c {
+        crate::workspace::Cmd::Prompt { event_id, .. } => event_id.clone(),
+        _ => None,
+    });
+    let msg = crate::workspace::Msg::PromptRefused {
+        pin: pin.to_string(),
+        line: line.to_string(),
+        event_id: event_id.clone(),
+    };
+    let mut executed = mail.to_json();
+    let obj = executed.as_object_mut().expect("mail ref is an object");
+    obj.insert("stage".into(), serde_json::json!("handoff"));
+    obj.insert("pin".into(), serde_json::json!(pin));
+    obj.insert("event_id".into(), serde_json::json!(event_id));
+    doorbell_rt::FileStore::new(state_dir)
+        .append_journal(
+            workspace,
+            &serde_json::to_value(&msg).unwrap_or(serde_json::Value::Null),
+            &serde_json::to_value(cmds).unwrap_or(serde_json::Value::Null),
+            executed,
             std::slice::from_ref(&pin.to_string()),
         )
         .map_err(|e| std::io::Error::other(format!("journal the deferred wake: {e}")))
@@ -3063,46 +3212,73 @@ mod tests {
     }
 
     #[test]
-    fn already_pulled_decision_table() {
+    fn a_deferred_mail_is_consumed_only_by_the_pull_cursor() {
+        let mail = super::DeferredMailRef {
+            created_us: Some(10),
+            id: "rumor-a".into(),
+        };
+        let cursor = |us, ids: &[&str]| super::PullCursor {
+            cursor_us: us,
+            cursor_ids: ids.iter().map(|id| (*id).to_string()).collect(),
+        };
         assert!(
-            super::ring_is_already_pulled(Some(10), Some(10)),
-            "cursor at the ring wm means the mail was pulled"
+            super::deferred_mail_consumed(Some(&cursor(11, &[])), &mail),
+            "an earlier second is consumed"
         );
         assert!(
-            super::ring_is_already_pulled(Some(11), Some(10)),
-            "past the ring wm"
+            super::deferred_mail_consumed(Some(&cursor(10, &["rumor-a"])), &mail),
+            "own second and id in the set is consumed"
         );
         assert!(
-            !super::ring_is_already_pulled(Some(9), Some(10)),
-            "behind the ring wm still rings"
+            !super::deferred_mail_consumed(Some(&cursor(10, &["rumor-b"])), &mail),
+            "another id in the same second stays unread"
         );
         assert!(
-            !super::ring_is_already_pulled(None, Some(10)),
-            "no cursor is inconclusive"
+            !super::deferred_mail_consumed(None, &mail),
+            "an unanswered cursor fails toward delivery"
         );
+        let no_id = super::DeferredMailRef {
+            created_us: Some(10),
+            id: String::new(),
+        };
         assert!(
-            !super::ring_is_already_pulled(Some(10), None),
-            "no ring wm is inconclusive"
+            !super::deferred_mail_consumed(Some(&cursor(10, &["rumor-a"])), &no_id),
+            "a missing id never drops a same-second mail"
         );
+        let no_stamp = super::DeferredMailRef {
+            created_us: None,
+            id: "rumor-a".into(),
+        };
+        assert!(!super::deferred_mail_consumed(
+            Some(&cursor(11, &[])),
+            &no_stamp
+        ));
     }
 
     #[test]
-    fn a_stale_deferral_is_dropped_and_journaled() {
+    fn a_pulled_deferral_is_dropped_and_journaled() {
         let dir = std::env::temp_dir().join(format!("fw-pulled-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let hosted: std::collections::BTreeSet<String> =
             ["BlueRidge".to_string()].into_iter().collect();
-        super::append_deferred_wake_with_wm(
+        super::append_deferred_wake_with_mail(
             &dir,
             "flywheel",
             "BlueRidge",
             &deferred_wake_line(),
-            Some(10),
+            &super::DeferredMailRef {
+                created_us: Some(10),
+                id: "rumor-a".into(),
+            },
             None,
         )
         .expect("record");
-        // The recipient pulled past the ring's watermark before it rang.
-        let taken = super::take_deferred_wakes_after(&dir, "flywheel", &hosted, &|_| Some(11));
+        let taken = super::take_deferred_wakes_after(&dir, "flywheel", &hosted, &|_pin| {
+            Some(super::PullCursor {
+                cursor_us: 11,
+                cursor_ids: Vec::new(),
+            })
+        });
         assert!(taken.is_empty(), "a pulled ring must not fire");
         let audit = dir.join(format!(
             "doorbell-already-pulled-{}.jsonl",
@@ -3112,6 +3288,119 @@ mod tests {
         assert!(
             raw.contains("already-pulled") && raw.contains("BlueRidge"),
             "{raw}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// FW-1: the doorbell's own fetch high-water (the legacy `wm` field) must
+    /// not drop a wake whose mail the recipient has not pulled.
+    #[test]
+    fn a_fetch_highwater_never_drops_an_unpulled_deferral() {
+        let dir = std::env::temp_dir().join(format!("fw-fetch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let hosted: std::collections::BTreeSet<String> =
+            ["BlueRidge".to_string()].into_iter().collect();
+        let path = super::deferred_wakes_path(&dir, "flywheel");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &path,
+            serde_json::json!({
+                "pin": "BlueRidge",
+                "line": deferred_wake_line(),
+                "created_us": 10,
+                "id": "rumor-a",
+                "wm": 99,
+            })
+            .to_string()
+                + "\n",
+        )
+        .unwrap();
+        let taken = super::take_deferred_wakes_after(&dir, "flywheel", &hosted, &|_pin| {
+            Some(super::PullCursor {
+                cursor_us: 0,
+                cursor_ids: Vec::new(),
+            })
+        });
+        assert_eq!(taken.len(), 1, "no pull, so the wake still rings");
+        assert_eq!(
+            taken[0].3.id, "rumor-a",
+            "the mail id survives the round trip"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// bd-doorbell-deferred-highwater-1yzgl: the rumor id travels through the
+    /// production handoff write and the draining round trip.
+    #[test]
+    fn the_handoff_row_keeps_the_rumor_id() {
+        let dir = std::env::temp_dir().join(format!("fw-id-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let hosted: std::collections::BTreeSet<String> =
+            ["BlueRidge".to_string()].into_iter().collect();
+        super::append_deferred_wake_with_mail(
+            &dir,
+            "flywheel",
+            "BlueRidge",
+            &deferred_wake_line(),
+            &super::DeferredMailRef {
+                created_us: Some(10),
+                id: "rumor-a".into(),
+            },
+            None,
+        )
+        .expect("record");
+        let taken = super::take_deferred_wakes_after(&dir, "flywheel", &hosted, &|_pin| None);
+        assert_eq!(taken.len(), 1);
+        assert_eq!(
+            taken[0].3.id, "rumor-a",
+            "the id survives the file round trip"
+        );
+        assert_eq!(taken[0].3.created_us, Some(10));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// bd-doorbell-deferred-highwater-1yzgl: boot refold keeps an unpulled
+    /// deferral and its mail reference from a real journal row.
+    #[test]
+    fn boot_refold_keeps_an_unpulled_deferral_with_its_mail_ref() {
+        let dir = std::env::temp_dir().join(format!("fw-refold-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mail = super::DeferredMailRef {
+            created_us: Some(10),
+            id: "rumor-a".into(),
+        };
+        super::journal_deferred_wake_mail(
+            &dir,
+            "session:a",
+            "BlueRidge",
+            &deferred_wake_line(),
+            &[],
+            &mail,
+        )
+        .expect("journal");
+        let rows =
+            super::journal_read_workspaces(&dir, &["session:a".to_string()].into_iter().collect());
+        let executed = &rows[0].1["executed"];
+        assert_eq!(executed["created_us"], 10, "send-time stamp survives");
+        assert_eq!(executed["id"], "rumor-a", "rumor id survives");
+        let other = super::PullCursor {
+            cursor_us: 10,
+            cursor_ids: vec!["rumor-b".into()],
+        };
+        assert!(
+            super::unrung_deferrals_after(&dir, ["session:a".into()], &|_pin| Some(other.clone()))
+                .len()
+                == 1,
+            "a same-second foreign id is not a pull of this mail"
+        );
+        let own = super::PullCursor {
+            cursor_us: 10,
+            cursor_ids: vec!["rumor-a".into()],
+        };
+        assert!(
+            super::unrung_deferrals_after(&dir, ["session:a".into()], &|_pin| Some(own.clone()))
+                .is_empty(),
+            "the real pull drops it"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

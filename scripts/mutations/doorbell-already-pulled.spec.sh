@@ -1,32 +1,34 @@
 # Sourced by scripts/verify-mutations.sh.
-# bd-fwt8r: a deferred ring must be dropped once the recipient's cursor has
-# passed the mail that queued it. Both mutants restore a spurious ring.
+# bd-fwt8r / bd-doorbell-deferred-highwater-1yzgl: a deferred ring is dropped
+# only when the recipient's toron PULL cursor passed the mail. Both R1/R2
+# restore a spurious ring; R3 feeds a bogus full cursor.
+# Test-Change: already_pulled_decision_table — the decision is now a set rule on
+# (created_us, id), not a scalar watermark comparison; the test names the rule
+# the production path uses.
+# Test-Change: a_stale_deferral_is_dropped_and_journaled — the handoff now carries
+# a mail reference, so the stale-row fixture uses append_deferred_wake_with_mail.
 
-CARGO_ARGS=(--bin flywheel)
-TEST_FILTER=(already_pulled_decision_table a_stale_deferral_is_dropped_and_journaled a_pulled_deferral_does_not_ring_at_idle)
+CARGO_ARGS=(-p flywheel --bin flywheel)
+TEST_FILTER=(a_deferred_mail_is_consumed_only_by_the_pull_cursor a_pulled_deferral_is_dropped_and_journaled a_same_second_foreign_cursor_id_still_rings)
 
-mutation "R1  the cursor comparison is ignored" \
+mutation "R3  the host feeds a bogus full cursor at ring time" \
+    file=src/doorbell_host.rs \
+    expect=a_same_second_foreign_cursor_id_still_rings \
+    find='                    std::iter::once(self.workspace.clone()),
+                    &|pin| pull_cursors.get(pin).cloned().unwrap_or_default(),
+                ) {' \
+    replace='                    std::iter::once(self.workspace.clone()),
+                    &|_pin| Some(crate::doorbell::PullCursor { cursor_us: i64::MAX, cursor_ids: Vec::new() }),
+                ) {'
+
+mutation "R1  the pull-cursor comparison is ignored" \
     file=src/doorbell.rs \
-    expect=already_pulled_decision_table \
-    find='        (Some(current), Some(wm)) => current >= wm,' \
-    replace='        (Some(_current), Some(_wm)) => false,'
+    expect=a_deferred_mail_is_consumed_only_by_the_pull_cursor \
+    find='    created_us < cursor.cursor_us' \
+    replace='    false && created_us < cursor.cursor_us'
 
 mutation "R2  a behind cursor is treated as pulled" \
     file=src/doorbell.rs \
-    expect=already_pulled_decision_table \
-    find='        (Some(current), Some(wm)) => current >= wm,' \
-    replace='        (Some(_current), Some(_wm)) => true,'
-
-mutation "R3  the host passes no cursor at ring time" \
-    file=src/doorbell_host.rs \
-    expect=a_pulled_deferral_does_not_ring_at_idle \
-    find='            for (pin, line, event_id) in crate::doorbell::take_deferred_wakes_after(
-                &state_dir,
-                &self.project,
-                &hosted,
-                &|pin| crate::doorbell::pin_cursor_us(&state_dir, &self.workspace, pin),' \
-    replace='            for (pin, line, event_id) in crate::doorbell::take_deferred_wakes_after(
-                &state_dir,
-                &self.project,
-                &hosted,
-                &|_pin| None,'
+    expect=a_deferred_mail_is_consumed_only_by_the_pull_cursor \
+    find='    created_us < cursor.cursor_us' \
+    replace='    created_us <= cursor.cursor_us'

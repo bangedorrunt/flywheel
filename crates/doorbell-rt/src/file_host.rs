@@ -1771,6 +1771,7 @@ impl Host for FileHost {
             BrainMsg::ToronCursor {
                 pin,
                 cursor_us,
+                cursor_ids,
                 read_at_secs,
             } => {
                 let (next, actions) = doorbell_core::tick(
@@ -1778,6 +1779,7 @@ impl Host for FileHost {
                     &doorbell_core::DoorbellMsg::ToronCursor {
                         pin: pin.clone(),
                         cursor_us: *cursor_us,
+                        cursor_ids: cursor_ids.clone(),
                         read_at_secs: *read_at_secs,
                     },
                 );
