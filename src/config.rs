@@ -2377,4 +2377,40 @@ daily = [
             assert!(!Config::default().doorbell_program_status_push());
         }
     }
+    #[test]
+    fn every_env_lock_user_is_poison_tolerant() {
+        fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+            for entry in std::fs::read_dir(dir).expect("read source dir") {
+                let path = entry.expect("dir entry").path();
+                if path.is_dir() {
+                    walk(&path, out);
+                } else if path.extension().is_some_and(|e| e == "rs") {
+                    out.push(path);
+                }
+            }
+        }
+
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut files = Vec::new();
+        walk(&root, &mut files);
+        let mut offenders = Vec::new();
+        for path in files {
+            let src = std::fs::read_to_string(&path).expect("read source");
+            let compact: String = src.chars().filter(|c| !c.is_whitespace()).collect();
+            let needle = format!("ENV_{}.{}()", "LOCK", "lock");
+            let tolerant = format!("{needle}.unwrap_or_else");
+            let mut from = 0;
+            while let Some(at) = compact[from..].find(&needle) {
+                let at = from + at;
+                if !compact[at..].starts_with(&tolerant) {
+                    offenders.push(path.display().to_string());
+                }
+                from = at + 1;
+            }
+        }
+        assert!(
+            offenders.is_empty(),
+            "a lock().expect() poisons ENV_LOCK for every later test: {offenders:?}"
+        );
+    }
 }
