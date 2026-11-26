@@ -165,7 +165,7 @@ const ALLOW: &[(&str, &str, usize, &str)] = &[
         "src/durable_body.rs",
         "unix_ms(",
         1,
-        "durable_body.rs:294 unix_ms helper feeding cron (OUT)",
+        "durable_body.rs:294 unix_ms helper definition; only caller :1903 is a temp-dir name in a test (OUT)",
     ),
     (
         "src/durable_body.rs",
@@ -309,13 +309,13 @@ const ALLOW: &[(&str, &str, usize, &str)] = &[
         "src/cron.rs",
         "Utc::now",
         1,
-        "cron.rs:529 now_ts helper for cron (OUT)",
+        "cron.rs:529 now_ts helper; callers :118 upsert and :1780 cron_status via CLI list/status are one-shot (OUT)",
     ),
     (
         "src/cron.rs",
         "unix_ms(",
         2,
-        "cron.rs:1324 unix_ms helper, :1395 run_elm_cron_host edge (OUT)",
+        "cron.rs:1324 unix_ms helper definition, :1395 run_elm_cron_host resident-loop tick decision — pending, bd-y5dvc.8 follow-up (not OUT)",
     ),
     (
         "src/cron.rs",
