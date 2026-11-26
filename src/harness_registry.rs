@@ -315,7 +315,7 @@ pub const REGISTRY: &[HarnessSpec] = &[
         phase_implement: (&[], false),
         api: ApiDoor::None,
         events_client: EventsClient::Plugin(EventsPlugin::ClaudePlugin {
-            plugin_rel_dir: "flywheel/plugins/claude-mcp-events",
+            plugin_rel_dir: CLAUDE_EVENTS_PLUGIN_REL,
         }),
     },
     HarnessSpec {
@@ -470,11 +470,13 @@ pub fn is_pi_style_events(name: &str) -> bool {
     )
 }
 
+/// The one Claude events plugin rel dir: registry row and resolver share it.
+pub const CLAUDE_EVENTS_PLUGIN_REL: &str = "flywheel/plugins/claude-mcp-events";
+
 /// Installed, pinned plugin copy for Claude, resolved against the data home.
-#[cfg(test)]
 #[must_use]
 pub fn claude_plugin_path(data_home: &std::path::Path) -> std::path::PathBuf {
-    data_home.join("flywheel/plugins/claude-mcp-events")
+    data_home.join(CLAUDE_EVENTS_PLUGIN_REL)
 }
 
 /// Installed, pinned Pi package, resolved against the data home.
@@ -489,20 +491,23 @@ pub fn opencode_plugin_path(data_home: &std::path::Path) -> std::path::PathBuf {
     data_home.join("flywheel/plugins/opencode-mcp-events")
 }
 
-/// Installed, pinned Antigravity plugin, scoped to THIS home (never a data home).
-#[cfg(test)]
-#[must_use]
-pub fn agy_plugin_path(home: &std::path::Path) -> std::path::PathBuf {
-    home.join(".gemini/config/plugins/mcp-events")
-}
-
 /// `--plugin-dir` launch args for `name`, resolved against `data_home`.
 #[must_use]
 pub fn plugin_dir_args_with_data_home(name: &str, data_home: &str) -> Vec<String> {
     let Some(rel) = events_client(name).plugin_rel_dir() else {
         return Vec::new();
     };
-    vec!["--plugin-dir".to_string(), format!("{data_home}/{rel}")]
+    let path = if matches!(
+        events_client(name),
+        EventsClient::Plugin(EventsPlugin::ClaudePlugin { .. })
+    ) {
+        claude_plugin_path(std::path::Path::new(data_home))
+            .display()
+            .to_string()
+    } else {
+        format!("{data_home}/{rel}")
+    };
+    vec!["--plugin-dir".to_string(), path]
 }
 
 /// `--plugin-dir` launch args for `name` using `XDG_DATA_HOME` or `$HOME/.local/share`.
@@ -543,7 +548,6 @@ mod tests {
     #[test]
     fn pins_resolve_to_installed_plugin_copies() {
         let data = std::path::Path::new("/data");
-        let home = std::path::Path::new("/home/seat");
         assert_eq!(
             super::claude_plugin_path(data),
             std::path::Path::new("/data/flywheel/plugins/claude-mcp-events")
@@ -555,10 +559,6 @@ mod tests {
         assert_eq!(
             super::opencode_plugin_path(data),
             std::path::Path::new("/data/flywheel/plugins/opencode-mcp-events")
-        );
-        assert_eq!(
-            super::agy_plugin_path(home),
-            std::path::Path::new("/home/seat/.gemini/config/plugins/mcp-events")
         );
     }
 

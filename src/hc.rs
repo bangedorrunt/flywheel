@@ -295,33 +295,33 @@ pub(crate) fn resolve_pi_extension(
 /// package plus the first-party extension. Pure over injected values.
 pub(crate) fn pi_seat_settings(
     operator: &serde_json::Value,
-    extension: &std::path::Path,
+    extension: Option<&std::path::Path>,
     plugin: &std::path::Path,
-) -> serde_json::Value {
+) -> anyhow::Result<serde_json::Value> {
     let mut settings = operator.clone();
-    let obj = match settings.as_object_mut() {
-        Some(obj) => obj,
-        None => return serde_json::json!({}),
-    };
+    let obj = settings
+        .as_object_mut()
+        .ok_or_else(|| anyhow::anyhow!("pi settings root is not an object"))?;
     let packages = obj
         .entry("packages".to_string())
         .or_insert_with(|| serde_json::json!([]));
     let Some(arr) = packages.as_array_mut() else {
-        return settings;
+        return Ok(settings);
     };
     arr.retain(|p| {
         !p.as_str()
             .is_some_and(|s| s.starts_with("npm:@sanity-labs/pi-mcp-events"))
     });
-    for want in [
-        format!("path:{}", plugin.display()),
-        format!("path:{}", extension.display()),
-    ] {
+    let mut wanted = vec![format!("path:{}", plugin.display())];
+    if let Some(extension) = extension {
+        wanted.push(format!("path:{}", extension.display()));
+    }
+    for want in wanted {
         if !arr.iter().any(|p| p.as_str() == Some(want.as_str())) {
             arr.push(serde_json::Value::String(want));
         }
     }
-    settings
+    Ok(settings)
 }
 
 /// Edge: read process env once, then delegate to the env-free inner function.
@@ -382,15 +382,26 @@ pub(crate) fn apply_pi_events_config_inner(
     std::fs::create_dir_all(&agent_dir)?;
 
     // Merge the operator's settings read-only so the seat keeps its model,
-    // provider and theme; the seat copy alone drops the inherited npm package.
+    // provider and theme; add our extension to `packages` idempotently.
     let home = std::env::var("HOME").unwrap_or_default();
     let operator_settings = std::path::Path::new(&home).join(".pi/agent/settings.json");
-    let operator: serde_json::Value = std::fs::read_to_string(&operator_settings)
+    let mut settings: serde_json::Value = std::fs::read_to_string(&operator_settings)
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok())
         .unwrap_or_else(|| serde_json::json!({}));
-    let plugin = crate::harness_registry::pi_plugin_path(data_home);
-    let settings = pi_seat_settings(&operator, &extension, &plugin);
+    let obj = settings
+        .as_object_mut()
+        .ok_or_else(|| anyhow::anyhow!("pi settings root is not an object"))?;
+    let packages = obj
+        .entry("packages".to_string())
+        .or_insert_with(|| serde_json::json!([]));
+    let arr = packages
+        .as_array_mut()
+        .ok_or_else(|| anyhow::anyhow!("pi settings packages is not an array"))?;
+    let want = format!("path:{}", extension.display());
+    if !arr.iter().any(|p| p.as_str() == Some(want.as_str())) {
+        arr.push(serde_json::Value::String(want));
+    }
     std::fs::write(
         agent_dir.join("settings.json"),
         serde_json::to_string_pretty(&settings)? + "\n",
@@ -3164,9 +3175,10 @@ mod pi_plugin_pin_tests {
         });
         let settings = super::pi_seat_settings(
             &operator,
-            std::path::Path::new("/data/flywheel/extensions/pi-flywheel-events/src/index.ts"),
+            None,
             std::path::Path::new("/data/flywheel/extensions/pi-mcp-events"),
-        );
+        )
+        .expect("settings");
         assert_eq!(settings["model"], "keep-me");
         let packages = settings["packages"].as_array().expect("packages array");
         let text: Vec<&str> = packages.iter().filter_map(|p| p.as_str()).collect();
@@ -3177,10 +3189,18 @@ mod pi_plugin_pin_tests {
             "the seat copy must not inherit the npm package: {text:?}"
         );
         assert!(text.contains(&"path:/data/flywheel/extensions/pi-mcp-events"));
-        assert!(text.contains(&"path:/data/flywheel/extensions/pi-flywheel-events/src/index.ts"));
+        assert!(
+            !text.iter().any(|p| p.contains("pi-flywheel-events")),
+            "one client per seat: {text:?}"
+        );
         assert!(
             text.contains(&"path:/global/other"),
             "unrelated packages stay"
+        );
+        assert!(
+            super::pi_seat_settings(&serde_json::json!([]), None, std::path::Path::new("/x"))
+                .is_err(),
+            "a non-object settings root is an error, never an empty object"
         );
     }
 }

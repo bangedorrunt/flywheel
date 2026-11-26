@@ -52,7 +52,7 @@ spawn="$ROOT/src/cmd/spawn.rs"
 registry="$ROOT/src/harness_registry.rs"
 grep -qF 'agent_args.extend(crate::harness_registry::plugin_dir_args(&kind));' "$spawn" \
   || fail "spawn does not pass --plugin-dir via harness_registry"
-grep -qF 'plugin_rel_dir: "flywheel/plugins/claude-mcp-events",' "$registry" \
+grep -qF 'plugin_rel_dir: CLAUDE_EVENTS_PLUGIN_REL,' "$registry" \
   || fail "harness_registry --plugin-dir path drifted from the pinned plugin"
 pass "spawn --plugin-dir matches the pinned plugin path"
 

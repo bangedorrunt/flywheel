@@ -20,8 +20,14 @@ mutation "P3  a pi seat falls back to the doorbell" \
     find='        events_client: EventsClient::Plugin(EventsPlugin::PiExtension),' \
     replace='        events_client: EventsClient::None,'
 
+# Test-Change: bd-events-plugin-pins-5h110 restored the legacy apply path and
+# added a second push site; this needle now targets the legacy path only.
 mutation "P2  the seat settings no longer load the extension" \
     file=src/hc.rs \
     expect=pi_events_config_uses_a_per_seat_agentdir_and_a_token_path \
-    find='        arr.push(serde_json::Value::String(want));' \
-    replace='        let _ = want;'
+    find='    if !arr.iter().any(|p| p.as_str() == Some(want.as_str())) {
+        arr.push(serde_json::Value::String(want));
+    }' \
+    replace='    if !arr.iter().any(|p| p.as_str() == Some(want.as_str())) {
+        let _ = &want;
+    }'

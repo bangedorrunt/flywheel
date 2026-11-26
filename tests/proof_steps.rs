@@ -416,23 +416,14 @@ fn proof_plugin_installs_fail_fast_on_a_missing_bundle() {
         "the failure names the missing copy: {:?}",
         String::from_utf8_lossy(&missing.stderr)
     );
-    for (rel, marker) in [
-        (
-            "flywheel/plugins/claude-mcp-events/dist/bridge.mjs",
-            "MCP_EVENTS_DELIVERY_LOG",
-        ),
-        (
-            "flywheel/extensions/pi-mcp-events/dist/index.js",
-            "tokenFile",
-        ),
-        (
-            "flywheel/plugins/opencode-mcp-events/dist/index.js",
-            "tokenFile",
-        ),
+    for rel in [
+        "flywheel/plugins/claude-mcp-events/dist/bridge.mjs",
+        "flywheel/extensions/pi-mcp-events/dist/index.js",
+        "flywheel/plugins/opencode-mcp-events/dist/index.js",
     ] {
         let file = data.join(rel);
         std::fs::create_dir_all(file.parent().unwrap()).unwrap();
-        std::fs::write(&file, format!("// {marker}\n")).unwrap();
+        std::fs::write(&file, "// tokenFile MCP_EVENTS_DELIVERY_LOG\n").unwrap();
     }
     let agy = home.join(".gemini/config/plugins/mcp-events/dist/bridge.mjs");
     assert!(
@@ -440,8 +431,114 @@ fn proof_plugin_installs_fail_fast_on_a_missing_bundle() {
         "no agy bundle under the injected HOME still fails"
     );
     std::fs::create_dir_all(agy.parent().unwrap()).unwrap();
-    std::fs::write(&agy, "// MCP_EVENTS_CONFIG\n").unwrap();
+    std::fs::write(&agy, "// tokenFile MCP_EVENTS_DELIVERY_LOG\n").unwrap();
     assert!(check().status.success(), "all pinned copies present");
+    for (name, marker) in [
+        ("claude", "MCP_EVENTS_DELIVERY_LOG"),
+        ("pi", "tokenFile"),
+        ("opencode", "MCP_EVENTS_DELIVERY_LOG"),
+        ("agy", "tokenFile"),
+    ] {
+        let file = match name {
+            "claude" => data.join("flywheel/plugins/claude-mcp-events/dist/bridge.mjs"),
+            "pi" => data.join("flywheel/extensions/pi-mcp-events/dist/index.js"),
+            "opencode" => data.join("flywheel/plugins/opencode-mcp-events/dist/index.js"),
+            _ => agy.clone(),
+        };
+        assert!(
+            file.is_file(),
+            "{name} copy resolves under the injected root"
+        );
+        let stub = std::fs::read_to_string(&file).unwrap().replace(marker, "");
+        std::fs::write(&file, stub).unwrap();
+        let bad = check();
+        assert!(
+            !bad.status.success(),
+            "{name} without {marker} must fail fast: {}",
+            String::from_utf8_lossy(&bad.stderr)
+        );
+        std::fs::write(&file, "// tokenFile MCP_EVENTS_DELIVERY_LOG\n").unwrap();
+    }
+}
+
+#[test]
+fn proof_plugin_build_uses_the_real_repo_root_and_names_a_missing_rev() {
+    let sandbox = TestSandbox::new();
+    let real_root = sandbox.root().join("workspace/flywheel");
+    let sibling = sandbox.root().join("workspace/claude-mcp-events");
+    std::fs::create_dir_all(&real_root).unwrap();
+    std::fs::create_dir_all(&sibling).unwrap();
+    std::process::Command::new("git")
+        .args(["init", "-q"])
+        .arg(&sibling)
+        .status()
+        .unwrap();
+    std::fs::write(sibling.join("package.json"), "{}\n").unwrap();
+    std::process::Command::new("git")
+        .current_dir(&sibling)
+        .args([
+            "-c",
+            "user.name=probe",
+            "-c",
+            "user.email=probe@example.test",
+            "add",
+            ".",
+        ])
+        .status()
+        .unwrap();
+    std::process::Command::new("git")
+        .current_dir(&sibling)
+        .args([
+            "-c",
+            "user.name=probe",
+            "-c",
+            "user.email=probe@example.test",
+            "commit",
+            "-q",
+            "-m",
+            "probe",
+        ])
+        .status()
+        .unwrap();
+    let script = std::path::Path::new(root()).join("scripts/plugin-pins.sh");
+    let out = Command::new("bash")
+        .arg(&script)
+        .arg("build")
+        .arg(sandbox.root().join("data"))
+        .env("CLEAN_PROOF_REPO_ROOT", &real_root)
+        .output()
+        .expect("run plugin-pins build");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "a missing pinned rev must fail fast");
+    assert!(
+        stderr.contains("ce9b15495b9a284b81870e3f5e60d8cd9eaef546")
+            && stderr.contains("claude-mcp-events"),
+        "the failure names the repo and rev: {stderr}"
+    );
+}
+
+#[test]
+fn proof_plugin_archive_without_a_lockfile_is_refused() {
+    let sandbox = TestSandbox::new();
+    let archive = sandbox.root().join("archive");
+    std::fs::create_dir_all(&archive).unwrap();
+    let script = std::path::Path::new(root()).join("scripts/plugin-pins.sh");
+    let run = || {
+        Command::new("bash")
+            .arg(&script)
+            .arg("lockfile")
+            .arg(&archive)
+            .output()
+            .expect("run plugin-pins lockfile")
+    };
+    let missing = run();
+    assert!(!missing.status.success(), "no lockfile must fail");
+    assert!(
+        String::from_utf8_lossy(&missing.stderr).contains("package-lock.json"),
+        "the failure names the lockfile"
+    );
+    std::fs::write(archive.join("package-lock.json"), "{}\n").unwrap();
+    assert!(run().status.success(), "a committed lockfile passes");
 }
 
 #[test]

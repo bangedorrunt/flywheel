@@ -1,6 +1,8 @@
 # Sourced by scripts/verify-mutations.sh.
 # bd-claude-events-switch-ps87w: the live claude row uses the local plugin
 # core with a token file and two strict-schema watches.
+# Test-Change: bd-events-plugin-pins-5h110 moved the rel dir into
+# CLAUDE_EVENTS_PLUGIN_REL; this needle now breaks the production row.
 
 CARGO_ARGS=(-p flywheel --bin flywheel)
 TEST_FILTER=(
@@ -12,7 +14,7 @@ mutation "C1  claude row reverts to ClaudeLegacyHook" \
     file=src/harness_registry.rs \
     expect=prepare_seat_events_claude_and_pi_live_registry_use_two_watches_without_session_delivery \
     find='        events_client: EventsClient::Plugin(EventsPlugin::ClaudePlugin {
-            plugin_rel_dir: "flywheel/plugins/claude-mcp-events",
+            plugin_rel_dir: CLAUDE_EVENTS_PLUGIN_REL,
         }),' \
     replace='        events_client: EventsClient::ClaudeLegacyHook {
             plugin_rel_dir: "flywheel/plugins/claude-flywheel",

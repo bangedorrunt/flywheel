@@ -1406,6 +1406,8 @@ pub(crate) struct SeatEventsSpec {
     pub data_home: std::path::PathBuf,
     pub toron_mcp_url: String,
     pub opencode_plugin_package: String,
+    /// Operator pi settings, read at the edge; the plan stays pure.
+    pub pi_operator_settings: serde_json::Value,
     /// Live-proof only: per-seat opt-in delivery log. Fleet seats get None.
     pub delivery_log: Option<std::path::PathBuf>,
 }
@@ -1422,6 +1424,11 @@ pub(crate) enum SeatEventsEffect {
     WriteJsonConfig {
         path: std::path::PathBuf,
         content: serde_json::Value,
+    },
+    WritePiSeatSettings {
+        agent_dir: std::path::PathBuf,
+        operator: serde_json::Value,
+        plugin: std::path::PathBuf,
     },
     MergeOpencodePlugin {
         package: String,
@@ -1679,6 +1686,26 @@ pub(crate) fn plan_seat_events(spec: &SeatEventsSpec) -> Vec<SeatEventsEffect> {
                         path: seat_config_path.clone(),
                         content,
                     });
+                    // bd-events-plugin-pins-5h110: this seat loads ONLY the
+                    // installed pinned package. No legacy extension, no
+                    // inherited npm package, no second client on the seat.
+                    let agent_dir = spec
+                        .state_dir
+                        .join("pi-agents")
+                        .join(sanitize_seat_segment(&spec.project))
+                        .join(sanitize_seat_segment(&spec.pin));
+                    effects.push(SeatEventsEffect::EnsureDir {
+                        path: agent_dir.clone(),
+                    });
+                    effects.push(SeatEventsEffect::WritePiSeatSettings {
+                        agent_dir: agent_dir.clone(),
+                        operator: spec.pi_operator_settings.clone(),
+                        plugin: crate::harness_registry::pi_plugin_path(&spec.data_home),
+                    });
+                    effects.push(SeatEventsEffect::SetEnv {
+                        key: "PI_CODING_AGENT_DIR",
+                        value: agent_dir.display().to_string(),
+                    });
                     effects.push(SeatEventsEffect::SetEnv {
                         key: "PI_MCP_EVENTS_CONFIG",
                         value: seat_config_path.display().to_string(),
@@ -1744,6 +1771,22 @@ pub(crate) fn interpret_seat_events<C: crate::events_tokens::TokenCli>(
                 std::fs::write(path, format!("{json}\n"))
                     .map_err(|e| format!("write config {}: {e}", path.display()))?;
             }
+            SeatEventsEffect::WritePiSeatSettings {
+                agent_dir,
+                operator,
+                plugin,
+            } => {
+                let settings =
+                    hc::pi_seat_settings(operator, None, plugin).map_err(|e| format!("{e:#}"))?;
+                std::fs::write(
+                    agent_dir.join("settings.json"),
+                    format!(
+                        "{}\n",
+                        serde_json::to_string_pretty(&settings).map_err(|e| e.to_string())?
+                    ),
+                )
+                .map_err(|e| format!("write pi seat settings: {e}"))?;
+            }
             SeatEventsEffect::MergeOpencodePlugin { package, options } => {
                 hc::apply_opencode_mcp_events_plugin(&mut staged, package, options)
                     .map_err(|e| format!("{e:#}"))?;
@@ -1796,10 +1839,10 @@ pub(crate) fn prepare_seat_events_before_launch<C: crate::events_tokens::TokenCl
 ) {
     let Some(pin) = pin else { return };
     let now_us = chrono::Utc::now().timestamp_micros();
-    let data_home = std::path::PathBuf::from(std::env::var("XDG_DATA_HOME").unwrap_or_else(|_| {
-        let home = std::env::var("HOME").unwrap_or_default();
-        format!("{home}/.local/share")
-    }));
+    let home = std::env::var("HOME").unwrap_or_default();
+    let data_home = std::path::PathBuf::from(
+        std::env::var("XDG_DATA_HOME").unwrap_or_else(|_| format!("{home}/.local/share")),
+    );
     let toron_mcp_url =
         normalize_toron_mcp_url(&std::env::var("TORON_MCP_URL").unwrap_or_default());
     let opencode_plugin_package = crate::harness_registry::opencode_plugin_path(&data_home)
@@ -1817,6 +1860,11 @@ pub(crate) fn prepare_seat_events_before_launch<C: crate::events_tokens::TokenCl
                 sanitize_seat_segment(pin)
             ))
         });
+    let pi_settings_path = std::path::Path::new(&home).join(".pi/agent/settings.json");
+    let pi_operator_settings = std::fs::read_to_string(&pi_settings_path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_else(|| serde_json::json!({}));
     let spec = SeatEventsSpec {
         project: project.to_string(),
         pin: pin.to_string(),
@@ -1825,6 +1873,7 @@ pub(crate) fn prepare_seat_events_before_launch<C: crate::events_tokens::TokenCl
         data_home,
         toron_mcp_url,
         opencode_plugin_package,
+        pi_operator_settings,
         delivery_log,
     };
     prepare_seat_events(cli, &spec, now_us, pane_env);
@@ -10123,6 +10172,10 @@ mod prepare_seat_events_tests {
             data_home: PathBuf::from("/data"),
             toron_mcp_url: "http://127.0.0.1:18080/mcp".to_string(),
             opencode_plugin_package: "/data/flywheel/plugins/opencode-mcp-events".to_string(),
+            pi_operator_settings: serde_json::json!({
+                "model": "seat-model",
+                "packages": ["npm:@sanity-labs/pi-mcp-events"],
+            }),
             delivery_log: None,
         }
     }
@@ -10307,6 +10360,26 @@ mod prepare_seat_events_tests {
             key: "PI_MCP_EVENTS_CONFIG",
             value: "/state/mcp-events/proj/SeatOne/mcp-events.json".to_string(),
         }));
+        // bd-events-plugin-pins-5h110: the Plugin(PiExtension) row owns its
+        // seat settings and agent dir; the legacy apply path is not involved.
+        assert!(
+            pi.contains(&SeatEventsEffect::SetEnv {
+                key: "PI_CODING_AGENT_DIR",
+                value: "/state/pi-agents/proj/SeatOne".to_string(),
+            }),
+            "pi seat env must name its own agent dir: {pi:?}"
+        );
+        assert!(pi.contains(&SeatEventsEffect::EnsureDir {
+            path: PathBuf::from("/state/pi-agents/proj/SeatOne"),
+        }));
+        assert!(
+            pi.iter().any(|e| matches!(
+                e,
+                SeatEventsEffect::WritePiSeatSettings { plugin, .. }
+                    if plugin == &PathBuf::from("/data/flywheel/extensions/pi-mcp-events")
+            )),
+            "pi seat settings must name the pinned install: {pi:?}"
+        );
         let Some(SeatEventsEffect::WriteJsonConfig { content, .. }) = pi
             .iter()
             .find(|e| matches!(e, SeatEventsEffect::WriteJsonConfig { .. }))
