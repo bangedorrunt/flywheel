@@ -74,13 +74,19 @@ pub enum EventsPlugin {
     /// opencode: inline `OPENCODE_CONFIG_CONTENT.plugins[{package, options}]`.
     OpencodeInline,
     /// claude: `--plugin-dir` + `MCP_EVENTS_CONFIG` + `MCP_EVENTS_STATE_DIR`.
-    #[allow(dead_code)] // constructed by switch wave (bd-claude-events-switch-ps87w)
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "constructed by bd-claude-events-switch-ps87w")
+    )]
     ClaudePlugin {
         /// Relative plugin dir under `XDG_DATA_HOME`.
         plugin_rel_dir: &'static str,
     },
     /// antigravity: `MCP_EVENTS_CONFIG` + per-seat `MCP_EVENTS_STATE_DIR` / `MCP_EVENTS_DATA_DIR`.
-    #[allow(dead_code)] // constructed by switch wave (bd-agy-events-switch-9l3su)
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "constructed by bd-agy-events-switch-9l3su")
+    )]
     AgyBridge,
     /// pi: `PI_MCP_EVENTS_CONFIG` + per-seat `stateDir`.
     PiExtension,
@@ -101,7 +107,10 @@ pub enum EventsClient {
     /// Legacy per-seat bridge (`opencode` `OPENCODE_CONFIG_CONTENT`, `pi` `PI_CODING_AGENT_DIR`).
     LegacyBridge(EventsPlugin),
     /// Target MCP Events plugin (next wave — no live row selects this yet).
-    #[allow(dead_code)] // constructed by switch wave (bd-*-events-switch-*)
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "constructed by switch wave bd-*-events-switch-*")
+    )]
     Plugin(EventsPlugin),
 }
 

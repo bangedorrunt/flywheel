@@ -177,6 +177,26 @@ pub fn opencode_events_server(
     })
 }
 
+fn parse_opencode_config_content(
+    env: &std::collections::BTreeMap<String, String>,
+) -> anyhow::Result<serde_json::Map<String, serde_json::Value>> {
+    const KEY: &str = "OPENCODE_CONFIG_CONTENT";
+    match env.get(KEY) {
+        Some(existing) if !existing.trim().is_empty() => {
+            let parsed: serde_json::Value = serde_json::from_str(existing).map_err(|e| {
+                anyhow::anyhow!(
+                    "pane env {KEY} is set but is not valid JSON ({e}) — refusing to overwrite it"
+                )
+            })?;
+            match parsed {
+                serde_json::Value::Object(o) => Ok(o),
+                other => anyhow::bail!("pane env {KEY} is not a JSON object: {other}"),
+            }
+        }
+        _ => Ok(serde_json::Map::new()),
+    }
+}
+
 /// Merge the events extension switch and the local proxy into THIS pane's
 /// `OPENCODE_CONFIG_CONTENT`. opencode merges config sources, so neither the
 /// operator's global config nor another seat is touched (bd-o1z4m).
@@ -185,21 +205,7 @@ pub fn apply_opencode_events_config(
     subscription: &str,
     token_path: &std::path::Path,
 ) -> anyhow::Result<()> {
-    const KEY: &str = "OPENCODE_CONFIG_CONTENT";
-    let mut doc: serde_json::Map<String, serde_json::Value> = match env.get(KEY) {
-        Some(existing) if !existing.trim().is_empty() => {
-            let parsed: serde_json::Value = serde_json::from_str(existing).map_err(|e| {
-                anyhow::anyhow!(
-                    "pane env {KEY} is set but not valid JSON ({e}) — refusing to overwrite it"
-                )
-            })?;
-            match parsed {
-                serde_json::Value::Object(o) => o,
-                other => anyhow::bail!("pane env {KEY} is not a JSON object: {other}"),
-            }
-        }
-        _ => serde_json::Map::new(),
-    };
+    let mut doc = parse_opencode_config_content(env)?;
     let experimental = doc
         .entry("experimental".to_string())
         .or_insert_with(|| serde_json::json!({}));
@@ -217,7 +223,43 @@ pub fn apply_opencode_events_config(
         "flywheel-events".to_string(),
         opencode_events_server(subscription, token_path),
     );
-    env.insert(KEY.to_string(), serde_json::Value::Object(doc).to_string());
+    env.insert(
+        "OPENCODE_CONFIG_CONTENT".to_string(),
+        serde_json::Value::Object(doc).to_string(),
+    );
+    Ok(())
+}
+
+/// Merge an inline `plugins` entry (`{package, options}`) into THIS pane's
+/// `OPENCODE_CONFIG_CONTENT` for `opencode-mcp-events` (idempotent per `package`).
+pub fn apply_opencode_mcp_events_plugin(
+    env: &mut std::collections::BTreeMap<String, String>,
+    package: &str,
+    options: &serde_json::Value,
+) -> anyhow::Result<()> {
+    let mut doc = parse_opencode_config_content(env)?;
+    let plugins = doc
+        .entry("plugins".to_string())
+        .or_insert_with(|| serde_json::json!([]));
+    let arr = plugins
+        .as_array_mut()
+        .ok_or_else(|| anyhow::anyhow!("OPENCODE_CONFIG_CONTENT plugins is not an array"))?;
+    let entry = serde_json::json!({
+        "package": package,
+        "options": options,
+    });
+    if let Some(slot) = arr
+        .iter_mut()
+        .find(|item| item.get("package").and_then(Value::as_str) == Some(package))
+    {
+        *slot = entry;
+    } else {
+        arr.push(entry);
+    }
+    env.insert(
+        "OPENCODE_CONFIG_CONTENT".to_string(),
+        serde_json::Value::Object(doc).to_string(),
+    );
     Ok(())
 }
 
@@ -382,30 +424,15 @@ pub fn apply_opencode_model_pin(
              such a reference instead of selecting it, which would leave the seat unpinned"
         );
     }
-    const KEY: &str = "OPENCODE_CONFIG_CONTENT";
-    let mut doc: serde_json::Map<String, serde_json::Value> = match env.get(KEY) {
-        Some(existing) if !existing.trim().is_empty() => {
-            let parsed: serde_json::Value = serde_json::from_str(existing).map_err(|e| {
-                anyhow::anyhow!(
-                    "pane env {KEY} is set but is not valid JSON ({e}) — refusing to overwrite \
-                     it to pin model {model:?}; fix or unset it for this shell"
-                )
-            })?;
-            match parsed {
-                serde_json::Value::Object(o) => o,
-                other => anyhow::bail!(
-                    "pane env {KEY} is set to a non-object JSON {other} — refusing to \
-                     overwrite it to pin model {model:?}"
-                ),
-            }
-        }
-        _ => serde_json::Map::new(),
-    };
+    let mut doc = parse_opencode_config_content(env)?;
     doc.insert(
         "model".to_string(),
         serde_json::Value::String(model.to_string()),
     );
-    env.insert(KEY.to_string(), serde_json::Value::Object(doc).to_string());
+    env.insert(
+        "OPENCODE_CONFIG_CONTENT".to_string(),
+        serde_json::Value::Object(doc).to_string(),
+    );
     Ok(())
 }
 
@@ -3639,6 +3666,28 @@ mod bd_o1z4m_events_config_tests {
         )]);
         assert!(apply_opencode_events_config(&mut env, "p", Path::new("/t")).is_err());
         assert_eq!(env["OPENCODE_CONFIG_CONTENT"], "{not json");
+    }
+
+    #[test]
+    fn opencode_mcp_events_plugin_merges_and_updates_idempotently() {
+        let mut env = BTreeMap::from([(
+            "OPENCODE_CONFIG_CONTENT".to_string(),
+            r#"{"model":"zai/glm-5.3","plugins":[{"package":"other-plugin"}]}"#.to_string(),
+        )]);
+        let opts1 = serde_json::json!({"servers": {"toron": {"transport": "http", "url": "http://127.0.0.1:18080/mcp"}}});
+        super::apply_opencode_mcp_events_plugin(&mut env, "/data/opencode-mcp-events", &opts1)
+            .expect("merge plugin");
+        let opts2 = serde_json::json!({"servers": {"toron": {"transport": "http", "url": "http://127.0.0.1:18080/mcp"}}, "payload": "full"});
+        super::apply_opencode_mcp_events_plugin(&mut env, "/data/opencode-mcp-events", &opts2)
+            .expect("update plugin");
+        let doc: serde_json::Value =
+            serde_json::from_str(&env["OPENCODE_CONFIG_CONTENT"]).expect("valid json");
+        assert_eq!(doc["model"], "zai/glm-5.3");
+        let plugins = doc["plugins"].as_array().expect("plugins array");
+        assert_eq!(plugins.len(), 2, "updates existing entry in place: {doc}");
+        assert_eq!(plugins[0]["package"], "other-plugin");
+        assert_eq!(plugins[1]["package"], "/data/opencode-mcp-events");
+        assert_eq!(plugins[1]["options"], opts2);
     }
 }
 

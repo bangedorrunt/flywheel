@@ -54,12 +54,11 @@ mutation "D4  api_session_valid stops reading HarnessSpec.api" \
 mutation "D5  opencode legacy preparation drops OPENCODE_CONFIG_CONTENT" \
     file=src/cmd/spawn.rs \
     expect=rex_preparation_mints_0600_token_and_points_seat_config \
-    find='        crate::harness_registry::EventsClient::LegacyBridge(
-            crate::harness_registry::EventsPlugin::OpencodeInline,
-        ) => hc::apply_opencode_events_config(pane_env, pin, &token_path),' \
-    replace='        crate::harness_registry::EventsClient::LegacyBridge(
-            crate::harness_registry::EventsPlugin::OpencodeInline,
-        ) => Ok(()),'
+    find='            SeatEventsEffect::ApplyLegacyOpencode { token_path } => {
+                hc::apply_opencode_events_config(&mut staged, &spec.pin, token_path)
+                    .map_err(|e| format!("{e:#}"))?;
+            }' \
+    replace='            SeatEventsEffect::ApplyLegacyOpencode { token_path: _ } => {}'
 
 mutation "D6  HC_INJECTABLE re-admits omp" \
     file=src/pane_keep.rs \

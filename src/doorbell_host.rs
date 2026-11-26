@@ -493,6 +493,20 @@ impl RtHost {
             })
             .collect()
     }
+    /// Pins whose harness has an in-seat events client (`LegacyBridge` or `Plugin`).
+    pub(crate) fn events_door_pins_from_registry(
+        entries: &[crate::state::SpawnEntry],
+    ) -> std::collections::BTreeSet<String> {
+        entries
+            .iter()
+            .filter_map(|entry| {
+                let pin = entry.mail_identity.clone()?;
+                let harness = entry.harness.as_deref().unwrap_or("");
+                crate::harness_registry::is_events_door_pin(harness).then_some(pin)
+            })
+            .collect()
+    }
+
     pub fn new(
         cfg: Config,
         project: &str,
@@ -521,14 +535,8 @@ impl RtHost {
         // bd-slt2n: an events-door plugin can move toron's read cursor without
         // showing the mail to the agent. Record those pins so the fold rings
         // an idle pane even when the cursor has passed the mail.
-        model.doorbell.events_door_pins = state::load_spawn_registry(project)
-            .into_iter()
-            .filter_map(|entry| {
-                let pin = entry.mail_identity?;
-                let harness = entry.harness.as_deref().unwrap_or("");
-                crate::harness_registry::is_events_door_pin(harness).then_some(pin)
-            })
-            .collect();
+        model.doorbell.events_door_pins =
+            Self::events_door_pins_from_registry(&state::load_spawn_registry(project));
         if let Some(pin) = state::load_captain_alias(project) {
             model.roles.insert("captain".into(), pin);
         }
@@ -5178,14 +5186,9 @@ mod events_pump_arming_tests {
             ),
         ];
         crate::state::save_spawn_registry(project, &entries).expect("save registry");
-        let pins: std::collections::BTreeSet<String> = crate::state::load_spawn_registry(project)
-            .into_iter()
-            .filter_map(|entry| {
-                let pin = entry.mail_identity?;
-                let harness = entry.harness.as_deref().unwrap_or("");
-                crate::harness_registry::is_events_door_pin(harness).then_some(pin)
-            })
-            .collect();
+        let pins = super::RtHost::events_door_pins_from_registry(
+            &crate::state::load_spawn_registry(project),
+        );
         assert_eq!(
             pins,
             ["OcPin", "PiPin"].into_iter().map(String::from).collect()

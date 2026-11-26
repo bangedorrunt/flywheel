@@ -1364,6 +1364,7 @@ pub(crate) fn ensure_seat_events_token<C: crate::events_tokens::TokenCli>(
     Ok(SeatTokenOutcome::Minted)
 }
 
+#[cfg(test)]
 pub(crate) fn provision_seat_events_token<C: crate::events_tokens::TokenCli>(
     cli: &C,
     state_dir: &std::path::Path,
@@ -1382,6 +1383,7 @@ pub(crate) fn provision_seat_events_token<C: crate::events_tokens::TokenCli>(
     }
 }
 
+#[cfg(test)]
 pub(crate) fn provision_seat_before_launch<C: crate::events_tokens::TokenCli>(
     cli: &C,
     state_dir: &std::path::Path,
@@ -1392,6 +1394,356 @@ pub(crate) fn provision_seat_before_launch<C: crate::events_tokens::TokenCli>(
 ) {
     let Some(pin) = pin else { return };
     provision_seat_events_token(cli, state_dir, project, kind, pin, now_us);
+}
+
+/// Pure spec for preparing a seat's MCP Events wiring before launch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SeatEventsSpec {
+    pub project: String,
+    pub pin: String,
+    pub client: crate::harness_registry::EventsClient,
+    pub state_dir: std::path::PathBuf,
+    pub data_home: std::path::PathBuf,
+    pub toron_mcp_url: String,
+    pub opencode_plugin_package: String,
+}
+
+/// Ordered side-effect plan produced by [`plan_seat_events`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SeatEventsEffect {
+    EnsureToken {
+        token_path: std::path::PathBuf,
+    },
+    EnsureDir {
+        path: std::path::PathBuf,
+    },
+    WriteJsonConfig {
+        path: std::path::PathBuf,
+        content: serde_json::Value,
+    },
+    MergeOpencodePlugin {
+        package: String,
+        options: serde_json::Value,
+    },
+    SetEnv {
+        key: &'static str,
+        value: String,
+    },
+    ApplyLegacyOpencode {
+        token_path: std::path::PathBuf,
+    },
+    ApplyLegacyPi {
+        token_path: std::path::PathBuf,
+    },
+}
+
+fn sanitize_seat_segment(s: &str) -> String {
+    s.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+fn toron_events_watch(
+    id: &str,
+    project: &str,
+    importance: Option<&str>,
+    session_delivery: Option<&str>,
+    with_payload_full: bool,
+) -> serde_json::Value {
+    let mut arguments = serde_json::json!({ "project": project });
+    if let Some(level) = importance {
+        arguments["importance"] = serde_json::json!(level);
+    }
+    let mut watch = serde_json::json!({
+        "id": id,
+        "server": "toron",
+        "name": "mail.addressed",
+        "arguments": arguments,
+        "mode": "push",
+    });
+    if let Some(delivery) = session_delivery {
+        watch["sessionDelivery"] = serde_json::json!(delivery);
+    }
+    if with_payload_full {
+        watch["payload"] = serde_json::json!("full");
+    }
+    watch
+}
+
+fn toron_events_config(
+    project: &str,
+    toron_mcp_url: &str,
+    seat_state_dir: &std::path::Path,
+    token_file: Option<&std::path::Path>,
+    with_payload_full: bool,
+    urgent_steering: bool,
+) -> serde_json::Value {
+    let mut toron_server = serde_json::json!({
+        "transport": "http",
+        "url": toron_mcp_url,
+    });
+    if let Some(token_path) = token_file {
+        toron_server["tokenFile"] = serde_json::json!(token_path.display().to_string());
+    }
+    let watches = if urgent_steering {
+        vec![
+            toron_events_watch(
+                "mail-addressed-urgent",
+                project,
+                Some("urgent"),
+                Some("steer"),
+                with_payload_full,
+            ),
+            toron_events_watch(
+                "mail-addressed-normal",
+                project,
+                Some("normal"),
+                Some("queue"),
+                with_payload_full,
+            ),
+        ]
+    } else {
+        vec![toron_events_watch(
+            "mail-addressed",
+            project,
+            None,
+            None,
+            with_payload_full,
+        )]
+    };
+    let mut doc = serde_json::json!({
+        "stateDir": seat_state_dir.display().to_string(),
+        "servers": { "toron": toron_server },
+        "watches": watches,
+    });
+    if with_payload_full {
+        doc["payload"] = serde_json::json!("full");
+    }
+    doc
+}
+
+/// Pure plan: map a seat's [`SeatEventsSpec`] to the ordered effects needed
+/// to prepare its events door. Performs no I/O, clock, or env reads.
+pub(crate) fn plan_seat_events(spec: &SeatEventsSpec) -> Vec<SeatEventsEffect> {
+    use crate::harness_registry::{EventsClient, EventsPlugin};
+
+    let token_path = crate::events_tokens::token_path(&spec.state_dir, &spec.project, &spec.pin);
+    let seat_root = spec
+        .state_dir
+        .join("mcp-events")
+        .join(sanitize_seat_segment(&spec.project))
+        .join(sanitize_seat_segment(&spec.pin));
+    let seat_state_dir = seat_root.join("state");
+    let seat_data_dir = seat_root.join("data");
+    let seat_config_path = seat_root.join("mcp-events.json");
+
+    match spec.client {
+        EventsClient::None | EventsClient::ClaudeLegacyHook { .. } => Vec::new(),
+        EventsClient::DaemonPump => vec![SeatEventsEffect::EnsureToken { token_path }],
+        EventsClient::LegacyBridge(EventsPlugin::OpencodeInline) => vec![
+            SeatEventsEffect::EnsureToken {
+                token_path: token_path.clone(),
+            },
+            SeatEventsEffect::ApplyLegacyOpencode { token_path },
+        ],
+        EventsClient::LegacyBridge(EventsPlugin::PiExtension) => vec![
+            SeatEventsEffect::EnsureToken {
+                token_path: token_path.clone(),
+            },
+            SeatEventsEffect::ApplyLegacyPi { token_path },
+        ],
+        EventsClient::LegacyBridge(EventsPlugin::ClaudePlugin { .. } | EventsPlugin::AgyBridge) => {
+            Vec::new()
+        }
+        EventsClient::Plugin(plugin) => {
+            let mut effects = vec![
+                SeatEventsEffect::EnsureToken {
+                    token_path: token_path.clone(),
+                },
+                SeatEventsEffect::EnsureDir {
+                    path: seat_state_dir.clone(),
+                },
+            ];
+            match plugin {
+                EventsPlugin::OpencodeInline => {
+                    let options = toron_events_config(
+                        &spec.project,
+                        &spec.toron_mcp_url,
+                        &seat_state_dir,
+                        Some(&token_path),
+                        true,
+                        true,
+                    );
+                    effects.push(SeatEventsEffect::MergeOpencodePlugin {
+                        package: spec.opencode_plugin_package.clone(),
+                        options,
+                    });
+                }
+                EventsPlugin::AgyBridge => {
+                    let content = toron_events_config(
+                        &spec.project,
+                        &spec.toron_mcp_url,
+                        &seat_state_dir,
+                        Some(&token_path),
+                        true,
+                        false,
+                    );
+                    effects.push(SeatEventsEffect::EnsureDir {
+                        path: seat_data_dir.clone(),
+                    });
+                    effects.push(SeatEventsEffect::WriteJsonConfig {
+                        path: seat_config_path.clone(),
+                        content,
+                    });
+                    effects.push(SeatEventsEffect::SetEnv {
+                        key: "MCP_EVENTS_CONFIG",
+                        value: seat_config_path.display().to_string(),
+                    });
+                    effects.push(SeatEventsEffect::SetEnv {
+                        key: "MCP_EVENTS_STATE_DIR",
+                        value: seat_state_dir.display().to_string(),
+                    });
+                    effects.push(SeatEventsEffect::SetEnv {
+                        key: "MCP_EVENTS_DATA_DIR",
+                        value: seat_data_dir.display().to_string(),
+                    });
+                }
+                EventsPlugin::ClaudePlugin { .. } => {
+                    let content = toron_events_config(
+                        &spec.project,
+                        &spec.toron_mcp_url,
+                        &seat_state_dir,
+                        None,
+                        false,
+                        false,
+                    );
+                    effects.push(SeatEventsEffect::WriteJsonConfig {
+                        path: seat_config_path.clone(),
+                        content,
+                    });
+                    effects.push(SeatEventsEffect::SetEnv {
+                        key: "MCP_EVENTS_CONFIG",
+                        value: seat_config_path.display().to_string(),
+                    });
+                    effects.push(SeatEventsEffect::SetEnv {
+                        key: "MCP_EVENTS_STATE_DIR",
+                        value: seat_state_dir.display().to_string(),
+                    });
+                }
+                EventsPlugin::PiExtension => {
+                    let content = toron_events_config(
+                        &spec.project,
+                        &spec.toron_mcp_url,
+                        &seat_state_dir,
+                        None,
+                        false,
+                        false,
+                    );
+                    effects.push(SeatEventsEffect::WriteJsonConfig {
+                        path: seat_config_path.clone(),
+                        content,
+                    });
+                    effects.push(SeatEventsEffect::SetEnv {
+                        key: "PI_MCP_EVENTS_CONFIG",
+                        value: seat_config_path.display().to_string(),
+                    });
+                }
+            }
+            effects
+        }
+    }
+}
+
+fn normalize_toron_mcp_url(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return "http://127.0.0.1:18080/mcp".to_string();
+    }
+    if trimmed.ends_with("/mcp") {
+        trimmed.to_string()
+    } else {
+        format!("{}/mcp", trimmed.trim_end_matches('/'))
+    }
+}
+
+/// Edge interpreter for [`plan_seat_events`]: stages env changes and commits
+/// them only when every effect succeeds, so a failure never leaves half-wired
+/// env vars in `pane_env`.
+pub(crate) fn interpret_seat_events<C: crate::events_tokens::TokenCli>(
+    cli: &C,
+    spec: &SeatEventsSpec,
+    effects: &[SeatEventsEffect],
+    now_us: i64,
+    pane_env: &mut BTreeMap<String, String>,
+) -> Result<(), String> {
+    let mut staged = pane_env.clone();
+    for effect in effects {
+        match effect {
+            SeatEventsEffect::EnsureToken { token_path } => {
+                ensure_seat_events_token(cli, &spec.state_dir, &spec.project, &spec.pin, now_us)?;
+                if !token_path.is_file() {
+                    return Err(format!(
+                        "token file missing after mint: {}",
+                        token_path.display()
+                    ));
+                }
+            }
+            SeatEventsEffect::EnsureDir { path } => {
+                std::fs::create_dir_all(path)
+                    .map_err(|e| format!("create dir {}: {e}", path.display()))?;
+            }
+            SeatEventsEffect::WriteJsonConfig { path, content } => {
+                if let Some(parent) = path.parent() {
+                    std::fs::create_dir_all(parent)
+                        .map_err(|e| format!("create config dir {}: {e}", parent.display()))?;
+                }
+                let json = serde_json::to_string_pretty(content)
+                    .map_err(|e| format!("serialize config {}: {e}", path.display()))?;
+                std::fs::write(path, format!("{json}\n"))
+                    .map_err(|e| format!("write config {}: {e}", path.display()))?;
+            }
+            SeatEventsEffect::MergeOpencodePlugin { package, options } => {
+                hc::apply_opencode_mcp_events_plugin(&mut staged, package, options)
+                    .map_err(|e| format!("{e:#}"))?;
+            }
+            SeatEventsEffect::SetEnv { key, value } => {
+                staged.insert((*key).to_string(), value.clone());
+            }
+            SeatEventsEffect::ApplyLegacyOpencode { token_path } => {
+                hc::apply_opencode_events_config(&mut staged, &spec.pin, token_path)
+                    .map_err(|e| format!("{e:#}"))?;
+            }
+            SeatEventsEffect::ApplyLegacyPi { token_path } => {
+                hc::apply_pi_events_config(&mut staged, &spec.project, &spec.pin, token_path)
+                    .map_err(|e| format!("{e:#}"))?;
+            }
+        }
+    }
+    *pane_env = staged;
+    Ok(())
+}
+
+/// Fail-open spawn step: plan and interpret seat events preparation, warning
+/// and keeping the seat as a plain doorbell pin on any failure.
+pub(crate) fn prepare_seat_events<C: crate::events_tokens::TokenCli>(
+    cli: &C,
+    spec: &SeatEventsSpec,
+    now_us: i64,
+    pane_env: &mut BTreeMap<String, String>,
+) {
+    let effects = plan_seat_events(spec);
+    if let Err(err) = interpret_seat_events(cli, spec, &effects, now_us, pane_env) {
+        eprintln!(
+            "flywheel: warn: seat events preparation for {} failed: {err}; using doorbell fallback",
+            spec.pin
+        );
+    }
 }
 
 /// One preparation step for BOTH spawn paths: mint the per-pin token, then
@@ -1408,26 +1760,26 @@ pub(crate) fn prepare_seat_events_before_launch<C: crate::events_tokens::TokenCl
 ) {
     let Some(pin) = pin else { return };
     let now_us = chrono::Utc::now().timestamp_micros();
-    provision_seat_before_launch(cli, state_dir, project, kind, Some(pin), now_us);
-    let token_path = crate::events_tokens::token_path(state_dir, project, pin);
-    if !token_path.is_file() {
-        eprintln!(
-            "flywheel: warn: no events token for {pin}; {kind} seat uses the doorbell fallback"
-        );
-        return;
-    }
-    let configured = match crate::harness_registry::events_client(kind) {
-        crate::harness_registry::EventsClient::LegacyBridge(
-            crate::harness_registry::EventsPlugin::OpencodeInline,
-        ) => hc::apply_opencode_events_config(pane_env, pin, &token_path),
-        crate::harness_registry::EventsClient::LegacyBridge(
-            crate::harness_registry::EventsPlugin::PiExtension,
-        ) => hc::apply_pi_events_config(pane_env, project, pin, &token_path),
-        _ => return,
+    let data_home = std::path::PathBuf::from(std::env::var("XDG_DATA_HOME").unwrap_or_else(|_| {
+        let home = std::env::var("HOME").unwrap_or_default();
+        format!("{home}/.local/share")
+    }));
+    let toron_mcp_url =
+        normalize_toron_mcp_url(&std::env::var("TORON_MCP_URL").unwrap_or_default());
+    let opencode_plugin_package = data_home
+        .join("flywheel/plugins/opencode-mcp-events")
+        .display()
+        .to_string();
+    let spec = SeatEventsSpec {
+        project: project.to_string(),
+        pin: pin.to_string(),
+        client: crate::harness_registry::events_client(kind),
+        state_dir: state_dir.to_path_buf(),
+        data_home,
+        toron_mcp_url,
+        opencode_plugin_package,
     };
-    if let Err(err) = configured {
-        eprintln!("flywheel: warn: events config for {pin}: {err}; doorbell fallback");
-    }
+    prepare_seat_events(cli, &spec, now_us, pane_env);
 }
 
 pub(crate) fn mint_harness_session(kind: &str, args: &mut Vec<String>) -> Option<String> {
@@ -9670,5 +10022,459 @@ mod add_model_launch_tests {
                 "{name} add must pin an env-delivered model"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod prepare_seat_events_tests {
+    use super::{SeatEventsEffect, SeatEventsSpec, plan_seat_events, prepare_seat_events};
+    use crate::harness_registry::{EventsClient, EventsPlugin};
+    use std::collections::BTreeMap;
+    use std::path::PathBuf;
+
+    struct FakeMint {
+        fail: bool,
+        calls: std::cell::Cell<usize>,
+    }
+
+    impl FakeMint {
+        fn ok() -> Self {
+            Self {
+                fail: false,
+                calls: std::cell::Cell::new(0),
+            }
+        }
+        fn failing() -> Self {
+            Self {
+                fail: true,
+                calls: std::cell::Cell::new(0),
+            }
+        }
+    }
+
+    impl crate::events_tokens::TokenCli for FakeMint {
+        fn mint(&self, _pin: &str, _project: &str, _ttl: u64) -> Result<String, String> {
+            let n = self.calls.get();
+            self.calls.set(n + 1);
+            if self.fail {
+                return Err("mint offline".to_string());
+            }
+            Ok(format!("secret-token-{n}"))
+        }
+        fn revoke(&self, _hash: &str) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    fn test_spec(state_dir: &std::path::Path, pin: &str, client: EventsClient) -> SeatEventsSpec {
+        SeatEventsSpec {
+            project: "proj".to_string(),
+            pin: pin.to_string(),
+            client,
+            state_dir: state_dir.to_path_buf(),
+            data_home: PathBuf::from("/data"),
+            toron_mcp_url: "http://127.0.0.1:18080/mcp".to_string(),
+            opencode_plugin_package: "/data/flywheel/plugins/opencode-mcp-events".to_string(),
+        }
+    }
+
+    #[test]
+    fn prepare_seat_events_plans_all_four_plugin_shapes_pure() {
+        let state = PathBuf::from("/state");
+        let expected_token = crate::events_tokens::token_path(&state, "proj", "SeatOne");
+
+        // 1. opencode inline OPENCODE_CONFIG_CONTENT.plugins (supports payload: full + tokenFile)
+        let oc = plan_seat_events(&test_spec(
+            &state,
+            "SeatOne",
+            EventsClient::Plugin(EventsPlugin::OpencodeInline),
+        ));
+        assert_eq!(oc.len(), 3);
+        assert_eq!(
+            oc[0],
+            SeatEventsEffect::EnsureToken {
+                token_path: expected_token.clone()
+            }
+        );
+        assert_eq!(
+            oc[1],
+            SeatEventsEffect::EnsureDir {
+                path: PathBuf::from("/state/mcp-events/proj/SeatOne/state")
+            }
+        );
+        let SeatEventsEffect::MergeOpencodePlugin { package, options } = &oc[2] else {
+            panic!("expected MergeOpencodePlugin: {oc:?}");
+        };
+        assert_eq!(package, "/data/flywheel/plugins/opencode-mcp-events");
+        assert_eq!(options["payload"], "full");
+        assert_eq!(options["servers"]["toron"]["transport"], "http");
+        assert_eq!(
+            options["servers"]["toron"]["url"],
+            "http://127.0.0.1:18080/mcp"
+        );
+        assert_eq!(
+            options["servers"]["toron"]["tokenFile"],
+            expected_token.display().to_string()
+        );
+        let watches = options["watches"]
+            .as_array()
+            .expect("opencode watches array");
+        assert_eq!(
+            watches.len(),
+            2,
+            "opencode emits two disjoint watches (urgent steer + normal queue): {watches:?}"
+        );
+        assert_eq!(watches[0]["name"], "mail.addressed");
+        assert_eq!(watches[0]["mode"], "push");
+        assert_eq!(watches[0]["payload"], "full");
+        assert_eq!(watches[0]["sessionDelivery"], "steer");
+        assert_eq!(watches[0]["arguments"]["project"], "proj");
+        assert_eq!(watches[0]["arguments"]["importance"], "urgent");
+        assert_eq!(watches[1]["name"], "mail.addressed");
+        assert_eq!(watches[1]["mode"], "push");
+        assert_eq!(watches[1]["payload"], "full");
+        assert_eq!(watches[1]["sessionDelivery"], "queue");
+        assert_eq!(watches[1]["arguments"]["project"], "proj");
+        assert_eq!(watches[1]["arguments"]["importance"], "normal");
+
+        // 2. agy: MCP_EVENTS_CONFIG + per-seat state/data dirs (supports payload: full + tokenFile)
+        let agy = plan_seat_events(&test_spec(
+            &state,
+            "SeatOne",
+            EventsClient::Plugin(EventsPlugin::AgyBridge),
+        ));
+        assert!(agy.contains(&SeatEventsEffect::EnsureDir {
+            path: PathBuf::from("/state/mcp-events/proj/SeatOne/data")
+        }));
+        assert!(agy.contains(&SeatEventsEffect::SetEnv {
+            key: "MCP_EVENTS_CONFIG",
+            value: "/state/mcp-events/proj/SeatOne/mcp-events.json".to_string(),
+        }));
+        assert!(agy.contains(&SeatEventsEffect::SetEnv {
+            key: "MCP_EVENTS_STATE_DIR",
+            value: "/state/mcp-events/proj/SeatOne/state".to_string(),
+        }));
+        assert!(agy.contains(&SeatEventsEffect::SetEnv {
+            key: "MCP_EVENTS_DATA_DIR",
+            value: "/state/mcp-events/proj/SeatOne/data".to_string(),
+        }));
+        let Some(SeatEventsEffect::WriteJsonConfig { content, .. }) = agy
+            .iter()
+            .find(|e| matches!(e, SeatEventsEffect::WriteJsonConfig { .. }))
+        else {
+            panic!("expected WriteJsonConfig for agy");
+        };
+        assert_eq!(content["payload"], "full");
+        assert_eq!(
+            content["servers"]["toron"]["tokenFile"],
+            expected_token.display().to_string()
+        );
+
+        // 3. claude: MCP_EVENTS_CONFIG + MCP_EVENTS_STATE_DIR, strict schema (no payload/tokenFile)
+        let cc = plan_seat_events(&test_spec(
+            &state,
+            "SeatOne",
+            EventsClient::Plugin(EventsPlugin::ClaudePlugin {
+                plugin_rel_dir: "flywheel/plugins/claude-mcp-events",
+            }),
+        ));
+        assert!(cc.contains(&SeatEventsEffect::SetEnv {
+            key: "MCP_EVENTS_CONFIG",
+            value: "/state/mcp-events/proj/SeatOne/mcp-events.json".to_string(),
+        }));
+        assert!(cc.contains(&SeatEventsEffect::SetEnv {
+            key: "MCP_EVENTS_STATE_DIR",
+            value: "/state/mcp-events/proj/SeatOne/state".to_string(),
+        }));
+        assert!(
+            !cc.iter().any(|e| matches!(
+                e,
+                SeatEventsEffect::SetEnv {
+                    key: "MCP_EVENTS_DATA_DIR",
+                    ..
+                }
+            )),
+            "claude does not take MCP_EVENTS_DATA_DIR"
+        );
+        let Some(SeatEventsEffect::WriteJsonConfig { content, .. }) = cc
+            .iter()
+            .find(|e| matches!(e, SeatEventsEffect::WriteJsonConfig { .. }))
+        else {
+            panic!("expected WriteJsonConfig for claude");
+        };
+        assert!(
+            content.get("payload").is_none(),
+            "strict schema omits payload"
+        );
+        assert!(
+            content["servers"]["toron"].get("tokenFile").is_none(),
+            "strict schema omits tokenFile"
+        );
+        assert!(
+            content["watches"][0].get("payload").is_none(),
+            "strict schema omits watch payload"
+        );
+
+        // 4. pi: PI_MCP_EVENTS_CONFIG, strict schema (no payload/tokenFile)
+        let pi = plan_seat_events(&test_spec(
+            &state,
+            "SeatOne",
+            EventsClient::Plugin(EventsPlugin::PiExtension),
+        ));
+        assert!(pi.contains(&SeatEventsEffect::SetEnv {
+            key: "PI_MCP_EVENTS_CONFIG",
+            value: "/state/mcp-events/proj/SeatOne/mcp-events.json".to_string(),
+        }));
+        let Some(SeatEventsEffect::WriteJsonConfig { content, .. }) = pi
+            .iter()
+            .find(|e| matches!(e, SeatEventsEffect::WriteJsonConfig { .. }))
+        else {
+            panic!("expected WriteJsonConfig for pi");
+        };
+        assert!(
+            content.get("payload").is_none(),
+            "strict schema omits payload"
+        );
+        assert!(
+            content["servers"]["toron"].get("tokenFile").is_none(),
+            "strict schema omits tokenFile"
+        );
+
+        // DaemonPump + None/ClaudeLegacyHook
+        assert_eq!(
+            plan_seat_events(&test_spec(&state, "SeatOne", EventsClient::DaemonPump)),
+            vec![SeatEventsEffect::EnsureToken {
+                token_path: expected_token
+            }]
+        );
+        assert!(plan_seat_events(&test_spec(&state, "SeatOne", EventsClient::None)).is_empty());
+        assert!(
+            plan_seat_events(&test_spec(
+                &state,
+                "SeatOne",
+                EventsClient::ClaudeLegacyHook {
+                    plugin_rel_dir: "flywheel/plugins/claude-flywheel"
+                }
+            ))
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn prepare_seat_events_interpreter_writes_configs_dirs_and_env_for_all_plugins() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state = dir.path().join("state");
+        let cli = FakeMint::ok();
+        let now_us = 10_000_000;
+
+        // opencode merges into existing OPENCODE_CONFIG_CONTENT
+        let mut oc_env = BTreeMap::from([(
+            "OPENCODE_CONFIG_CONTENT".to_string(),
+            r#"{"model":"zai/glm-5.3"}"#.to_string(),
+        )]);
+        prepare_seat_events(
+            &cli,
+            &test_spec(
+                &state,
+                "OcSeat",
+                EventsClient::Plugin(EventsPlugin::OpencodeInline),
+            ),
+            now_us,
+            &mut oc_env,
+        );
+        let oc_doc: serde_json::Value =
+            serde_json::from_str(&oc_env["OPENCODE_CONFIG_CONTENT"]).expect("valid oc json");
+        assert_eq!(oc_doc["model"], "zai/glm-5.3");
+        assert_eq!(
+            oc_doc["plugins"][0]["options"]["servers"]["toron"]["tokenFile"],
+            crate::events_tokens::token_path(&state, "proj", "OcSeat")
+                .display()
+                .to_string()
+        );
+        assert!(state.join("mcp-events/proj/OcSeat/state").is_dir());
+
+        // agy: two seats get isolated state, data, and config paths
+        let mut agy_a_env = BTreeMap::new();
+        let mut agy_b_env = BTreeMap::new();
+        prepare_seat_events(
+            &cli,
+            &test_spec(
+                &state,
+                "AgyA",
+                EventsClient::Plugin(EventsPlugin::AgyBridge),
+            ),
+            now_us,
+            &mut agy_a_env,
+        );
+        prepare_seat_events(
+            &cli,
+            &test_spec(
+                &state,
+                "AgyB",
+                EventsClient::Plugin(EventsPlugin::AgyBridge),
+            ),
+            now_us,
+            &mut agy_b_env,
+        );
+        assert_ne!(
+            agy_a_env["MCP_EVENTS_CONFIG"],
+            agy_b_env["MCP_EVENTS_CONFIG"]
+        );
+        assert_ne!(
+            agy_a_env["MCP_EVENTS_DATA_DIR"],
+            agy_b_env["MCP_EVENTS_DATA_DIR"]
+        );
+        assert_ne!(
+            agy_a_env["MCP_EVENTS_STATE_DIR"],
+            agy_b_env["MCP_EVENTS_STATE_DIR"]
+        );
+        assert!(std::path::Path::new(&agy_a_env["MCP_EVENTS_DATA_DIR"]).is_dir());
+        let agy_cfg: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(&agy_a_env["MCP_EVENTS_CONFIG"]).expect("read agy config"),
+        )
+        .expect("parse agy config");
+        assert_eq!(agy_cfg["payload"], "full");
+
+        // claude
+        let mut cc_env = BTreeMap::new();
+        prepare_seat_events(
+            &cli,
+            &test_spec(
+                &state,
+                "CcSeat",
+                EventsClient::Plugin(EventsPlugin::ClaudePlugin {
+                    plugin_rel_dir: "flywheel/plugins/claude-mcp-events",
+                }),
+            ),
+            now_us,
+            &mut cc_env,
+        );
+        let cc_cfg: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(&cc_env["MCP_EVENTS_CONFIG"]).expect("read cc config"),
+        )
+        .expect("parse cc config");
+        assert!(cc_cfg.get("payload").is_none());
+        assert!(cc_cfg["servers"]["toron"].get("tokenFile").is_none());
+
+        // pi
+        let mut pi_env = BTreeMap::new();
+        prepare_seat_events(
+            &cli,
+            &test_spec(
+                &state,
+                "PiSeat",
+                EventsClient::Plugin(EventsPlugin::PiExtension),
+            ),
+            now_us,
+            &mut pi_env,
+        );
+        let pi_cfg: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(&pi_env["PI_MCP_EVENTS_CONFIG"]).expect("read pi config"),
+        )
+        .expect("parse pi config");
+        assert_eq!(pi_cfg["watches"][0]["name"], "mail.addressed");
+        assert!(pi_cfg.get("payload").is_none());
+    }
+
+    #[test]
+    fn prepare_seat_events_fails_open_on_mint_or_write_error() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state = dir.path().join("state");
+
+        // 1. Mint error -> fails open: leaves env untouched and writes no config file.
+        let failing_cli = FakeMint::failing();
+        let mut env = BTreeMap::from([("KEEP".to_string(), "1".to_string())]);
+        prepare_seat_events(
+            &failing_cli,
+            &test_spec(
+                &state,
+                "FailSeat",
+                EventsClient::Plugin(EventsPlugin::AgyBridge),
+            ),
+            10_000_000,
+            &mut env,
+        );
+        assert_eq!(env, BTreeMap::from([("KEEP".to_string(), "1".to_string())]));
+        assert!(
+            !state
+                .join("mcp-events/proj/FailSeat/mcp-events.json")
+                .exists(),
+            "failed mint must not write config"
+        );
+
+        // 2. Config/merge error -> fails open and rolls back env atomically.
+        let ok_cli = FakeMint::ok();
+        let mut bad_oc_env = BTreeMap::from([
+            (
+                "OPENCODE_CONFIG_CONTENT".to_string(),
+                "{bad json".to_string(),
+            ),
+            ("KEEP".to_string(), "1".to_string()),
+        ]);
+        prepare_seat_events(
+            &ok_cli,
+            &test_spec(
+                &state,
+                "BadJsonSeat",
+                EventsClient::Plugin(EventsPlugin::OpencodeInline),
+            ),
+            10_000_000,
+            &mut bad_oc_env,
+        );
+        assert_eq!(bad_oc_env["OPENCODE_CONFIG_CONTENT"], "{bad json");
+        assert_eq!(bad_oc_env["KEEP"], "1");
+
+        // 3. Unwritable config dir (blocked by regular file) -> fails open with no env vars set.
+        let blocked = state.join("mcp-events/proj/BlockedSeat");
+        std::fs::create_dir_all(blocked.parent().expect("parent")).expect("mkdir");
+        std::fs::write(&blocked, "not a dir").expect("write blocker");
+        let mut agy_env = BTreeMap::from([("KEEP".to_string(), "1".to_string())]);
+        prepare_seat_events(
+            &ok_cli,
+            &test_spec(
+                &state,
+                "BlockedSeat",
+                EventsClient::Plugin(EventsPlugin::AgyBridge),
+            ),
+            10_000_000,
+            &mut agy_env,
+        );
+        assert_eq!(
+            agy_env,
+            BTreeMap::from([("KEEP".to_string(), "1".to_string())]),
+            "dir failure must leave pane_env clean for doorbell fallback"
+        );
+    }
+
+    #[test]
+    fn prepare_seat_events_live_registry_stays_unswitched() {
+        let _home = crate::config::test_state_home();
+        let state = crate::config::state_dir();
+        let cli = FakeMint::ok();
+
+        let mut claude_env = BTreeMap::new();
+        super::prepare_seat_events_before_launch(
+            &cli,
+            &state,
+            "claude",
+            "demo",
+            Some("LiveClaude"),
+            &mut claude_env,
+        );
+        assert!(!claude_env.contains_key("MCP_EVENTS_CONFIG"));
+        assert!(!crate::events_tokens::token_path(&state, "demo", "LiveClaude").exists());
+
+        let mut agy_env = BTreeMap::new();
+        super::prepare_seat_events_before_launch(
+            &cli,
+            &state,
+            "antigravity",
+            "demo",
+            Some("LiveAgy"),
+            &mut agy_env,
+        );
+        assert!(!agy_env.contains_key("MCP_EVENTS_CONFIG"));
+        assert!(!agy_env.contains_key("MCP_EVENTS_DATA_DIR"));
+        assert!(crate::events_tokens::token_path(&state, "demo", "LiveAgy").is_file());
     }
 }
