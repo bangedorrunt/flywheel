@@ -586,8 +586,12 @@ fn rumor_id_from_send_answer(raw: &[u8]) -> Option<String> {
 /// send-time clock reading (at or after the rumor time); an absent id fails
 /// toward delivery in the cursor's own second.
 fn sent_mail_ref(id: Option<String>) -> crate::doorbell::DeferredMailRef {
+    // A rumor time is a whole second. Flooring the post-send clock to that
+    // second keeps the error toward delivery while letting cursor_ids decide
+    // same-second consumption.
+    let second = crate::doorbell::now_micros() / 1_000_000 * 1_000_000;
     crate::doorbell::DeferredMailRef {
-        created_us: i64::try_from(crate::doorbell::now_micros()).ok(),
+        created_us: i64::try_from(second).ok(),
         id: id.unwrap_or_default(),
     }
 }
@@ -1707,6 +1711,29 @@ mod tests {
         assert!(mail.created_us.is_some(), "send-time stamp is kept");
         let no_id = super::sent_mail_ref(None);
         assert_eq!(no_id.id, "", "an absent id fails toward delivery");
+    }
+
+    #[test]
+    fn a_floored_send_stamp_meets_the_pull_cursor_second() {
+        let mail = super::sent_mail_ref(Some("rumor-a".into()));
+        let stamp = mail.created_us.expect("send-time stamp");
+        assert_eq!(stamp % 1_000_000, 0, "the stamp is a whole second: {stamp}");
+        let cursor = crate::doorbell::PullCursor {
+            cursor_us: stamp,
+            cursor_ids: vec!["rumor-a".into()],
+        };
+        assert!(
+            crate::doorbell::deferred_mail_consumed(Some(&cursor), &mail),
+            "a pull in that second with the rumor id drops the deferral"
+        );
+        let other = crate::doorbell::PullCursor {
+            cursor_us: stamp,
+            cursor_ids: vec!["rumor-b".into()],
+        };
+        assert!(!crate::doorbell::deferred_mail_consumed(
+            Some(&other),
+            &mail
+        ));
     }
 
     #[test]
