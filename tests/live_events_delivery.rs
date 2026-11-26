@@ -14,6 +14,8 @@
 //! 4. Kill an already-connected MCP client -> send second addressed mail ->
 //!    assert the doorbell **types a fallback ring** within
 //!    `EVENTS_ACK_BOUND_US` + sweep.
+//! 5. After the client restarts, assert the per-seat record repeats at most
+//!    the in-flight batch: no replay from cursor 0, no missing mail.
 //!
 //! Live carve-out (AGENTS.md): every `#[test]` here is `#[ignore]`d AND gated on
 //! `FLYWHEEL_LIVE_E2E=1`. Crews write and compile-check this file; only the
@@ -159,6 +161,14 @@ fn run_ok(cmd: &mut Command, label: &str) -> Vec<u8> {
         output_text(&out)
     );
     out.stdout
+}
+
+fn first_msg_id(raw: &[u8]) -> String {
+    let doc: serde_json::Value = serde_json::from_slice(raw).expect("send JSON");
+    doc["sent"][0]["msg_id"]
+        .as_str()
+        .map(str::to_string)
+        .unwrap_or_else(|| panic!("no msg_id in send output: {doc}"))
 }
 
 fn load_plugin_harnesses(env: &LiveEnv) -> Vec<HarnessProofRow> {
@@ -350,10 +360,11 @@ fn verify_one_harness(env: &LiveEnv, row: &HarnessProofRow) {
     // 1. Send addressed mail -> positive plugin delivery record + 0 rings in ack window.
     let before_mail1 = journal_lines(&journal_path).len();
     let marker1 = format!("pos-{}-{}-1", profile.spawn_kind, std::process::id());
-    run_ok(
+    let sent1 = run_ok(
         Command::new(&env.flywheel_bin).args(["send", &env.project, &marker1, "--to", &pin]),
         "flywheel send marker1",
     );
+    let msg1 = first_msg_id(&sent1);
 
     let receipt = wait_for_positive_delivery(env, plugin_kind, &seat_dir, Duration::from_secs(90));
     assert!(
@@ -389,10 +400,11 @@ fn verify_one_harness(env: &LiveEnv, row: &HarnessProofRow) {
 
     let before_mail2 = journal_lines(&journal_path).len();
     let marker2 = format!("pos-{}-{}-2", profile.spawn_kind, std::process::id());
-    run_ok(
+    let sent2 = run_ok(
         Command::new(&env.flywheel_bin).args(["send", &env.project, &marker2, "--to", &pin]),
         "flywheel send marker2",
     );
+    let msg2 = first_msg_id(&sent2);
 
     let deadline = Instant::now() + ack_window + SWEEP_MARGIN;
     let mut fell_back = false;
@@ -417,6 +429,30 @@ fn verify_one_harness(env: &LiveEnv, row: &HarnessProofRow) {
     assert!(
         fell_back,
         "{plugin_kind}: doorbell failed to type fallback within ack bound + sweep after client kill ({marker2})"
+    );
+
+    // 4. After the client restarts, the record may repeat only the in-flight
+    // batch: never a replay from cursor 0, and no sent mail may be missing.
+    let _restarted =
+        wait_for_positive_delivery(env, plugin_kind, &seat_dir, Duration::from_secs(90));
+    let replay_raw = run_ok(
+        Command::new(&env.flywheel_bin)
+            .args([
+                "__events-verify-delivery",
+                "--plugin",
+                plugin_kind,
+                "--seat-dir",
+            ])
+            .arg(&seat_dir)
+            .args(["--expected", &format!("{msg1},{msg2}")]),
+        "verify replay after client restart",
+    );
+    let replay: serde_json::Value =
+        serde_json::from_slice(&replay_raw).expect("replay receipt JSON");
+    let repeats = replay["repeats"].as_u64().expect("repeats in receipt");
+    assert!(
+        repeats <= 1,
+        "{plugin_kind}: more than one repeat after client restart ({repeats}): {replay}"
     );
 }
 
