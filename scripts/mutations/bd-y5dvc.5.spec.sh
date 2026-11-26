@@ -48,7 +48,7 @@ mutation "FB2-R10  seed mixed with a per-call counter" \
     file=src/durable.rs \
     expect=b4_the_same_seed_replays_the_same_phase_trace \
     find='        let mut state = seed;' \
-    replace='        static N: AtomicU64 = AtomicU64::new(0);
+    replace='        static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let mut state = seed ^ N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);'
 
 # B2: widening Dispatch to every phase must break the phase-transition invariant.
