@@ -296,8 +296,7 @@ fn apply_hook_turn_state(project: &str, updates: &mut [BrainMsg]) {
 /// capability the brain orchestrates.
 pub struct RtHost {
     cfg: Config,
-    /// bd-y5dvc.9: the one state dir every claim and sweep uses, injected so
-    /// a test can count markers without reading the live directory.
+    /// The one state dir used by wake claims and sweeps.
     state_dir: PathBuf,
     project: String,
     workspace: String,
@@ -1639,7 +1638,7 @@ impl Host for RtHost {
         }
         let mut effects = cmds_to_effects(cmds);
         // bd-tdpix: the boot drain carries no event id and joins the list as
-        // it did before; claims now happen in the rt delivery path (bd-y5dvc.9).
+        // it did before; claims now happen in the rt delivery path.
         effects.extend(boot_drain_effects);
         if matches!(msg, BrainMsg::Sweep { .. }) {
             // A conflict Prompt can carry a bus event id, so it must join the
@@ -2544,8 +2543,8 @@ mod parity_tests {
         );
     }
 
-    /// bd-y5dvc.9: both host hooks use the injected state dir, so a test can
-    /// count claim markers and sweeps without touching the live directory.
+    /// Both hooks use the injected state dir, so a test can count markers
+    /// and sweeps without touching the live directory.
     #[test]
     fn bd_y5dvc9_hooks_use_the_injected_state_dir() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -2583,8 +2582,8 @@ mod parity_tests {
         assert!(!stale.exists());
     }
 
-    /// bd-y5dvc.9: the sweep hook is driven from the brain's Sweep arm, not
-    /// from RtHost::tick, and still bounds the claim store once per sweep.
+    /// The sweep hook is driven from the brain's Sweep arm, not from
+    /// RtHost::tick, and still bounds the claim store once per sweep.
     #[tokio::test]
     async fn bd_y5dvc9_sweep_hook_runs_from_on_sweep() {
         let state = tempfile::tempdir().expect("tempdir");
@@ -3596,7 +3595,7 @@ mod off_runtime_tests {
     /// bd-tdpix follow-up: a conflict Prompt raised during a Sweep must claim
     /// its event before delivery, not after — the native path may have won.
     /// Driven through the real Brain so host tick, claim, gate and journal all
-    /// run (bd-y5dvc.9 Test-Change).
+    /// run.
     #[tokio::test]
     async fn a_sweep_conflict_prompt_claims_before_delivery() {
         let state = tempfile::tempdir().expect("tempdir");

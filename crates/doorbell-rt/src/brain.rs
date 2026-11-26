@@ -75,16 +75,6 @@ fn watch_line_id(line: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
-/// Every arm that turns host effects into Prompt intents. Exhaustive: a fifth
-/// arm has to name itself here before the compiler lets it skip a claim.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) enum PromptArm {
-    Watch,
-    Events,
-    Status,
-    Deliver,
-}
-
 pub struct RunReport {
     pub undelivered: Vec<Undelivered>,
     pub stats: Stats,
@@ -235,10 +225,7 @@ pub struct Brain<H: Host> {
     digest: Vec<(String, String)>,
     digest_since: Option<tokio::time::Instant>,
     stats: Stats,
-    /// bd-y5dvc.9: claims lost on each arm. The four keys are a witness that
-    /// every consuming arm runs the claim before the gate and journal.
     claims_lost: u64,
-    claim_arms: BTreeMap<PromptArm, usize>,
     sweep_last: Option<u64>,
     live_pins_read_at: Option<u64>,
     /// Next journal seq (D4.4): resumed from the tail so rows stay
@@ -405,7 +392,6 @@ impl<H: Host> Brain<H> {
             digest_since: None,
             stats: Stats::default(),
             claims_lost: 0,
-            claim_arms: BTreeMap::new(),
             sweep_last: None,
             live_pins_read_at: None,
             next_seq,
@@ -829,7 +815,7 @@ impl<H: Host> Brain<H> {
         }
         *self.stats.rings_by_class.entry("watch".into()).or_default() += 1;
         let effects = self.host.tick(&BrainMsg::Watch(line.clone()));
-        let effects = self.claim_effects(PromptArm::Watch, effects);
+        let effects = self.claim_effects(effects);
         // bd-yc6jf: answer ring-time toron reads before any Prompt for the
         // parked candidate is delivered. The ask stays in this row (journal
         // before the provider runs); each answer re-enters through
@@ -909,7 +895,7 @@ impl<H: Host> Brain<H> {
     /// deduper absorbs the duplicate.
     async fn on_events(&mut self, msg: &BrainMsg, stage: &str) {
         let effects = self.host.tick(msg);
-        let effects = self.claim_effects(PromptArm::Events, effects);
+        let effects = self.claim_effects(effects);
         self.absorb_digests(&effects);
         let raw = self.prompts_of(&effects);
         let now = self.host.now_unix();
@@ -944,7 +930,7 @@ impl<H: Host> Brain<H> {
             status: status.clone(),
             now_us,
         });
-        let effects = self.claim_effects(PromptArm::Status, effects);
+        let effects = self.claim_effects(effects);
         // bd-ba4nl: at an idle edge the core parks mail wakes and asks for a
         // drain-time toron read. The watch hook is not on this path, so answer
         // it here through the host's reader (the fake reader in the host test,
@@ -1078,8 +1064,6 @@ impl<H: Host> Brain<H> {
         }
         self.sweep_last = Some(now);
         let effects = self.host.tick(&BrainMsg::Sweep { now });
-        // bd-y5dvc.9: the shared claim store is bounded once per Sweep, with
-        // the timestamp already carried by the message — no new clock read.
         self.host.sweep_wake_rungs(now);
         if effects.iter().any(|e| matches!(e, Effect::FetchInbox)) {
             let targets = self.fetch_targets(now);
@@ -1385,7 +1369,7 @@ impl<H: Host> Brain<H> {
     /// Audit/FactMiss/LoudMiss/Digest effects are recorded by the Host layer
     /// (single ownership); the journal row above already carries them as data.
     async fn deliver(&mut self, effects: Vec<Effect>, _stage: &str) -> Vec<String> {
-        let effects = self.claim_effects(PromptArm::Deliver, effects);
+        let effects = self.claim_effects(effects);
         self.absorb_digests(&effects);
         let raw = self.prompts_of(&effects);
         if raw.is_empty() {
@@ -1711,12 +1695,7 @@ impl<H: Host> Brain<H> {
             .collect()
     }
 
-    /// bd-y5dvc.9: claim typed event ids before any journal row or budget grant.
-    /// A lost claim removes the whole effect, so it cannot be journaled as a
-    /// decided Prompt, spend a budget token, or reach a sink. Id-less Prompts
-    /// (boot drain) keep today's behavior and pass through.
-    fn claim_effects(&mut self, arm: PromptArm, effects: Vec<Effect>) -> Vec<Effect> {
-        *self.claim_arms.entry(arm).or_default() += 1;
+    fn claim_effects(&mut self, effects: Vec<Effect>) -> Vec<Effect> {
         let mut out = Vec::with_capacity(effects.len());
         for effect in effects {
             let claimed = match &effect {
@@ -1878,66 +1857,120 @@ mod tests {
     use crate::sinks::MockSink;
     use std::collections::VecDeque;
 
-    /// bd-y5dvc.9: a lost claim must never reach the journal, the budget gate
-    /// or a sink on any of the four consuming arms. Id-less prompts keep the
-    /// old pass-through, so the boot drain is unchanged.
-    #[tokio::test]
-    async fn bd_y5dvc9_claim_effects_drops_a_lost_claim_on_every_arm() {
-        let dir = std::env::temp_dir().join(format!("dbrt-bd-y5dvc9-{}", std::process::id()));
+    type Sent = std::sync::Arc<std::sync::Mutex<Vec<(String, String)>>>;
+
+    fn lost_claim_brain(name: &str) -> (Brain<MockHost>, Sent) {
+        let dir =
+            std::env::temp_dir().join(format!("dbrt-bd-y5dvc9-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let (tx, _rx) = tokio::sync::mpsc::channel(16);
         let mut host = MockHost::new(1_700_000_000);
         host.lost_claims.insert("lost-id".into());
+        host.script.push_back(vec![Effect::Prompt {
+            pin: "p".into(),
+            line: "wake".into(),
+            event_id: Some("lost-id".into()),
+        }]);
         let (sink, sent) = MockSink::new();
         let mut sinks = crate::sinks::SinkManager::new(tx);
         sinks.add_sink("hc", Box::new(sink));
-        let mut brain = Brain::new(
-            BrainConfig::new("claim-arms"),
+        let brain = Brain::new(
+            BrainConfig::new(name),
             host,
             crate::store::FileStore::new(&dir),
             sinks,
         );
+        (brain, sent)
+    }
 
-        for arm in [
-            PromptArm::Watch,
-            PromptArm::Events,
-            PromptArm::Status,
-            PromptArm::Deliver,
-        ] {
-            let effects = vec![Effect::Prompt {
+    fn assert_lost_claim_gate(brain: &Brain<MockHost>, sent: &Sent, name: &str) {
+        assert!(
+            sent.lock().unwrap().is_empty(),
+            "a lost claim reached a sink"
+        );
+        assert_eq!(brain.claims_lost, 1, "the arm did not run the claim");
+        let rows = brain.store.fold_workspace(name).rows;
+        assert!(
+            rows.iter().all(|row| !row.to_string().contains("lost-id")),
+            "a lost claim was journaled"
+        );
+        assert!(
+            rows.iter()
+                .filter(|row| row["executed"]["stage"].as_str() == Some("budget"))
+                .all(|row| {
+                    row["executed"]["grants"]
+                        .as_array()
+                        .is_none_or(|g| !g.iter().any(|v| v.as_str() == Some("p")))
+                }),
+            "a lost claim spent budget"
+        );
+    }
+
+    #[tokio::test]
+    async fn bd_y5dvc9_watch_arm_claims_before_gate() {
+        let (mut brain, sent) = lost_claim_brain("watch-arm");
+        brain.dispatch(BrainMsg::Watch("{}".into())).await;
+        assert_lost_claim_gate(&brain, &sent, "watch-arm");
+    }
+
+    #[tokio::test]
+    async fn bd_y5dvc9_events_arm_claims_before_gate() {
+        let (mut brain, sent) = lost_claim_brain("events-arm");
+        brain
+            .dispatch(BrainMsg::EventsHint {
+                event_id: "lost-id".into(),
+                pin: "p".into(),
+                line: "wake".into(),
+            })
+            .await;
+        assert_lost_claim_gate(&brain, &sent, "events-arm");
+    }
+
+    #[tokio::test]
+    async fn bd_y5dvc9_status_arm_claims_before_gate() {
+        let (mut brain, sent) = lost_claim_brain("status-arm");
+        brain
+            .dispatch(BrainMsg::PlaneStatus {
+                pin: "p".into(),
+                status: "idle".into(),
+                now_us: 1_700_000_000_000_000,
+            })
+            .await;
+        assert_lost_claim_gate(&brain, &sent, "status-arm");
+    }
+
+    #[tokio::test]
+    async fn bd_y5dvc9_deliver_arm_claims_before_gate() {
+        let (mut brain, sent) = lost_claim_brain("deliver-arm");
+        brain
+            .dispatch(BrainMsg::PromptRefused {
                 pin: "p".into(),
                 line: "wake".into(),
                 event_id: Some("lost-id".into()),
-            }];
-            assert!(
-                brain.claim_effects(arm, effects).is_empty(),
-                "{arm:?} delivered a prompt whose claim was lost"
-            );
-        }
-        assert_eq!(brain.claims_lost, 4);
-        assert_eq!(brain.claim_arms.len(), 4);
-        assert!(brain.budgets.is_empty(), "a lost claim spent budget");
-        assert!(sent.lock().unwrap().is_empty());
-        assert!(
-            brain
-                .store
-                .fold_workspace("claim-arms")
-                .rows
-                .iter()
-                .all(|row| !row.to_string().contains("lost-id"))
-        );
+            })
+            .await;
+        assert_lost_claim_gate(&brain, &sent, "deliver-arm");
 
-        let idless = vec![Effect::Prompt {
+        brain.host.script.push_back(vec![Effect::Prompt {
             pin: "p".into(),
             line: "wake".into(),
             event_id: None,
-        }];
+        }]);
+        brain
+            .dispatch(BrainMsg::PromptRefused {
+                pin: "p".into(),
+                line: "wake".into(),
+                event_id: None,
+            })
+            .await;
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
         assert_eq!(
-            brain.claim_effects(PromptArm::Deliver, idless).len(),
+            sent.lock().unwrap().len(),
             1,
-            "an id-less boot-drain prompt must keep today's pass-through"
+            "an id-less boot drain keeps today's pass-through"
         );
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Death on the bell restarts before a watch that was already queued.
