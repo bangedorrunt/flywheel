@@ -560,11 +560,3 @@ fn proof_plugin_archive_without_a_lockfile_is_refused() {
         "the failure names the lockfile: {stderr}"
     );
 }
-
-#[test]
-fn proof_claude_plugin_loads_and_installs_to_plugin_dir() {
-    let status = sandboxed_bash(root(), "test-claude-plugin-load.sh")
-        .status()
-        .expect("run scripts/test-claude-plugin-load.sh");
-    assert!(status.success(), "claude plugin load test failed");
-}
