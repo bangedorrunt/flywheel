@@ -1802,8 +1802,7 @@ pub(crate) fn prepare_seat_events_before_launch<C: crate::events_tokens::TokenCl
     }));
     let toron_mcp_url =
         normalize_toron_mcp_url(&std::env::var("TORON_MCP_URL").unwrap_or_default());
-    let opencode_plugin_package = data_home
-        .join("flywheel/plugins/opencode-mcp-events")
+    let opencode_plugin_package = crate::harness_registry::opencode_plugin_path(&data_home)
         .display()
         .to_string();
     // Live proof only: the gated test exports a directory; fleet seats never

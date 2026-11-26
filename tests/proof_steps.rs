@@ -388,6 +388,62 @@ fn proof_changed_file_tests_run_first() {
     assert!(status.success(), "changed-file test witness failed");
 }
 
+/// bd-events-plugin-pins-5h110: the install check fails closed when a bundle
+/// is missing, and resolves agy under the injected HOME, never the real one.
+#[test]
+fn proof_plugin_installs_fail_fast_on_a_missing_bundle() {
+    let sandbox = TestSandbox::new();
+    let home = sandbox.root().join("home");
+    let data = sandbox.root().join("data");
+    let script = std::path::Path::new(root()).join("scripts/plugin-pins.sh");
+    let check = || {
+        Command::new("bash")
+            .arg(&script)
+            .arg("check")
+            .arg(&data)
+            .env("HOME", &home)
+            .env("XDG_DATA_HOME", &data)
+            .output()
+            .expect("run plugin-pins check")
+    };
+    let missing = check();
+    assert!(
+        !missing.status.success(),
+        "a missing copy must fail the proof"
+    );
+    assert!(
+        String::from_utf8_lossy(&missing.stderr).contains("missing install"),
+        "the failure names the missing copy: {:?}",
+        String::from_utf8_lossy(&missing.stderr)
+    );
+    for (rel, marker) in [
+        (
+            "flywheel/plugins/claude-mcp-events/dist/bridge.mjs",
+            "MCP_EVENTS_DELIVERY_LOG",
+        ),
+        (
+            "flywheel/extensions/pi-mcp-events/dist/index.js",
+            "tokenFile",
+        ),
+        (
+            "flywheel/plugins/opencode-mcp-events/dist/index.js",
+            "tokenFile",
+        ),
+    ] {
+        let file = data.join(rel);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, format!("// {marker}\n")).unwrap();
+    }
+    let agy = home.join(".gemini/config/plugins/mcp-events/dist/bridge.mjs");
+    assert!(
+        !check().status.success(),
+        "no agy bundle under the injected HOME still fails"
+    );
+    std::fs::create_dir_all(agy.parent().unwrap()).unwrap();
+    std::fs::write(&agy, "// MCP_EVENTS_CONFIG\n").unwrap();
+    assert!(check().status.success(), "all pinned copies present");
+}
+
 #[test]
 fn proof_claude_plugin_loads_and_installs_to_plugin_dir() {
     let status = sandboxed_bash(root(), "test-claude-plugin-load.sh")

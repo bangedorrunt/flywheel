@@ -290,6 +290,40 @@ pub(crate) fn resolve_pi_extension(
     None
 }
 
+/// Seat-local packages: keep the operator's model/provider/theme, but drop the
+/// inherited npm events package and point this seat at the installed pinned
+/// package plus the first-party extension. Pure over injected values.
+pub(crate) fn pi_seat_settings(
+    operator: &serde_json::Value,
+    extension: &std::path::Path,
+    plugin: &std::path::Path,
+) -> serde_json::Value {
+    let mut settings = operator.clone();
+    let obj = match settings.as_object_mut() {
+        Some(obj) => obj,
+        None => return serde_json::json!({}),
+    };
+    let packages = obj
+        .entry("packages".to_string())
+        .or_insert_with(|| serde_json::json!([]));
+    let Some(arr) = packages.as_array_mut() else {
+        return settings;
+    };
+    arr.retain(|p| {
+        !p.as_str()
+            .is_some_and(|s| s.starts_with("npm:@sanity-labs/pi-mcp-events"))
+    });
+    for want in [
+        format!("path:{}", plugin.display()),
+        format!("path:{}", extension.display()),
+    ] {
+        if !arr.iter().any(|p| p.as_str() == Some(want.as_str())) {
+            arr.push(serde_json::Value::String(want));
+        }
+    }
+    settings
+}
+
 /// Edge: read process env once, then delegate to the env-free inner function.
 /// No compile-time CARGO_MANIFEST_DIR default — that path is a proof export.
 pub fn apply_pi_events_config(
@@ -348,26 +382,15 @@ pub(crate) fn apply_pi_events_config_inner(
     std::fs::create_dir_all(&agent_dir)?;
 
     // Merge the operator's settings read-only so the seat keeps its model,
-    // provider and theme; add our extension to `packages` idempotently.
+    // provider and theme; the seat copy alone drops the inherited npm package.
     let home = std::env::var("HOME").unwrap_or_default();
     let operator_settings = std::path::Path::new(&home).join(".pi/agent/settings.json");
-    let mut settings: serde_json::Value = std::fs::read_to_string(&operator_settings)
+    let operator: serde_json::Value = std::fs::read_to_string(&operator_settings)
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok())
         .unwrap_or_else(|| serde_json::json!({}));
-    let obj = settings
-        .as_object_mut()
-        .ok_or_else(|| anyhow::anyhow!("pi settings root is not an object"))?;
-    let packages = obj
-        .entry("packages".to_string())
-        .or_insert_with(|| serde_json::json!([]));
-    let arr = packages
-        .as_array_mut()
-        .ok_or_else(|| anyhow::anyhow!("pi settings packages is not an array"))?;
-    let want = format!("path:{}", extension.display());
-    if !arr.iter().any(|p| p.as_str() == Some(want.as_str())) {
-        arr.push(serde_json::Value::String(want));
-    }
+    let plugin = crate::harness_registry::pi_plugin_path(data_home);
+    let settings = pi_seat_settings(&operator, &extension, &plugin);
     std::fs::write(
         agent_dir.join("settings.json"),
         serde_json::to_string_pretty(&settings)? + "\n",
@@ -3123,6 +3146,42 @@ mod pi_tail_tests {
         let one = opencode_tail_parts(&parts, 1);
         assert_eq!(one.len(), 1);
         assert_eq!(one[0]["tool"], "edit", "newest one");
+    }
+}
+
+/// bd-events-plugin-pins-5h110: one seat's settings point at the installed
+/// pinned package, never at the npm entry inherited from the operator.
+#[cfg(test)]
+mod pi_plugin_pin_tests {
+    #[test]
+    fn seat_settings_drop_the_inherited_npm_package() {
+        let operator = serde_json::json!({
+            "model": "keep-me",
+            "packages": [
+                "npm:@sanity-labs/pi-mcp-events",
+                "path:/global/other",
+            ],
+        });
+        let settings = super::pi_seat_settings(
+            &operator,
+            std::path::Path::new("/data/flywheel/extensions/pi-flywheel-events/src/index.ts"),
+            std::path::Path::new("/data/flywheel/extensions/pi-mcp-events"),
+        );
+        assert_eq!(settings["model"], "keep-me");
+        let packages = settings["packages"].as_array().expect("packages array");
+        let text: Vec<&str> = packages.iter().filter_map(|p| p.as_str()).collect();
+        assert!(
+            !text
+                .iter()
+                .any(|p| p.starts_with("npm:@sanity-labs/pi-mcp-events")),
+            "the seat copy must not inherit the npm package: {text:?}"
+        );
+        assert!(text.contains(&"path:/data/flywheel/extensions/pi-mcp-events"));
+        assert!(text.contains(&"path:/data/flywheel/extensions/pi-flywheel-events/src/index.ts"));
+        assert!(
+            text.contains(&"path:/global/other"),
+            "unrelated packages stay"
+        );
     }
 }
 

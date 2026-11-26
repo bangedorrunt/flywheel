@@ -52,6 +52,13 @@ spawn="$ROOT/src/cmd/spawn.rs"
 registry="$ROOT/src/harness_registry.rs"
 grep -qF 'agent_args.extend(crate::harness_registry::plugin_dir_args(&kind));' "$spawn" \
   || fail "spawn does not pass --plugin-dir via harness_registry"
-grep -qF 'plugin_rel_dir: "flywheel/plugins/claude-flywheel",' "$registry" \
-  || fail "harness_registry --plugin-dir path drifted from the installed path"
-pass "spawn --plugin-dir matches the installed plugin path"
+grep -qF 'plugin_rel_dir: "flywheel/plugins/claude-mcp-events",' "$registry" \
+  || fail "harness_registry --plugin-dir path drifted from the pinned plugin"
+pass "spawn --plugin-dir matches the pinned plugin path"
+
+# bd-events-plugin-pins-5h110: the pinned events plugin build is installed
+# beside it under the same data home.
+out="$(bash "$ROOT/scripts/stack.sh" plugins --dry-run 2>&1)" || fail "plugins dry-run failed: $out"
+printf '%s\n' "$out" | grep -qF "build pinned events plugins into $XDG_DATA_HOME" \
+  || fail "plugins dry-run did not name the data home: $out"
+pass "pinned events plugins install into the seat data home"

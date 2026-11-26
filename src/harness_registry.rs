@@ -470,6 +470,32 @@ pub fn is_pi_style_events(name: &str) -> bool {
     )
 }
 
+/// Installed, pinned plugin copy for Claude, resolved against the data home.
+#[cfg(test)]
+#[must_use]
+pub fn claude_plugin_path(data_home: &std::path::Path) -> std::path::PathBuf {
+    data_home.join("flywheel/plugins/claude-mcp-events")
+}
+
+/// Installed, pinned Pi package, resolved against the data home.
+#[must_use]
+pub fn pi_plugin_path(data_home: &std::path::Path) -> std::path::PathBuf {
+    data_home.join("flywheel/extensions/pi-mcp-events")
+}
+
+/// Installed, pinned OpenCode package, resolved against the data home.
+#[must_use]
+pub fn opencode_plugin_path(data_home: &std::path::Path) -> std::path::PathBuf {
+    data_home.join("flywheel/plugins/opencode-mcp-events")
+}
+
+/// Installed, pinned Antigravity plugin, scoped to THIS home (never a data home).
+#[cfg(test)]
+#[must_use]
+pub fn agy_plugin_path(home: &std::path::Path) -> std::path::PathBuf {
+    home.join(".gemini/config/plugins/mcp-events")
+}
+
 /// `--plugin-dir` launch args for `name`, resolved against `data_home`.
 #[must_use]
 pub fn plugin_dir_args_with_data_home(name: &str, data_home: &str) -> Vec<String> {
@@ -511,6 +537,30 @@ pub fn all_spellings() -> Vec<&'static str> {
 mod tests {
     use super::*;
     use std::collections::{BTreeMap, BTreeSet};
+
+    /// bd-events-plugin-pins-5h110: every seat resolves to the installed
+    /// pinned copy, never the source tree or a global package.
+    #[test]
+    fn pins_resolve_to_installed_plugin_copies() {
+        let data = std::path::Path::new("/data");
+        let home = std::path::Path::new("/home/seat");
+        assert_eq!(
+            super::claude_plugin_path(data),
+            std::path::Path::new("/data/flywheel/plugins/claude-mcp-events")
+        );
+        assert_eq!(
+            super::pi_plugin_path(data),
+            std::path::Path::new("/data/flywheel/extensions/pi-mcp-events")
+        );
+        assert_eq!(
+            super::opencode_plugin_path(data),
+            std::path::Path::new("/data/flywheel/plugins/opencode-mcp-events")
+        );
+        assert_eq!(
+            super::agy_plugin_path(home),
+            std::path::Path::new("/home/seat/.gemini/config/plugins/mcp-events")
+        );
+    }
 
     /// bd-drlm: every harness is TIERED, because the tier is the only thing
     /// that decides whether the orchestrator may hand it a model, and an
