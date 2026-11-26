@@ -1797,6 +1797,17 @@ impl<H: Host> Brain<H> {
                 _ => true,
             };
             if !claimed {
+                if let Some((id, pin, _)) = &key {
+                    self.journal(
+                        &serde_json::json!({"rt_kind": "WakeClaim"}),
+                        &[],
+                        serde_json::json!({
+                            "stage": "released", "event_id": id, "reason": "foreign"
+                        }),
+                        std::slice::from_ref(pin),
+                    );
+                    self.owed.remove(id);
+                }
                 self.claims_lost += 1;
                 continue;
             }
@@ -1987,7 +1998,12 @@ mod tests {
         let rows = brain.store.fold_workspace(name).rows;
         assert!(
             rows.iter()
-                .filter(|row| row["executed"]["stage"].as_str() != Some("claim_intent"))
+                .filter(|row| {
+                    !matches!(
+                        row["executed"]["stage"].as_str(),
+                        Some("claim_intent" | "released")
+                    )
+                })
                 .all(|row| !row.to_string().contains("lost-id")),
             "a lost claim reached a decided or delivered row"
         );
@@ -2001,6 +2017,91 @@ mod tests {
                 }),
             "a lost claim spent budget"
         );
+    }
+
+    /// bd-svw08: with an empty owed set a sweep only walks memory; it does not
+    /// append journal rows or reread the marker directory.
+    #[tokio::test]
+    async fn sweeps_with_nothing_owed_do_not_append() {
+        let dir = std::env::temp_dir().join(format!("dbrt-sweep-count-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (tx, _rx) = tokio::sync::mpsc::channel(16);
+        let (sink, _sent) = MockSink::new();
+        let mut sinks = crate::sinks::SinkManager::new(tx);
+        sinks.add_sink("hc", Box::new(sink));
+        let mut brain = Brain::new(
+            BrainConfig::new("w"),
+            MockHost::new(1_700_000_000),
+            crate::store::FileStore::new(&dir),
+            sinks,
+        );
+        let path = crate::store::FileStore::new(&dir).journal_file("w");
+        let count = || {
+            std::fs::read_to_string(&path)
+                .map(|raw| raw.lines().count())
+                .unwrap_or(0)
+        };
+        let before = count();
+        for n in 0..8 {
+            brain
+                .dispatch(BrainMsg::Sweep {
+                    now: 1_700_000_001 + n,
+                })
+                .await;
+        }
+        assert_eq!(count(), before, "eight idle sweeps appended journal rows");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// bd-svw08: a claim lost to a foreign owner closes its intent in the same
+    /// step, so a restart neither owes nor rings it.
+    #[tokio::test]
+    async fn lost_claim_closes_its_intent_before_a_restart() {
+        let dir = std::env::temp_dir().join(format!("dbrt-lost-claim-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (tx, _rx) = tokio::sync::mpsc::channel(16);
+        let mut host = MockHost::new(1_700_000_000);
+        host.lost_claims.insert("lost-id".into());
+        host.script.push_back(vec![Effect::Prompt {
+            pin: "p".into(),
+            line: "wake".into(),
+            event_id: Some("lost-id".into()),
+        }]);
+        let (sink, sent) = MockSink::new();
+        let mut sinks = crate::sinks::SinkManager::new(tx);
+        sinks.add_sink("hc", Box::new(sink));
+        let mut brain = Brain::new(
+            BrainConfig::new("w"),
+            host,
+            crate::store::FileStore::new(&dir),
+            sinks,
+        );
+        brain.dispatch(BrainMsg::Watch("{}".into())).await;
+        assert!(brain.owed.is_empty(), "a lost claim must not stay owed");
+
+        let (tx2, _rx2) = tokio::sync::mpsc::channel(16);
+        let (sink2, sent2) = MockSink::new();
+        let mut sinks2 = crate::sinks::SinkManager::new(tx2);
+        sinks2.add_sink("hc", Box::new(sink2));
+        let mut restarted = Brain::new(
+            BrainConfig::new("w"),
+            MockHost::new(1_700_000_001),
+            crate::store::FileStore::new(&dir),
+            sinks2,
+        );
+        assert!(
+            restarted.owed.is_empty(),
+            "the restart must refold no owed wake"
+        );
+        restarted
+            .dispatch(BrainMsg::Sweep { now: 1_700_000_002 })
+            .await;
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+        assert!(sent.lock().expect("sent").is_empty());
+        assert!(sent2.lock().expect("sent2").is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     async fn replayed_rings(dir: &std::path::Path, owner: Option<&str>) -> usize {
@@ -2038,12 +2139,7 @@ mod tests {
         let store = crate::store::FileStore::new(&dir);
         let path = store.journal_file("w");
         std::fs::create_dir_all(path.parent().expect("journal parent")).expect("journal dir");
-        let mut file = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(path)
-            .expect("journal");
-        let row = serde_json::json!({
+        let intent = serde_json::json!({
             "executed": {
                 "stage": "claim_intent",
                 "event_id": "crash-id",
@@ -2051,24 +2147,48 @@ mod tests {
                 "line": "wake"
             }
         });
-        writeln!(file, "{}", row).expect("row");
+        let delivered = serde_json::json!({
+            "executed": {"stage": "delivered", "event_id": "crash-id"}
+        });
+        let write_rows = |rows: &[serde_json::Value]| {
+            let mut file = std::fs::OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(&path)
+                .expect("journal");
+            for (i, row) in rows.iter().enumerate() {
+                let mut row = row.clone();
+                row["seq"] = serde_json::json!((i + 1) as u64);
+                writeln!(file, "{}", row).expect("row");
+            }
+        };
 
         // Crash at claim, journal or fsync: one ring is owed. A crash at send
         // may ring once or twice at-least-once; this is the upper bound.
+        write_rows(std::slice::from_ref(&intent));
         let rings = replayed_rings(&dir, Some("w")).await;
         assert!(
             (1..=2).contains(&rings),
             "send-step crash re-emitted {rings} rings"
         );
+        write_rows(std::slice::from_ref(&intent));
         assert_eq!(
             replayed_rings(&dir, Some("other")).await,
             0,
             "a foreign-owned marker must never be re-emitted"
         );
+        write_rows(std::slice::from_ref(&intent));
         assert_eq!(
             replayed_rings(&dir, None).await,
             0,
             "an absent marker is foreign"
+        );
+        write_rows(&[intent, delivered]);
+        assert_eq!(
+            replayed_rings(&dir, Some("w")).await,
+            0,
+            "a terminal row closes the intent"
         );
 
         let old = std::env::temp_dir().join(format!("dbrt-claim-old-{}", std::process::id()));

@@ -3748,7 +3748,12 @@ mod off_runtime_tests {
             .rows;
         assert!(
             rows.iter()
-                .filter(|row| row["executed"]["stage"].as_str() != Some("claim_intent"))
+                .filter(|row| {
+                    !matches!(
+                        row["executed"]["stage"].as_str(),
+                        Some("claim_intent" | "released")
+                    )
+                })
                 .all(|row| !row.to_string().contains("evt-conflict-claimed")),
             "a lost claim must not be journaled as a decided Prompt"
         );
