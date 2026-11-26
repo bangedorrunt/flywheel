@@ -522,23 +522,43 @@ fn proof_plugin_archive_without_a_lockfile_is_refused() {
     let sandbox = TestSandbox::new();
     let archive = sandbox.root().join("archive");
     std::fs::create_dir_all(&archive).unwrap();
-    let script = std::path::Path::new(root()).join("scripts/plugin-pins.sh");
-    let run = || {
-        Command::new("bash")
-            .arg(&script)
-            .arg("lockfile")
-            .arg(&archive)
-            .output()
-            .expect("run plugin-pins lockfile")
-    };
-    let missing = run();
-    assert!(!missing.status.success(), "no lockfile must fail");
+    std::fs::write(archive.join("package.json"), "{}\n").unwrap();
+    // Stub git to hand the build our archive; stub npm so a broken lockfile
+    // check cannot hide behind a missing tool.
+    let fake_git = sandbox.bin_dir().join("git");
+    std::fs::write(
+        &fake_git,
+        "#!/bin/sh\ncase \"$*\" in *archive*) exec tar -c -C \"$FAKE_ARCHIVE\" . ;; *cat-file*) exit 0 ;; esac\nexit 1\n",
+    )
+    .unwrap();
+    let fake_npm = sandbox.bin_dir().join("npm");
+    std::fs::write(&fake_npm, "#!/bin/sh\nexit 0\n").unwrap();
+    #[cfg(unix)]
+    for stub in [&fake_git, &fake_npm] {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let out = Command::new("bash")
+        .arg(std::path::Path::new(root()).join("scripts/plugin-pins.sh"))
+        .arg("build")
+        .arg(sandbox.root().join("data"))
+        .env("PATH", sandbox.path_env())
+        .env("FAKE_ARCHIVE", &archive)
+        .env(
+            "CLEAN_PROOF_REPO_ROOT",
+            sandbox.root().join("workspace/flywheel"),
+        )
+        .output()
+        .expect("run plugin-pins build");
+    let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
-        String::from_utf8_lossy(&missing.stderr).contains("package-lock.json"),
-        "the failure names the lockfile"
+        !out.status.success(),
+        "an archive without a lockfile must fail"
     );
-    std::fs::write(archive.join("package-lock.json"), "{}\n").unwrap();
-    assert!(run().status.success(), "a committed lockfile passes");
+    assert!(
+        stderr.contains("package-lock.json"),
+        "the failure names the lockfile: {stderr}"
+    );
 }
 
 #[test]

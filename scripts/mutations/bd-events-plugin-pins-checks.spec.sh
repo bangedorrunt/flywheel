@@ -19,5 +19,5 @@ mutation "K2  the delivery-log hook check is removed" \
 mutation "K3  a missing lockfile is accepted" \
     file=scripts/plugin-pins.sh \
     expect=proof_plugin_archive_without_a_lockfile_is_refused \
-    find='[ -f "${1:?usage: plugin-pins.sh lockfile <archive-dir>}/package-lock.json" ]' \
-    replace='[ ! -f "${1:?usage: plugin-pins.sh lockfile <archive-dir>}/package-lock.json" ]'
+    find='  [ -f "$1/package-lock.json" ] || {' \
+    replace='  [ ! -f "$1/package-lock.json" ] || {'

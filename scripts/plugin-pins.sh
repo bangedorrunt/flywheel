@@ -32,6 +32,13 @@ plugin_install_path() { # root name -> absolute-ish path
   esac
 }
 
+require_lockfile() { # archive dir — npm ci needs the committed lockfile
+  [ -f "$1/package-lock.json" ] || {
+    echo "plugin-pins: archive has no package-lock.json: $1" >&2
+    return 1
+  }
+}
+
 plugin_build_src() { # name -> subdir inside the archive
   case "$1" in
     claude-mcp-events|agy-mcp-events) printf 'plugins/mcp-events\n' ;;
@@ -53,8 +60,7 @@ build_plugin_pins() { # root
     }
     git -C "$repo" archive "$rev" | tar -x -C "$work"
     echo "plugin-pins: building $name @ $rev from $repo"
-    [ -f "$work/package-lock.json" ] || {
-      echo "plugin-pins: $name @ $rev archive has no package-lock.json" >&2
+    require_lockfile "$work" || {
       rm -rf "$work"
       return 1
     }
@@ -96,8 +102,7 @@ if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
   case "${1:-}" in
     build) shift; build_plugin_pins "${1:?usage: plugin-pins.sh build <data-home>}" ;;
     check) shift; check_plugin_pins "${1:?usage: plugin-pins.sh check <data-home>}" ;;
-    lockfile) shift; [ -f "${1:?usage: plugin-pins.sh lockfile <archive-dir>}/package-lock.json" ] || {
-      echo "plugin-pins: archive has no package-lock.json: ${1}" >&2; exit 1; } ;;
+    lockfile) shift; require_lockfile "${1:?usage: plugin-pins.sh lockfile <archive-dir>}" ;;
     *) echo "usage: plugin-pins.sh {build|check|lockfile} <dir>" >&2; exit 2 ;;
   esac
 fi
