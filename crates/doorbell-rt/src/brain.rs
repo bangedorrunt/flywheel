@@ -229,6 +229,9 @@ pub struct Brain<H: Host> {
     /// ADR-0024: claim intents refolded at construction, keyed by event id.
     /// Re-emitted through the normal gate; never bypasses A1.
     owed: BTreeMap<String, (String, String)>,
+    /// Intent stamp in unix secs, from the journal row's `ts`; used by the
+    /// sweep to expire stale owed wakes without rereading the journal.
+    owed_at: BTreeMap<String, u64>,
     intent_seen: BTreeSet<String>,
     sweep_last: Option<u64>,
     live_pins_read_at: Option<u64>,
@@ -380,7 +383,9 @@ impl<H: Host> Brain<H> {
             }
         }
         let redelivered = count_journaled_prompts(&store, &cfg.workspace);
+        let boot_secs = host.now_unix();
         let mut owed: BTreeMap<String, (String, String)> = BTreeMap::new();
+        let mut owed_at: BTreeMap<String, u64> = BTreeMap::new();
         let mut intent_seen: BTreeSet<String> = BTreeSet::new();
         for row in &fold.rows {
             let ex = row.get("executed");
@@ -391,13 +396,21 @@ impl<H: Host> Brain<H> {
                     let pin = ex.and_then(|e| e.get("pin")).and_then(|v| v.as_str());
                     let line = ex.and_then(|e| e.get("line")).and_then(|v| v.as_str());
                     if let (Some(id), Some(pin), Some(line)) = (id, pin, line) {
+                        let ts = row
+                            .get("ts")
+                            .and_then(|t| t.as_str())
+                            .and_then(|t| doorbell_core::parse_rfc3339_micros(t).ok())
+                            .map(|us| (us / 1_000_000) as u64)
+                            .unwrap_or(boot_secs);
                         owed.insert(id.to_string(), (pin.to_string(), line.to_string()));
+                        owed_at.insert(id.to_string(), ts);
                         intent_seen.insert(id.to_string());
                     }
                 }
                 Some("delivered" | "shed" | "released" | "expired") => {
                     if let Some(id) = ex.and_then(|e| e.get("event_id")).and_then(|v| v.as_str()) {
                         owed.remove(id);
+                        owed_at.remove(id);
                     }
                 }
                 _ => {}
@@ -420,6 +433,7 @@ impl<H: Host> Brain<H> {
             stats: Stats::default(),
             claims_lost: 0,
             owed,
+            owed_at,
             intent_seen,
             sweep_last: None,
             live_pins_read_at: None,
@@ -1479,9 +1493,11 @@ impl<H: Host> Brain<H> {
                 }
                 crate::sinks::SendOutcome::Shed { pin, line } => {
                     self.stats.sheds += 1;
+                    self.close_owed(&line, "shed");
                     self.digest_push(pin, line);
                 }
                 crate::sinks::SendOutcome::Absent => {
+                    self.close_owed(&line, "released");
                     self.audit("sink_absent", serde_json::json!({ "sink": sink }));
                 }
             }
@@ -1732,6 +1748,26 @@ impl<H: Host> Brain<H> {
         if self.owed.is_empty() {
             return;
         }
+        let now = self.host.now_unix();
+        let expired: Vec<String> = self
+            .owed_at
+            .iter()
+            .filter(|(_, stamp)| now.saturating_sub(**stamp) > 86_400)
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in expired {
+            self.journal(
+                &serde_json::json!({"rt_kind": "WakeClaim"}),
+                &[],
+                serde_json::json!({"stage": "expired", "event_id": id}),
+                &[],
+            );
+            self.owed.remove(&id);
+            self.owed_at.remove(&id);
+        }
+        if self.owed.is_empty() {
+            return;
+        }
         let ws = self.cfg.workspace.clone();
         let ready: Vec<(String, String, String)> = self
             .owed
@@ -1750,7 +1786,6 @@ impl<H: Host> Brain<H> {
             .iter()
             .map(|(_, pin, line)| (pin.clone(), line.clone()))
             .collect();
-        let now = self.host.now_unix();
         let injects = self.gated(raw, now);
         let delivered = self.deliver_prompts(injects).await;
         for pin in delivered {
@@ -1762,8 +1797,30 @@ impl<H: Host> Brain<H> {
                     std::slice::from_ref(p),
                 );
                 self.owed.remove(id);
+                self.owed_at.remove(id);
             }
         }
+    }
+
+    /// Close an owed intent when a sink refuses it. The line is the only key
+    /// carried through delivery, so the map is matched by line.
+    fn close_owed(&mut self, line: &str, stage: &str) {
+        let Some(id) = self
+            .owed
+            .iter()
+            .find(|(_, (_, owed_line))| owed_line == line)
+            .map(|(id, _)| id.clone())
+        else {
+            return;
+        };
+        self.journal(
+            &serde_json::json!({"rt_kind": "WakeClaim"}),
+            &[],
+            serde_json::json!({"stage": stage, "event_id": id}),
+            &[],
+        );
+        self.owed.remove(&id);
+        self.owed_at.remove(&id);
     }
 
     fn claim_effects(&mut self, effects: Vec<Effect>) -> Vec<Effect> {
@@ -1789,6 +1846,7 @@ impl<H: Host> Brain<H> {
                     std::slice::from_ref(pin),
                 );
                 self.owed.insert(id.clone(), (pin.clone(), line.clone()));
+                self.owed_at.insert(id.clone(), self.host.now_unix());
             }
             let claimed = match &effect {
                 Effect::Prompt {
@@ -1807,6 +1865,7 @@ impl<H: Host> Brain<H> {
                         std::slice::from_ref(pin),
                     );
                     self.owed.remove(id);
+                    self.owed_at.remove(id);
                 }
                 self.claims_lost += 1;
                 continue;
@@ -2190,6 +2249,24 @@ mod tests {
             0,
             "a terminal row closes the intent"
         );
+
+        let stale = serde_json::json!({
+            "ts": "2020-01-01T00:00:00Z",
+            "executed": {
+                "stage": "claim_intent",
+                "event_id": "crash-id",
+                "pin": "p",
+                "line": "wake"
+            }
+        });
+        write_rows(std::slice::from_ref(&stale));
+        assert_eq!(
+            replayed_rings(&dir, Some("w")).await,
+            0,
+            "an intent older than the TTL is expired, not replayed"
+        );
+        let raw = std::fs::read_to_string(&path).expect("journal after expiry");
+        assert!(raw.contains("\"expired\""), "no expiry terminal row: {raw}");
 
         let old = std::env::temp_dir().join(format!("dbrt-claim-old-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&old);

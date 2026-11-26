@@ -27,3 +27,9 @@ mutation "S4  a lost claim leaves its intent owed" \
     expect=lost_claim_closes_its_intent_before_a_restart \
     find='                            "stage": "released", "event_id": id, "reason": "foreign"' \
     replace='                            "stage": "unclosed", "event_id": id, "reason": "foreign"'
+
+mutation "S5  stale intents are never expired" \
+    file=crates/doorbell-rt/src/brain.rs \
+    expect=claim_crash_window \
+    find='            .filter(|(_, stamp)| now.saturating_sub(**stamp) > 86_400)' \
+    replace='            .filter(|_| false)'

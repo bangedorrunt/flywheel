@@ -2177,6 +2177,7 @@ fn cmd_workflow_verify(name: Option<&str>, export_tla: bool, json_out: bool) -> 
     use crate::elm::plan_statechart::build_plan_machine;
     use crate::elm::result_mail_statechart::build_result_mail_machine;
     use crate::elm::seat_statechart::build_seat_machine;
+    use crate::elm::wake_claim_statechart::build_wake_claim_machine;
     use crate::elm::work_unit_statechart::build_work_unit_machine;
 
     fn verify_seat(export_tla: bool) -> WorkflowVerifyChartReport {
@@ -2279,6 +2280,27 @@ fn cmd_workflow_verify(name: Option<&str>, export_tla: bool, json_out: bool) -> 
             "a final state",
             is_final,
             export_tla.then(|| machine.to_tla_named("ResultMail")),
+            None,
+            &ChartFindings::default(),
+        )
+    }
+
+    fn verify_wake_claim(export_tla: bool) -> WorkflowVerifyChartReport {
+        use toron_core::kernel::StateNodeType;
+        let machine = build_wake_claim_machine();
+        let topology = machine.topology();
+        let is_final = |state: &_| {
+            topology
+                .nodes
+                .get(state)
+                .is_some_and(|node| node.node_type == StateNodeType::Final)
+        };
+        chart_report(
+            "WakeClaim",
+            &topology,
+            "a terminal state",
+            is_final,
+            export_tla.then(|| machine.to_tla_named("WakeClaim")),
             None,
             &ChartFindings::default(),
         )
@@ -2445,6 +2467,14 @@ fn cmd_workflow_verify(name: Option<&str>, export_tla: bool, json_out: bool) -> 
         )
     {
         reports.push(verify_result_mail(export_tla));
+    }
+    if want_all
+        || matches!(
+            want.as_str(),
+            "wakeclaim" | "wake-claim" | "wake-claim-statechart"
+        )
+    {
+        reports.push(verify_wake_claim(export_tla));
     }
     if want_all
         || matches!(
