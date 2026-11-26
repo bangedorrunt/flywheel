@@ -156,7 +156,9 @@ struct World {
     brain: Brain<SimHost>,
     dir: std::path::PathBuf,
     sent: std::sync::Arc<std::sync::Mutex<Vec<(String, String)>>>,
-    segments: Vec<Vec<(String, String)>>,
+    /// (sim seconds, pin, ring) captured once each, across restarts.
+    rings: Vec<(u64, String, String)>,
+    captured: usize,
     workspace: String,
 }
 
@@ -176,7 +178,8 @@ impl World {
             brain,
             dir,
             sent,
-            segments: Vec::new(),
+            rings: Vec::new(),
+            captured: 0,
             workspace: name.to_string(),
         }
     }
@@ -184,7 +187,7 @@ impl World {
     fn restart(&mut self, _from: usize) {
         let (tx, _rx) = tokio::sync::mpsc::channel(crate::BRAIN_CAP);
         let host = SimHost::new();
-        let (sink, _sent) = MockSink::new();
+        let (sink, sent) = MockSink::new();
         let mut sinks = SinkManager::new(tx.clone());
         sinks.add_sink("hc", Box::new(sink));
         self.brain = Brain::new(
@@ -193,14 +196,27 @@ impl World {
             FileStore::new(&self.dir),
             sinks,
         );
+        self.sent = sent;
+        self.captured = 0;
     }
 
     fn log(&self) -> Vec<(String, String)> {
         self.sent.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
+    fn capture(&mut self, secs: u64) {
+        let log = self.log();
+        for (pin, line) in log.into_iter().skip(self.captured) {
+            self.rings.push((secs, pin, line));
+        }
+        self.captured = self.log().len();
+    }
+
     fn all_logs(&self) -> Vec<(String, String)> {
-        self.segments.iter().flatten().cloned().collect()
+        self.rings
+            .iter()
+            .map(|(_, pin, line)| (pin.clone(), line.clone()))
+            .collect()
     }
 
     fn journal(&self) -> Vec<serde_json::Value> {
@@ -254,30 +270,42 @@ async fn drive(world: &mut World, plan: &[Op], restart_at: Option<usize>) {
             for _ in 0..256 {
                 tokio::task::yield_now().await;
             }
-            world.segments.push(world.log());
+            world.capture(BASE + i as u64 * 17 + 1);
             let _ = FileStore::new(&world.dir).sync_journal(&world.workspace);
             world.restart(i);
-            // An explicit replay of an already-decided watch: the refold must
-            // suppress it exactly as the live seen set would.
-            for (id, pin) in plan.iter().filter_map(|op| match op {
-                Op::Mail { id, pin, .. } => Some((*id, *pin)),
-                _ => None,
-            }) {
-                world
-                    .brain
-                    .dispatch(BrainMsg::Watch(mail_line(id, PINS[pin], BASE)))
-                    .await;
-            }
         }
+        let secs = match op {
+            Op::Mail { secs, .. } | Op::Status { secs, .. } | Op::Sweep { secs } => *secs,
+            Op::Cursor { .. } => BASE + i as u64 * 17,
+        };
         world.brain.dispatch(msg_for(op)).await;
         for _ in 0..8 {
             tokio::task::yield_now().await;
+        }
+        world.capture(secs);
+    }
+    if restart_at.is_some() {
+        // Replay already-decided watches at the end of simulated time: the
+        // history check cannot suppress them, so only the refold can.
+        let replay_at = BASE + plan.len() as u64 * 17 + 1;
+        for (id, pin) in plan.iter().filter_map(|op| match op {
+            Op::Mail { id, pin, .. } => Some((*id, *pin)),
+            _ => None,
+        }) {
+            world
+                .brain
+                .dispatch(BrainMsg::Watch(mail_line(id, PINS[pin], replay_at)))
+                .await;
+            for _ in 0..8 {
+                tokio::task::yield_now().await;
+            }
+            world.capture(replay_at);
         }
     }
     for _ in 0..16 {
         tokio::task::yield_now().await;
     }
-    world.segments.push(world.log());
+    world.capture(BASE + plan.len() as u64 * 17 + 2);
     world.brain.dispatch(BrainMsg::Shutdown).await;
 }
 
@@ -330,12 +358,12 @@ fn assert_invariants(tag: &str, world: &World, plan: &[Op]) {
 }
 
 /// A4: the split world decides exactly the same watch ids as the unsplit
-/// one, and its budget counts rings on both sides of the restart.
+/// one, and A1 holds on the combined ring trace (both sides of the restart).
 fn assert_a4(
     tag: &str,
     base: &[serde_json::Value],
     split: &[serde_json::Value],
-    rings: &[(String, String)],
+    rings: &[(u64, String, String)],
 ) {
     let ids = |rows: &[serde_json::Value]| -> Vec<String> {
         rows.iter()
@@ -352,12 +380,16 @@ fn assert_a4(
         "{tag}: restart changed decided watches"
     );
 
-    let mut per_pin: BTreeMap<String, usize> = BTreeMap::new();
-    for (pin, _) in rings {
-        *per_pin.entry(pin.clone()).or_default() += 1;
-    }
-    for (pin, n) in per_pin {
-        assert!(n <= 3, "{tag}: restart exceeded {pin}'s budget: {n}");
+    let mut budgets: BTreeMap<String, doorbell_core::PinBudget> = BTreeMap::new();
+    for (secs, pin, _) in rings {
+        let budget = budgets
+            .entry(pin.clone())
+            .or_insert_with(|| doorbell_core::PinBudget::new(30, 3, *secs));
+        assert!(
+            budget.allows(*secs),
+            "{tag}: {pin} exceeded 3 prompts in the 30-minute window at {secs}"
+        );
+        budget.record_at(*secs);
     }
 }
 
@@ -401,20 +433,17 @@ async fn seeded_doorbell_schedules_hold_the_ring_invariants() {
         let mut restarted = World::new(&format!("gamma-{seed}"), budget);
         drive(&mut restarted, &plan, Some(plan.len() / 2)).await;
 
-        // Cross-restart budget overflow is a product defect pinned by the
-        // ignored test below; A1 still holds within each world.
         assert_a4(
             &format!("seed {seed}"),
             &first.decisions(),
             &restarted.decisions(),
-            &[],
+            &restarted.rings,
         );
     }
     assert!(total_rings > 0, "the simulation observed no rings at all");
 }
 
 #[tokio::test]
-#[ignore = "bd-y5dvc.11: cross-restart budget refold grants 6 prompts to AmberFinch"]
 async fn a4_restart_rerings_an_executed_prompt() {
     let budget = Budget {
         window_minutes: 30,
@@ -430,6 +459,6 @@ async fn a4_restart_rerings_an_executed_prompt() {
         "seed 2",
         &first.decisions(),
         &restarted.decisions(),
-        &restarted.all_logs(),
+        &restarted.rings,
     );
 }
