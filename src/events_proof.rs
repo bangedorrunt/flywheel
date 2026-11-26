@@ -5,6 +5,7 @@ use crate::harness_registry::{EventsClient, EventsPlugin, REGISTRY};
 use anyhow::{Context, Result, anyhow, bail};
 use serde::Serialize;
 use serde_json::Value;
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -149,6 +150,53 @@ fn require_cursor_if_requested(
         bail!("{plugin}: expected non-empty delivery cursor, found none");
     }
     Ok(cursor)
+}
+
+/// At-least-once delivery after an events client restart: every sent mail must
+/// appear, at most one of them may be replayed as the uncheckpointed in-flight
+/// batch, and a replay from cursor 0 (every mail repeated) is a failure.
+pub fn check_delivery_replay(seen: &[String], expected: &[String]) -> Result<usize> {
+    let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
+    for id in seen {
+        *counts.entry(id.as_str()).or_insert(0) += 1;
+    }
+    let mut repeats = 0;
+    for mail in expected {
+        let n = counts.get(mail.as_str()).copied().unwrap_or(0);
+        if n == 0 {
+            bail!("missing delivered mail: {mail}");
+        }
+        if n > 2 {
+            bail!("mail replayed more than once: {mail} (count={n})");
+        }
+        repeats += n - 1;
+    }
+    if !expected.is_empty()
+        && expected
+            .iter()
+            .all(|mail| counts.get(mail.as_str()).copied() == Some(2))
+    {
+        bail!("full replay from cursor 0: every expected mail was delivered twice");
+    }
+    Ok(repeats)
+}
+
+/// Mail ids recorded as `seen` in a seat's plugin state files, in path order.
+pub fn collect_seen_ids(seat_dir: &Path) -> Result<Vec<String>> {
+    let mut seen = Vec::new();
+    for sub in ["state", "data"] {
+        let dir = seat_dir.join(sub);
+        if !dir.is_dir() {
+            continue;
+        }
+        for path in collect_json_files(&dir)? {
+            let doc = read_json_file(&path)?;
+            if let Some(ids) = doc.get("seen").and_then(Value::as_array) {
+                seen.extend(ids.iter().filter_map(Value::as_str).map(str::to_string));
+            }
+        }
+    }
+    Ok(seen)
 }
 
 fn verify_agy_bridge(seat_dir: &Path, require_cursor: bool) -> Result<DeliveryReceipt> {

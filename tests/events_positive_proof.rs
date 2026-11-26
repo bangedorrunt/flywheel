@@ -342,6 +342,56 @@ fn plugin_delivery_verifier_accepts_positive_records_and_rejects_missing_or_fail
 }
 
 #[test]
+fn delivery_replay_counting_allows_one_repeat_but_not_full_replay_or_missing_mail() {
+    let sandbox = TestSandbox::new();
+    let seat = sandbox.root().join("mcp-events-seats/replay");
+    std::fs::create_dir_all(seat.join("state")).unwrap();
+    let state = seat.join("state/watch1.json");
+
+    let verify = |seen: &[&str]| -> (bool, String) {
+        std::fs::write(
+            &state,
+            serde_json::json!({
+                "definition": { "name": "mail.addressed" },
+                "status": "active",
+                "stopped": false,
+                "cursor": "9",
+                "seen": seen,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let out = sandbox
+            .command(flywheel_bin())
+            .args([
+                "__events-verify-delivery",
+                "--plugin",
+                "opencode_inline",
+                "--seat-dir",
+            ])
+            .arg(&seat)
+            .args(["--expected", "m1,m2"])
+            .output()
+            .expect("verify replay");
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+
+    let (ok, err) = verify(&["m1", "m2"]);
+    assert!(ok, "no repeats must pass: {err}");
+    let (ok, err) = verify(&["m1", "m2", "m1"]);
+    assert!(ok, "one repeat of the in-flight batch must pass: {err}");
+    let (ok, _) = verify(&["m1", "m2", "m1", "m2"]);
+    assert!(!ok, "a full replay from cursor 0 must fail");
+    let (ok, _) = verify(&["m1"]);
+    assert!(!ok, "a missing mail must fail");
+    let (ok, _) = verify(&["m1", "m2", "m1", "m1"]);
+    assert!(!ok, "more than one repeat of a mail must fail");
+}
+
+#[test]
 fn doorbell_core_models_ack_silence_toron_next_no_ring_and_kill_fallback() {
     let npub = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
     let mut index = SelfIndex::default();

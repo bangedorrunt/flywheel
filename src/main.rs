@@ -2331,6 +2331,8 @@ enum Commands {
         seat_dir: PathBuf,
         #[arg(long)]
         require_cursor: bool,
+        #[arg(long, value_delimiter = ',')]
+        expected: Vec<String>,
     },
     /// internal: wake one seat through its harness API (bd-f888z). Resolves the
     /// pin's recorded session and calls the one dispatch seam; used by the live
@@ -4570,13 +4572,20 @@ fn main() {
             plugin,
             seat_dir,
             require_cursor,
+            expected,
         }) => crate::events_proof::verify_plugin_delivery_record(
             plugin,
             seat_dir,
             *require_cursor,
         )
         .and_then(|receipt| {
-            print_json(&serde_json::to_value(&receipt)?);
+            let mut out = serde_json::to_value(&receipt)?;
+            if !expected.is_empty() {
+                let seen = crate::events_proof::collect_seen_ids(seat_dir)?;
+                let repeats = crate::events_proof::check_delivery_replay(&seen, expected)?;
+                out["repeats"] = json!(repeats);
+            }
+            print_json(&out);
             Ok(())
         }),
         Some(Commands::__ExpectedReplies { project }) => {
