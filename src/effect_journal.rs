@@ -1066,6 +1066,36 @@ mod tests {
         assert_eq!(second.effect_key, "graph-spawn:bd-x:wf:1");
     }
 
+    #[tokio::test]
+    async fn b1_a_retry_keeps_one_effect_key_and_settles_once() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let (_dir, store) = test_store().await;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen = calls.clone();
+        let runner: EffectRunner = Arc::new(move |_inv: &ActionInvocation| {
+            if seen.fetch_add(1, Ordering::SeqCst) == 0 {
+                Err(anyhow::anyhow!("transient failure"))
+            } else {
+                Ok(json!({ "ok": true }))
+            }
+        });
+        let fx = effect_runner(runner, store.clone(), None);
+        let inv = invocation(dispatch_job(), "run-b1", "ship");
+        let key = effect_key_for(&inv);
+        assert_eq!(fx(&inv).expect("first answer")["ok"], json!(false));
+        assert_eq!(fx(&inv).expect("second answer")["ok"], json!(false));
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "a non-settled effect is refused, never invoked twice"
+        );
+        assert_eq!(
+            store.get_effect(&key).await.unwrap().expect("row").state,
+            EffectState::Failed,
+            "the one attempt stays under the original effect key"
+        );
+    }
+
     /// bd-6ppj (failing first): a fenced non-settled outcome always
     /// carries a top-level error — live proof fw-composed-2026-09-23T04:28
     /// showed provider errors nesting under outcome.error while the engine

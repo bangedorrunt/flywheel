@@ -6654,6 +6654,14 @@ mod dispatch_gate_tests {
 mod durable_sim_tests {
     use super::*;
 
+    fn splitmix64(state: &mut u64) -> u64 {
+        *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = *state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
     fn dispatch(bead: &str) -> LoopMsg {
         LoopMsg::Dispatch {
             bead_id: bead.into(),
@@ -6710,9 +6718,13 @@ mod durable_sim_tests {
             let mut model = LoopModel::default();
             let mut out = Vec::new();
             let mut state = seed;
-            for _ in 0..24 {
-                state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
-                let msg = match (state >> 33) % 3 {
+            let cases = std::env::var("PROPTEST_CASES")
+                .ok()
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(24);
+            for _ in 0..cases {
+                let draw = splitmix64(&mut state);
+                let msg = match (draw >> 33) % 3 {
                     0 => dispatch("bd-a"),
                     1 => LoopMsg::Tick { now: state },
                     _ => LoopMsg::WaveGate {
