@@ -19,6 +19,9 @@ TEST_FILTER=(
     fallback_lost_claim_stays_owed_until_a_real_receipt
     events_door_same_second_mail_fails_toward_delivery
     events_door_asks_for_a_cursor_once_over_many_sweeps
+    ordinary_owed_with_foreign_owner_still_does_not_replay
+    events_door_busy_pane_past_ack_window_does_not_ask_for_a_cursor
+    cursor_failure_audits_are_power_of_two_sampled
 )
 
 CORE=crates/doorbell-core/src/lib.rs
@@ -148,3 +151,27 @@ mutation "F14  sweep asks toron on every sweep instead of once per decision" \
     replace='                    if true {
                         actions.push(DoorbellAction::ReadToronCursor { pin });
                     }'
+
+mutation "F15  claim_intent drops the fallback flag" \
+    file=$BRAIN \
+    expect=fallback_lost_claim_stays_owed_until_a_real_receipt \
+    find='                        "fallback": is_fallback' \
+    replace='                        "fallback": false'
+
+mutation "F16  replay ignores the journaled fallback flag" \
+    file=$BRAIN \
+    expect=fallback_lost_claim_stays_owed_until_a_real_receipt \
+    find='                if ours || self.owed_fallback.contains(id) {' \
+    replace='                if ours || false {'
+
+mutation "F17  sweep ignores the idle gate before a cursor read" \
+    file=$CORE \
+    expect=events_door_busy_pane_past_ack_window_does_not_ask_for_a_cursor \
+    find='                        && next.statuses.get(*pin).map(String::as_str) == Some("idle")' \
+    replace='                        && true'
+
+mutation "F18  cursor failure audits are not power-of-two sampled" \
+    file=$CORE \
+    expect=cursor_failure_audits_are_power_of_two_sampled \
+    find='    let audit = *count == 0 || count.is_power_of_two();' \
+    replace='    let audit = true;'

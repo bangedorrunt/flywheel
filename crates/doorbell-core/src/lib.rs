@@ -1181,6 +1181,10 @@ pub struct DoorbellModel {
     /// mail for one of these parks without a second ask.
     #[serde(default)]
     pub cursor_inflight: std::collections::BTreeSet<String>,
+    /// Cursor read failures per pin (bd-doorbell-read-fallback-cnwtr). Audits
+    /// are sampled at 1, 2, 4, 8... so a failing toron leaves a bounded trail.
+    #[serde(default)]
+    pub cursor_fail_count: BTreeMap<String, usize>,
     /// The latest answered toron pull-cursor read per pin (bd-yc6jf).
     /// Freshness is judged against each mail's own event time, so the
     /// 5s reuse window replays deterministically.
@@ -1267,6 +1271,16 @@ pub struct ParkedMail {
 /// stamps are journaled, so the verdict replays exactly.
 pub fn toron_read_is_fresh(read: &ToronRead, created_secs: u64) -> bool {
     read.read_at_secs.saturating_add(5) >= created_secs
+}
+
+/// FB2's power-of-two audit throttle for repeated cursor read failures. Count
+/// every failure; audit the first, then 2, 4, 8... The ring still fails toward
+/// delivery on every failure — only the audit row is sampled.
+fn audit_cursor_failure(next: &mut DoorbellModel, pin: &str) -> bool {
+    let count = next.cursor_fail_count.entry(pin.to_string()).or_insert(0);
+    let audit = *count == 0 || count.is_power_of_two();
+    *count += 1;
+    audit
 }
 
 /// Per-pin 5/30/3 budget (D1 item 2, D4.5 home).
@@ -1540,7 +1554,7 @@ pub fn tick(model: &DoorbellModel, msg: &DoorbellMsg) -> (DoorbellModel, Vec<Doo
                                 });
                                 continue;
                             }
-                            None => {
+                            None if audit_cursor_failure(&mut next, &pin) => {
                                 actions.push(DoorbellAction::Audit {
                                     kind: "toron-cursor-unavailable".into(),
                                     pin: pin.clone(),
@@ -1755,11 +1769,13 @@ pub fn tick(model: &DoorbellModel, msg: &DoorbellMsg) -> (DoorbellModel, Vec<Doo
                     next.queues.entry(pin).or_default().extend(slot.wakes);
                     continue;
                 }
-                actions.push(DoorbellAction::Audit {
-                    kind: "toron-cursor-unavailable".into(),
-                    pin: pin.clone(),
-                    detail: "no drain-time toron read; ringing toward delivery".into(),
-                });
+                if audit_cursor_failure(&mut next, &pin) {
+                    actions.push(DoorbellAction::Audit {
+                        kind: "toron-cursor-unavailable".into(),
+                        pin: pin.clone(),
+                        detail: "no drain-time toron read; ringing toward delivery".into(),
+                    });
+                }
                 let events_fallback = slot.events_fallback;
                 // The fallback mark rides the event id so the brain cannot
                 // pass an ordinary wake for the same pin through a lost claim.
@@ -1922,7 +1938,7 @@ pub fn tick(model: &DoorbellModel, msg: &DoorbellMsg) -> (DoorbellModel, Vec<Doo
                             .or_default()
                             .extend(deliverable);
                     } else {
-                        if cursor_us.is_none() {
+                        if cursor_us.is_none() && audit_cursor_failure(&mut next, pin) {
                             actions.push(DoorbellAction::Audit {
                                 kind: "toron-cursor-unavailable".into(),
                                 pin: pin.clone(),
@@ -2307,6 +2323,67 @@ mod tests {
                 .iter()
                 .any(|a| matches!(a, DoorbellAction::ReadToronCursor { .. })),
             "a read already in flight must not be asked again"
+        );
+    }
+
+    #[test]
+    fn cursor_failure_audits_are_power_of_two_sampled() {
+        let now_us = 1_700_000_031_000_000u64;
+        let mut model = model_with("BlueRidge");
+        model.events_door_pins.insert("BlueRidge".into());
+        let mut audits = 0;
+        for _ in 0..8 {
+            let mut m = model.clone();
+            m.draining.insert(
+                "BlueRidge".into(),
+                Draining {
+                    stamp_us: now_us - DRAIN_CURSOR_BOUND_US - 1,
+                    wakes: Vec::new(),
+                    events_fallback: true,
+                },
+            );
+            let (next, actions) = tick(&m, &DoorbellMsg::Sweep { now_us });
+            model = next;
+            audits += actions
+                .iter()
+                .filter(|a| {
+                    matches!(a, DoorbellAction::Audit { kind, .. } if kind == "toron-cursor-unavailable")
+                })
+                .count();
+        }
+        assert_eq!(
+            audits, 4,
+            "failures 1, 2, 4 and 8 are audited, not all eight"
+        );
+    }
+
+    #[test]
+    fn events_door_busy_pane_past_ack_window_does_not_ask_for_a_cursor() {
+        let now_us = 1_700_000_031_000_000u64;
+        let mut model = model_with("BlueRidge");
+        model.statuses.insert("BlueRidge".into(), "working".into());
+        model.events_door_pins.insert("BlueRidge".into());
+        model.queues.insert(
+            "BlueRidge".into(),
+            vec![QueuedWake {
+                kind: WakeKind::AtIdle,
+                event_id: Some("wake-1".into()),
+                key: "wake-1".into(),
+                core: "mail".into(),
+                thread: None,
+                line: "mail wake".into(),
+                count: 1,
+                created_us: Some(1_700_000_000_000_000),
+                pin: "BlueRidge".into(),
+                project: String::new(),
+            }],
+        );
+        let (_, actions) = tick(&model, &DoorbellMsg::Sweep { now_us });
+        assert!(
+            !actions
+                .iter()
+                .any(|a| matches!(a, DoorbellAction::ReadToronCursor { .. })),
+            "a working pane past the ack window keeps its wake queued without a read: {actions:?}"
         );
     }
 

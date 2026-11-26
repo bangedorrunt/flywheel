@@ -232,6 +232,10 @@ pub struct Brain<H: Host> {
     /// Intent stamp in unix secs, from the journal row's `ts`; used by the
     /// sweep to expire stale owed wakes without rereading the journal.
     owed_at: BTreeMap<String, u64>,
+    /// Fallback intents exist because the claim was lost to a foreign owner.
+    /// Their replay must not depend on a marker we could never own; ordinary
+    /// owed intents keep the owner check (ADR-0024).
+    owed_fallback: BTreeSet<String>,
     intent_seen: BTreeSet<String>,
     sweep_last: Option<u64>,
     live_pins_read_at: Option<u64>,
@@ -386,6 +390,7 @@ impl<H: Host> Brain<H> {
         let boot_secs = host.now_unix();
         let mut owed: BTreeMap<String, (String, String)> = BTreeMap::new();
         let mut owed_at: BTreeMap<String, u64> = BTreeMap::new();
+        let mut owed_fallback: BTreeSet<String> = BTreeSet::new();
         let mut intent_seen: BTreeSet<String> = BTreeSet::new();
         for row in &fold.rows {
             let ex = row.get("executed");
@@ -404,6 +409,11 @@ impl<H: Host> Brain<H> {
                             .unwrap_or(boot_secs);
                         owed.insert(id.to_string(), (pin.to_string(), line.to_string()));
                         owed_at.insert(id.to_string(), ts);
+                        if ex.and_then(|e| e.get("fallback")).and_then(|v| v.as_bool())
+                            == Some(true)
+                        {
+                            owed_fallback.insert(id.to_string());
+                        }
                         intent_seen.insert(id.to_string());
                     }
                 }
@@ -411,6 +421,7 @@ impl<H: Host> Brain<H> {
                     if let Some(id) = ex.and_then(|e| e.get("event_id")).and_then(|v| v.as_str()) {
                         owed.remove(id);
                         owed_at.remove(id);
+                        owed_fallback.remove(id);
                     }
                 }
                 _ => {}
@@ -434,6 +445,7 @@ impl<H: Host> Brain<H> {
             claims_lost: 0,
             owed,
             owed_at,
+            owed_fallback,
             intent_seen,
             sweep_last: None,
             live_pins_read_at: None,
@@ -1777,6 +1789,7 @@ impl<H: Host> Brain<H> {
             );
             self.owed.remove(&id);
             self.owed_at.remove(&id);
+            self.owed_fallback.remove(&id);
         }
         if self.owed.is_empty() {
             return;
@@ -1786,10 +1799,18 @@ impl<H: Host> Brain<H> {
             .owed
             .iter()
             .filter_map(|(id, (pin, line))| {
-                self.host
+                let ours = self
+                    .host
                     .wake_marker_owner(id)
-                    .filter(|owner| owner == &ws)
-                    .map(|_| (id.clone(), pin.clone(), line.clone()))
+                    .is_some_and(|owner| owner.as_str() == ws.as_str());
+                // A fallback exists because the claim went to a foreign owner;
+                // that marker can never say our workspace. Still pass the A1
+                // gate below — only the owner check is waived.
+                if ours || self.owed_fallback.contains(id) {
+                    Some((id.clone(), pin.clone(), line.clone()))
+                } else {
+                    None
+                }
             })
             .collect();
         if ready.is_empty() {
@@ -1811,6 +1832,7 @@ impl<H: Host> Brain<H> {
                 );
                 self.owed.remove(id);
                 self.owed_at.remove(id);
+                self.owed_fallback.remove(id);
             }
         }
     }
@@ -1834,6 +1856,7 @@ impl<H: Host> Brain<H> {
         );
         self.owed.remove(&id);
         self.owed_at.remove(&id);
+        self.owed_fallback.remove(&id);
     }
 
     fn claim_effects(&mut self, effects: Vec<Effect>) -> Vec<Effect> {
@@ -1876,12 +1899,16 @@ impl<H: Host> Brain<H> {
                     &serde_json::json!({"rt_kind": "WakeClaim"}),
                     &[],
                     serde_json::json!({
-                        "stage": "claim_intent", "event_id": id, "pin": pin, "line": line
+                        "stage": "claim_intent", "event_id": id, "pin": pin, "line": line,
+                        "fallback": is_fallback
                     }),
                     std::slice::from_ref(pin),
                 );
                 self.owed.insert(id.clone(), (pin.clone(), line.clone()));
                 self.owed_at.insert(id.clone(), self.host.now_unix());
+                if is_fallback {
+                    self.owed_fallback.insert(id.clone());
+                }
             }
             let claimed = match &effect {
                 Effect::Prompt {
@@ -1901,6 +1928,7 @@ impl<H: Host> Brain<H> {
                     );
                     self.owed.remove(id);
                     self.owed_at.remove(id);
+                    self.owed_fallback.remove(id);
                 }
                 self.claims_lost += 1;
                 continue;
@@ -2588,10 +2616,7 @@ mod tests {
         let (sink2, sent2) = MockSink::new();
         let mut sinks2 = crate::sinks::SinkManager::new(tx2);
         sinks2.add_sink("hc", Box::new(sink2));
-        let mut restarted_host = MockHost::new(1_700_000_001);
-        restarted_host
-            .wake_owners
-            .insert("crash-id".into(), "w".into());
+        let restarted_host = MockHost::new(1_700_000_001);
         let mut restarted = Brain::new(
             BrainConfig::new("w"),
             restarted_host,
@@ -2608,6 +2633,46 @@ mod tests {
             sent2.lock().unwrap().len(),
             1,
             "crash before the receipt replays the owed fallback once"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn ordinary_owed_with_foreign_owner_still_does_not_replay() {
+        let dir =
+            std::env::temp_dir().join(format!("dbrt-ordinary-foreign-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = crate::store::FileStore::new(&dir);
+        store
+            .append_journal(
+                "w",
+                &serde_json::json!({}),
+                &serde_json::json!([]),
+                serde_json::json!({
+                    "stage": "claim_intent",
+                    "event_id": "ordinary-crash-id",
+                    "pin": "p",
+                    "line": "ordinary-wake"
+                }),
+                &["p".to_string()],
+            )
+            .expect("journal");
+
+        let (tx, _rx) = tokio::sync::mpsc::channel(16);
+        let mut host = MockHost::new(1_700_000_001);
+        host.wake_owners
+            .insert("ordinary-crash-id".into(), "foreign".into());
+        let (sink, sent) = MockSink::new();
+        let mut sinks = crate::sinks::SinkManager::new(tx);
+        sinks.add_sink("hc", Box::new(sink));
+        let mut brain = Brain::new(BrainConfig::new("w"), host, store, sinks);
+        brain.dispatch(BrainMsg::Sweep { now: 1_700_000_002 }).await;
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            sent.lock().unwrap().is_empty(),
+            "only a fallback intent waives the owner check"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

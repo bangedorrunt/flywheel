@@ -13,8 +13,8 @@ mutation "S1  the refold ignores claim intents" \
 mutation "S2  the owner check is dropped on replay" \
     file=crates/doorbell-rt/src/brain.rs \
     expect=claim_crash_window \
-    find='                    .filter(|owner| owner == &ws)' \
-    replace='                    .filter(|_owner| true)'
+    find='                    .is_some_and(|owner| owner.as_str() == ws.as_str())' \
+    replace='                    .is_some_and(|_owner| true)'
 
 mutation "S3  terminal rows do not close owed intents" \
     file=crates/doorbell-rt/src/brain.rs \
