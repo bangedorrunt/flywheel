@@ -482,6 +482,21 @@ if [ -z "$FAILED_STEP" ] && [ -L "$CARGO_TARGET_DIR" ]; then
 fi
 [ -n "$FAILED_STEP" ] || run_step no-run "${MBX[@]}" test --workspace --no-run || true
 [ -n "$FAILED_STEP" ] || run_step verify-clippy bash scripts/verify-clippy.sh || true
+# bd-events-plugin-pins-5h110: prove the reviewed plugin builds in a temp HOME
+# and data home. The check reads only these copies, never this machine's
+# installed plugins or its real ~/.gemini.
+if [ -n "$FAILED_STEP" ]; then
+  :
+elif [ -d "$ROOT/../claude-mcp-events" ] && [ -d "$ROOT/../pi-mcp-events" ] &&
+     [ -d "$ROOT/../opencode-mcp-events" ] && [ -d "$ROOT/../agy-mcp-events" ]; then
+  PLUGIN_HOME="$TMP/plugin-home"
+  PLUGIN_DATA="$TMP/plugin-data"
+  mkdir -p "$PLUGIN_HOME" "$PLUGIN_DATA"
+  run_step plugin-pins env HOME="$PLUGIN_HOME" XDG_DATA_HOME="$PLUGIN_DATA" \
+    bash scripts/plugin-pins.sh build "$PLUGIN_DATA" || true
+else
+  echo "clean-proof: plugin sibling repos absent; plugin-pins step skipped" >&2
+fi
 # bd-p7oim: fail on a changed file's test before the long suite starts.
 [ -n "$FAILED_STEP" ] || run_changed_file_tests || true
 # bd-jp9z1.5: the suite now executes the tests/ targets, and
