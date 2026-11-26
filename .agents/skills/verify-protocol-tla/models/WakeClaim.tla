@@ -16,7 +16,8 @@ EXTENDS Naturals, TLC
 
 CONSTANTS Bug
 \* Bug \in {"none", "no-claim-intent", "ignore-owner", "no-sent-row",
-\*          "no-expiry", "terminal-before-fallback-ring"}. Each value changes
+\*          "no-expiry", "terminal-before-fallback-ring", "fallback-owner-check"}.
+\* Each value changes
 \* one protocol step below.
 
 Ids == {"w1", "w2"}
@@ -251,6 +252,51 @@ FallbackTerminalBeforeRing(i) ==
     /\ UNCHANGED <<owner, hadIntent, sent, terminal, age, ring, ourRing,
                    theirRing, ackTimedOut, cursorUnread>>
 
+\* bd-doorbell-read-fallback-cnwtr review: the fallback intent is journaled
+\* before the ring. A crash in that window leaves a foreign marker and an owed
+\* fallback; replay must ring it without needing an owner we never held.
+FallbackIntent(i) ==
+    /\ phase[i] \in {"claimed", "owed"}
+    /\ ackTimedOut[i]
+    /\ cursorUnread[i]
+    /\ ~fallback[i]
+    /\ fallback' = [fallback EXCEPT ![i] = TRUE]
+    /\ UNCHANGED <<phase, owner, hadIntent, sent, terminal, age, ring, ourRing,
+                   theirRing, ackTimedOut, cursorUnread>>
+
+FallbackIntentCrash(i) ==
+    /\ phase[i] \in {"claimed", "owed"}
+    /\ fallback[i]
+    /\ ring[i] = 0
+    /\ phase' = [phase EXCEPT ![i] = "crashed"]
+    /\ UNCHANGED <<owner, hadIntent, sent, terminal, age, ring, ourRing, theirRing,
+                   fallback, ackTimedOut, cursorUnread>>
+
+ResumeFallback(i) ==
+    /\ Bug /= "fallback-owner-check"
+    /\ phase[i] = "crashed"
+    /\ fallback[i]
+    /\ hadIntent[i]
+    /\ ring[i] = 0
+    /\ ~sent[i]
+    /\ phase' = [phase EXCEPT ![i] = "queued"]
+    /\ ring' = [ring EXCEPT ![i] = @ + 1]
+    /\ ourRing' = [ourRing EXCEPT ![i] = TRUE]
+    /\ UNCHANGED <<owner, hadIntent, sent, terminal, age, theirRing,
+                   fallback, ackTimedOut, cursorUnread>>
+
+\* Keeping the owner check on fallbacks closes the wake with neither a ring nor
+\* a real receipt: the lost wake the fallback exists to prevent.
+ResumeFallbackOwnerChecked(i) ==
+    /\ Bug = "fallback-owner-check"
+    /\ phase[i] = "crashed"
+    /\ fallback[i]
+    /\ hadIntent[i]
+    /\ ring[i] = 0
+    /\ phase' = [phase EXCEPT ![i] = "done"]
+    /\ UNCHANGED <<owner, hadIntent, sent, terminal, age, ring, ourRing, theirRing,
+                   fallback, ackTimedOut, cursorUnread>>
+
 Idle == UNCHANGED vars
 
 Next ==
@@ -263,6 +309,8 @@ Next ==
                       \/ Tick(i) \/ Sweep(i)
                       \/ AckTimeout(i) \/ CursorUnread(i)
                       \/ FallbackRing(i) \/ FallbackTerminalBeforeRing(i)
+                      \/ FallbackIntent(i) \/ FallbackIntentCrash(i)
+                      \/ ResumeFallback(i) \/ ResumeFallbackOwnerChecked(i)
     \/ Idle
 
 Spec == Init /\ [][Next]_vars
