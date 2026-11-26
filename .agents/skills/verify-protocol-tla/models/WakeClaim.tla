@@ -1,27 +1,27 @@
 ---- MODULE WakeClaim ----
-\* bd-svw08 / ADR-0024: a claim intent is journaled before the O_EXCL marker,
-\* the marker carries an owner, and an owed wake is re-emitted through A1 on
-\* resume unless a terminal row closes it. Four invariants, one broken config
-\* each. Boundary: two wake ids, one doorbell workspace and one foreign claimer.
+\* bd-svw08 / ADR-0024: claim intent before the O_EXCL marker, owner-tagged
+\* marker, owed re-emission through the gate, one terminal row per intent.
+\* The Bug constant changes ONLY a protocol step. No action writes a verdict;
+\* every invariant reads phase, owner, sent, terminal, age or ring.
 \*
 \* Rust correspondence:
-\*   claim intent row + resume fold + terminal rows  crates/doorbell-rt/src/brain.rs
-\*   claim_wake owner                                crates/doorbell-rt/src/host.rs
-\*   O_EXCL marker                                   src/wake_rung.rs
-\*   foreign claim (wx)                              extensions/pi-flywheel-events/src/claim.ts
+\*   intent row + resume fold + terminal rows  crates/doorbell-rt/src/brain.rs
+\*   claim_wake owner                          crates/doorbell-rt/src/host.rs
+\*   O_EXCL marker                             src/wake_rung.rs
+\*   foreign claim (wx)                        extensions/pi-flywheel-events/src/claim.ts
 EXTENDS Naturals, TLC
 
 CONSTANTS Bug
 \* Bug \in {"none", "no-claim-intent", "ignore-owner", "no-sent-row",
-\*          "no-expiry"}. "none" is the decision; each other value is a
-\* negative fixture that removes one fence.
+\*          "no-expiry"}. Each value changes one protocol step below.
 
 Ids == {"w1", "w2"}
 MaxAge == 2
+MaxRing == 2
 
-VARIABLES phase, owner, hadIntent, sent, terminal, age, ring, bad
+VARIABLES phase, owner, hadIntent, sent, terminal, age, ring, ourRing, theirRing
 
-vars == <<phase, owner, hadIntent, sent, terminal, age, ring, bad>>
+vars == <<phase, owner, hadIntent, sent, terminal, age, ring, ourRing, theirRing>>
 
 Init ==
     /\ phase = [i \in Ids |-> "free"]
@@ -31,180 +31,207 @@ Init ==
     /\ terminal = [i \in Ids |-> "none"]
     /\ age = [i \in Ids |-> 0]
     /\ ring = [i \in Ids |-> 0]
-    /\ bad = {}
+    /\ ourRing = [i \in Ids |-> FALSE]
+    /\ theirRing = [i \in Ids |-> FALSE]
 
-\* Journal-first: the intent row is written before the marker exists.
 WatchIntent(i) ==
     /\ Bug /= "no-claim-intent"
     /\ phase[i] = "free"
     /\ phase' = [phase EXCEPT ![i] = "intent"]
     /\ hadIntent' = [hadIntent EXCEPT ![i] = TRUE]
-    /\ UNCHANGED <<owner, sent, terminal, age, ring, bad>>
+    /\ UNCHANGED <<owner, sent, terminal, age, ring, ourRing, theirRing>>
 
-\* The broken variant claims first, leaving no witness for a crash.
+\* The only change: mark the marker without journaling the intent.
 WatchNoIntent(i) ==
     /\ Bug = "no-claim-intent"
     /\ phase[i] = "free"
     /\ phase' = [phase EXCEPT ![i] = "claimed"]
     /\ owner' = [owner EXCEPT ![i] = "ours"]
-    /\ UNCHANGED <<hadIntent, sent, terminal, age, ring, bad>>
+    /\ UNCHANGED <<hadIntent, sent, terminal, age, ring, ourRing, theirRing>>
 
 ForeignClaim(i) ==
     /\ phase[i] = "free"
     /\ phase' = [phase EXCEPT ![i] = "claimed"]
     /\ owner' = [owner EXCEPT ![i] = "foreign"]
-    /\ UNCHANGED <<hadIntent, sent, terminal, age, ring, bad>>
+    /\ UNCHANGED <<hadIntent, sent, terminal, age, ring, ourRing, theirRing>>
+
+\* The intent row survives while the marker is still free; another claimer can
+\* take it before we do. Keep the intent witness at hadIntent.
+ReleaseIntent(i) ==
+    /\ phase[i] = "intent"
+    /\ phase' = [phase EXCEPT ![i] = "free"]
+    /\ UNCHANGED <<owner, hadIntent, sent, terminal, age, ring, ourRing, theirRing>>
 
 Claim(i) ==
     /\ phase[i] = "intent"
     /\ phase' = [phase EXCEPT ![i] = "claimed"]
     /\ owner' = [owner EXCEPT ![i] = "ours"]
-    /\ UNCHANGED <<hadIntent, sent, terminal, age, ring, bad>>
+    /\ UNCHANGED <<hadIntent, sent, terminal, age, ring, ourRing, theirRing>>
 
 Journal(i) ==
     /\ phase[i] = "claimed"
     /\ owner[i] /= "foreign"
     /\ phase' = [phase EXCEPT ![i] = "decided"]
-    /\ UNCHANGED <<owner, hadIntent, sent, terminal, age, ring, bad>>
+    /\ UNCHANGED <<owner, hadIntent, sent, terminal, age, ring, ourRing, theirRing>>
 
 Fsync(i) ==
     /\ phase[i] = "decided"
     /\ phase' = [phase EXCEPT ![i] = "durable"]
-    /\ UNCHANGED <<owner, hadIntent, sent, terminal, age, ring, bad>>
+    /\ UNCHANGED <<owner, hadIntent, sent, terminal, age, ring, ourRing, theirRing>>
 
-\* Queue writes the Sent row before the pane sees the prompt.
+\* The only change: no Sent row after enqueue.
 Queue(i) ==
     /\ phase[i] = "durable"
     /\ owner[i] /= "foreign"
     /\ ring[i] = 0
     /\ phase' = [phase EXCEPT ![i] = "queued"]
     /\ sent' = [sent EXCEPT ![i] = Bug /= "no-sent-row"]
-    /\ ring' = [ring EXCEPT ![i] = 1]
-    /\ UNCHANGED <<owner, hadIntent, terminal, age, bad>>
+    /\ UNCHANGED <<owner, hadIntent, terminal, age, ring, ourRing, theirRing>>
 
-Deliver(i) ==
+OurRing(i) ==
     /\ phase[i] = "queued"
-    /\ owner[i] /= "foreign"
+    /\ (owner[i] /= "foreign" \/ Bug = "ignore-owner")
+    /\ ring[i] < MaxRing
+    /\ (ring[i] = 0 \/ (Bug = "no-sent-row" /\ ~sent[i]))
+    /\ ~(terminal[i] = "Delivered" /\ sent[i])
+    /\ ring' = [ring EXCEPT ![i] = @ + 1]
+    /\ ourRing' = [ourRing EXCEPT ![i] = TRUE]
+    /\ UNCHANGED <<phase, owner, hadIntent, sent, terminal, age, theirRing>>
+
+RecordDelivered(i) ==
+    /\ phase[i] = "queued"
+    /\ ring[i] > 0
     /\ phase' = [phase EXCEPT ![i] = "done"]
     /\ terminal' = [terminal EXCEPT ![i] = "Delivered"]
-    /\ UNCHANGED <<owner, hadIntent, sent, age, ring, bad>>
+    /\ UNCHANGED <<owner, hadIntent, sent, age, ring, ourRing, theirRing>>
+
+TheirRing(i) ==
+    /\ phase[i] = "claimed"
+    /\ owner[i] = "foreign"
+    /\ theirRing' = [theirRing EXCEPT ![i] = TRUE]
+    /\ phase' = [phase EXCEPT ![i] = "done"]
+    /\ terminal' = [terminal EXCEPT ![i] = "Delivered"]
+    /\ UNCHANGED <<owner, hadIntent, sent, age, ring, ourRing>>
 
 Shed(i) ==
     /\ phase[i] = "queued"
-    /\ phase' = [phase EXCEPT ![i] = "free"]
+    /\ phase' = [phase EXCEPT ![i] = "done"]
     /\ owner' = [owner EXCEPT ![i] = "none"]
     /\ terminal' = [terminal EXCEPT ![i] = "Shed"]
-    /\ UNCHANGED <<hadIntent, sent, age, ring, bad>>
+    /\ UNCHANGED <<hadIntent, sent, age, ring, ourRing, theirRing>>
 
 Crash(i) ==
-    /\ phase[i] \in {"intent", "claimed", "decided", "durable", "queued"}
+    /\ phase[i] \in {"intent", "claimed", "decided", "durable", "queued", "owed"}
     /\ phase' = [phase EXCEPT ![i] = "crashed"]
-    /\ UNCHANGED <<owner, hadIntent, sent, terminal, age, ring, bad>>
+    /\ UNCHANGED <<owner, hadIntent, sent, terminal, age, ring, ourRing, theirRing>>
 
-\* Re-emit an owed wake only when our dead instance owned the marker and no
-\* ring has happened yet. The owner check is the cross-host double-ring fence.
+\* The ring happened but its terminal row did not reach the journal.
+CrashAfterRing(i) ==
+    /\ phase[i] = "queued"
+    /\ ring[i] > 0
+    /\ terminal[i] = "none"
+    /\ phase' = [phase EXCEPT ![i] = "crashed"]
+    /\ UNCHANGED <<owner, hadIntent, sent, terminal, age, ring, ourRing, theirRing>>
+
+\* The only change: the owner check is dropped, so a foreign marker is replayed.
 ResumeOwed(i) ==
     /\ phase[i] = "crashed"
     /\ hadIntent[i]
     /\ ring[i] = 0
+    /\ ~sent[i]
     /\ (owner[i] = "ours" \/ Bug = "ignore-owner")
-    /\ phase' = [phase EXCEPT ![i] = "queued"]
-    /\ sent' = [sent EXCEPT ![i] = TRUE]
-    /\ bad' = bad \cup (IF Bug = "ignore-owner" /\ owner[i] = "foreign" THEN {"ForeignRing"} ELSE {})
-    /\ UNCHANGED <<owner, hadIntent, terminal, age, ring>>
+    /\ phase' = [phase EXCEPT ![i] = "owed"]
+    /\ UNCHANGED <<owner, hadIntent, sent, terminal, age, ring, ourRing, theirRing>>
 
-\* A crash with no intent row is the loss this ADR exists to prevent.
-ResumeLost(i) ==
+\* No intent row exists, so the resume has nothing to re-emit and closes the
+\* wake without a ring. Reachable only under "no-claim-intent".
+ResumeNoIntent(i) ==
     /\ phase[i] = "crashed"
     /\ ~hadIntent[i]
     /\ owner[i] /= "foreign"
-    /\ phase' = [phase EXCEPT ![i] = "lost"]
-    /\ bad' = bad \cup {"LostWake"}
-    /\ UNCHANGED <<owner, hadIntent, sent, terminal, age, ring>>
-
-\* A foreign claim with no intent row is not a loss: the other host rings it.
-ResumeForeignNoIntent(i) ==
-    /\ phase[i] = "crashed"
-    /\ ~hadIntent[i]
-    /\ owner[i] = "foreign"
     /\ phase' = [phase EXCEPT ![i] = "done"]
-    /\ terminal' = [terminal EXCEPT ![i] = "Released"]
-    /\ UNCHANGED <<owner, hadIntent, sent, age, ring, bad>>
+    /\ UNCHANGED <<owner, hadIntent, sent, terminal, age, ring, ourRing, theirRing>>
 
-\* A foreign-owned marker stays foreign; we do not re-emit it.
 ResumeForeign(i) ==
     /\ phase[i] = "crashed"
-    /\ hadIntent[i]
     /\ owner[i] = "foreign"
     /\ Bug /= "ignore-owner"
     /\ phase' = [phase EXCEPT ![i] = "done"]
     /\ terminal' = [terminal EXCEPT ![i] = "Released"]
-    /\ UNCHANGED <<owner, hadIntent, sent, age, ring, bad>>
+    /\ UNCHANGED <<owner, hadIntent, sent, age, ring, ourRing, theirRing>>
 
-\* The sent row is the evidence that stops a replay after a ring.
 ResumeSent(i) ==
     /\ phase[i] = "crashed"
     /\ ring[i] > 0
     /\ sent[i]
     /\ phase' = [phase EXCEPT ![i] = "done"]
-    /\ terminal' = [terminal EXCEPT ![i] = "Delivered"]
-    /\ UNCHANGED <<owner, hadIntent, sent, age, ring, bad>>
+    /\ UNCHANGED <<owner, hadIntent, sent, terminal, age, ring, ourRing, theirRing>>
 
-\* Without the Sent row the same crash replays a wake that already rang.
-ReplayDelivered(i) ==
+\* With no Sent row a ring is not evidence, so a crashed wake is replayed.
+ReplayUnsent(i) ==
     /\ Bug = "no-sent-row"
     /\ phase[i] = "crashed"
     /\ ring[i] > 0
+    /\ ~sent[i]
     /\ hadIntent[i]
+    /\ phase' = [phase EXCEPT ![i] = "owed"]
+    /\ UNCHANGED <<owner, hadIntent, sent, terminal, age, ring, ourRing, theirRing>>
+
+QueueOwed(i) ==
+    /\ phase[i] = "owed"
+    /\ ~sent[i]
+    /\ ring[i] < MaxRing
+    /\ owner[i] /= "foreign" \/ Bug = "ignore-owner"
     /\ phase' = [phase EXCEPT ![i] = "queued"]
-    /\ bad' = bad \cup {"ReplayDelivered"}
-    /\ UNCHANGED <<owner, hadIntent, sent, terminal, age, ring>>
+    /\ sent' = [sent EXCEPT ![i] = Bug /= "no-sent-row"]
+    /\ UNCHANGED <<owner, hadIntent, terminal, age, ring, ourRing, theirRing>>
 
 Tick(i) ==
-    /\ terminal[i] = "none"
-    /\ age[i] < MaxAge
+    /\ phase[i] = "owed"
+    /\ age[i] < IF Bug = "no-expiry" THEN MaxAge + 1 ELSE MaxAge
     /\ age' = [age EXCEPT ![i] = @ + 1]
-    /\ UNCHANGED <<phase, owner, hadIntent, sent, terminal, ring, bad>>
+    /\ UNCHANGED <<phase, owner, hadIntent, sent, terminal, ring, ourRing, theirRing>>
 
+\* The only change: stale owed intents are not expired.
 Sweep(i) ==
-    /\ terminal[i] = "none"
+    /\ phase[i] = "owed"
     /\ age[i] = MaxAge
     /\ Bug /= "no-expiry"
-    /\ terminal' = [terminal EXCEPT ![i] = "Expired"]
     /\ phase' = [phase EXCEPT ![i] = "done"]
-    /\ UNCHANGED <<owner, hadIntent, sent, age, ring, bad>>
-
-\* Without expiry an owed intent never reaches a terminal row.
-SweepNoExpiry(i) ==
-    /\ Bug = "no-expiry"
-    /\ terminal[i] = "none"
-    /\ age[i] = MaxAge
-    /\ bad' = bad \cup {"UnboundedOwed"}
-    /\ UNCHANGED <<phase, owner, hadIntent, sent, terminal, age, ring>>
+    /\ terminal' = [terminal EXCEPT ![i] = "Expired"]
+    /\ UNCHANGED <<owner, hadIntent, sent, age, ring, ourRing, theirRing>>
 
 Idle == UNCHANGED vars
 
 Next ==
     \/ \E i \in Ids : WatchIntent(i) \/ WatchNoIntent(i) \/ ForeignClaim(i)
-                      \/ Claim(i) \/ Journal(i) \/ Fsync(i) \/ Queue(i)
-                      \/ Deliver(i) \/ Shed(i) \/ Crash(i)
-                      \/ ResumeOwed(i) \/ ResumeLost(i) \/ ResumeForeignNoIntent(i)
-                      \/ ResumeForeign(i)
-                      \/ ResumeSent(i) \/ ReplayDelivered(i)
-                      \/ Tick(i) \/ Sweep(i) \/ SweepNoExpiry(i)
+                      \/ ReleaseIntent(i) \/ Claim(i) \/ Journal(i) \/ Fsync(i) \/ Queue(i)
+                      \/ OurRing(i) \/ RecordDelivered(i) \/ TheirRing(i) \/ Shed(i)
+                      \/ Crash(i) \/ CrashAfterRing(i)
+                      \/ ResumeOwed(i) \/ ResumeNoIntent(i) \/ ResumeForeign(i)
+                      \/ ResumeSent(i) \/ ReplayUnsent(i) \/ QueueOwed(i)
+                      \/ Tick(i) \/ Sweep(i)
     \/ Idle
 
 Spec == Init /\ [][Next]_vars
 
 TypeOK ==
-    /\ \A i \in Ids : phase[i] \in {"free", "intent", "claimed", "decided", "durable", "queued", "crashed", "done", "lost"}
+    /\ \A i \in Ids : phase[i] \in {"free", "intent", "claimed", "decided", "durable", "queued", "owed", "crashed", "done"}
     /\ \A i \in Ids : owner[i] \in {"none", "ours", "foreign"}
     /\ \A i \in Ids : terminal[i] \in {"none", "Delivered", "Shed", "Released", "Expired"}
-    /\ \A i \in Ids : age[i] \in 0..MaxAge
+    /\ \A i \in Ids : age[i] \in 0..MaxAge + 1
+    /\ \A i \in Ids : ring[i] \in 0..MaxRing
 
-NoLostWake == "LostWake" \notin bad
-NoForeignRing == "ForeignRing" \notin bad
-NoReplayAfterDelivery == "ReplayDelivered" \notin bad
-BoundedOwed == "UnboundedOwed" \notin bad
+\* A closed wake has a ring or a terminal row; an intent without either is lost.
+NoLostWake == \A i \in Ids : phase[i] /= "done" \/ ourRing[i] \/ theirRing[i] \/ terminal[i] /= "none"
+
+\* We never ring a wake whose marker belongs to another claimer.
+NoForeignRing == \A i \in Ids : owner[i] /= "foreign" \/ ~ourRing[i]
+
+\* One ring per wake; a Sent row with Delivered must not be followed by another.
+NoReplayAfterDelivery == \A i \in Ids : ring[i] <= 1
+
+\* An owed intent is closed by the sweep at MaxAge; it cannot age past the bound.
+BoundedOwed == \A i \in Ids : phase[i] /= "owed" \/ age[i] <= MaxAge
 
 ====
