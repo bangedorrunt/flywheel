@@ -8,7 +8,6 @@ TEST_FILTER=(
     a_fetch_highwater_never_drops_an_unpulled_deferral
     the_handoff_row_keeps_the_rumor_id
     boot_refold_keeps_an_unpulled_deferral_with_its_mail_ref
-    a_floored_send_stamp_meets_the_pull_cursor_second
 )
 
 mutation "M1  feed the doorbell fetch high-water at ring time" \
@@ -31,11 +30,8 @@ mutation "M3  drop the rumor id from the handoff row" \
     find='"id": mail.id,' \
     replace='"id": "",'
 
-mutation "M5  the send stamp is not floored to the rumor second" \
-    file=src/cmd/crew.rs \
-    expect=a_floored_send_stamp_meets_the_pull_cursor_second \
-    find='    let second = crate::doorbell::now_micros() / 1_000_000 * 1_000_000;' \
-    replace='    let second = crate::doorbell::now_micros();'
+# Test-Change: M5 moved to scripts/mutations/bd-deferred-send-stamp.spec.sh
+# when the stamp began coming from the send answer instead of a floored clock.
 
 mutation "M4  an unanswered cursor counts as consumed" \
     file=src/doorbell.rs \

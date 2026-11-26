@@ -542,10 +542,27 @@ fn harness_session_for_target(project: &str, pane_id: &str, name: Option<&str>) 
         .and_then(|e| e.harness_session)
 }
 
-/// Send one prompt and return the rumor id from `deliveries[].payload.event_id`.
-/// That id is `InboxMessage.id` in toron's inbox answer, so it is the right id
+/// The send answer's identity + rumor timestamp. Both are optional: an absent
+/// field fails toward delivery, never toward a stale cursor match.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SentMail {
+    id: Option<String>,
+    created_us: Option<i64>,
+}
+
+impl SentMail {
+    fn none() -> Self {
+        Self {
+            id: None,
+            created_us: None,
+        }
+    }
+}
+
+/// Send one prompt and return its rumor id and created_at from the send answer.
+/// The id is `InboxMessage.id` in toron's inbox answer, so it is the right id
 /// for the pull cursor's same-second set (bd-doorbell-deferred-highwater-1yzgl).
-fn toron_mail_send(dispatch: &PromptDispatch) -> Result<Option<String>> {
+fn toron_mail_send(dispatch: &PromptDispatch) -> Result<SentMail> {
     let args = dispatch.mail_args();
     let out = Command::new("toron")
         .args(&args)
@@ -565,34 +582,45 @@ fn toron_mail_send(dispatch: &PromptDispatch) -> Result<Option<String>> {
             }
         );
     }
-    Ok(rumor_id_from_send_answer(&out.stdout))
+    Ok(parse_toron_send_answer(&out.stdout))
 }
 
 /// `deliveries[].payload.event_id` is the rumor id, not the wrap id (checked
-/// against `toron mail inbox --json` on a clean embedded store).
-fn rumor_id_from_send_answer(raw: &[u8]) -> Option<String> {
-    let answer: serde_json::Value = serde_json::from_slice(raw).ok()?;
-    answer
+/// against `toron mail inbox --json` on a clean embedded store). `created_ts_us`
+/// is toron's inbox field name for the rumor time; when absent we keep no
+/// stamp, which fails toward delivery instead of guessing from a late clock.
+fn parse_toron_send_answer(raw: &[u8]) -> SentMail {
+    let answer: serde_json::Value = match serde_json::from_slice(raw) {
+        Ok(answer) => answer,
+        Err(_) => return SentMail::none(),
+    };
+    let payload = answer
         .get("deliveries")
         .and_then(serde_json::Value::as_array)
         .and_then(|rows| rows.first())
-        .and_then(|row| row.get("payload"))
-        .and_then(|payload| payload.get("event_id"))
-        .and_then(serde_json::Value::as_str)
-        .map(str::to_string)
+        .and_then(|row| row.get("payload"));
+    SentMail {
+        id: payload
+            .and_then(|p| p.get("event_id"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string),
+        created_us: answer
+            .get("created_ts_us")
+            .and_then(serde_json::Value::as_i64)
+            .or_else(|| {
+                payload
+                    .and_then(|p| p.get("created_ts_us"))
+                    .and_then(serde_json::Value::as_i64)
+            }),
+    }
 }
 
-/// The mail reference deferred with a refused wake. `created_us` is the
-/// send-time clock reading (at or after the rumor time); an absent id fails
-/// toward delivery in the cursor's own second.
-fn sent_mail_ref(id: Option<String>) -> crate::doorbell::DeferredMailRef {
-    // A rumor time is a whole second. Flooring the post-send clock to that
-    // second keeps the error toward delivery while letting cursor_ids decide
-    // same-second consumption.
-    let second = crate::doorbell::now_micros() / 1_000_000 * 1_000_000;
+/// The mail reference deferred with a refused wake. No clock is read here:
+/// the stamp comes from the send answer, so a slow send cannot skip a second.
+fn sent_mail_ref(sent: &SentMail) -> crate::doorbell::DeferredMailRef {
     crate::doorbell::DeferredMailRef {
-        created_us: i64::try_from(second).ok(),
-        id: id.unwrap_or_default(),
+        created_us: sent.created_us,
+        id: sent.id.clone().unwrap_or_default(),
     }
 }
 
@@ -1176,7 +1204,7 @@ fn cmd_crew_done(
                 let delivered = deliver_prompt_wake(cfg, project, &captain, false, wm)
                     .map_err(|e| format!("{e:#}"));
                 finish_prompt(delivered, || {
-                    defer_busy_wake(project, &captain, &sent_mail_ref(None))
+                    defer_busy_wake(project, &captain, &sent_mail_ref(&SentMail::none()))
                 })
             },
             || done_reply_via_mail(cfg, project, &captain, brief, &receipt, &reporter),
@@ -1448,8 +1476,8 @@ pub(crate) fn cmd_crew_prompt(
         bead: bead.map(str::to_string),
     };
 
-    let sent_id = toron_mail_send(&dispatch)?;
-    let mail_ref = sent_mail_ref(sent_id);
+    let sent = toron_mail_send(&dispatch)?;
+    let mail_ref = sent_mail_ref(&sent);
     let wm = recipient_wm(project, pin);
     let delivered =
         deliver_prompt_wake(cfg, project, pin, urgent, wm).map_err(|e| format!("{e:#}"));
@@ -1704,36 +1732,47 @@ mod tests {
     #[test]
     fn a_deferred_wake_carries_the_sent_rumor_id() {
         let answer = br#"{"corr":"q-1","count":1,"deliveries":[{"payload":{"event_id":"rumor-a","recipient":"Reader"},"project":"demo"}],"delivery":"delivered","verified_sender":true}"#;
-        let id = super::rumor_id_from_send_answer(answer).expect("rumor id");
-        assert_eq!(id, "rumor-a");
-        let mail = super::sent_mail_ref(Some(id));
+        let sent = super::parse_toron_send_answer(answer);
+        assert_eq!(sent.id.as_deref(), Some("rumor-a"));
+        let mail = super::sent_mail_ref(&sent);
         assert_eq!(mail.id, "rumor-a");
-        assert!(mail.created_us.is_some(), "send-time stamp is kept");
-        let no_id = super::sent_mail_ref(None);
-        assert_eq!(no_id.id, "", "an absent id fails toward delivery");
+        assert_eq!(mail.created_us, None, "no stamp in this answer");
+        let none = super::sent_mail_ref(&SentMail::none());
+        assert_eq!(none.id, "", "an absent id fails toward delivery");
     }
 
+    /// bd-deferred-send-stamp: the cursor comes from the rumor stamp in the
+    /// send answer, never from a clock read after the send.
     #[test]
-    fn a_floored_send_stamp_meets_the_pull_cursor_second() {
-        let mail = super::sent_mail_ref(Some("rumor-a".into()));
-        let stamp = mail.created_us.expect("send-time stamp");
-        assert_eq!(stamp % 1_000_000, 0, "the stamp is a whole second: {stamp}");
+    fn a_send_answer_rumor_stamp_drives_the_cursor_match() {
+        const RUMOR_US: i64 = 1_700_000_000_000_000;
+        let answer = format!(
+            r#"{{"created_ts_us":{RUMOR_US},"deliveries":[{{"payload":{{"event_id":"rumor-a","recipient":"Reader"}}}}]}}"#
+        );
+        let sent = super::parse_toron_send_answer(answer.as_bytes());
+        assert_eq!(sent.created_us, Some(RUMOR_US));
+        let mail = super::sent_mail_ref(&sent);
         let cursor = crate::doorbell::PullCursor {
-            cursor_us: stamp,
+            cursor_us: RUMOR_US,
             cursor_ids: vec!["rumor-a".into()],
         };
         assert!(
             crate::doorbell::deferred_mail_consumed(Some(&cursor), &mail),
-            "a pull in that second with the rumor id drops the deferral"
+            "the send answer's rumor second matches the pull cursor"
         );
         let other = crate::doorbell::PullCursor {
-            cursor_us: stamp,
+            cursor_us: RUMOR_US,
             cursor_ids: vec!["rumor-b".into()],
         };
         assert!(!crate::doorbell::deferred_mail_consumed(
             Some(&other),
             &mail
         ));
+        let blank = super::parse_toron_send_answer(br#"{"deliveries":[]}"#);
+        assert_eq!(
+            blank.created_us, None,
+            "a missing stamp fails toward delivery"
+        );
     }
 
     #[test]
@@ -2108,7 +2147,7 @@ mod tests {
         let project = format!("landing-defer-{}", std::process::id());
         let out = finish_prompt(
             Err(wake_not_landed("block:p1", Duration::from_secs(8))),
-            || defer_busy_wake(&project, "BlueRidge", &sent_mail_ref(None)),
+            || defer_busy_wake(&project, "BlueRidge", &sent_mail_ref(&SentMail::none())),
         )
         .expect("an unconsumed wake must not fail the whole prompt");
         assert_eq!(out.0, QUEUED_WAKE);
@@ -2183,7 +2222,7 @@ mod tests {
                 "wake line delivery to BlueRidge (block:p1) failed: pane busy: not at a prompt"
                     .into(),
             ),
-            || defer_busy_wake(&project, "BlueRidge", &sent_mail_ref(None)),
+            || defer_busy_wake(&project, "BlueRidge", &sent_mail_ref(&SentMail::none())),
         )
         .expect("a busy pane must not fail the prompt");
         assert_eq!(out.0, QUEUED_WAKE);
