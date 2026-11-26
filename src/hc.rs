@@ -220,10 +220,9 @@ pub fn apply_opencode_mcp_events_plugin(
 /// flywheel state dir. The token is a PATH in the env, never plaintext.
 /// Seat-local packages: keep the operator's model/provider/theme, but drop the
 /// inherited npm events package and point this seat at the installed pinned
-/// package plus the first-party extension. Pure over injected values.
+/// package. Pure over injected values.
 pub(crate) fn pi_seat_settings(
     operator: &serde_json::Value,
-    extension: Option<&std::path::Path>,
     plugin: &std::path::Path,
 ) -> anyhow::Result<serde_json::Value> {
     let mut settings = operator.clone();
@@ -233,21 +232,16 @@ pub(crate) fn pi_seat_settings(
     let packages = obj
         .entry("packages".to_string())
         .or_insert_with(|| serde_json::json!([]));
-    let Some(arr) = packages.as_array_mut() else {
-        return Ok(settings);
-    };
+    let arr = packages
+        .as_array_mut()
+        .ok_or_else(|| anyhow::anyhow!("pi settings packages is not an array"))?;
     arr.retain(|p| {
         !p.as_str()
             .is_some_and(|s| s.starts_with("npm:@sanity-labs/pi-mcp-events"))
     });
-    let mut wanted = vec![format!("path:{}", plugin.display())];
-    if let Some(extension) = extension {
-        wanted.push(format!("path:{}", extension.display()));
-    }
-    for want in wanted {
-        if !arr.iter().any(|p| p.as_str() == Some(want.as_str())) {
-            arr.push(serde_json::Value::String(want));
-        }
+    let want = format!("path:{}", plugin.display());
+    if !arr.iter().any(|p| p.as_str() == Some(want.as_str())) {
+        arr.push(serde_json::Value::String(want));
     }
     Ok(settings)
 }
@@ -3002,7 +2996,6 @@ mod pi_plugin_pin_tests {
         });
         let settings = super::pi_seat_settings(
             &operator,
-            None,
             std::path::Path::new("/data/flywheel/extensions/pi-mcp-events"),
         )
         .expect("settings");
@@ -3025,9 +3018,16 @@ mod pi_plugin_pin_tests {
             "unrelated packages stay"
         );
         assert!(
-            super::pi_seat_settings(&serde_json::json!([]), None, std::path::Path::new("/x"))
-                .is_err(),
+            super::pi_seat_settings(&serde_json::json!([]), std::path::Path::new("/x")).is_err(),
             "a non-object settings root is an error, never an empty object"
+        );
+        assert!(
+            super::pi_seat_settings(
+                &serde_json::json!({"packages": "not-an-array"}),
+                std::path::Path::new("/x"),
+            )
+            .is_err(),
+            "a non-array packages value is an error, never a silent empty seat"
         );
     }
 }

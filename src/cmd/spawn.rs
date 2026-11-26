@@ -1407,7 +1407,9 @@ pub(crate) struct SeatEventsSpec {
     pub toron_mcp_url: String,
     pub opencode_plugin_package: String,
     /// Operator pi settings, read at the edge; the plan stays pure.
-    pub pi_operator_settings: serde_json::Value,
+    /// Read at the spawn edge: Ok({}) means no operator settings file, Err is
+    /// an unset HOME, an IO error or a parse error and fails the seat open.
+    pub pi_operator_settings: Result<serde_json::Value, String>,
     /// Live-proof only: per-seat opt-in delivery log. Fleet seats get None.
     pub delivery_log: Option<std::path::PathBuf>,
 }
@@ -1562,6 +1564,11 @@ fn split_mail_watches_without_session_delivery(content: &mut serde_json::Value) 
 pub(crate) fn plan_seat_events(spec: &SeatEventsSpec) -> Vec<SeatEventsEffect> {
     use crate::harness_registry::{EventsClient, EventsPlugin};
 
+    // A bad operator settings read is decided at the edge; no door is wired.
+    if spec.pi_operator_settings.is_err() {
+        return Vec::new();
+    }
+
     let token_path = crate::events_tokens::token_path(&spec.state_dir, &spec.project, &spec.pin);
     let seat_root = spec
         .state_dir
@@ -1678,7 +1685,7 @@ pub(crate) fn plan_seat_events(spec: &SeatEventsSpec) -> Vec<SeatEventsEffect> {
                     });
                     effects.push(SeatEventsEffect::WritePiSeatSettings {
                         agent_dir: agent_dir.clone(),
-                        operator: spec.pi_operator_settings.clone(),
+                        operator: spec.pi_operator_settings.clone().unwrap_or_default(),
                         plugin: crate::harness_registry::pi_plugin_path(&spec.data_home),
                     });
                     effects.push(SeatEventsEffect::SetEnv {
@@ -1756,7 +1763,7 @@ pub(crate) fn interpret_seat_events<C: crate::events_tokens::TokenCli>(
                 plugin,
             } => {
                 let settings =
-                    hc::pi_seat_settings(operator, None, plugin).map_err(|e| format!("{e:#}"))?;
+                    hc::pi_seat_settings(operator, plugin).map_err(|e| format!("{e:#}"))?;
                 std::fs::write(
                     agent_dir.join("settings.json"),
                     format!(
@@ -1787,6 +1794,13 @@ pub(crate) fn prepare_seat_events<C: crate::events_tokens::TokenCli>(
     now_us: i64,
     pane_env: &mut BTreeMap<String, String>,
 ) {
+    if let Err(err) = &spec.pi_operator_settings {
+        eprintln!(
+            "flywheel: warn: seat events preparation for {} failed: {err}; using doorbell fallback",
+            spec.pin
+        );
+        return;
+    }
     let effects = plan_seat_events(spec);
     if let Err(err) = interpret_seat_events(cli, spec, &effects, now_us, pane_env) {
         eprintln!(
@@ -1810,7 +1824,10 @@ pub(crate) fn prepare_seat_events_before_launch<C: crate::events_tokens::TokenCl
 ) {
     let Some(pin) = pin else { return };
     let now_us = chrono::Utc::now().timestamp_micros();
-    let home = std::env::var("HOME").unwrap_or_default();
+    let Ok(home) = std::env::var("HOME") else {
+        eprintln!("flywheel: warn: HOME is unset; using doorbell fallback for {pin}");
+        return;
+    };
     let data_home = std::path::PathBuf::from(
         std::env::var("XDG_DATA_HOME").unwrap_or_else(|_| format!("{home}/.local/share")),
     );
@@ -1832,10 +1849,12 @@ pub(crate) fn prepare_seat_events_before_launch<C: crate::events_tokens::TokenCl
             ))
         });
     let pi_settings_path = std::path::Path::new(&home).join(".pi/agent/settings.json");
-    let pi_operator_settings = std::fs::read_to_string(&pi_settings_path)
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_else(|| serde_json::json!({}));
+    let pi_operator_settings = match std::fs::read_to_string(&pi_settings_path) {
+        Ok(text) => serde_json::from_str(&text)
+            .map_err(|e| format!("parse {}: {e}", pi_settings_path.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(serde_json::json!({})),
+        Err(e) => Err(format!("read {}: {e}", pi_settings_path.display())),
+    };
     let spec = SeatEventsSpec {
         project: project.to_string(),
         pin: pin.to_string(),
@@ -10164,10 +10183,10 @@ mod prepare_seat_events_tests {
             data_home: PathBuf::from("/data"),
             toron_mcp_url: "http://127.0.0.1:18080/mcp".to_string(),
             opencode_plugin_package: "/data/flywheel/plugins/opencode-mcp-events".to_string(),
-            pi_operator_settings: serde_json::json!({
+            pi_operator_settings: Ok(serde_json::json!({
                 "model": "seat-model",
                 "packages": ["npm:@sanity-labs/pi-mcp-events"],
-            }),
+            })),
             delivery_log: None,
         }
     }
@@ -10591,6 +10610,51 @@ mod prepare_seat_events_tests {
             agy_env,
             BTreeMap::from([("KEEP".to_string(), "1".to_string())]),
             "dir failure must leave pane_env clean for doorbell fallback"
+        );
+    }
+
+    #[test]
+    fn pi_settings_read_errors_fail_open_without_events_env() {
+        let _g = crate::config::lock_env();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state = dir.path().join("state");
+        let home = dir.path().join("home");
+        let agent = home.join(".pi/agent");
+        std::fs::create_dir_all(&agent).expect("agent dir");
+        unsafe {
+            std::env::set_var("HOME", &home);
+            std::env::set_var("XDG_DATA_HOME", dir.path().join("data"));
+            std::env::set_var("XDG_STATE_HOME", &state);
+        }
+        let cli = FakeMint::ok();
+
+        let mut missing_env = BTreeMap::new();
+        super::prepare_seat_events_before_launch(
+            &cli,
+            &state,
+            "pi",
+            "demo",
+            Some("PiMissing"),
+            &mut missing_env,
+        );
+        assert!(
+            missing_env.contains_key("PI_MCP_EVENTS_CONFIG"),
+            "a missing settings file means {{}} and still wires the door"
+        );
+
+        std::fs::write(agent.join("settings.json"), "{not json").expect("corrupt settings");
+        let mut corrupt_env = BTreeMap::new();
+        super::prepare_seat_events_before_launch(
+            &cli,
+            &state,
+            "pi",
+            "demo",
+            Some("PiCorrupt"),
+            &mut corrupt_env,
+        );
+        assert!(
+            corrupt_env.is_empty(),
+            "a corrupt settings file fails open with no events env: {corrupt_env:?}"
         );
     }
 

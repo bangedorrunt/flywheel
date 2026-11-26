@@ -6,6 +6,7 @@ TEST_FILTER=(
     pins_resolve_to_installed_plugin_copies
     seat_settings_drop_the_inherited_npm_package
     prepare_seat_events_plans_all_four_plugin_shapes_pure
+    pi_settings_read_errors_fail_open_without_events_env
 )
 
 mutation "C1  claude resolves back to the old wake plugin" \
@@ -32,6 +33,23 @@ mutation "C5  the inherited npm pi package is kept in seat settings" \
     find='        !p.as_str()
             .is_some_and(|s| s.starts_with("npm:@sanity-labs/pi-mcp-events"))' \
     replace='        p.as_str().is_none()'
+
+mutation "C7  non-array packages returns Ok instead of an error" \
+    file=src/hc.rs \
+    expect=seat_settings_drop_the_inherited_npm_package \
+    find='    let arr = packages
+        .as_array_mut()
+        .ok_or_else(|| anyhow::anyhow!("pi settings packages is not an array"))?;' \
+    replace='    let Some(arr) = packages.as_array_mut() else {
+        return Ok(settings);
+    };'
+
+mutation "C8  a corrupt settings file maps back to {}" \
+    file=src/cmd/spawn.rs \
+    expect=pi_settings_read_errors_fail_open_without_events_env \
+    find='        Ok(text) => serde_json::from_str(&text)
+            .map_err(|e| format!("parse {}: {e}", pi_settings_path.display())),' \
+    replace='        Ok(text) => Ok(serde_json::from_str(&text).unwrap_or_else(|_| serde_json::json!({}))),'
 
 mutation "C6  the pi seat agent dir effect is dropped" \
     file=src/cmd/spawn.rs \
