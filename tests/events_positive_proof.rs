@@ -342,25 +342,30 @@ fn plugin_delivery_verifier_accepts_positive_records_and_rejects_missing_or_fail
 }
 
 #[test]
-fn delivery_replay_counting_allows_one_repeat_but_not_full_replay_or_missing_mail() {
+fn delivery_replay_counting_uses_the_kill_point_and_a_delivery_log() {
     let sandbox = TestSandbox::new();
     let seat = sandbox.root().join("mcp-events-seats/replay");
     std::fs::create_dir_all(seat.join("state")).unwrap();
-    let state = seat.join("state/watch1.json");
+    std::fs::write(
+        seat.join("state/watch1.json"),
+        serde_json::json!({
+            "definition": { "name": "mail.addressed" },
+            "status": "active",
+            "stopped": false,
+            "cursor": "9",
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let log = seat.join("state/deliveries.jsonl");
 
-    let verify = |seen: &[&str]| -> (bool, String) {
-        std::fs::write(
-            &state,
-            serde_json::json!({
-                "definition": { "name": "mail.addressed" },
-                "status": "active",
-                "stopped": false,
-                "cursor": "9",
-                "seen": seen,
-            })
-            .to_string(),
-        )
-        .unwrap();
+    let verify = |delivered: &[&str]| -> (bool, String) {
+        let rows = delivered
+            .iter()
+            .map(|id| format!("{{\"mid\":\"{id}\"}}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        std::fs::write(&log, rows).unwrap();
         let out = sandbox
             .command(flywheel_bin())
             .args([
@@ -370,7 +375,14 @@ fn delivery_replay_counting_allows_one_repeat_but_not_full_replay_or_missing_mai
                 "--seat-dir",
             ])
             .arg(&seat)
-            .args(["--expected", "m1,m2"])
+            .args([
+                "--expected",
+                "m1,m2,m3",
+                "--pre-kill",
+                "m1,m2",
+                "--delivery-log",
+            ])
+            .arg(&log)
             .output()
             .expect("verify replay");
         (
@@ -379,16 +391,18 @@ fn delivery_replay_counting_allows_one_repeat_but_not_full_replay_or_missing_mai
         )
     };
 
-    let (ok, err) = verify(&["m1", "m2"]);
+    let (ok, err) = verify(&["m1", "m2", "m3"]);
     assert!(ok, "no repeats must pass: {err}");
-    let (ok, err) = verify(&["m1", "m2", "m1"]);
-    assert!(ok, "one repeat of the in-flight batch must pass: {err}");
-    let (ok, _) = verify(&["m1", "m2", "m1", "m2"]);
-    assert!(!ok, "a full replay from cursor 0 must fail");
-    let (ok, _) = verify(&["m1"]);
+    let (ok, err) = verify(&["m1", "m2", "m2", "m3"]);
+    assert!(ok, "one repeat of the last pre-kill mail must pass: {err}");
+    let (ok, _) = verify(&["m1", "m2", "m1", "m3"]);
+    assert!(!ok, "an earlier pre-kill mail must not repeat");
+    let (ok, _) = verify(&["m1", "m2", "m1", "m2", "m3"]);
+    assert!(!ok, "a replay of mails 1..k must fail");
+    let (ok, _) = verify(&["m1", "m3"]);
     assert!(!ok, "a missing mail must fail");
-    let (ok, _) = verify(&["m1", "m2", "m1", "m1"]);
-    assert!(!ok, "more than one repeat of a mail must fail");
+    let (ok, _) = verify(&["m1", "m2", "m2", "m2", "m3"]);
+    assert!(!ok, "more than one repeat must fail");
 }
 
 #[test]

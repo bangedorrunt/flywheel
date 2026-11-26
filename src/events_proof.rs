@@ -152,12 +152,19 @@ fn require_cursor_if_requested(
     Ok(cursor)
 }
 
-/// At-least-once delivery after an events client restart: every sent mail must
-/// appear, at most one of them may be replayed as the uncheckpointed in-flight
-/// batch, and a replay from cursor 0 (every mail repeated) is a failure.
-pub fn check_delivery_replay(seen: &[String], expected: &[String]) -> Result<usize> {
+/// At-least-once delivery after an events client restart. `pre_kill` are the
+/// mail ids delivered before the client died, in order; `expected` is every
+/// mail that must reach the seat. Only the last pre-kill batch was in flight at
+/// the kill, so only its last mail may arrive once more. A repeat of an earlier
+/// mail is a replay from cursor 0, and a missing mail is a loss.
+pub fn check_delivery_replay(
+    pre_kill: &[String],
+    expected: &[String],
+    delivered: &[String],
+) -> Result<usize> {
+    let in_flight = pre_kill.last().map(String::as_str);
     let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
-    for id in seen {
+    for id in delivered {
         *counts.entry(id.as_str()).or_insert(0) += 1;
     }
     let mut repeats = 0;
@@ -166,37 +173,34 @@ pub fn check_delivery_replay(seen: &[String], expected: &[String]) -> Result<usi
         if n == 0 {
             bail!("missing delivered mail: {mail}");
         }
+        if n > 1 && Some(mail.as_str()) != in_flight {
+            bail!("replay of a checkpointed mail: {mail}");
+        }
         if n > 2 {
             bail!("mail replayed more than once: {mail} (count={n})");
         }
         repeats += n - 1;
     }
-    if !expected.is_empty()
-        && expected
-            .iter()
-            .all(|mail| counts.get(mail.as_str()).copied() == Some(2))
-    {
-        bail!("full replay from cursor 0: every expected mail was delivered twice");
-    }
     Ok(repeats)
 }
 
-/// Mail ids recorded as `seen` in a seat's plugin state files, in path order.
-pub fn collect_seen_ids(seat_dir: &Path) -> Result<Vec<String>> {
-    let mut seen = Vec::new();
-    for sub in ["state", "data"] {
-        let dir = seat_dir.join(sub);
-        if !dir.is_dir() {
+/// Mail ids from a caller-supplied delivery log (one JSON row per delivery
+/// carrying `mid`). Plugin `seen` arrays are dedup sets, not delivery records.
+pub fn collect_delivery_ids(path: &Path) -> Result<Vec<String>> {
+    let raw = fs::read_to_string(path)
+        .with_context(|| format!("missing or unreadable delivery log: {}", path.display()))?;
+    let mut ids = Vec::new();
+    for (i, line) in raw.lines().enumerate() {
+        if line.trim().is_empty() {
             continue;
         }
-        for path in collect_json_files(&dir)? {
-            let doc = read_json_file(&path)?;
-            if let Some(ids) = doc.get("seen").and_then(Value::as_array) {
-                seen.extend(ids.iter().filter_map(Value::as_str).map(str::to_string));
-            }
+        let doc: Value = serde_json::from_str(line)
+            .with_context(|| format!("invalid delivery log row {} in {}", i + 1, path.display()))?;
+        if let Some(mid) = non_empty_str(doc.get("mid")) {
+            ids.push(mid);
         }
     }
-    Ok(seen)
+    Ok(ids)
 }
 
 fn verify_agy_bridge(seat_dir: &Path, require_cursor: bool) -> Result<DeliveryReceipt> {

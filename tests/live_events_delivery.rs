@@ -14,8 +14,9 @@
 //! 4. Kill an already-connected MCP client -> send second addressed mail ->
 //!    assert the doorbell **types a fallback ring** within
 //!    `EVENTS_ACK_BOUND_US` + sweep.
-//! 5. After the client restarts, assert the per-seat record repeats at most
-//!    the in-flight batch: no replay from cursor 0, no missing mail.
+//! 5. After the client restarts, count the doorbell journal's per-pin wake
+//!    rows: only the last mail delivered before the kill may repeat once,
+//!    no earlier mail may replay and no sent mail may be missing.
 //!
 //! Live carve-out (AGENTS.md): every `#[test]` here is `#[ignore]`d AND gated on
 //! `FLYWHEEL_LIVE_E2E=1`. Crews write and compile-check this file; only the
@@ -232,6 +233,58 @@ fn journal_lines(path: &Path) -> Vec<String> {
         .unwrap_or_default()
 }
 
+fn collect_mids(value: &serde_json::Value, out: &mut Vec<String>) {
+    match value {
+        serde_json::Value::Object(map) => {
+            if let Some(mid) = map.get("mid").and_then(serde_json::Value::as_str) {
+                out.push(mid.to_string());
+            }
+            for (key, val) in map {
+                if key == "mid" {
+                    continue;
+                }
+                if key == "line"
+                    && let Some(inner) = val.as_str()
+                    && let Ok(doc) = serde_json::from_str::<serde_json::Value>(inner)
+                {
+                    collect_mids(&doc, out);
+                } else {
+                    collect_mids(val, out);
+                }
+            }
+        }
+        serde_json::Value::Array(rows) => {
+            for row in rows {
+                collect_mids(row, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// A delivery log built from the doorbell journal's per-pin wake rows. Plugin
+/// `seen` arrays are dedup sets and cannot show a repeat after a restart.
+fn write_delivery_log(journal: &Path, pin: &str, out: &Path) {
+    let mut ids = Vec::new();
+    for line in journal_lines(journal) {
+        let Ok(doc) = serde_json::from_str::<serde_json::Value>(&line) else {
+            continue;
+        };
+        if !line.contains(pin) {
+            continue;
+        }
+        let mut row_ids = Vec::new();
+        collect_mids(&doc, &mut row_ids);
+        ids.extend(row_ids);
+    }
+    let body = ids
+        .iter()
+        .map(|id| format!("{{\"mid\":\"{id}\"}}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    std::fs::write(out, body).expect("write delivery log");
+}
+
 fn slice_rings_for_pin(lines: &[String], start_idx: usize, pin: &str, marker: &str) -> Vec<String> {
     lines
         .iter()
@@ -435,6 +488,12 @@ fn verify_one_harness(env: &LiveEnv, row: &HarnessProofRow) {
     // batch: never a replay from cursor 0, and no sent mail may be missing.
     let _restarted =
         wait_for_positive_delivery(env, plugin_kind, &seat_dir, Duration::from_secs(90));
+    let log_path = env.state_dir.join("journals").join(format!(
+        "events-delivery-{}-{}.jsonl",
+        sanitize_seg(&pin),
+        std::process::id()
+    ));
+    write_delivery_log(&journal_path, &pin, &log_path);
     let replay_raw = run_ok(
         Command::new(&env.flywheel_bin)
             .args([
@@ -444,7 +503,14 @@ fn verify_one_harness(env: &LiveEnv, row: &HarnessProofRow) {
                 "--seat-dir",
             ])
             .arg(&seat_dir)
-            .args(["--expected", &format!("{msg1},{msg2}")]),
+            .args([
+                "--expected",
+                &format!("{msg1},{msg2}"),
+                "--pre-kill",
+                &msg1,
+                "--delivery-log",
+            ])
+            .arg(&log_path),
         "verify replay after client restart",
     );
     let replay: serde_json::Value =

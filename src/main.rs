@@ -2333,6 +2333,10 @@ enum Commands {
         require_cursor: bool,
         #[arg(long, value_delimiter = ',')]
         expected: Vec<String>,
+        #[arg(long, value_delimiter = ',')]
+        pre_kill: Vec<String>,
+        #[arg(long)]
+        delivery_log: Option<PathBuf>,
     },
     /// internal: wake one seat through its harness API (bd-f888z). Resolves the
     /// pin's recorded session and calls the one dispatch seam; used by the live
@@ -4573,6 +4577,8 @@ fn main() {
             seat_dir,
             require_cursor,
             expected,
+            pre_kill,
+            delivery_log,
         }) => crate::events_proof::verify_plugin_delivery_record(
             plugin,
             seat_dir,
@@ -4581,8 +4587,12 @@ fn main() {
         .and_then(|receipt| {
             let mut out = serde_json::to_value(&receipt)?;
             if !expected.is_empty() {
-                let seen = crate::events_proof::collect_seen_ids(seat_dir)?;
-                let repeats = crate::events_proof::check_delivery_replay(&seen, expected)?;
+                let log = delivery_log.as_ref().ok_or_else(|| {
+                    anyhow!("--delivery-log is required with --expected; no plugin keeps a per-delivery record")
+                })?;
+                let delivered = crate::events_proof::collect_delivery_ids(log)?;
+                let repeats =
+                    crate::events_proof::check_delivery_replay(pre_kill, expected, &delivered)?;
                 out["repeats"] = json!(repeats);
             }
             print_json(&out);
