@@ -68,6 +68,7 @@ mod effect_journal;
 mod elm;
 mod events_bridge;
 mod events_client;
+mod events_proof;
 mod events_source;
 mod events_tokens;
 mod failure;
@@ -2315,6 +2316,22 @@ enum Commands {
         #[arg(long)]
         event_id: String,
     },
+    /// internal: print the data-driven HarnessSpec events manifest for live/CI proofs.
+    #[command(name = "__events-harness-specs", hide = true)]
+    __EventsHarnessSpecs {
+        #[arg(long)]
+        json: bool,
+    },
+    /// internal: verify a per-seat positive MCP Events plugin delivery record on disk.
+    #[command(name = "__events-verify-delivery", hide = true)]
+    __EventsVerifyDelivery {
+        #[arg(long)]
+        plugin: String,
+        #[arg(long)]
+        seat_dir: PathBuf,
+        #[arg(long)]
+        require_cursor: bool,
+    },
     /// internal: wake one seat through its harness API (bd-f888z). Resolves the
     /// pin's recorded session and calls the one dispatch seam; used by the live
     /// API-wake test. Prints the route taken and the derived msg id.
@@ -4533,6 +4550,35 @@ fn main() {
                 )),
             }
         }
+        Some(Commands::__EventsHarnessSpecs { json }) => {
+            let harnesses = crate::events_proof::harness_proof_specs();
+            if *json {
+                print_json(&json!({ "harnesses": harnesses }));
+            } else {
+                for spec in &harnesses {
+                    println!(
+                        "{}\t{}\t{}",
+                        spec.canonical,
+                        spec.events_client_mode,
+                        spec.plugin_kind.unwrap_or("-")
+                    );
+                }
+            }
+            Ok(())
+        }
+        Some(Commands::__EventsVerifyDelivery {
+            plugin,
+            seat_dir,
+            require_cursor,
+        }) => crate::events_proof::verify_plugin_delivery_record(
+            plugin,
+            seat_dir,
+            *require_cursor,
+        )
+        .and_then(|receipt| {
+            print_json(&serde_json::to_value(&receipt)?);
+            Ok(())
+        }),
         Some(Commands::__ExpectedReplies { project }) => {
             print_json(&json!({ "entries": state::load_expected_replies(project) }));
             Ok(())
