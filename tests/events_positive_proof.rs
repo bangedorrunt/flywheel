@@ -369,11 +369,14 @@ fn doorbell_core_models_ack_silence_toron_next_no_ring_and_kill_fallback() {
     // Phase 2: plugin delivered and agent ran toron next -> Sweep + ToronCursor past mail -> NO ring
     let past_1 = (t0 as u64) + EVENTS_ACK_BOUND_US + 1;
     let (parked, _) = tick(&deferred, &DoorbellMsg::Sweep { now_us: past_1 });
+    // Same-second mail stays unread until bd-686h gives toron a message id, so
+    // a confirmed read cursor must land in a later second.
+    let read_cursor = t0 + 2_000_000;
     let (after_read, a2) = tick(
         &parked,
         &DoorbellMsg::ToronCursor {
             pin: "SeatA".into(),
-            cursor_us: Some(t0),
+            cursor_us: Some(read_cursor),
             read_at_secs: past_1 / 1_000_000,
         },
     );
