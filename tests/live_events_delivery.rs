@@ -539,6 +539,16 @@ fn verify_one_harness(env: &LiveEnv, row: &HarnessProofRow) {
         "{plugin_kind}: missing cursor in positive receipt ({})",
         receipt.detail
     );
+    if plugin_kind == "pi_extension" {
+        let started_state = seat_dir.join("state");
+        assert!(
+            std::fs::read_dir(&started_state)
+                .ok()
+                .is_some_and(|mut rows| rows.next().is_some()),
+            "pi: the seat's stateDir stayed empty after the plugin started: {}",
+            started_state.display()
+        );
+    }
 
     std::thread::sleep(ack_window);
     let early_rings =

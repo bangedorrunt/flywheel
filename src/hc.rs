@@ -239,7 +239,9 @@ pub(crate) fn pi_seat_settings(
         !p.as_str()
             .is_some_and(|s| s.starts_with("npm:@sanity-labs/pi-mcp-events"))
     });
-    let want = format!("path:{}", plugin.display());
+    // Pi loads local packages from a plain path entry. The `path:` prefix is
+    // listed by `pi list` but never loads the extension (sandbox probe).
+    let want = plugin.display().to_string();
     if !arr.iter().any(|p| p.as_str() == Some(want.as_str())) {
         arr.push(serde_json::Value::String(want));
     }
@@ -3008,7 +3010,11 @@ mod pi_plugin_pin_tests {
                 .any(|p| p.starts_with("npm:@sanity-labs/pi-mcp-events")),
             "the seat copy must not inherit the npm package: {text:?}"
         );
-        assert!(text.contains(&"path:/data/flywheel/extensions/pi-mcp-events"));
+        assert!(text.contains(&"/data/flywheel/extensions/pi-mcp-events"));
+        assert!(
+            !text.contains(&"path:/data/flywheel/extensions/pi-mcp-events"),
+            "pi must load the pinned package from a plain path: {text:?}"
+        );
         assert!(
             !text.iter().any(|p| p.contains("pi-flywheel-events")),
             "one client per seat: {text:?}"

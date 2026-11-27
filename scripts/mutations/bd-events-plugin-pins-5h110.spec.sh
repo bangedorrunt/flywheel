@@ -63,6 +63,12 @@ mutation "C9  pi settings gate applies to every harness" \
     true
 }'
 
+mutation "C10 pi package source reverts to the unloaded path: prefix" \
+    file=src/hc.rs \
+    expect=seat_settings_drop_the_inherited_npm_package \
+    find='    let want = plugin.display().to_string();' \
+    replace='    let want = format!("path:{}", plugin.display());'
+
 mutation "C6  the pi seat agent dir effect is dropped" \
     file=src/cmd/spawn.rs \
     expect=prepare_seat_events_plans_all_four_plugin_shapes_pure \
