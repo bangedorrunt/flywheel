@@ -4218,16 +4218,18 @@ mod spawn_profile_plan_tests {
 
     #[test]
     fn opencode_session_mint_keeps_one_standalone_switch() {
-        let mut args = vec![
-            "--standalone".to_string(),
-            "--agent".to_string(),
-            "build".to_string(),
-        ];
+        let mut args = vec!["--agent".to_string(), "build".to_string()];
         assert!(mint_harness_session("opencode", &mut args).is_some());
         assert_eq!(
             args.iter().filter(|arg| *arg == "--standalone").count(),
             1,
-            "the common spawn path must carry exactly one standalone switch: {args:?}"
+            "the common spawn path must add exactly one standalone switch: {args:?}"
+        );
+        assert!(mint_harness_session("oc", &mut args).is_some());
+        assert_eq!(
+            args.iter().filter(|arg| *arg == "--standalone").count(),
+            1,
+            "a second mint must not duplicate the switch: {args:?}"
         );
     }
 
