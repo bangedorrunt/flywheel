@@ -55,7 +55,7 @@ relocate_agy_backups() { # move stale copies OUT of the plugins dir; never delet
   plugins="${HOME:?HOME must be set for the agy plugin target}/.gemini/config/plugins"
   [ -d "$plugins" ] || return 0
   for backup in "$plugins"/mcp-events.backup.*; do
-    [ -d "$backup" ] || continue
+    [ -e "$backup" ] || continue
     stamp="$(date +%Y%m%d%H%M%S)-$$"
     dest="$(backup_root)/agy/$stamp/$(basename "$backup")"
     mkdir -p "${dest%/*}"
@@ -77,6 +77,15 @@ relocate_legacy() { # data home — retired hooks/extensions must not stay loada
   done
 }
 
+move_agy_plugin_aside() { # one backup path for BOTH install paths
+  local dest="$1" backup
+  [ -d "$dest" ] || return 0
+  backup="$(backup_root)/agy/$(date +%Y%m%d%H%M%S)-$$/mcp-events"
+  mkdir -p "${backup%/*}"
+  mv "$dest" "$backup"
+  echo "plugin-pins: previous agy plugin moved to $backup"
+}
+
 install_prebuilt_plugins() { # src-root -> install-root (no git, no npm)
   local src="$1" root="$2" dest backup
   [ -d "$src" ] || {
@@ -92,12 +101,7 @@ install_prebuilt_plugins() { # src-root -> install-root (no git, no npm)
   if [ -d "$src/.gemini/config/plugins/mcp-events" ]; then
     dest="$(plugin_install_path "$root" agy-mcp-events)"
     mkdir -p "${dest%/*}"
-    if [ -d "$dest" ]; then
-      backup="$(backup_root)/agy/$(date +%Y%m%d%H%M%S)-$$/mcp-events"
-      mkdir -p "${backup%/*}"
-      mv "$dest" "$backup"
-      echo "plugin-pins: previous agy plugin moved to $backup"
-    fi
+    move_agy_plugin_aside "$dest"
     rm -rf "$dest"
     cp -R "$src/.gemini/config/plugins/mcp-events" "$dest"
   fi
@@ -135,10 +139,8 @@ build_plugin_pins() { # root
     src="$work/$(plugin_build_src "$name")"
     dest="$(plugin_install_path "$root" "$name")"
     mkdir -p "${dest%/*}"
-    if [ "$name" = "agy-mcp-events" ] && [ -d "$dest" ]; then
-      backup="$dest.backup.$(date +%Y%m%d%H%M%S)"
-      mv "$dest" "$backup"
-      echo "plugin-pins: previous agy plugin moved to $backup"
+    if [ "$name" = "agy-mcp-events" ]; then
+      move_agy_plugin_aside "$dest"
     fi
     rm -rf "$dest"
     cp -R "$src" "$dest"
@@ -172,7 +174,7 @@ check_plugin_pins() { # root — every copy must have both hooks in its bundle
   done
   plugins="${HOME:-}/.gemini/config/plugins"
   for backup in "$plugins"/mcp-events.backup.*; do
-    [ -d "$backup" ] || continue
+    [ -e "$backup" ] || continue
     echo "plugin-pins: agy backup still in plugins dir: $backup" >&2
     return 1
   done
@@ -192,6 +194,7 @@ if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
     lockfile) shift; require_lockfile "${1:?usage: plugin-pins.sh lockfile <archive-dir>}" ;;
     prebuilt-install) shift; install_prebuilt_plugins "$1" "${2:?usage: plugin-pins.sh prebuilt-install <src> <root>}" ;;
     relocate) shift; relocate_legacy "${1:?usage: plugin-pins.sh relocate <data-home>}"; relocate_agy_backups ;;
+    aside) shift; move_agy_plugin_aside "${1:?usage: plugin-pins.sh aside <dest>}" ;;
     *) echo "usage: plugin-pins.sh {build|check|lockfile|prebuilt-install|relocate} <dir>" >&2; exit 2 ;;
   esac
 fi

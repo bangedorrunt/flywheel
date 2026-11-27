@@ -391,6 +391,39 @@ fn proof_changed_file_tests_run_first() {
 /// bd-events-plugin-pins-5h110: the install check fails closed when a bundle
 /// is missing, and resolves agy under the injected HOME, never the real one.
 #[test]
+fn plugin_backup_goes_to_backup_root_not_plugins_dir() {
+    let sandbox = TestSandbox::new();
+    let home = sandbox.root().join("home");
+    let state = sandbox.root().join("state");
+    let data = sandbox.root().join("data");
+    let dest = home.join(".gemini/config/plugins/mcp-events");
+    std::fs::create_dir_all(&dest).expect("agy plugin dir");
+    std::fs::write(dest.join("old.txt"), "old").expect("old bundle");
+    let script = std::path::Path::new(root()).join("scripts/plugin-pins.sh");
+    let moved = Command::new("bash")
+        .arg(&script)
+        .arg("aside")
+        .arg(&dest)
+        .env("HOME", &home)
+        .env("XDG_STATE_HOME", &state)
+        .env("XDG_DATA_HOME", &data)
+        .output()
+        .expect("run plugin-pins aside");
+    assert!(
+        moved.status.success(),
+        "aside must move: {:?}",
+        String::from_utf8_lossy(&moved.stderr)
+    );
+    assert!(!dest.exists(), "the plugins dir holds no replaced copy");
+    let backup = state.join("flywheel/plugin-backups/agy");
+    let kept = std::fs::read_dir(&backup)
+        .expect("backup root")
+        .filter_map(std::result::Result::ok)
+        .any(|entry| entry.path().join("mcp-events").join("old.txt").is_file());
+    assert!(kept, "the old copy is kept under the backup root");
+}
+
+#[test]
 fn plugin_installs_report_and_relocate_same_name_copies() {
     let sandbox = TestSandbox::new();
     let home = sandbox.root().join("home");
