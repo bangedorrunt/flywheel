@@ -20,4 +20,4 @@ mutation "H2  the brain journals the drain ask but never answers it" \
     file=crates/doorbell-rt/src/brain.rs \
     expect=host_drain_read_past_the_row_drops_the_mail_wake \
     find='if let (Some(cursor_us), cursor_ids) = self.host.read_toron_cursor(pin) {' \
-    replace='if let (Some(cursor_us), _cursor_ids) = self.host.read_toron_cursor(pin).filter(|_| false) {'
+    replace='if let (Some(cursor_us), cursor_ids) = { let (_, ids) = self.host.read_toron_cursor(pin); (None::<i64>, ids) } {'
