@@ -7,6 +7,21 @@ use serde_json::Value;
 use std::fs;
 use std::path::Path;
 
+pub fn pinned_rev(root: &Path, name: &str) -> Option<String> {
+    let toml = fs::read_to_string(root.join("proof.toml")).ok()?;
+    let needle = format!("path = \"../{name}\"");
+    let mut lines = toml.lines();
+    while let Some(line) = lines.next() {
+        if line.trim() == needle {
+            return lines
+                .find_map(|line| line.trim().strip_prefix("rev = \""))?
+                .strip_suffix('"')
+                .map(str::to_string);
+        }
+    }
+    None
+}
+
 pub fn verify_opencode_load_marker(seat_dir: &Path, expected_rev: &str) -> Result<()> {
     let marker_path = seat_dir.join("state/load-marker.json");
     let raw = fs::read_to_string(&marker_path).with_context(|| {
@@ -36,6 +51,21 @@ mod tests {
     use super::*;
     use serde_json::json;
     use tempfile::TempDir;
+
+    #[test]
+    fn pinned_rev_reads_the_opencode_sibling_from_proof_toml() {
+        let dir = TempDir::new().unwrap();
+        fs::write(
+            dir.path().join("proof.toml"),
+            "[[sibling]]\npath = \"../opencode-mcp-events\"\nrev = \"abc123\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            pinned_rev(dir.path(), "opencode-mcp-events").as_deref(),
+            Some("abc123")
+        );
+        assert_eq!(pinned_rev(dir.path(), "missing-plugin"), None);
+    }
 
     #[test]
     fn opencode_load_marker_fails_on_mismatch_and_passes_on_pin() {
