@@ -46,6 +46,37 @@ plugin_build_src() { # name -> subdir inside the archive
   esac
 }
 
+backup_root() { # one place for agy backups and retired legacy installs
+  printf '%s/flywheel/plugin-backups' "${XDG_STATE_HOME:-$HOME/.local/state}"
+}
+
+relocate_agy_backups() { # move stale copies OUT of the plugins dir; never delete
+  local plugins backup dest stamp
+  plugins="${HOME:?HOME must be set for the agy plugin target}/.gemini/config/plugins"
+  [ -d "$plugins" ] || return 0
+  for backup in "$plugins"/mcp-events.backup.*; do
+    [ -d "$backup" ] || continue
+    stamp="$(date +%Y%m%d%H%M%S)-$$"
+    dest="$(backup_root)/agy/$stamp/$(basename "$backup")"
+    mkdir -p "${dest%/*}"
+    mv "$backup" "$dest"
+    echo "plugin-pins: moved agy backup to $dest"
+  done
+}
+
+relocate_legacy() { # data home — retired hooks/extensions must not stay loadable
+  local root="$1" src dest stamp
+  for src in "$root/flywheel/plugins/claude-flywheel" \
+             "$root/flywheel/extensions/pi-flywheel-events"; do
+    [ -d "$src" ] || continue
+    stamp="$(date +%Y%m%d%H%M%S)-$$"
+    dest="$(backup_root)/legacy/$stamp/$(basename "$src")"
+    mkdir -p "${dest%/*}"
+    mv "$src" "$dest"
+    echo "plugin-pins: moved stale legacy install to $dest"
+  done
+}
+
 install_prebuilt_plugins() { # src-root -> install-root (no git, no npm)
   local src="$1" root="$2" dest backup
   [ -d "$src" ] || {
@@ -53,6 +84,8 @@ install_prebuilt_plugins() { # src-root -> install-root (no git, no npm)
     return 1
   }
   mkdir -p "$root"
+  relocate_legacy "$root"
+  relocate_agy_backups
   if [ "$src" != "$root" ]; then
     cp -R "$src/." "$root/"
   fi
@@ -60,7 +93,8 @@ install_prebuilt_plugins() { # src-root -> install-root (no git, no npm)
     dest="$(plugin_install_path "$root" agy-mcp-events)"
     mkdir -p "${dest%/*}"
     if [ -d "$dest" ]; then
-      backup="$dest.backup.$(date +%Y%m%d%H%M%S)"
+      backup="$(backup_root)/agy/$(date +%Y%m%d%H%M%S)-$$/mcp-events"
+      mkdir -p "${backup%/*}"
       mv "$dest" "$backup"
       echo "plugin-pins: previous agy plugin moved to $backup"
     fi
@@ -73,6 +107,9 @@ install_prebuilt_plugins() { # src-root -> install-root (no git, no npm)
 build_plugin_pins() { # root
   local root="$1" name rev repo work src dest backup mirror
   [ -n "$root" ] || { echo "plugin-pins: empty data home" >&2; return 2; }
+  mkdir -p "$root"
+  relocate_legacy "$root"
+  relocate_agy_backups
   # A build ALWAYS archives and builds the pinned rev. Prebuilt copies are an
   # install-only path (install_prebuilt_plugins), never a build shortcut.
   work="$(mktemp -d "${TMPDIR:-/tmp}/flywheel-plugin-pins.XXXXXX")"
@@ -123,7 +160,7 @@ build_plugin_pins() { # root
 }
 
 check_plugin_pins() { # root — every copy must have both hooks in its bundle
-  local root="$1" name dest
+  local root="$1" name dest plugins backup legacy
   for name in $PLUGIN_NAMES; do
     dest="$(plugin_install_path "$root" "$name")"
     [ -d "$dest/dist" ] || { echo "plugin-pins: missing install $dest" >&2; return 1; }
@@ -131,7 +168,21 @@ check_plugin_pins() { # root — every copy must have both hooks in its bundle
       echo "plugin-pins: $name bundle has no tokenFile" >&2; return 1; }
     grep -Rqs 'MCP_EVENTS_DELIVERY_LOG' "$dest/dist" || {
       echo "plugin-pins: $name bundle has no delivery-log hook" >&2; return 1; }
+    echo "plugin-pins: $name loads from $dest"
   done
+  plugins="${HOME:-}/.gemini/config/plugins"
+  for backup in "$plugins"/mcp-events.backup.*; do
+    [ -d "$backup" ] || continue
+    echo "plugin-pins: agy backup still in plugins dir: $backup" >&2
+    return 1
+  done
+  for legacy in "$root/flywheel/plugins/claude-flywheel" \
+                "$root/flywheel/extensions/pi-flywheel-events"; do
+    [ -d "$legacy" ] || continue
+    echo "plugin-pins: stale legacy install still loadable: $legacy" >&2
+    return 1
+  done
+  echo "plugin-pins: backups and retired installs live outside the load paths"
 }
 
 if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
@@ -140,6 +191,7 @@ if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
     check) shift; check_plugin_pins "${1:?usage: plugin-pins.sh check <data-home>}" ;;
     lockfile) shift; require_lockfile "${1:?usage: plugin-pins.sh lockfile <archive-dir>}" ;;
     prebuilt-install) shift; install_prebuilt_plugins "$1" "${2:?usage: plugin-pins.sh prebuilt-install <src> <root>}" ;;
-    *) echo "usage: plugin-pins.sh {build|check|lockfile|prebuilt-install} <dir>" >&2; exit 2 ;;
+    relocate) shift; relocate_legacy "${1:?usage: plugin-pins.sh relocate <data-home>}"; relocate_agy_backups ;;
+    *) echo "usage: plugin-pins.sh {build|check|lockfile|prebuilt-install|relocate} <dir>" >&2; exit 2 ;;
   esac
 fi

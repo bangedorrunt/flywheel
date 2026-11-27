@@ -1640,6 +1640,21 @@ pub(crate) fn plan_seat_events(spec: &SeatEventsSpec) -> Vec<SeatEventsEffect> {
                     });
                 }
                 EventsPlugin::ClaudePlugin { .. } => {
+                    // A seat must not read the operator's ~/.claude settings:
+                    // a same-name global plugin wins over --plugin-dir and
+                    // either shadows the pinned copy or double-delivers.
+                    let claude_config_dir = spec
+                        .state_dir
+                        .join("claude-config")
+                        .join(sanitize_seat_segment(&spec.project))
+                        .join(sanitize_seat_segment(&spec.pin));
+                    effects.push(SeatEventsEffect::EnsureDir {
+                        path: claude_config_dir.clone(),
+                    });
+                    effects.push(SeatEventsEffect::SetEnv {
+                        key: "CLAUDE_CONFIG_DIR",
+                        value: claude_config_dir.display().to_string(),
+                    });
                     let mut content = toron_events_config(
                         &spec.project,
                         &spec.toron_mcp_url,
@@ -10234,6 +10249,30 @@ mod prepare_seat_events_tests {
         let mut live = fleet.clone();
         live.delivery_log = Some(PathBuf::from("/logs/proj-FleetPin.jsonl"));
         assert!(has_flag(&live), "the live proof seat opts in");
+    }
+
+    #[test]
+    fn claude_seat_isolates_the_global_config_dir() {
+        let spec = test_spec(
+            &PathBuf::from("/state"),
+            "CcSeat",
+            EventsClient::Plugin(EventsPlugin::ClaudePlugin {
+                plugin_rel_dir: "flywheel/plugins/claude-mcp-events",
+            }),
+        );
+        let effects = plan_seat_events(&spec);
+        let config_dir = effects.iter().find_map(|effect| match effect {
+            SeatEventsEffect::SetEnv {
+                key: "CLAUDE_CONFIG_DIR",
+                value,
+            } => Some(value.clone()),
+            _ => None,
+        });
+        assert_eq!(
+            config_dir.as_deref(),
+            Some("/state/claude-config/proj/CcSeat"),
+            "the seat must not read the operator's ~/.claude plugins"
+        );
     }
 
     #[test]

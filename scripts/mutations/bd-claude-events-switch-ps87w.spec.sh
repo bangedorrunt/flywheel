@@ -21,7 +21,8 @@ mutation "C1  claude row reverts to ClaudeLegacyHook" \
 mutation "C2  claude plan drops the split into two watches" \
     file=src/cmd/spawn.rs \
     expect=prepare_seat_events_claude_and_pi_live_registry_use_two_watches_without_session_delivery \
-    find='                EventsPlugin::ClaudePlugin { .. } => {
+    find='                    value: claude_config_dir.display().to_string(),
+                    });
                     let mut content = toron_events_config(
                         &spec.project,
                         &spec.toron_mcp_url,
@@ -31,7 +32,8 @@ mutation "C2  claude plan drops the split into two watches" \
                         false,
                     );
                     split_mail_watches_without_session_delivery(&mut content);' \
-    replace='                EventsPlugin::ClaudePlugin { .. } => {
+    replace='                    value: claude_config_dir.display().to_string(),
+                    });
                     let content = toron_events_config(
                         &spec.project,
                         &spec.toron_mcp_url,
@@ -44,13 +46,15 @@ mutation "C2  claude plan drops the split into two watches" \
 mutation "C3  claude plan drops the token file" \
     file=src/cmd/spawn.rs \
     expect=prepare_seat_events_claude_and_pi_live_registry_use_two_watches_without_session_delivery \
-    find='                EventsPlugin::ClaudePlugin { .. } => {
+    find='                    value: claude_config_dir.display().to_string(),
+                    });
                     let mut content = toron_events_config(
                         &spec.project,
                         &spec.toron_mcp_url,
                         &seat_state_dir,
                         Some(&token_path),' \
-    replace='                EventsPlugin::ClaudePlugin { .. } => {
+    replace='                    value: claude_config_dir.display().to_string(),
+                    });
                     let mut content = toron_events_config(
                         &spec.project,
                         &spec.toron_mcp_url,

@@ -391,6 +391,103 @@ fn proof_changed_file_tests_run_first() {
 /// bd-events-plugin-pins-5h110: the install check fails closed when a bundle
 /// is missing, and resolves agy under the injected HOME, never the real one.
 #[test]
+fn plugin_installs_report_and_relocate_same_name_copies() {
+    let sandbox = TestSandbox::new();
+    let home = sandbox.root().join("home");
+    let data = sandbox.root().join("data");
+    let state = sandbox.root().join("state");
+    let script = std::path::Path::new(root()).join("scripts/plugin-pins.sh");
+
+    let write_bundle = |dir: &std::path::Path| {
+        let dist = dir.join("dist");
+        std::fs::create_dir_all(&dist).expect("bundle dist");
+        std::fs::write(
+            dist.join("index.js"),
+            "// tokenFile and MCP_EVENTS_DELIVERY_LOG hooks\n",
+        )
+        .expect("bundle js");
+    };
+    for rel in [
+        "flywheel/plugins/claude-mcp-events",
+        "flywheel/extensions/pi-mcp-events",
+        "flywheel/plugins/opencode-mcp-events",
+    ] {
+        write_bundle(&data.join(rel));
+    }
+    let agy = home.join(".gemini/config/plugins/mcp-events");
+    write_bundle(&agy);
+    let backup = home.join(".gemini/config/plugins/mcp-events.backup.20261127120000");
+    write_bundle(&backup);
+    let legacy_claude = data.join("flywheel/plugins/claude-flywheel");
+    write_bundle(&legacy_claude);
+    let legacy_pi = data.join("flywheel/extensions/pi-flywheel-events");
+    write_bundle(&legacy_pi);
+
+    let run = |verb: &str| {
+        Command::new("bash")
+            .arg(&script)
+            .arg(verb)
+            .arg(&data)
+            .env("HOME", &home)
+            .env("XDG_DATA_HOME", &data)
+            .env("XDG_STATE_HOME", &state)
+            .output()
+            .expect("run plugin-pins")
+    };
+    let bad = run("check");
+    assert!(
+        !bad.status.success(),
+        "a backup in the plugins dir must fail the check"
+    );
+    assert!(
+        String::from_utf8_lossy(&bad.stderr).contains("backup still in plugins dir"),
+        "the failure names the clash: {:?}",
+        String::from_utf8_lossy(&bad.stderr)
+    );
+
+    let moved = run("relocate");
+    assert!(
+        moved.status.success(),
+        "relocate must move, not delete: {:?}",
+        String::from_utf8_lossy(&moved.stderr)
+    );
+    assert!(!backup.exists(), "the agy backup left the plugins dir");
+    assert!(
+        !legacy_claude.exists(),
+        "the legacy claude hook left the load path"
+    );
+    assert!(
+        !legacy_pi.exists(),
+        "the legacy pi extension left the load path"
+    );
+    assert!(
+        state.join("flywheel/plugin-backups/agy").is_dir(),
+        "the agy backup is kept in the backup area"
+    );
+
+    let good = run("check");
+    assert!(
+        good.status.success(),
+        "check passes after relocation: {:?}",
+        String::from_utf8_lossy(&good.stderr)
+    );
+    let out = String::from_utf8_lossy(&good.stdout);
+    for name in [
+        "claude-mcp-events",
+        "pi-mcp-events",
+        "opencode-mcp-events",
+        "mcp-events",
+    ] {
+        assert!(
+            out.contains(name),
+            "check reports the loaded copy {name}: {out}"
+        );
+    }
+}
+
+/// bd-events-plugin-pins-5h110: the install check fails closed when a bundle
+/// is missing, and resolves agy under the injected HOME, never the real one.
+#[test]
 fn proof_plugin_installs_fail_fast_on_a_missing_bundle() {
     let sandbox = TestSandbox::new();
     let home = sandbox.root().join("home");
