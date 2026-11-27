@@ -408,7 +408,11 @@ do_plugins() {
     printf 'dry-run: build pinned events plugins into %s\n' "$root"
     return 0
   fi
-  build_plugin_pins "$root"
+  if [ -n "${FLYWHEEL_PLUGIN_PREBUILT:-}" ]; then
+    install_prebuilt_plugins "$FLYWHEEL_PLUGIN_PREBUILT" "$root"
+  else
+    build_plugin_pins "$root"
+  fi
 }
 
 do_install() {

@@ -73,10 +73,8 @@ install_prebuilt_plugins() { # src-root -> install-root (no git, no npm)
 build_plugin_pins() { # root
   local root="$1" name rev repo work src dest backup mirror
   [ -n "$root" ] || { echo "plugin-pins: empty data home" >&2; return 2; }
-  if [ -n "${FLYWHEEL_PLUGIN_PREBUILT:-}" ]; then
-    install_prebuilt_plugins "$FLYWHEEL_PLUGIN_PREBUILT" "$root"
-    return
-  fi
+  # A build ALWAYS archives and builds the pinned rev. Prebuilt copies are an
+  # install-only path (install_prebuilt_plugins), never a build shortcut.
   work="$(mktemp -d "${TMPDIR:-/tmp}/flywheel-plugin-pins.XXXXXX")"
   for name in $PLUGIN_NAMES; do
     rev="$(plugin_pin "$name")"
@@ -141,6 +139,7 @@ if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
     build) shift; build_plugin_pins "${1:?usage: plugin-pins.sh build <data-home>}" ;;
     check) shift; check_plugin_pins "${1:?usage: plugin-pins.sh check <data-home>}" ;;
     lockfile) shift; require_lockfile "${1:?usage: plugin-pins.sh lockfile <archive-dir>}" ;;
-    *) echo "usage: plugin-pins.sh {build|check|lockfile} <dir>" >&2; exit 2 ;;
+    prebuilt-install) shift; install_prebuilt_plugins "$1" "${2:?usage: plugin-pins.sh prebuilt-install <src> <root>}" ;;
+    *) echo "usage: plugin-pins.sh {build|check|lockfile|prebuilt-install} <dir>" >&2; exit 2 ;;
   esac
 fi

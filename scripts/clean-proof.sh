@@ -497,11 +497,6 @@ elif [ -d "$ROOT/../claude-mcp-events" ] && [ -d "$ROOT/../pi-mcp-events" ] &&
 else
   echo "clean-proof: plugin sibling repos absent; plugin-pins step skipped" >&2
 fi
-# Later steps that drive stack.sh install reuse these exact built copies;
-# never rebuild from the export's archived siblings (no .git).
-if [ -z "$FAILED_STEP" ] && [ -n "${PLUGIN_DATA:-}" ]; then
-  export FLYWHEEL_PLUGIN_PREBUILT="$PLUGIN_DATA"
-fi
 # bd-p7oim: fail on a changed file's test before the long suite starts.
 [ -n "$FAILED_STEP" ] || run_changed_file_tests || true
 # bd-jp9z1.5: the suite now executes the tests/ targets, and

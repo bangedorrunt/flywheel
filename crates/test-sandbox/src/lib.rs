@@ -146,6 +146,14 @@ impl TestSandbox {
             saved.push(((*key).to_string(), std::env::var_os(key)));
             unsafe { std::env::remove_var(key) };
         }
+        // Proof-only plugin settings must never reach an in-process test;
+        // `command()` already clears env for spawned children.
+        for (key, value) in std::env::vars_os() {
+            if key.to_string_lossy().starts_with("FLYWHEEL_PLUGIN_") {
+                saved.push((key.to_string_lossy().into_owned(), Some(value)));
+                unsafe { std::env::remove_var(&key) };
+            }
+        }
         SandboxScope {
             saved,
             _lock: guard,
@@ -182,6 +190,30 @@ impl Drop for SandboxScope {
                 Some(v) => unsafe { std::env::set_var(&key, v) },
                 None => unsafe { std::env::remove_var(&key) },
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn scope_drops_plugin_proof_env() {
+        let sandbox = super::TestSandbox::new();
+        unsafe {
+            std::env::set_var("FLYWHEEL_PLUGIN_PREBUILT", "/proof/only/prebuilt");
+        }
+        let scope = sandbox.scope();
+        assert!(
+            std::env::var_os("FLYWHEEL_PLUGIN_PREBUILT").is_none(),
+            "a sandboxed test must not inherit the proof's prebuilt root"
+        );
+        drop(scope);
+        assert_eq!(
+            std::env::var_os("FLYWHEEL_PLUGIN_PREBUILT").as_deref(),
+            Some(std::ffi::OsStr::new("/proof/only/prebuilt"))
+        );
+        unsafe {
+            std::env::remove_var("FLYWHEEL_PLUGIN_PREBUILT");
         }
     }
 }
