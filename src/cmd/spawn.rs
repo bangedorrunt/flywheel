@@ -1938,6 +1938,11 @@ pub(crate) fn mint_harness_session(kind: &str, args: &mut Vec<String>) -> Option
     else {
         return None;
     };
+    if crate::harness_registry::canonical(kind) == "opencode"
+        && !args.iter().any(|arg| arg == "--standalone")
+    {
+        args.insert(0, "--standalone".to_string());
+    }
     let id = if crate::harness_registry::canonical(kind) == "opencode" {
         opencode_session_id()
     } else {
@@ -4211,6 +4216,21 @@ mod spawn_profile_plan_tests {
         assert_eq!(args, vec!["--agent", "build"]);
     }
 
+    #[test]
+    fn opencode_session_mint_keeps_one_standalone_switch() {
+        let mut args = vec![
+            "--standalone".to_string(),
+            "--agent".to_string(),
+            "build".to_string(),
+        ];
+        assert!(mint_harness_session("opencode", &mut args).is_some());
+        assert_eq!(
+            args.iter().filter(|arg| *arg == "--standalone").count(),
+            1,
+            "the common spawn path must carry exactly one standalone switch: {args:?}"
+        );
+    }
+
     /// bd-f888z: opencode seats get a unique `ses-` session minted into argv,
     /// recorded on the entry; other harnesses are untouched.
     #[test]
@@ -4218,7 +4238,17 @@ mod spawn_profile_plan_tests {
         let mut args = vec!["--agent".to_string(), "build".to_string()];
         let sid = mint_harness_session("opencode", &mut args).expect("opencode session");
         assert!(sid.starts_with("ses-"), "{sid}");
-        assert_eq!(args, vec!["--agent", "build", "--session", sid.as_str()]);
+        assert_eq!(
+            args,
+            vec![
+                "--standalone",
+                "--agent",
+                "build",
+                "--session",
+                sid.as_str()
+            ],
+            "opencode must own its server so the seat's plugin config is the server's config"
+        );
         let second = mint_harness_session("oc", &mut args).expect("alias session");
         assert_ne!(sid, second, "each seat gets a unique session");
 
