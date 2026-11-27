@@ -618,4 +618,42 @@ mod tests {
         assert!(verify_plugin_delivery_record("pi_extension", &pi, true).is_ok());
         assert!(verify_plugin_delivery_record("nonexistent", &pi, false).is_err());
     }
+
+    #[test]
+    fn opencode_verifier_accepts_the_plugin_state_dir_snapshot() {
+        let dir = TempDir::new().unwrap();
+        let seat = dir.path().join("seat");
+        fs::create_dir_all(seat.join("state")).unwrap();
+        fs::write(
+            seat.join("state/7c1b.json"),
+            json!({
+                "version": 1,
+                "directory": "/tmp/seat",
+                "definition": {
+                    "id": "mail-addressed-urgent",
+                    "server": "toron",
+                    "name": "mail.addressed",
+                    "arguments": { "project": "e2e" },
+                    "mode": "push",
+                    "autoMode": false,
+                    "configured": true,
+                    "modeConfigured": true,
+                    "sessionDelivery": "steer",
+                    "payload": "full",
+                    "maxEvents": 50
+                },
+                "cursor": null,
+                "pending": [],
+                "seen": [],
+                "stopped": false,
+                "status": "active"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let receipt = verify_plugin_delivery_record("opencode_inline", &seat, false).unwrap();
+        assert_eq!(receipt.plugin, "opencode_inline");
+        assert!(receipt.detail.contains("watch=mail.addressed"));
+        assert!(verify_plugin_delivery_record("opencode_inline", &seat, true).is_err());
+    }
 }
