@@ -12,6 +12,18 @@ pass() { echo "PASS: $*"; }
 mkdir -p "$TMP/home/Library/LaunchAgents" "$TMP/state" "$TMP/config" \
   "$TMP/cargo" "$TMP/fakeshim" "$TMP/bin" "$TMP/src"
 : >"$TMP/src/Cargo.toml"
+
+# stack.sh install uses a prebuilt plugin root in exports (no plugin .git).
+PREBUILT="$TMP/prebuilt"
+for rel in \
+  flywheel/plugins/claude-mcp-events/dist/bridge.mjs \
+  flywheel/extensions/pi-mcp-events/dist/index.js \
+  flywheel/plugins/opencode-mcp-events/dist/index.js \
+  .gemini/config/plugins/mcp-events/dist/bridge.mjs
+do
+  mkdir -p "$PREBUILT/${rel%/*}"
+  printf '// tokenFile MCP_EVENTS_DELIVERY_LOG\n' >"$PREBUILT/$rel"
+done
 PLIST="$TMP/home/Library/LaunchAgents/com.toron.logrotate.plist"
 printf '<string>cp "$f" "$f.1" && : > "$f"</string>\n' >"$PLIST"
 
@@ -49,6 +61,7 @@ set +e
 out="$(env -i HOME="$TMP/home" XDG_STATE_HOME="$TMP/state" XDG_CONFIG_HOME="$TMP/config" \
   CARGO_INSTALL_ROOT="$TMP/cargo" CARGO_CMD=cargo FLYWHEEL_SOURCE="$TMP/src" \
   DOORBELL_URL="http://127.0.0.1:1" \
+  FLYWHEEL_PLUGIN_PREBUILT="${FLYWHEEL_PLUGIN_PREBUILT:-$PREBUILT}" \
   PATH="$PATH_VALUE" bash "$ROOT/scripts/stack.sh" install --operator --no-restart \
   --no-codesign --skip-toron 2>&1)"
 install_rc=$?

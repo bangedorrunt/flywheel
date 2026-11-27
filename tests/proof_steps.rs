@@ -506,6 +506,7 @@ fn proof_plugin_build_uses_the_real_repo_root_and_names_a_missing_rev() {
         .arg("build")
         .arg(sandbox.root().join("data"))
         .env("CLEAN_PROOF_REPO_ROOT", &real_root)
+        .env_remove("FLYWHEEL_PLUGIN_PREBUILT")
         .output()
         .expect("run plugin-pins build");
     let stderr = String::from_utf8_lossy(&out.stderr);

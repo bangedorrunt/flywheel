@@ -46,9 +46,37 @@ plugin_build_src() { # name -> subdir inside the archive
   esac
 }
 
+install_prebuilt_plugins() { # src-root -> install-root (no git, no npm)
+  local src="$1" root="$2" dest backup
+  [ -d "$src" ] || {
+    echo "plugin-pins: prebuilt root missing: $src" >&2
+    return 1
+  }
+  mkdir -p "$root"
+  if [ "$src" != "$root" ]; then
+    cp -R "$src/." "$root/"
+  fi
+  if [ -d "$src/.gemini/config/plugins/mcp-events" ]; then
+    dest="$(plugin_install_path "$root" agy-mcp-events)"
+    mkdir -p "${dest%/*}"
+    if [ -d "$dest" ]; then
+      backup="$dest.backup.$(date +%Y%m%d%H%M%S)"
+      mv "$dest" "$backup"
+      echo "plugin-pins: previous agy plugin moved to $backup"
+    fi
+    rm -rf "$dest"
+    cp -R "$src/.gemini/config/plugins/mcp-events" "$dest"
+  fi
+  check_plugin_pins "$root"
+}
+
 build_plugin_pins() { # root
-  local root="$1" name rev repo work src dest backup
+  local root="$1" name rev repo work src dest backup mirror
   [ -n "$root" ] || { echo "plugin-pins: empty data home" >&2; return 2; }
+  if [ -n "${FLYWHEEL_PLUGIN_PREBUILT:-}" ]; then
+    install_prebuilt_plugins "$FLYWHEEL_PLUGIN_PREBUILT" "$root"
+    return
+  fi
   work="$(mktemp -d "${TMPDIR:-/tmp}/flywheel-plugin-pins.XXXXXX")"
   for name in $PLUGIN_NAMES; do
     rev="$(plugin_pin "$name")"
@@ -79,6 +107,16 @@ build_plugin_pins() { # root
     fi
     rm -rf "$dest"
     cp -R "$src" "$dest"
+    if [ "$name" = "agy-mcp-events" ]; then
+      # A transport mirror so a prebuilt data home can install agy under a
+      # different HOME without rebuilding.
+      mirror="$root/.gemini/config/plugins/mcp-events"
+      if [ "$mirror" != "$dest" ]; then
+        mkdir -p "${mirror%/*}"
+        rm -rf "$mirror"
+        cp -R "$dest" "$mirror"
+      fi
+    fi
     rm -rf "$work"
     work="$(mktemp -d "${TMPDIR:-/tmp}/flywheel-plugin-pins.XXXXXX")"
   done

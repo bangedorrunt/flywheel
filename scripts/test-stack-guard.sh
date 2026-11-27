@@ -19,6 +19,18 @@ mkdir -p "$TMP/home" "$TMP/state" "$TMP/config" "$TMP/cargo" "$TMP/toron" \
   "$TMP/bin" "$TMP/src" "$TMP/fakeshim"
 : >"$TMP/src/Cargo.toml"
 
+# stack.sh install uses a prebuilt plugin root in exports (no plugin .git).
+PREBUILT="$TMP/prebuilt"
+for rel in \
+  flywheel/plugins/claude-mcp-events/dist/bridge.mjs \
+  flywheel/extensions/pi-mcp-events/dist/index.js \
+  flywheel/plugins/opencode-mcp-events/dist/index.js \
+  .gemini/config/plugins/mcp-events/dist/bridge.mjs
+do
+  mkdir -p "$PREBUILT/${rel%/*}"
+  printf '// tokenFile MCP_EVENTS_DELIVERY_LOG\n' >"$PREBUILT/$rel"
+done
+
 # The test binary answers the guard; a stub `flywheel` simulates an installed
 # binary too OLD to know the verb (fail closed) in its own case below.
 ln -sf "$FW" "$TMP/bin/flywheel"
@@ -50,6 +62,7 @@ install_case() { # label, PATH, extra env..., args...
       FLYWHEEL_SOURCE="$TMP/src" \
       PATH="$path" \
       SHIM_LOG="$TMP/shim.log" \
+      FLYWHEEL_PLUGIN_PREBUILT="${FLYWHEEL_PLUGIN_PREBUILT:-$PREBUILT}" \
       "$@" \
       bash "$ROOT/scripts/stack.sh" install \
       --no-restart --no-codesign --skip-toron 2>&1
@@ -110,6 +123,7 @@ out="$(
     TORON_DATA_DIR="$TMP/toron" TORON_MCP_DATA_DIR="$TMP/toron" \
     CARGO_INSTALL_ROOT="$TMP/cargo" CARGO_CMD=cargo FLYWHEEL_SOURCE="$TMP/src" \
     AGENT_NAME=CrewPin FLYWHEEL_PANE=1 \
+    FLYWHEEL_PLUGIN_PREBUILT="${FLYWHEEL_PLUGIN_PREBUILT:-$PREBUILT}" \
     PATH="$TMP/fakeshim:$TMP/bin:/usr/bin:/bin" SHIM_LOG="$TMP/shim.log" \
     bash "$ROOT/scripts/stack.sh" install \
     --operator --no-restart --no-codesign --skip-toron 2>&1
