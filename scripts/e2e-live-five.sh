@@ -210,6 +210,11 @@ cleanup() {
     fi
     if [ "$KEEP" = 0 ]; then
         retire_throwaway_project "$PROJECT"
+        case "$PROJECT" in
+            *-events) EVENTS_PROJECT="$PROJECT" ;;
+            *) EVENTS_PROJECT="$PROJECT-events" ;;
+        esac
+        retire_throwaway_project "$EVENTS_PROJECT"
     fi
     if [ -n "$PLANE_SESSION" ] && [ "$KEEP" = 0 ]; then
         "$REX_BIN" kill "$PLANE_SESSION" >/dev/null 2>&1 || true

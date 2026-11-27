@@ -28,6 +28,7 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 const SWEEP_MARGIN: Duration = Duration::from_secs(12);
+const LIVE_SENDER: &str = "CobaltRidge";
 
 #[derive(Debug, Deserialize)]
 struct HarnessManifest {
@@ -86,7 +87,6 @@ const LIVE_PROFILES: &[SeatLiveProfile] = &[
 
 struct LiveEnv {
     project: String,
-    sender: String,
     state_dir: PathBuf,
     flywheel_bin: String,
     toron_bin: String,
@@ -98,17 +98,12 @@ fn live_env() -> Option<LiveEnv> {
         return None;
     }
     let var = |k: &str| std::env::var(k).ok().filter(|v| !v.trim().is_empty());
-    // bd-events-plugin-pins-5h110: this suite owns its project so the other
-    // --five tests (notably live_opencode_api_wake) cannot leave an empty
-    // workspace that blocks spawn. An explicit `*-events` project is kept as-is.
     let base_project = var("FLYWHEEL_LIVE_PROJECT")?;
     let project = if base_project.ends_with("-events") {
         base_project
     } else {
         format!("{base_project}-events")
     };
-    let sender = var("FLYWHEEL_LIVE_AS")
-        .unwrap_or_else(|| panic!("FLYWHEEL_LIVE_AS must name the live sender identity"));
     let state_dir = var("FLYWHEEL_LIVE_STATE_DIR")
         .map(PathBuf::from)
         .or_else(|| {
@@ -134,7 +129,6 @@ fn live_env() -> Option<LiveEnv> {
         .unwrap_or_default();
     Some(LiveEnv {
         project,
-        sender,
         state_dir,
         flywheel_bin,
         toron_bin,
@@ -230,9 +224,7 @@ fn wait_for_positive_delivery(
     );
 }
 
-/// bd-events-plugin-pins-5h110: addressed mail, never pane keystrokes. A fresh
-/// seat is not at a clean prompt, so `flywheel send` types into it and every
-/// harness answers "deferred" or "prompt refused" before delivery is tested.
+/// Addressed mail only: pane keystrokes make a fresh seat refuse its prompt.
 fn send_addressed_mail(env: &LiveEnv, pin: &str, marker: &str, label: &str) {
     run_ok(
         Command::new(&env.flywheel_bin).args([
@@ -241,7 +233,7 @@ fn send_addressed_mail(env: &LiveEnv, pin: &str, marker: &str, label: &str) {
             "--project",
             env.project.as_str(),
             "--as",
-            env.sender.as_str(),
+            LIVE_SENDER,
             "--to",
             pin,
             "--subject",
@@ -253,10 +245,7 @@ fn send_addressed_mail(env: &LiveEnv, pin: &str, marker: &str, label: &str) {
     );
 }
 
-/// The plugin must be subscribed before the first mail; otherwise the message
-/// has no events client to deliver it and the receipt wait times out for the
-/// wrong reason. Reuse the verifier's connected-state checks, without the
-/// `--require-cursor` flag that only exists after a delivery.
+/// Wait for a live subscription before the first mail, without requiring a cursor.
 fn wait_for_plugin_connected(
     env: &LiveEnv,
     plugin_kind: &str,
@@ -368,6 +357,18 @@ fn verify_one_harness(env: &LiveEnv, row: &HarnessProofRow) {
         .find(|p| p.canonical == row.canonical)
         .unwrap_or_else(|| panic!("no LIVE_PROFILES entry for {}", row.canonical));
 
+    run_ok(
+        Command::new(&env.toron_bin).args([
+            "agent",
+            "bootstrap",
+            "--project",
+            env.project.as_str(),
+            "--as",
+            LIVE_SENDER,
+        ]),
+        "toron agent bootstrap sender",
+    );
+
     let delivery_dir = env.state_dir.join("delivery-logs");
     std::fs::create_dir_all(&delivery_dir).expect("delivery log dir");
     let spawned_raw = run_ok(
@@ -403,6 +404,62 @@ fn verify_one_harness(env: &LiveEnv, row: &HarnessProofRow) {
         .or_else(|| seat["pane"].as_str())
         .expect("spawned seat pane")
         .to_string();
+
+    struct RetireProject<'a> {
+        bin: &'a str,
+        project: &'a str,
+    }
+    impl Drop for RetireProject<'_> {
+        fn drop(&mut self) {
+            if !self.project.starts_with("e2e-") {
+                return;
+            }
+            let _ = Command::new(self.bin)
+                .args([
+                    "kill",
+                    self.project,
+                    "--force",
+                    "--force-working",
+                    "--reap-crews",
+                ])
+                .output();
+            let label = format!("dev.flywheel.doorbell.{}", self.project);
+            if cfg!(target_os = "macos") {
+                let uid = Command::new("id")
+                    .arg("-u")
+                    .output()
+                    .ok()
+                    .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string())
+                    .unwrap_or_default();
+                let _ = Command::new("launchctl")
+                    .args(["bootout", &format!("gui/{uid}/{label}")])
+                    .output();
+                if let Ok(home) = std::env::var("HOME") {
+                    let _ =
+                        std::fs::remove_file(format!("{home}/Library/LaunchAgents/{label}.plist"));
+                }
+            } else {
+                let _ = Command::new("systemctl")
+                    .args([
+                        "--user",
+                        "disable",
+                        "--now",
+                        &format!("{}.service", self.project),
+                    ])
+                    .output();
+                if let Ok(home) = std::env::var("HOME") {
+                    let _ = std::fs::remove_file(format!(
+                        "{home}/.config/systemd/user/{}.service",
+                        self.project
+                    ));
+                }
+            }
+        }
+    }
+    let _retire_project = RetireProject {
+        bin: &env.flywheel_bin,
+        project: &env.project,
+    };
 
     struct RetireSeat<'a> {
         bin: &'a str,
