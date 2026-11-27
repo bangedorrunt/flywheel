@@ -3422,6 +3422,27 @@ mod bd_o1z4m_events_config_tests {
         assert_eq!(plugins[1]["package"], "/data/opencode-mcp-events");
         assert_eq!(plugins[1]["options"], opts2);
     }
+
+    #[test]
+    fn opencode_mcp_events_pinned_copy_replaces_a_same_name_inherited_entry() {
+        let mut env = BTreeMap::from([(
+            "OPENCODE_CONFIG_CONTENT".to_string(),
+            r#"{"plugins":[{"package":"/data/opencode-mcp-events","options":{"servers":{},"watches":[]}}]}"#.to_string(),
+        )]);
+        let pinned = serde_json::json!({
+            "servers": {"toron": {"transport": "http", "url": "http://127.0.0.1:18080/mcp"}},
+            "watches": [{"id": "mail-addressed-urgent", "server": "toron", "name": "mail.addressed"}],
+            "stateDir": "/state/mcp-events/proj/Pin/state",
+        });
+        super::apply_opencode_mcp_events_plugin(&mut env, "/data/opencode-mcp-events", &pinned)
+            .expect("merge pinned plugin");
+        let doc: serde_json::Value =
+            serde_json::from_str(&env["OPENCODE_CONFIG_CONTENT"]).expect("valid json");
+        let plugins = doc["plugins"].as_array().expect("plugins array");
+        assert_eq!(plugins.len(), 1, "one entry per package: {doc}");
+        assert_eq!(plugins[0]["package"], "/data/opencode-mcp-events");
+        assert_eq!(plugins[0]["options"], pinned);
+    }
 }
 
 #[cfg(test)]
