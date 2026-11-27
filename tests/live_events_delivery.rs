@@ -86,6 +86,7 @@ const LIVE_PROFILES: &[SeatLiveProfile] = &[
 
 struct LiveEnv {
     project: String,
+    sender: String,
     state_dir: PathBuf,
     flywheel_bin: String,
     toron_bin: String,
@@ -97,7 +98,17 @@ fn live_env() -> Option<LiveEnv> {
         return None;
     }
     let var = |k: &str| std::env::var(k).ok().filter(|v| !v.trim().is_empty());
-    let project = var("FLYWHEEL_LIVE_PROJECT")?;
+    // bd-events-plugin-pins-5h110: this suite owns its project so the other
+    // --five tests (notably live_opencode_api_wake) cannot leave an empty
+    // workspace that blocks spawn. An explicit `*-events` project is kept as-is.
+    let base_project = var("FLYWHEEL_LIVE_PROJECT")?;
+    let project = if base_project.ends_with("-events") {
+        base_project
+    } else {
+        format!("{base_project}-events")
+    };
+    let sender = var("FLYWHEEL_LIVE_AS")
+        .unwrap_or_else(|| panic!("FLYWHEEL_LIVE_AS must name the live sender identity"));
     let state_dir = var("FLYWHEEL_LIVE_STATE_DIR")
         .map(PathBuf::from)
         .or_else(|| {
@@ -123,6 +134,7 @@ fn live_env() -> Option<LiveEnv> {
         .unwrap_or_default();
     Some(LiveEnv {
         project,
+        sender,
         state_dir,
         flywheel_bin,
         toron_bin,
@@ -213,6 +225,66 @@ fn wait_for_positive_delivery(
     }
     panic!(
         "{plugin_kind}: never recorded positive delivery in {} within {:?}: {last_err}",
+        seat_dir.display(),
+        timeout
+    );
+}
+
+/// bd-events-plugin-pins-5h110: addressed mail, never pane keystrokes. A fresh
+/// seat is not at a clean prompt, so `flywheel send` types into it and every
+/// harness answers "deferred" or "prompt refused" before delivery is tested.
+fn send_addressed_mail(env: &LiveEnv, pin: &str, marker: &str, label: &str) {
+    run_ok(
+        Command::new(&env.flywheel_bin).args([
+            "mail",
+            "send",
+            "--project",
+            env.project.as_str(),
+            "--as",
+            env.sender.as_str(),
+            "--to",
+            pin,
+            "--subject",
+            marker,
+            "--body",
+            marker,
+        ]),
+        label,
+    );
+}
+
+/// The plugin must be subscribed before the first mail; otherwise the message
+/// has no events client to deliver it and the receipt wait times out for the
+/// wrong reason. Reuse the verifier's connected-state checks, without the
+/// `--require-cursor` flag that only exists after a delivery.
+fn wait_for_plugin_connected(
+    env: &LiveEnv,
+    plugin_kind: &str,
+    seat_dir: &Path,
+    pin: &str,
+    timeout: Duration,
+) {
+    let deadline = Instant::now() + timeout;
+    let mut last_err = String::new();
+    while Instant::now() < deadline {
+        let out = Command::new(&env.flywheel_bin)
+            .args([
+                "__events-verify-delivery",
+                "--plugin",
+                plugin_kind,
+                "--seat-dir",
+            ])
+            .arg(seat_dir)
+            .output()
+            .expect("run __events-verify-delivery for readiness");
+        if out.status.success() {
+            return;
+        }
+        last_err = output_text(&out);
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    panic!(
+        "{plugin_kind}: seat {pin} never connected its events plugin in {} within {:?}: {last_err}",
         seat_dir.display(),
         timeout
     );
@@ -372,13 +444,12 @@ fn verify_one_harness(env: &LiveEnv, row: &HarnessProofRow) {
     ));
     let ack_window = Duration::from_micros(EVENTS_ACK_BOUND_US);
 
-    // 1. Send addressed mail -> positive plugin delivery record + 0 rings in ack window.
+    // 1. Wait for the plugin to be connected, then send addressed mail ->
+    // positive plugin delivery record + 0 rings in ack window.
+    wait_for_plugin_connected(env, plugin_kind, &seat_dir, &pin, Duration::from_secs(90));
     let before_mail1 = journal_lines(&journal_path).len();
     let marker1 = format!("pos-{}-{}-1", profile.spawn_kind, std::process::id());
-    run_ok(
-        Command::new(&env.flywheel_bin).args(["send", &env.project, &marker1, "--to", &pin]),
-        "flywheel send marker1",
-    );
+    send_addressed_mail(env, &pin, &marker1, "mail send marker1");
 
     let receipt = wait_for_positive_delivery(env, plugin_kind, &seat_dir, Duration::from_secs(90));
     assert!(
@@ -419,10 +490,7 @@ fn verify_one_harness(env: &LiveEnv, row: &HarnessProofRow) {
 
     let before_mail2 = journal_lines(&journal_path).len();
     let marker2 = format!("pos-{}-{}-2", profile.spawn_kind, std::process::id());
-    run_ok(
-        Command::new(&env.flywheel_bin).args(["send", &env.project, &marker2, "--to", &pin]),
-        "flywheel send marker2",
-    );
+    send_addressed_mail(env, &pin, &marker2, "mail send marker2");
 
     let deadline = Instant::now() + ack_window + SWEEP_MARGIN;
     let mut fell_back = false;
