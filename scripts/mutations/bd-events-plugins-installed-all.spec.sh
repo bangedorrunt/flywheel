@@ -3,18 +3,15 @@
 
 CARGO_ARGS=(-p flywheel)
 TEST_FILTER=(
-    claude_seat_isolates_the_global_config_dir
+    claude_seat_refuses_a_global_mcp_events_plugin
     plugin_installs_report_and_relocate_same_name_copies
 )
 
-mutation "I1  claude seat no longer isolates the global config dir" \
+mutation "I1  claude spawn skips the same-name global plugin check" \
     file=src/cmd/spawn.rs \
-    expect=claude_seat_isolates_the_global_config_dir \
-    find='                    effects.push(SeatEventsEffect::SetEnv {
-                        key: "CLAUDE_CONFIG_DIR",
-                        value: claude_config_dir.display().to_string(),
-                    });' \
-    replace='                    let _ = &claude_config_dir;'
+    expect=claude_seat_refuses_a_global_mcp_events_plugin \
+    find='        if name == "mcp-events" || name.starts_with("mcp-events@") {' \
+    replace='        if false {'
 
 mutation "I2  the installer stops checking agy backups" \
     file=scripts/plugin-pins.sh \

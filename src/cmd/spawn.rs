@@ -1640,21 +1640,6 @@ pub(crate) fn plan_seat_events(spec: &SeatEventsSpec) -> Vec<SeatEventsEffect> {
                     });
                 }
                 EventsPlugin::ClaudePlugin { .. } => {
-                    // A seat must not read the operator's ~/.claude settings:
-                    // a same-name global plugin wins over --plugin-dir and
-                    // either shadows the pinned copy or double-delivers.
-                    let claude_config_dir = spec
-                        .state_dir
-                        .join("claude-config")
-                        .join(sanitize_seat_segment(&spec.project))
-                        .join(sanitize_seat_segment(&spec.pin));
-                    effects.push(SeatEventsEffect::EnsureDir {
-                        path: claude_config_dir.clone(),
-                    });
-                    effects.push(SeatEventsEffect::SetEnv {
-                        key: "CLAUDE_CONFIG_DIR",
-                        value: claude_config_dir.display().to_string(),
-                    });
                     let mut content = toron_events_config(
                         &spec.project,
                         &spec.toron_mcp_url,
@@ -1840,6 +1825,49 @@ fn uses_pi_settings(kind: &str) -> bool {
         == crate::harness_registry::EventsClient::Plugin(
             crate::harness_registry::EventsPlugin::PiExtension,
         )
+}
+
+/// Refuse a claude seat when the operator has enabled another plugin with our
+/// pinned plugin's name. Claude keys plugins by name, so an enabled marketplace
+/// copy plus `--plugin-dir` can shadow the pinned copy or double-deliver. Read
+/// only; the operator removes the entry, flywheel never edits global config.
+fn claude_plugin_clash_for_kind(kind: &str) -> Result<(), String> {
+    use crate::harness_registry::{EventsClient, EventsPlugin};
+    if !matches!(
+        crate::harness_registry::events_client(kind),
+        EventsClient::Plugin(EventsPlugin::ClaudePlugin { .. })
+    ) {
+        return Ok(());
+    }
+    let config_dir = std::env::var("CLAUDE_CONFIG_DIR")
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| {
+            std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".claude")
+        });
+    let settings_path = config_dir.join("settings.json");
+    let Ok(raw) = std::fs::read_to_string(&settings_path) else {
+        return Ok(());
+    };
+    let Ok(doc) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return Ok(());
+    };
+    let Some(enabled) = doc
+        .get("enabledPlugins")
+        .and_then(serde_json::Value::as_object)
+    else {
+        return Ok(());
+    };
+    for name in enabled.keys() {
+        if name == "mcp-events" || name.starts_with("mcp-events@") {
+            return Err(format!(
+                "claude seat: enabled plugin {name} in {} clashes with the pinned mcp-events plugin; remove it from enabledPlugins (or disable it) before spawning",
+                settings_path.display()
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// One preparation step for BOTH spawn paths: mint the per-pin token, then
@@ -2804,6 +2832,7 @@ projects available: {}",
             };
             let mut pane_env = hc::plane_launch_env(cfg, mail_identity.as_deref());
             {
+                claude_plugin_clash_for_kind(&kind).map_err(anyhow::Error::msg)?;
                 let cli = crate::events_tokens::ToronTokenCli {
                     bin: std::env::var("TORON_BIN").unwrap_or_else(|_| "toron".to_string()),
                 };
@@ -3716,6 +3745,7 @@ pub(crate) fn cmd_spawn_rex(
                 env_model_pin.as_deref(),
             )?;
             {
+                claude_plugin_clash_for_kind(&kind).map_err(anyhow::Error::msg)?;
                 let cli = crate::events_tokens::ToronTokenCli {
                     bin: std::env::var("TORON_BIN").unwrap_or_else(|_| "toron".to_string()),
                 };
@@ -10252,26 +10282,38 @@ mod prepare_seat_events_tests {
     }
 
     #[test]
-    fn claude_seat_isolates_the_global_config_dir() {
-        let spec = test_spec(
-            &PathBuf::from("/state"),
-            "CcSeat",
-            EventsClient::Plugin(EventsPlugin::ClaudePlugin {
-                plugin_rel_dir: "flywheel/plugins/claude-mcp-events",
-            }),
+    fn claude_seat_refuses_a_global_mcp_events_plugin() {
+        let _g = crate::config::lock_env();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path().join("home");
+        std::fs::create_dir_all(home.join(".claude")).expect("claude dir");
+        std::fs::write(
+            home.join(".claude/settings.json"),
+            r#"{"enabledPlugins":{"mcp-events@marketplace":true}}"#,
+        )
+        .expect("settings");
+        unsafe {
+            std::env::set_var("HOME", &home);
+            std::env::remove_var("CLAUDE_CONFIG_DIR");
+        }
+        let err = super::claude_plugin_clash_for_kind("claude").expect_err("clash refused");
+        assert!(
+            err.contains("mcp-events@marketplace"),
+            "the error names the clashing entry: {err}"
         );
-        let effects = plan_seat_events(&spec);
-        let config_dir = effects.iter().find_map(|effect| match effect {
-            SeatEventsEffect::SetEnv {
-                key: "CLAUDE_CONFIG_DIR",
-                value,
-            } => Some(value.clone()),
-            _ => None,
-        });
-        assert_eq!(
-            config_dir.as_deref(),
-            Some("/state/claude-config/proj/CcSeat"),
-            "the seat must not read the operator's ~/.claude plugins"
+
+        std::fs::write(
+            home.join(".claude/settings.json"),
+            r#"{"enabledPlugins":{"other@marketplace":true}}"#,
+        )
+        .expect("settings");
+        assert!(
+            super::claude_plugin_clash_for_kind("claude").is_ok(),
+            "no same-name plugin means no clash"
+        );
+        assert!(
+            super::claude_plugin_clash_for_kind("pi").is_ok(),
+            "the check is claude-only"
         );
     }
 
