@@ -5,7 +5,7 @@
 //! governed-by: ADR-0005
 
 use doorbell_core::{
-    DoorbellAction, DoorbellModel, DoorbellMsg, SelfIndex, tick, watch_created_at,
+    DoorbellAction, DoorbellModel, DoorbellMsg, SelfIndex, tick, watch_created_us,
 };
 use flywheel_test_sandbox::TestSandbox;
 use std::path::{Path, PathBuf};
@@ -147,6 +147,10 @@ async fn a_pulled_mail_does_not_ring_at_the_idle_edge() {
         .unwrap_or_else(|| panic!("watch stdout has no JSON line: {watch_txt}"))
         .to_string();
     let ev: serde_json::Value = serde_json::from_str(&line).expect("watch JSON");
+    assert!(
+        tag_value(&ev, "ts_ms").is_some(),
+        "the real wake carries the rumor micro stamp: {ev}"
+    );
     let npub = tag_value(&ev, "p").expect("recipient p tag");
 
     let pulled = toron_run(&sandbox, &dir, &["next", "--project", project, "--as", pin]);
@@ -164,7 +168,7 @@ async fn a_pulled_mail_does_not_ring_at_the_idle_edge() {
 
     let mut index = SelfIndex::default();
     index.insert_pin(pin.to_string(), Some(npub.clone()));
-    let created_us = watch_created_at(&line).expect("watch created_at") as i64 * 1_000_000;
+    let created_us = watch_created_us(&line).expect("watch ts_ms");
     let mut model = DoorbellModel {
         index,
         project: project.to_string(),
@@ -207,14 +211,24 @@ async fn a_pulled_mail_does_not_ring_at_the_idle_edge() {
         "the mail was pulled; the idle edge must not ring: {prompts:?} actions={actions:?}"
     );
 
-    // Same rumor id, but the wake event's whole-second stamp lands one second
-    // after the mail's exact created_ts_us (the send-answer stamp). The id is
-    // in cursor_ids, so the mail was pulled even though the stamps differ.
-    let mut keyless = ev.clone();
-    keyless["created_at"] = serde_json::json!(ev["created_at"].as_u64().expect("secs") + 1);
-    let keyless_line = serde_json::to_string(&keyless).expect("keyless line");
+    // An unread mail later in the SAME second as the pull: its whole-second
+    // created_at is at or below the cursor, but its exact ts_ms is past it and
+    // its id is not in cursor_ids. It must still ring.
+    let mut unread = ev.clone();
+    unread["created_at"] = serde_json::json!(cursor_us / 1_000_000);
+    for tag in unread["tags"].as_array_mut().expect("tags") {
+        let Some(parts) = tag.as_array_mut() else {
+            continue;
+        };
+        match parts.first().and_then(serde_json::Value::as_str) {
+            Some("mid") => parts[1] = serde_json::json!("unread-id-not-in-cursor-ids"),
+            Some("ts_ms") => parts[1] = serde_json::json!((cursor_us + 500_000).to_string()),
+            _ => {}
+        }
+    }
+    let unread_line = serde_json::to_string(&unread).expect("unread line");
     let mut index = SelfIndex::default();
-    index.insert_pin(pin.to_string(), Some(npub.clone()));
+    index.insert_pin(pin.to_string(), Some(npub));
     let mut model = DoorbellModel {
         index,
         project: project.to_string(),
@@ -222,23 +236,15 @@ async fn a_pulled_mail_does_not_ring_at_the_idle_edge() {
         ..Default::default()
     };
     model.events_door_pins.insert(pin.to_string());
-    let (parked, _) = tick(&model, &DoorbellMsg::WatchNdjson { line: keyless_line });
+    let (parked, _) = tick(&model, &DoorbellMsg::WatchNdjson { line: unread_line });
     let mut idle = parked;
     idle.statuses.insert(pin.to_string(), "idle".to_string());
-    let skewed_sweep = (ev["created_at"].as_u64().expect("secs") + 1) as i64 * 1_000_000
-        + doorbell_core::EVENTS_ACK_BOUND_US as i64
-        + 1;
-    let (draining, sweep_actions) = tick(
+    let unread_sweep = (cursor_us + 500_000) as u64 + doorbell_core::EVENTS_ACK_BOUND_US + 1;
+    let (draining, _) = tick(
         &idle,
         &DoorbellMsg::Sweep {
-            now_us: skewed_sweep as u64,
+            now_us: unread_sweep,
         },
-    );
-    assert!(
-        sweep_actions
-            .iter()
-            .any(|a| matches!(a, DoorbellAction::ReadToronCursor { .. })),
-        "skewed wake also asks for a read: {sweep_actions:?}"
     );
     let (_, actions) = tick(
         &draining,
@@ -246,15 +252,13 @@ async fn a_pulled_mail_does_not_ring_at_the_idle_edge() {
             pin: pin.to_string(),
             cursor_us: Some(cursor_us),
             cursor_ids,
-            read_at_secs: skewed_sweep as u64 / 1_000_000,
+            read_at_secs: unread_sweep / 1_000_000,
         },
     );
-    let prompts: Vec<_> = actions
-        .iter()
-        .filter(|a| matches!(a, DoorbellAction::Prompt { .. }))
-        .collect();
     assert!(
-        prompts.is_empty(),
-        "rumor-id wake key was pulled; the idle edge must not ring: {prompts:?} actions={actions:?}"
+        actions
+            .iter()
+            .any(|a| matches!(a, DoorbellAction::Prompt { .. })),
+        "an unread mail later in the same second must ring: {actions:?}"
     );
 }

@@ -142,7 +142,7 @@ mutation "F12  fallback arm journals terminal row before the ring" \
 mutation "F13  cursor_ids membership is dropped from the exact rule" \
     file=$CORE \
     expect=cursor_ids_decide_same_second_consumption \
-    find='    created_us < cursor_us || (created_us == cursor_us && ids.iter().any(|x| x == id))' \
+    find='    ids.iter().any(|x| x == id) || created_us < cursor_us' \
     replace='    created_us <= cursor_us'
 
 mutation "F14  sweep asks toron on every sweep instead of once per decision" \

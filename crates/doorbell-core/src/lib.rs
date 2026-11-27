@@ -288,6 +288,25 @@ pub fn watch_created_at(line: &str) -> Option<u64> {
     v.get("created_at").and_then(serde_json::Value::as_u64)
 }
 
+/// Exact mail time for a wake: toron's `ts_ms` rumor stamp when present, else
+/// the whole-second `created_at` (a line without either cannot be compared).
+pub fn watch_created_us(line: &str) -> Option<i64> {
+    let v: serde_json::Value = serde_json::from_str(line).ok()?;
+    let ts_ms = v
+        .get("tags")
+        .and_then(serde_json::Value::as_array)
+        .and_then(|tags| {
+            tags.iter().find_map(|t| {
+                let parts = t.as_array()?;
+                if parts.first()?.as_str()? != "ts_ms" {
+                    return None;
+                }
+                parts.get(1)?.as_str()?.parse::<i64>().ok()
+            })
+        });
+    ts_ms.or_else(|| watch_created_at(line).map(|s| (s as i64).saturating_mul(1_000_000)))
+}
+
 /// Persisted per-workspace wake state (bd-durable-doorbell-lngf). File I/O
 /// stays in flywheel; this struct + `note_wake` are the pure core.
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
@@ -1262,7 +1281,7 @@ fn cursor_passed_mail(
     // stamp is whole seconds while the cursor carries exact micros, so the
     // same mail can appear up to one second past the cursor. Membership inside
     // that skew proves the pull; a whole later second stays unread.
-    created_us < cursor_us || (created_us == cursor_us && ids.iter().any(|x| x == id))
+    ids.iter().any(|x| x == id) || created_us < cursor_us
 }
 
 /// The toron per-pin read cursor decides consumption. `None` means no fresh
@@ -1522,7 +1541,7 @@ pub fn tick(model: &DoorbellModel, msg: &DoorbellMsg) -> (DoorbellModel, Vec<Doo
             } else {
                 (event_id.clone(), None)
             };
-            let created_us = watch_created_at(line).map(|s| (s as i64).saturating_mul(1_000_000));
+            let created_us = watch_created_us(line);
             for pin in watch_targets(line, &next.index) {
                 let line_out = doorbell_line_for(class, &hint, &next.project, &pin);
                 // bd-doorbell-read-fallback-cnwtr (inverts bd-slt2n): for an
@@ -1995,32 +2014,9 @@ pub fn tick(model: &DoorbellModel, msg: &DoorbellMsg) -> (DoorbellModel, Vec<Doo
                 .draining
                 .get(pin)
                 .is_some_and(|slot| *read_at_secs >= slot.stamp_us / 1_000_000)
-                && let Some(mut slot) = next.draining.remove(pin)
+                && let Some(slot) = next.draining.remove(pin)
             {
                 next.cursor_inflight.remove(pin);
-                // A wake stamp is whole seconds while toron's cursor carries
-                // exact micros. When the id is in cursor_ids and the stamp is
-                // less than one second past the cursor, it is the same mail
-                // rounded up; align the stamp so the set rule sees the id.
-                for wake in &mut slot.wakes {
-                    if let (Some(us), Some(cursor)) = (wake.created_us, cursor_us)
-                        && us > *cursor
-                        && us - *cursor < 1_000_000
-                        && cursor_ids.iter().any(|id| id == &wake.key)
-                    {
-                        actions.push(DoorbellAction::Audit {
-                            kind: "stamp-skew-pulled".into(),
-                            pin: pin.clone(),
-                            detail: serde_json::json!({
-                                "created_us": us,
-                                "key": wake.key,
-                                "cursor_us": cursor,
-                            })
-                            .to_string(),
-                        });
-                        wake.created_us = Some(*cursor);
-                    }
-                }
                 let mut deliverable = Vec::new();
                 for wake in slot.wakes {
                     if wake.created_us.is_some_and(|us| {
@@ -2441,8 +2437,8 @@ mod tests {
             "mail from an earlier second is fully consumed"
         );
         assert!(
-            !mail_consumed(&model, "BlueRidge", Some(1_700_000_001_000_000), "bbbb"),
-            "a later second is unread even for a consumed id"
+            mail_consumed(&model, "BlueRidge", Some(1_700_000_001_000_000), "bbbb"),
+            "an id in cursor_ids is consumed whatever its stamp"
         );
     }
 

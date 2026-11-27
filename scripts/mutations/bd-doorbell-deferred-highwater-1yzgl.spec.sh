@@ -6,8 +6,14 @@
 CARGO_ARGS=(-p flywheel --test doorbell_deferred_highwater)
 TEST_FILTER=(a_pulled_mail_does_not_ring_at_the_idle_edge)
 
-mutation "H1  drop the cursor_ids set rule and compare stamps only" \
+mutation "H1  drop the cursor_ids membership rule" \
     file=crates/doorbell-core/src/lib.rs \
     expect=a_pulled_mail_does_not_ring_at_the_idle_edge \
-    find='                        && cursor_ids.iter().any(|id| id == &wake.key)' \
-    replace='                        && false'
+    find='    ids.iter().any(|x| x == id) || created_us < cursor_us' \
+    replace='    created_us < cursor_us'
+
+mutation "H2  watch arm ignores ts_ms and stamps from created_at seconds" \
+    file=crates/doorbell-core/src/lib.rs \
+    expect=a_pulled_mail_does_not_ring_at_the_idle_edge \
+    find='            let created_us = watch_created_us(line);' \
+    replace='            let created_us = watch_created_at(line).map(|s| (s as i64).saturating_mul(1_000_000));'
