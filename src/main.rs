@@ -5153,6 +5153,13 @@ pub(crate) fn profile_launch_plan(
         (!p.effort.is_empty()).then_some(p.effort.as_str()),
     );
     let mut args = plan.args().to_vec();
+    // bd-events-plugin-pins-5h110: opencode loads plugins from the SERVER env.
+    // A shared `opencode serve --service` belongs to whichever client started
+    // it, so it cannot carry this seat's stateDir/watches/token. Every seat
+    // gets its own private server instead.
+    if crate::harness_registry::canonical(&harness) == "opencode" {
+        args.insert(0, "--standalone".to_string());
+    }
     let env_model_pin = plan.env_pin().map(str::to_string);
     if let Some(phase) = phase.filter(|ph| !ph.is_empty()) {
         let (extra, degraded) = headless::phase_launch_args(&harness, phase);

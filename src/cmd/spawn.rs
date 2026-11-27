@@ -4618,6 +4618,20 @@ mod spawn_profile_plan_tests {
     }
 
     #[test]
+    fn opencode_seat_plan_carries_the_standalone_switch() {
+        let _g = lock_env();
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        unsafe { std::env::set_var("XDG_CONFIG_HOME", dir.path()) };
+        let p = profile("opencode", "deepseek-v4.1-flash");
+        let plan = profile_launch_plan("opencode", &p, None).expect("opencode plan");
+        assert!(
+            plan.args.iter().any(|arg| arg == "--standalone"),
+            "opencode must own its server: {args:?}",
+            args = plan.args
+        );
+    }
+
+    #[test]
     fn launch_args_follow_harness_forms() {
         let _g = lock_env();
         let dir = tempfile::TempDir::new().expect("temp dir");
@@ -4627,7 +4641,8 @@ mod spawn_profile_plan_tests {
             profile_launch_plan("opencode", &p, None)
                 .expect("opencode")
                 .args,
-            Vec::<String>::new()
+            vec!["--standalone".to_string()],
+            "an opencode seat must run its own server so its plugin config is the server's config"
         );
         assert_eq!(
             profile_launch_plan("opencode", &p, None)
