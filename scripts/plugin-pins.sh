@@ -86,6 +86,27 @@ move_agy_plugin_aside() { # one backup path for BOTH install paths
   echo "plugin-pins: previous agy plugin moved to $backup"
 }
 
+stamp_plugin_revision() { # dest rev — the installer owns the rev stamp for all paths
+  local dest="$1" rev="$2"
+  mkdir -p "$dest/dist"
+  printf '%s\n' "$rev" > "$dest/dist/REVISION"
+}
+
+stamp_installed_revisions() { # root — stamp every pinned copy, including the agy mirror
+  local root="$1" name dest mirror rev
+  for name in $PLUGIN_NAMES; do
+    rev="$(plugin_pin "$name")"
+    dest="$(plugin_install_path "$root" "$name")"
+    stamp_plugin_revision "$dest" "$rev"
+    if [ "$name" = "agy-mcp-events" ]; then
+      mirror="$root/.gemini/config/plugins/mcp-events"
+      if [ "$mirror" != "$dest" ] && [ -d "$mirror" ]; then
+        stamp_plugin_revision "$mirror" "$rev"
+      fi
+    fi
+  done
+}
+
 install_prebuilt_plugins() { # src-root -> install-root (no git, no npm)
   local src="$1" root="$2" dest backup
   [ -d "$src" ] || {
@@ -105,6 +126,7 @@ install_prebuilt_plugins() { # src-root -> install-root (no git, no npm)
     rm -rf "$dest"
     cp -R "$src/.gemini/config/plugins/mcp-events" "$dest"
   fi
+  stamp_installed_revisions "$root"
   check_plugin_pins "$root"
 }
 
@@ -131,9 +153,6 @@ build_plugin_pins() { # root
       rm -rf "$work"
       return 1
     }
-    # The build stamps this rev into dist/REVISION so a running plugin can
-    # report exactly which pinned build it loaded.
-    printf '%s\n' "$rev" > "$work/REVISION"
     ( cd "$work" && npm ci --no-audit --no-fund && npm run build ) || {
       rm -rf "$work"
       echo "plugin-pins: build failed for $name @ $rev" >&2
@@ -161,6 +180,7 @@ build_plugin_pins() { # root
     work="$(mktemp -d "${TMPDIR:-/tmp}/flywheel-plugin-pins.XXXXXX")"
   done
   rm -rf "$work"
+  stamp_installed_revisions "$root"
   check_plugin_pins "$root"
 }
 
@@ -209,6 +229,7 @@ if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
     prebuilt-install) shift; install_prebuilt_plugins "$1" "${2:?usage: plugin-pins.sh prebuilt-install <src> <root>}" ;;
     relocate) shift; relocate_legacy "${1:?usage: plugin-pins.sh relocate <data-home>}"; relocate_agy_backups ;;
     aside) shift; move_agy_plugin_aside "${1:?usage: plugin-pins.sh aside <dest>}" ;;
+    stamp) shift; stamp_installed_revisions "${1:?usage: plugin-pins.sh stamp <data-home>}" ;;
     *) echo "usage: plugin-pins.sh {build|check|lockfile|prebuilt-install|relocate} <dir>" >&2; exit 2 ;;
   esac
 fi

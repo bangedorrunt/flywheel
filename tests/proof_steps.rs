@@ -651,6 +651,116 @@ fn plugin_installs_report_and_relocate_same_name_copies() {
 /// bd-events-plugin-pins-5h110: the install check fails closed when a bundle
 /// is missing, and resolves agy under the injected HOME, never the real one.
 #[test]
+fn plugin_pins_stamp_the_pinned_revision_in_both_install_paths() {
+    let sandbox = TestSandbox::new();
+    let home = sandbox.root().join("home");
+    let data = sandbox.root().join("data");
+    let state = sandbox.root().join("state");
+    // Runtime cwd, not env!("CARGO_MANIFEST_DIR"): a cached test binary must
+    // still read the script from the tree under mutation.
+    let script = std::env::current_dir()
+        .expect("cwd")
+        .join("scripts/plugin-pins.sh");
+    // The installer must own the stamp; a plugin's own build may omit it.
+    let installer = std::fs::read_to_string(&script).expect("installer source");
+    assert!(
+        installer.contains("> \"$dest/dist/REVISION\""),
+        "installer must stamp each pinned build itself"
+    );
+    let run = |verb: &str, arg: &std::path::Path| {
+        Command::new("bash")
+            .arg(&script)
+            .arg(verb)
+            .arg(arg)
+            .env("HOME", &home)
+            .env("XDG_DATA_HOME", &data)
+            .env("XDG_STATE_HOME", &state)
+            .output()
+            .expect("run plugin-pins")
+    };
+
+    let built = run("build", &data);
+    assert!(
+        built.status.success(),
+        "build path must stamp and pass: {:?}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+    for (rel, name) in [
+        ("flywheel/plugins/claude-mcp-events", "claude-mcp-events"),
+        ("flywheel/extensions/pi-mcp-events", "pi-mcp-events"),
+        (
+            "flywheel/plugins/opencode-mcp-events",
+            "opencode-mcp-events",
+        ),
+    ] {
+        let stamped = std::fs::read_to_string(data.join(rel).join("dist/REVISION"))
+            .expect("build-path REVISION");
+        assert_eq!(
+            stamped.trim(),
+            pinned_rev(name),
+            "{name} REVISION must be the pinned build"
+        );
+    }
+    let agy_revision =
+        std::fs::read_to_string(home.join(".gemini/config/plugins/mcp-events/dist/REVISION"))
+            .expect("agy REVISION");
+    assert_eq!(agy_revision.trim(), pinned_rev("agy-mcp-events"));
+
+    let src = sandbox.root().join("prebuilt-src");
+    let pre_data = sandbox.root().join("prebuilt-data");
+    for (rel, _name) in [
+        ("flywheel/plugins/claude-mcp-events", "claude-mcp-events"),
+        ("flywheel/extensions/pi-mcp-events", "pi-mcp-events"),
+        (
+            "flywheel/plugins/opencode-mcp-events",
+            "opencode-mcp-events",
+        ),
+    ] {
+        let dist = src.join(rel).join("dist");
+        std::fs::create_dir_all(&dist).expect("prebuilt bundle");
+        std::fs::write(
+            dist.join("index.js"),
+            "// tokenFile and MCP_EVENTS_DELIVERY_LOG hooks\n",
+        )
+        .expect("prebuilt js");
+    }
+    let agy_src = src.join(".gemini/config/plugins/mcp-events/dist");
+    std::fs::create_dir_all(&agy_src).expect("prebuilt agy bundle");
+    std::fs::write(
+        agy_src.join("index.js"),
+        "// tokenFile and MCP_EVENTS_DELIVERY_LOG hooks\n",
+    )
+    .expect("prebuilt agy js");
+    let installed = Command::new("bash")
+        .arg(&script)
+        .arg("prebuilt-install")
+        .arg(&src)
+        .arg(&pre_data)
+        .env("HOME", &home)
+        .env("XDG_DATA_HOME", &pre_data)
+        .env("XDG_STATE_HOME", &state)
+        .output()
+        .expect("run prebuilt-install");
+    assert!(
+        installed.status.success(),
+        "prebuilt path must stamp and pass: {:?}",
+        String::from_utf8_lossy(&installed.stderr)
+    );
+    for (rel, name) in [
+        ("flywheel/plugins/claude-mcp-events", "claude-mcp-events"),
+        ("flywheel/extensions/pi-mcp-events", "pi-mcp-events"),
+        (
+            "flywheel/plugins/opencode-mcp-events",
+            "opencode-mcp-events",
+        ),
+    ] {
+        let stamped = std::fs::read_to_string(pre_data.join(rel).join("dist/REVISION"))
+            .expect("prebuilt-path REVISION");
+        assert_eq!(stamped.trim(), pinned_rev(name), "{name} prebuilt stamp");
+    }
+}
+
+#[test]
 fn proof_plugin_installs_fail_fast_on_a_missing_bundle() {
     let sandbox = TestSandbox::new();
     let home = sandbox.root().join("home");

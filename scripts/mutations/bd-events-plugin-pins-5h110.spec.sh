@@ -7,6 +7,7 @@ TEST_FILTER=(
     seat_settings_drop_the_inherited_npm_package
     prepare_seat_events_plans_all_four_plugin_shapes_pure
     pi_settings_read_errors_fail_open_without_events_env
+    plugin_pins_stamp_the_pinned_revision_in_both_install_paths
 )
 
 mutation "C1  claude resolves back to the old wake plugin" \
