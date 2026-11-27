@@ -1258,6 +1258,10 @@ fn cursor_passed_mail(
         .get(pin)
         .map(|read| read.cursor_ids.as_slice())
         .unwrap_or_default();
+    // cursor_ids holds the ids consumed at the cursor's own second. A wake
+    // stamp is whole seconds while the cursor carries exact micros, so the
+    // same mail can appear up to one second past the cursor. Membership inside
+    // that skew proves the pull; a whole later second stays unread.
     created_us < cursor_us || (created_us == cursor_us && ids.iter().any(|x| x == id))
 }
 
@@ -1584,6 +1588,22 @@ pub fn tick(model: &DoorbellModel, msg: &DoorbellMsg) -> (DoorbellModel, Vec<Doo
                         .get(&pin)
                         .is_some_and(|t| toron_read_is_fresh(t, created_secs));
                     if fresh || decide_only {
+                        let consumed = next
+                            .toron_cursor
+                            .get(&pin)
+                            .and_then(|t| t.cursor_us)
+                            .is_some_and(|tc| cursor_passed_mail(&next, &pin, us, tc, &mail_id));
+                        actions.push(DoorbellAction::Audit {
+                            kind: "decide-only-wake".into(),
+                            pin: pin.clone(),
+                            detail: serde_json::json!({
+                                "created_us": us,
+                                "key": mail_id,
+                                "consumed": consumed,
+                                "decide_only": decide_only,
+                            })
+                            .to_string(),
+                        });
                         match next.toron_cursor.get(&pin).and_then(|t| t.cursor_us) {
                             Some(tc) if cursor_passed_mail(&next, &pin, us, tc, &mail_id) => {
                                 actions.push(DoorbellAction::Audit {
@@ -1940,6 +1960,16 @@ pub fn tick(model: &DoorbellModel, msg: &DoorbellMsg) -> (DoorbellModel, Vec<Doo
                     read_at_secs: *read_at_secs,
                 },
             );
+            actions.push(DoorbellAction::Audit {
+                kind: "toron-cursor-answer".into(),
+                pin: pin.clone(),
+                detail: serde_json::json!({
+                    "cursor_us": cursor_us,
+                    "cursor_ids": cursor_ids,
+                    "read_at_secs": read_at_secs,
+                })
+                .to_string(),
+            });
             next.cursor_inflight.remove(pin);
             // A new outage starts its own audit sequence: a read that answered
             // clears the failure count so the next failure is row 1 again.
@@ -1965,9 +1995,32 @@ pub fn tick(model: &DoorbellModel, msg: &DoorbellMsg) -> (DoorbellModel, Vec<Doo
                 .draining
                 .get(pin)
                 .is_some_and(|slot| *read_at_secs >= slot.stamp_us / 1_000_000)
-                && let Some(slot) = next.draining.remove(pin)
+                && let Some(mut slot) = next.draining.remove(pin)
             {
                 next.cursor_inflight.remove(pin);
+                // A wake stamp is whole seconds while toron's cursor carries
+                // exact micros. When the id is in cursor_ids and the stamp is
+                // less than one second past the cursor, it is the same mail
+                // rounded up; align the stamp so the set rule sees the id.
+                for wake in &mut slot.wakes {
+                    if let (Some(us), Some(cursor)) = (wake.created_us, cursor_us)
+                        && us > *cursor
+                        && us - *cursor < 1_000_000
+                        && cursor_ids.iter().any(|id| id == &wake.key)
+                    {
+                        actions.push(DoorbellAction::Audit {
+                            kind: "stamp-skew-pulled".into(),
+                            pin: pin.clone(),
+                            detail: serde_json::json!({
+                                "created_us": us,
+                                "key": wake.key,
+                                "cursor_us": cursor,
+                            })
+                            .to_string(),
+                        });
+                        wake.created_us = Some(*cursor);
+                    }
+                }
                 let mut deliverable = Vec::new();
                 for wake in slot.wakes {
                     if wake.created_us.is_some_and(|us| {
@@ -1975,6 +2028,16 @@ pub fn tick(model: &DoorbellModel, msg: &DoorbellMsg) -> (DoorbellModel, Vec<Doo
                             cursor_passed_mail(&next, pin, us, cursor, &wake.key)
                         })
                     }) {
+                        actions.push(DoorbellAction::Audit {
+                            kind: "drain-wake-decision".into(),
+                            pin: pin.clone(),
+                            detail: serde_json::json!({
+                                "created_us": wake.created_us,
+                                "key": wake.key,
+                                "consumed": true,
+                            })
+                            .to_string(),
+                        });
                         actions.push(DoorbellAction::Audit {
                             kind: "already-pulled".into(),
                             pin: pin.clone(),
@@ -1984,6 +2047,16 @@ pub fn tick(model: &DoorbellModel, msg: &DoorbellMsg) -> (DoorbellModel, Vec<Doo
                             ),
                         });
                     } else {
+                        actions.push(DoorbellAction::Audit {
+                            kind: "drain-wake-decision".into(),
+                            pin: pin.clone(),
+                            detail: serde_json::json!({
+                                "created_us": wake.created_us,
+                                "key": wake.key,
+                                "consumed": false,
+                            })
+                            .to_string(),
+                        });
                         deliverable.push(wake);
                     }
                 }
@@ -4744,7 +4817,7 @@ mod tests {
             },
         );
         assert!(
-            matches!(&actions[..], [DoorbellAction::Prompt { pin, line, .. }] if pin == "BlueRidge" && line.contains("toron next")),
+            actions.iter().any(|a| matches!(a, DoorbellAction::Prompt { pin, line, .. } if pin == "BlueRidge" && line.contains("toron next"))),
             "hex-npub p tag with mid must ring idle pin once toron answers behind it: {actions:?}"
         );
         assert!(next.rung.contains("msg-hex-1"));
