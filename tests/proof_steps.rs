@@ -9,6 +9,132 @@ fn root() -> &'static str {
     env!("CARGO_MANIFEST_DIR")
 }
 
+#[test]
+fn plugin_check_fails_on_a_stale_installed_revision() {
+    let sandbox = TestSandbox::new();
+    let home = sandbox.root().join("home");
+    let data = sandbox.root().join("data");
+    let script = std::path::Path::new(root()).join("scripts/plugin-pins.sh");
+    for (rel, name) in [
+        (
+            "flywheel/plugins/claude-mcp-events/dist/bridge.mjs",
+            "claude-mcp-events",
+        ),
+        (
+            "flywheel/extensions/pi-mcp-events/dist/index.js",
+            "pi-mcp-events",
+        ),
+        (
+            "flywheel/plugins/opencode-mcp-events/dist/index.js",
+            "opencode-mcp-events",
+        ),
+    ] {
+        let file = data.join(rel);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, "// tokenFile MCP_EVENTS_DELIVERY_LOG\n").unwrap();
+        std::fs::write(
+            file.parent().unwrap().join("REVISION"),
+            format!("{}\n", pinned_rev(name)),
+        )
+        .unwrap();
+    }
+    let agy = home.join(".gemini/config/plugins/mcp-events/dist/bridge.mjs");
+    std::fs::create_dir_all(agy.parent().unwrap()).unwrap();
+    std::fs::write(&agy, "// tokenFile MCP_EVENTS_DELIVERY_LOG\n").unwrap();
+    std::fs::write(
+        agy.parent().unwrap().join("REVISION"),
+        format!("{}\n", pinned_rev("agy-mcp-events")),
+    )
+    .unwrap();
+
+    let check = || {
+        Command::new("bash")
+            .arg(&script)
+            .arg("check")
+            .arg(&data)
+            .env("HOME", &home)
+            .env("XDG_DATA_HOME", &data)
+            .output()
+            .expect("run plugin-pins check")
+    };
+    assert!(check().status.success(), "all pinned copies present");
+    std::fs::write(
+        data.join("flywheel/plugins/opencode-mcp-events/dist/REVISION"),
+        "stale-rev\n",
+    )
+    .unwrap();
+    let stale = check();
+    assert!(
+        !stale.status.success(),
+        "a stale installed build must fail the check"
+    );
+    assert!(
+        String::from_utf8_lossy(&stale.stderr).contains("installed build stale-rev, pinned"),
+        "the failure names both builds: {:?}",
+        String::from_utf8_lossy(&stale.stderr)
+    );
+}
+
+#[test]
+fn opencode_install_notice_fires_only_for_a_live_shared_server() {
+    let sandbox = TestSandbox::new();
+    let state = sandbox.root().join("state");
+    let service = state.join("opencode/service.json");
+    std::fs::create_dir_all(service.parent().unwrap()).unwrap();
+    std::fs::write(
+        &service,
+        format!(
+            "{{\"pid\":{},\"url\":\"http://127.0.0.1:1\"}}",
+            std::process::id()
+        ),
+    )
+    .unwrap();
+    let run = || {
+        Command::new("bash")
+            .arg(std::path::Path::new(root()).join("scripts/opencode-restart-notice.sh"))
+            .env("XDG_STATE_HOME", &state)
+            .output()
+            .expect("run notice")
+    };
+    let live = run();
+    assert!(live.status.success());
+    let err = String::from_utf8_lossy(&live.stderr);
+    assert!(
+        err.contains("NOTICE"),
+        "loud notice on a live server: {err}"
+    );
+    assert!(
+        state
+            .join("flywheel/opencode-restart-pending.json")
+            .is_file()
+    );
+    std::fs::write(&service, "{\"pid\":999999}").unwrap();
+    let stale = run();
+    let stale_err = String::from_utf8_lossy(&stale.stderr);
+    assert!(
+        !stale_err.contains("NOTICE"),
+        "no notice for a dead server: {stale_err}"
+    );
+}
+
+fn pinned_rev(name: &str) -> String {
+    let toml = std::fs::read_to_string(std::path::Path::new(root()).join("proof.toml"))
+        .expect("proof.toml");
+    let needle = format!("path = \"../{name}\"");
+    let mut lines = toml.lines();
+    while let Some(line) = lines.next() {
+        if line.trim() == needle {
+            let rev = lines
+                .find_map(|line| line.trim().strip_prefix("rev = \""))
+                .expect("sibling rev")
+                .trim_end_matches('"')
+                .to_string();
+            return rev;
+        }
+    }
+    panic!("no pin for {name}")
+}
+
 /// bd-b3j7x: every script witness runs under TestSandbox. A fake `toron`
 /// first on PATH records its argv, so clean-proof's red-mail leg can never
 /// reach the live daemon and the witness can assert where the mail went.
@@ -431,7 +557,7 @@ fn plugin_installs_report_and_relocate_same_name_copies() {
     let state = sandbox.root().join("state");
     let script = std::path::Path::new(root()).join("scripts/plugin-pins.sh");
 
-    let write_bundle = |dir: &std::path::Path| {
+    let write_bundle = |dir: &std::path::Path, name: &str| {
         let dist = dir.join("dist");
         std::fs::create_dir_all(&dist).expect("bundle dist");
         std::fs::write(
@@ -439,22 +565,26 @@ fn plugin_installs_report_and_relocate_same_name_copies() {
             "// tokenFile and MCP_EVENTS_DELIVERY_LOG hooks\n",
         )
         .expect("bundle js");
+        std::fs::write(dist.join("REVISION"), format!("{}\n", pinned_rev(name))).expect("rev");
     };
-    for rel in [
-        "flywheel/plugins/claude-mcp-events",
-        "flywheel/extensions/pi-mcp-events",
-        "flywheel/plugins/opencode-mcp-events",
+    for (rel, name) in [
+        ("flywheel/plugins/claude-mcp-events", "claude-mcp-events"),
+        ("flywheel/extensions/pi-mcp-events", "pi-mcp-events"),
+        (
+            "flywheel/plugins/opencode-mcp-events",
+            "opencode-mcp-events",
+        ),
     ] {
-        write_bundle(&data.join(rel));
+        write_bundle(&data.join(rel), name);
     }
     let agy = home.join(".gemini/config/plugins/mcp-events");
-    write_bundle(&agy);
+    write_bundle(&agy, "agy-mcp-events");
     let backup = home.join(".gemini/config/plugins/mcp-events.backup.20261127120000");
-    write_bundle(&backup);
+    write_bundle(&backup, "agy-mcp-events");
     let legacy_claude = data.join("flywheel/plugins/claude-flywheel");
-    write_bundle(&legacy_claude);
+    write_bundle(&legacy_claude, "claude-mcp-events");
     let legacy_pi = data.join("flywheel/extensions/pi-flywheel-events");
-    write_bundle(&legacy_pi);
+    write_bundle(&legacy_pi, "pi-mcp-events");
 
     let run = |verb: &str| {
         Command::new("bash")
@@ -546,14 +676,28 @@ fn proof_plugin_installs_fail_fast_on_a_missing_bundle() {
         "the failure names the missing copy: {:?}",
         String::from_utf8_lossy(&missing.stderr)
     );
-    for rel in [
-        "flywheel/plugins/claude-mcp-events/dist/bridge.mjs",
-        "flywheel/extensions/pi-mcp-events/dist/index.js",
-        "flywheel/plugins/opencode-mcp-events/dist/index.js",
+    for (rel, name) in [
+        (
+            "flywheel/plugins/claude-mcp-events/dist/bridge.mjs",
+            "claude-mcp-events",
+        ),
+        (
+            "flywheel/extensions/pi-mcp-events/dist/index.js",
+            "pi-mcp-events",
+        ),
+        (
+            "flywheel/plugins/opencode-mcp-events/dist/index.js",
+            "opencode-mcp-events",
+        ),
     ] {
         let file = data.join(rel);
         std::fs::create_dir_all(file.parent().unwrap()).unwrap();
         std::fs::write(&file, "// tokenFile MCP_EVENTS_DELIVERY_LOG\n").unwrap();
+        std::fs::write(
+            file.parent().unwrap().join("REVISION"),
+            format!("{}\n", pinned_rev(name)),
+        )
+        .unwrap();
     }
     let agy = home.join(".gemini/config/plugins/mcp-events/dist/bridge.mjs");
     assert!(
@@ -562,6 +706,11 @@ fn proof_plugin_installs_fail_fast_on_a_missing_bundle() {
     );
     std::fs::create_dir_all(agy.parent().unwrap()).unwrap();
     std::fs::write(&agy, "// tokenFile MCP_EVENTS_DELIVERY_LOG\n").unwrap();
+    std::fs::write(
+        agy.parent().unwrap().join("REVISION"),
+        format!("{}\n", pinned_rev("agy-mcp-events")),
+    )
+    .unwrap();
     assert!(check().status.success(), "all pinned copies present");
     for (name, marker) in [
         ("claude", "MCP_EVENTS_DELIVERY_LOG"),

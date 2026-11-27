@@ -131,6 +131,9 @@ build_plugin_pins() { # root
       rm -rf "$work"
       return 1
     }
+    # The build stamps this rev into dist/REVISION so a running plugin can
+    # report exactly which pinned build it loaded.
+    printf '%s\n' "$rev" > "$work/REVISION"
     ( cd "$work" && npm ci --no-audit --no-fund && npm run build ) || {
       rm -rf "$work"
       echo "plugin-pins: build failed for $name @ $rev" >&2
@@ -170,7 +173,18 @@ check_plugin_pins() { # root — every copy must have both hooks in its bundle
       echo "plugin-pins: $name bundle has no tokenFile" >&2; return 1; }
     grep -Rqs 'MCP_EVENTS_DELIVERY_LOG' "$dest/dist" || {
       echo "plugin-pins: $name bundle has no delivery-log hook" >&2; return 1; }
-    echo "plugin-pins: $name loads from $dest"
+    local pin loaded
+    pin="$(plugin_pin "$name")"
+    if [ -f "$dest/dist/REVISION" ]; then
+      loaded="$(tr -d '[:space:]' < "$dest/dist/REVISION")"
+    else
+      loaded="missing"
+    fi
+    if [ "$loaded" != "$pin" ]; then
+      echo "plugin-pins: $name installed build $loaded, pinned $pin: reinstall from the pin" >&2
+      return 1
+    fi
+    echo "plugin-pins: $name loads from $dest @ $pin"
   done
   plugins="${HOME:-}/.gemini/config/plugins"
   for backup in "$plugins"/mcp-events.backup.*; do

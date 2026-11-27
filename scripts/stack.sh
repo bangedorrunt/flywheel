@@ -395,6 +395,11 @@ require_fleet_authority() {
 # bd-events-plugin-pins-5h110: seats load the pinned plugin builds from the
 # data home. This writes no binaries and needs no fleet authority, so it can be
 # exercised against a temp XDG_DATA_HOME.
+# bd-events-plugin-pins-5h110: a plugin install cannot reach a running server
+# that already cached the old module. The notice never restarts it.
+# shellcheck source=opencode-restart-notice.sh
+. "$ROOT/scripts/opencode-restart-notice.sh"
+
 do_plugins() {
   while [ $# -gt 0 ]; do
     case "$1" in
@@ -413,6 +418,7 @@ do_plugins() {
   else
     build_plugin_pins "$root"
   fi
+  notice_shared_opencode_server
 }
 
 do_install() {

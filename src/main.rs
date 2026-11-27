@@ -68,6 +68,7 @@ mod effect_journal;
 mod elm;
 mod events_bridge;
 mod events_client;
+mod events_load_marker;
 mod events_proof;
 mod events_source;
 mod events_tokens;
@@ -2338,6 +2339,14 @@ enum Commands {
         #[arg(long)]
         delivery_log: Option<PathBuf>,
     },
+    /// internal: fail when a seat's opencode plugin load marker is missing or stale.
+    #[command(name = "__verify-opencode-load-marker", hide = true)]
+    __VerifyOpencodeLoadMarker {
+        #[arg(long)]
+        seat_dir: PathBuf,
+        #[arg(long)]
+        pin: String,
+    },
     /// internal: wake one seat through its harness API (bd-f888z). Resolves the
     /// pin's recorded session and calls the one dispatch seam; used by the live
     /// API-wake test. Prints the route taken and the derived msg id.
@@ -4570,6 +4579,15 @@ fn main() {
                     );
                 }
             }
+            Ok(())
+        }
+        Some(Commands::__VerifyOpencodeLoadMarker { seat_dir, pin }) => {
+            if let Err(error) = crate::events_load_marker::verify_opencode_load_marker(seat_dir, pin)
+            {
+                eprintln!("flywheel: {error}");
+                std::process::exit(1);
+            }
+            print_json(&json!({"ok": true, "pin": pin}));
             Ok(())
         }
         Some(Commands::__EventsVerifyDelivery {

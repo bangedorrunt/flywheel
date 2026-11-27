@@ -29,7 +29,7 @@ rev = "5caa36d05dc5776a249be6980b4bf3c43feaac75"
 
 [[sibling]]
 path = "../opencode-mcp-events"
-rev = "3271653ecd50b98f23a7e73bc44e4784260b2c0d"
+rev = "a84c421585e8d7372775eb839c58cc2342f0932e"
 
 [[sibling]]
 path = "../agy-mcp-events"
