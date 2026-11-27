@@ -111,6 +111,33 @@ fn non_empty_str(value: Option<&Value>) -> Option<String> {
         .map(str::to_string)
 }
 
+/// Cursor rows written by the pi core and by agy's SessionState: either the
+/// version-1 shape `{version:1,cursors:[[key,cursor],...]}` or the older
+/// `{key: cursor}` object map. Both are delivery records, not dedup sets.
+fn cursor_pairs(doc: &Value) -> Vec<(String, String)> {
+    if let Some(rows) = doc.get("cursors").and_then(Value::as_array) {
+        return rows
+            .iter()
+            .filter_map(Value::as_array)
+            .filter_map(|pair| {
+                let key = pair.first().and_then(Value::as_str)?;
+                let cursor = pair.get(1).and_then(Value::as_str)?;
+                Some((key.to_string(), cursor.to_string()))
+            })
+            .collect();
+    }
+    doc.as_object()
+        .map(|map| {
+            map.iter()
+                .filter_map(|(key, val)| {
+                    let cursor = non_empty_str(Some(val))?;
+                    Some((key.clone(), cursor))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 fn first_cursor_in_dir(state_dir: &Path) -> Result<Option<String>> {
     if !state_dir.is_dir() {
         return Ok(None);
@@ -123,15 +150,31 @@ fn first_cursor_in_dir(state_dir: &Path) -> Result<Option<String>> {
             continue;
         }
         let doc = read_json_file(&path)?;
-        if let Some(map) = doc.as_object() {
-            for val in map.values() {
-                if let Some(cursor) = non_empty_str(Some(val)) {
-                    return Ok(Some(cursor));
-                }
+        for (_, cursor) in cursor_pairs(&doc) {
+            if !cursor.is_empty() {
+                return Ok(Some(cursor));
             }
         }
     }
     Ok(None)
+}
+
+/// A version-1 cursors file exists once the harness subscribed its watches,
+/// even when every cursor is still "0".
+fn has_cursor_subscriptions(state_dir: &Path) -> Result<bool> {
+    if !state_dir.is_dir() {
+        return Ok(false);
+    }
+    for path in collect_json_files(state_dir)? {
+        let is_cursors = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.ends_with(".cursors.json"));
+        if is_cursors && !cursor_pairs(&read_json_file(&path)?).is_empty() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn require_cursor_if_requested(
@@ -139,8 +182,12 @@ fn require_cursor_if_requested(
     require_cursor: bool,
     plugin: &str,
 ) -> Result<Option<String>> {
-    if require_cursor && cursor.is_none() {
-        bail!("{plugin}: expected non-empty delivery cursor, found none");
+    if require_cursor
+        && cursor
+            .as_deref()
+            .is_none_or(|value| value.is_empty() || value == "0")
+    {
+        bail!("{plugin}: expected a delivery cursor past 0, found {cursor:?}");
     }
     Ok(cursor)
 }
@@ -278,9 +325,15 @@ fn verify_claude_plugin(seat_dir: &Path, require_cursor: bool) -> Result<Deliver
             continue;
         }
         let doc = read_json_file(path)?;
+        // The npm pi core writes {version:1,watches:[...],overrides:{}};
+        // older fixtures use a bare array or a map of watch entries.
         let entries: Vec<&Value> = match &doc {
             Value::Array(arr) => arr.iter().collect(),
-            Value::Object(map) => map.values().collect(),
+            Value::Object(map) => map
+                .get("watches")
+                .and_then(Value::as_array)
+                .map(|rows| rows.iter().collect())
+                .unwrap_or_else(|| map.values().collect()),
             _ => Vec::new(),
         };
         if entries.iter().any(|entry| watch_entry_is_active(entry)) {
@@ -398,6 +451,7 @@ fn verify_pi_extension(seat_dir: &Path, require_cursor: bool) -> Result<Delivery
     }
 
     let cursor = first_cursor_in_dir(&state_dir)?;
+    let subscribed = has_cursor_subscriptions(&state_dir)?;
     let files = collect_json_files(&state_dir)?;
     let has_active_watch = files.iter().any(|p| {
         p.file_name()
@@ -409,7 +463,7 @@ fn verify_pi_extension(seat_dir: &Path, require_cursor: bool) -> Result<Delivery
                 _ => false,
             })
     });
-    if !has_active_watch && cursor.is_none() {
+    if !has_active_watch && !subscribed && cursor.is_none() {
         bail!(
             "pi_extension has neither flywheel-events.json nor active SessionState in {}",
             state_dir.display()
@@ -462,6 +516,82 @@ mod tests {
             vec!["evt-1".to_string()],
             "the named delivery log is the count source"
         );
+    }
+
+    fn write_version_one_cursors(seat: &std::path::Path) {
+        let state = seat.join("state");
+        fs::create_dir_all(&state).unwrap();
+        fs::write(
+            state.join("session.json.cursors.json"),
+            json!({
+                "version": 1,
+                "cursors": [
+                    ["[\"mail-addressed-urgent\",\"toron\",{\"project\":\"p\",\"importance\":\"urgent\"},\"push\"]", "0"],
+                    ["[\"mail-addressed-normal\",\"toron\",{\"project\":\"p\",\"importance_not\":\"urgent\"},\"push\"]", "0"]
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn pi_verifier_reads_the_real_version_one_cursors_file() {
+        let dir = TempDir::new().unwrap();
+        let seat = dir.path().join("pi");
+        write_version_one_cursors(&seat);
+        assert!(
+            verify_plugin_delivery_record("pi_extension", &seat, false).is_ok(),
+            "subscribed watches count as connected even at cursor 0"
+        );
+        assert!(
+            verify_plugin_delivery_record("pi_extension", &seat, true).is_err(),
+            "a cursor still at 0 is not a positive delivery"
+        );
+    }
+
+    #[test]
+    fn claude_verifier_reads_the_npm_core_watches_file() {
+        let dir = TempDir::new().unwrap();
+        let seat = dir.path().join("claude");
+        write_version_one_cursors(&seat);
+        fs::write(
+            seat.join("state/session.json.watches.json"),
+            json!({
+                "version": 1,
+                "watches": [{
+                    "id": "mail-addressed-urgent", "server": "toron", "name": "mail.addressed",
+                    "arguments": {"project": "p"}, "mode": "push", "phase": "active"
+                }],
+                "overrides": {}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert!(
+            verify_plugin_delivery_record("claude_plugin", &seat, false).is_ok(),
+            "the npm pi core watches file is a real positive record"
+        );
+        assert!(verify_plugin_delivery_record("claude_plugin", &seat, true).is_err());
+    }
+
+    #[test]
+    fn agy_verifier_reads_the_real_version_one_cursors_file() {
+        let dir = TempDir::new().unwrap();
+        let seat = dir.path().join("agy");
+        write_version_one_cursors(&seat);
+        fs::create_dir_all(seat.join("data")).unwrap();
+        fs::write(
+            seat.join("data/status.json"),
+            json!({"version":1,"pid":9001,"watching":2,"failing":0,"degraded":false,"conversations":{}})
+                .to_string(),
+        )
+        .unwrap();
+        assert!(
+            verify_plugin_delivery_record("agy_bridge", &seat, false).is_ok(),
+            "agy status plus a real cursors file is connected"
+        );
+        assert!(verify_plugin_delivery_record("agy_bridge", &seat, true).is_err());
     }
 
     #[test]

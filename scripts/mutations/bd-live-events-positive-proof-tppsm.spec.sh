@@ -9,6 +9,9 @@ TEST_FILTER=(
     events_proof::tests::claude_opencode_and_pi_verifiers_reject_inactive_and_accept_positive
     delivery_log_reads_plugin_event_ids_not_a_doorbell_journal
     delivery_log_flag_is_set_only_for_the_live_seat
+    pi_verifier_reads_the_real_version_one_cursors_file
+    claude_verifier_reads_the_npm_core_watches_file
+    agy_verifier_reads_the_real_version_one_cursors_file
 )
 
 PROOF=src/events_proof.rs
@@ -34,8 +37,12 @@ mutation "P3  verify_agy_bridge accepts zero watching subscriptions" \
 mutation "P4  require_cursor_if_requested skips missing cursor check" \
     file=$PROOF \
     expect=events_proof::tests::agy_verifier_enforces_pid_health_watch_and_optional_cursor \
-    find='    if require_cursor && cursor.is_none() {' \
-    replace='    if false && cursor.is_none() {'
+    find='    if require_cursor
+        && cursor
+            .as_deref()
+            .is_none_or(|value| value.is_empty() || value == "0")
+    {' \
+    replace='    if false {'
 
 mutation "P5  watch_entry_is_active treats stopped or failed watches as active" \
     file=$PROOF \
@@ -50,6 +57,12 @@ mutation "P6  verify_opencode_inline ignores non-empty lastError" \
     expect=events_proof::tests::claude_opencode_and_pi_verifiers_reject_inactive_and_accept_positive \
     find='        if non_empty_str(doc.get("lastError")).is_some() {' \
     replace='        if false {'
+
+mutation "V1  cursor parser ignores the version-one cursors array" \
+    file=$PROOF \
+    expect=pi_verifier_reads_the_real_version_one_cursors_file \
+    find='    if let Some(rows) = doc.get("cursors").and_then(Value::as_array) {' \
+    replace='    if let Some(rows) = doc.get("cursors").and_then(Value::as_array).filter(|_| false) {'
 
 mutation "P7  harness_proof_specs drops plugin metadata from HarnessSpec" \
     file=$PROOF \
