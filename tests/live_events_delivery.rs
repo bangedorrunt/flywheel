@@ -224,6 +224,25 @@ fn wait_for_positive_delivery(
     );
 }
 
+/// Create the dedicated project directory so spawn does not refuse a missing workspace.
+fn init_events_project(env: &LiveEnv) -> PathBuf {
+    let out = run_ok(
+        Command::new(&env.flywheel_bin)
+            .arg("init")
+            .arg(&env.project),
+        "flywheel init events project",
+    );
+    let reported = String::from_utf8_lossy(&out)
+        .lines()
+        .filter_map(|line| line.strip_prefix("created "))
+        .map(PathBuf::from)
+        .find(|path| path.file_name().and_then(|n| n.to_str()) == Some(env.project.as_str()));
+    reported.unwrap_or_else(|| {
+        let home = std::env::var("HOME").expect("HOME for the workspace root");
+        PathBuf::from(home).join("workspace").join(&env.project)
+    })
+}
+
 /// Addressed mail only: pane keystrokes make a fresh seat refuse its prompt.
 fn send_addressed_mail(env: &LiveEnv, pin: &str, marker: &str, label: &str) {
     run_ok(
@@ -368,6 +387,7 @@ fn verify_one_harness(env: &LiveEnv, row: &HarnessProofRow) {
         ]),
         "toron agent bootstrap sender",
     );
+    let events_project_dir = init_events_project(env);
 
     let delivery_dir = env.state_dir.join("delivery-logs");
     std::fs::create_dir_all(&delivery_dir).expect("delivery log dir");
@@ -408,6 +428,7 @@ fn verify_one_harness(env: &LiveEnv, row: &HarnessProofRow) {
     struct RetireProject<'a> {
         bin: &'a str,
         project: &'a str,
+        dir: PathBuf,
     }
     impl Drop for RetireProject<'_> {
         fn drop(&mut self) {
@@ -454,11 +475,15 @@ fn verify_one_harness(env: &LiveEnv, row: &HarnessProofRow) {
                     ));
                 }
             }
+            if self.dir.file_name().and_then(|n| n.to_str()) == Some(self.project) {
+                let _ = std::fs::remove_dir_all(&self.dir);
+            }
         }
     }
     let _retire_project = RetireProject {
         bin: &env.flywheel_bin,
         project: &env.project,
+        dir: events_project_dir,
     };
 
     struct RetireSeat<'a> {
