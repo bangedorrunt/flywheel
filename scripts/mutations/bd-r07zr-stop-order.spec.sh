@@ -17,5 +17,5 @@ mutation "M1 TERM is not sent before the poll" \
 mutation "M2 a recycled pid is signalled anyway" \
     file=src/doorbell.rs \
     expect=a_reused_pid_is_never_signalled \
-    find='    cmd.contains("__doorbell") && cmd.contains(workspace)' \
-    replace='    true'
+    find=$'    if requested == argv_ws {\n        return true;\n    }' \
+    replace=$'    if true {\n        return true;\n    }'

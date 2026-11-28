@@ -647,6 +647,36 @@ fn journal_stale_pid(state_dir: &Path, workspace: &str, pid: u32) {
 
 /// Does `pid` still name this workspace's dispatcher? A recycled pid must
 /// never be signalled, especially with SIGKILL.
+fn argv_workspace(cmd: &str) -> Option<&str> {
+    let mut parts = cmd.split_whitespace();
+    while let Some(part) = parts.next() {
+        if let Some(value) = part.strip_prefix("--workspace=") {
+            return Some(value);
+        }
+        if part == "--workspace" {
+            return parts.next();
+        }
+    }
+    None
+}
+
+/// A label-keyed stop still names a session-keyed dispatcher: the label
+/// folds to the live id, which is how the dispatcher keys its state. Two
+/// different session ids never fold into each other.
+fn dispatcher_workspace_matches(requested: &str, argv_ws: &str) -> bool {
+    if requested == argv_ws {
+        return true;
+    }
+    let (label, id) = if requested.starts_with("session:") && !argv_ws.starts_with("session:") {
+        (argv_ws, requested)
+    } else if argv_ws.starts_with("session:") && !requested.starts_with("session:") {
+        (requested, argv_ws)
+    } else {
+        return false;
+    };
+    canonical_workspace(label, label, id) == id
+}
+
 fn pid_is_our_dispatcher(pid: u32, workspace: &str) -> bool {
     if pid <= 1 || pid == std::process::id() {
         return false;
@@ -657,7 +687,8 @@ fn pid_is_our_dispatcher(pid: u32, workspace: &str) -> bool {
         .map(|o| o.stdout)
         .unwrap_or_default();
     let cmd = String::from_utf8_lossy(&out);
-    cmd.contains("__doorbell") && cmd.contains(workspace)
+    cmd.contains("__doorbell")
+        && argv_workspace(&cmd).is_some_and(|ws| dispatcher_workspace_matches(workspace, ws))
 }
 
 /// Kill the dispatcher and drop the pid + generation files (ADR-0005 D1).
@@ -6275,6 +6306,7 @@ mod bd_r07zr_retired_project_tests {
                 code,
                 marker.to_str().expect("utf8 path"),
                 "__doorbell",
+                "--workspace",
                 workspace,
             ])
             .spawn()
@@ -6318,6 +6350,35 @@ mod bd_r07zr_retired_project_tests {
         assert!(result.is_ok(), "the stand-in must be stopped: {result:?}");
         assert!(!pid_alive(pid), "pid {pid} survived stop_and_wait");
         assert!(!state_file(&dir, "stubborn").exists());
+        let _ = child.wait();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stop_by_label_stops_a_session_keyed_dispatcher() {
+        let dir = scratch("stop-label");
+        let mut child = standin(true, "session:01a2deadbeef", &dir);
+        let pid = child.id();
+        write_door(&dir, "flywheel-temp-proj", "temp-proj", pid);
+        let result = stop_and_wait_with_timeout(
+            &dir,
+            "flywheel-temp-proj",
+            std::time::Duration::from_millis(200),
+        );
+        assert!(
+            result.is_ok(),
+            "the label folds to the argv session id: {result:?}"
+        );
+        assert!(
+            !pid_alive(pid),
+            "the session-keyed dispatcher must be stopped by label"
+        );
+        let audit =
+            std::fs::read_to_string(audit_file(&dir, "flywheel-temp-proj")).unwrap_or_default();
+        assert!(
+            !audit.contains("stop_stale_pid"),
+            "a live session door is not stale: {audit}"
+        );
         let _ = child.wait();
         let _ = std::fs::remove_dir_all(&dir);
     }
