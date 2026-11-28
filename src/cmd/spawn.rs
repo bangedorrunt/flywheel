@@ -5186,7 +5186,11 @@ mod spawn_profile_plan_tests {
         let plan = profile_launch_plan("opencode", &p, None).expect("launch args");
         let mut args = plan.args.clone();
         args.extend(vec!["peer template".to_string()]);
-        assert_eq!(args, vec!["peer template"]);
+        assert_eq!(
+            args,
+            vec!["--standalone", "peer template"],
+            "launch args still precede the peer text"
+        );
         assert_eq!(
             plan.env_model_pin.as_deref(),
             Some("opencode-go/deepseek-v4.1-flash"),
@@ -9952,7 +9956,11 @@ mod harness_default_model_tests {
         };
         let launch = crate::profile_launch_plan("opencode", &opencode, None)
             .expect("a harness-default profile launches");
-        assert!(launch.args.is_empty(), "no argv: {:?}", launch.args);
+        assert!(
+            launch.args.iter().all(|a| a == "--standalone"),
+            "no model/effort argv, only the opencode standalone switch: {:?}",
+            launch.args
+        );
         assert_eq!(launch.env_model_pin, None, "no env pin");
         assert_eq!(
             launch.model, "harness-default",
