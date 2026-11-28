@@ -3,10 +3,16 @@
 # before the trust dialog can stall the seat and leave an empty state dir.
 
 CARGO_ARGS=(--bin flywheel)
-TEST_FILTER=(claude_spawn_refuses_an_untrusted_project_dir)
+TEST_FILTER=(claude_)
 
-mutation "M1 claude trust refusal dropped" \
+mutation "M1 claude ancestor trust ignored" \
     file=src/cmd/spawn.rs \
-    expect=claude_spawn_refuses_an_untrusted_project_dir \
-    find='    if trusted {' \
-    replace='    if true {'
+    expect=claude_trust_walks_ancestors_and_refuses_clearly \
+    find='            if accepted {' \
+    replace='            if false {'
+
+mutation "M2 claude config dir ignored" \
+    file=src/cmd/spawn.rs \
+    expect=claude_config_dir_overrides_home \
+    find='        Some(dir) if !dir.trim().is_empty() => PathBuf::from(dir).join(".claude.json"),' \
+    replace='        Some(_dir) => home.unwrap_or_default().join(".claude.json"),'

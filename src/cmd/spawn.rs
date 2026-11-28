@@ -25,48 +25,89 @@ use crate::state::EventKind;
 /// Claude Code stops at a first-run folder trust prompt; the plugin never
 /// loads and the seat has no watches. Refuse the spawn before reporting it.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct ClaudeTrustRefusal {
-    pub(crate) project_dir: PathBuf,
+pub(crate) enum ClaudeTrustRefusal {
+    ConfigUnavailable { path: PathBuf, detail: String },
+    Untrusted { project_dir: PathBuf },
 }
 
 impl std::fmt::Display for ClaudeTrustRefusal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "claude spawn refused: project directory {} is not trusted by Claude Code; \
-             open it in Claude Code and accept the folder trust prompt (or add \
-             hasTrustDialogAccepted for that path in ~/.claude.json), then respawn",
-            self.project_dir.display()
-        )
+        match self {
+            Self::ConfigUnavailable { path, detail } => write!(
+                f,
+                "claude spawn refused: cannot read Claude config {} ({detail}); \
+                 fix that config with an accepted trust record for the project dir, then respawn",
+                path.display()
+            ),
+            Self::Untrusted { project_dir } => write!(
+                f,
+                "claude spawn refused: project directory {} has no accepted Claude Code trust \
+                 record; open it (or a trusted parent) in Claude Code and accept the folder trust \
+                 prompt, then respawn",
+                project_dir.display()
+            ),
+        }
     }
 }
 
 impl std::error::Error for ClaudeTrustRefusal {}
 
-/// Read-only trust check: a claude seat needs an accepted trust entry for its
-/// project dir in Claude Code's config before spawn.
+pub(crate) fn claude_config_path(home: Option<PathBuf>, config_dir: Option<String>) -> PathBuf {
+    match config_dir {
+        Some(dir) if !dir.trim().is_empty() => PathBuf::from(dir).join(".claude.json"),
+        _ => home.unwrap_or_default().join(".claude.json"),
+    }
+}
+
+/// Claude resolves trust from the project dir up to the nearest ancestor with
+/// a record; an accepted ancestor covers its children, a rejected one does not
+/// open a dialog at all. Read-only: never writes the config.
 pub(crate) fn check_claude_project_trust(
     project_dir: &Path,
     config_path: &Path,
 ) -> std::result::Result<(), ClaudeTrustRefusal> {
-    let trusted = std::fs::read_to_string(config_path)
-        .ok()
-        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
-        .and_then(|doc| doc.get("projects").and_then(Value::as_object).cloned())
-        .and_then(|projects| {
-            projects
-                .get(&project_dir.to_string_lossy().to_string())
-                .cloned()
-        })
-        .and_then(|entry| entry.get("hasTrustDialogAccepted").and_then(Value::as_bool))
-        .unwrap_or(false);
-    if trusted {
-        Ok(())
-    } else {
-        Err(ClaudeTrustRefusal {
-            project_dir: project_dir.to_path_buf(),
-        })
+    let raw = std::fs::read_to_string(config_path).map_err(|error| {
+        ClaudeTrustRefusal::ConfigUnavailable {
+            path: config_path.to_path_buf(),
+            detail: error.to_string(),
+        }
+    })?;
+    let doc: Value =
+        serde_json::from_str(&raw).map_err(|error| ClaudeTrustRefusal::ConfigUnavailable {
+            path: config_path.to_path_buf(),
+            detail: error.to_string(),
+        })?;
+    let projects = doc.get("projects").and_then(Value::as_object);
+    let mut cursor = Some(project_dir);
+    while let Some(dir) = cursor {
+        if let Some(accepted) = projects
+            .and_then(|map| map.get(&dir.to_string_lossy().to_string()))
+            .and_then(|entry| entry.get("hasTrustDialogAccepted"))
+            .and_then(Value::as_bool)
+        {
+            if accepted {
+                return Ok(());
+            }
+            break;
+        }
+        cursor = dir.parent();
     }
+    Err(ClaudeTrustRefusal::Untrusted {
+        project_dir: project_dir.to_path_buf(),
+    })
+}
+
+/// Both spawn planes call this after the kind/profile harness is resolved.
+pub(crate) fn refuse_untrusted_claude_seats(dir: &Path, items: &[crate::SpawnItem]) -> Result<()> {
+    let claude_seat = items
+        .iter()
+        .any(|item| matches!(item.kind.as_deref().unwrap_or(&item.short), "claude" | "oc"));
+    if claude_seat {
+        let config_path =
+            claude_config_path(dirs::home_dir(), std::env::var("CLAUDE_CONFIG_DIR").ok());
+        check_claude_project_trust(dir, &config_path).map_err(|e| anyhow!("{e}"))?;
+    }
+    Ok(())
 }
 #[cfg(test)]
 use crate::uncommitted_decision_docs;
@@ -2321,17 +2362,6 @@ projects available: {}",
         }
         bail!("{msg}");
     }
-    let claude_seat = opts.counts.oc.unwrap_or(0) > 0
-        || opts
-            .kinds
-            .iter()
-            .any(|(kind, _)| kind == "claude" || kind == "oc");
-    if claude_seat {
-        let config_path = dirs::home_dir()
-            .map(|home| home.join(".claude.json"))
-            .unwrap_or_default();
-        check_claude_project_trust(&dir, &config_path).map_err(|e| anyhow!("{e}"))?;
-    }
     let plane = crate::backend::resolve_plane(cfg);
     crate::backend::factory::require_mux_for_spawn(plane.configured.as_str())?;
     let prefs = load_spawn_preferences(&crate::preferences::preferences_path())?;
@@ -2380,6 +2410,7 @@ projects available: {}",
     if items.is_empty() {
         bail!("nothing to spawn: pass --oc/--pi/--gk counts, --recipe NAME, or --profile NAME");
     }
+    refuse_untrusted_claude_seats(&dir, &items)?;
     let patches = parse_role_patches(&opts.patches)?;
     let overrides = patch_role_overrides(&patches);
     let plan = build_dry_run_plan(
@@ -3406,6 +3437,7 @@ pub(crate) fn cmd_spawn_rex(
     if items.is_empty() {
         bail!("nothing to spawn: pass --oc/--pi/--gk counts, --recipe NAME, or --profile NAME");
     }
+    refuse_untrusted_claude_seats(&dir, &items)?;
     let patches = parse_role_patches(&opts.patches)?;
     let overrides = patch_role_overrides(&patches);
     let plan = build_dry_run_plan(
@@ -11140,18 +11172,41 @@ mod prepare_seat_events_tests {
 
 #[cfg(test)]
 mod claude_trust_tests {
-    use super::check_claude_project_trust;
+    use super::{ClaudeTrustRefusal, check_claude_project_trust, claude_config_path};
     use serde_json::json;
+    use std::path::PathBuf;
 
     #[test]
-    fn claude_spawn_refuses_an_untrusted_project_dir() {
+    fn claude_config_dir_overrides_home() {
+        assert_eq!(
+            claude_config_path(
+                Some(PathBuf::from("/home/agent")),
+                Some("/sandbox/config".into())
+            ),
+            PathBuf::from("/sandbox/config/.claude.json")
+        );
+        assert_eq!(
+            claude_config_path(Some(PathBuf::from("/home/agent")), None),
+            PathBuf::from("/home/agent/.claude.json")
+        );
+    }
+
+    #[test]
+    fn claude_trust_walks_ancestors_and_refuses_clearly() {
         let dir = tempfile::TempDir::new().unwrap();
         let config_path = dir.path().join("claude.json");
-        let project_dir = dir.path().join("scratch");
+        let parent = dir.path().join("parent");
+        let project_dir = parent.join("child");
+        std::fs::create_dir_all(&project_dir).unwrap();
         std::fs::write(&config_path, json!({"projects": {}}).to_string()).unwrap();
 
         let refusal = check_claude_project_trust(&project_dir, &config_path).unwrap_err();
-        assert_eq!(refusal.project_dir, project_dir);
+        assert_eq!(
+            refusal,
+            ClaudeTrustRefusal::Untrusted {
+                project_dir: project_dir.clone()
+            }
+        );
         let message = refusal.to_string();
         assert!(
             message.contains(&project_dir.display().to_string()),
@@ -11159,10 +11214,50 @@ mod claude_trust_tests {
         );
         assert!(message.contains("trust"), "{message}");
 
+        // Claude honours an accepted trust record on a parent folder.
         let mut doc = json!({"projects": {}});
+        doc["projects"][parent.to_string_lossy().as_ref()] =
+            json!({"hasTrustDialogAccepted": true});
+        std::fs::write(&config_path, doc.to_string()).unwrap();
+        assert!(check_claude_project_trust(&project_dir, &config_path).is_ok());
+
+        // A rejected parent is worse: no trust dialog appears there either.
+        doc["projects"][parent.to_string_lossy().as_ref()] =
+            json!({"hasTrustDialogAccepted": false});
+        std::fs::write(&config_path, doc.to_string()).unwrap();
+        assert_eq!(
+            check_claude_project_trust(&project_dir, &config_path),
+            Err(ClaudeTrustRefusal::Untrusted {
+                project_dir: project_dir.clone()
+            })
+        );
+
+        // The child's own accepted record wins regardless of its parent.
         doc["projects"][project_dir.to_string_lossy().as_ref()] =
             json!({"hasTrustDialogAccepted": true});
         std::fs::write(&config_path, doc.to_string()).unwrap();
         assert!(check_claude_project_trust(&project_dir, &config_path).is_ok());
+    }
+
+    #[test]
+    fn claude_missing_or_broken_config_is_named_in_the_error() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let config_path = dir.path().join("claude.json");
+        let project_dir = dir.path().join("scratch");
+
+        let refusal = check_claude_project_trust(&project_dir, &config_path).unwrap_err();
+        let message = refusal.to_string();
+        assert!(
+            message.contains(&config_path.display().to_string()),
+            "{message}"
+        );
+        assert!(message.contains("cannot read Claude config"), "{message}");
+
+        std::fs::write(&config_path, "{not json").unwrap();
+        let refusal = check_claude_project_trust(&project_dir, &config_path).unwrap_err();
+        assert!(matches!(
+            refusal,
+            ClaudeTrustRefusal::ConfigUnavailable { .. }
+        ));
     }
 }
