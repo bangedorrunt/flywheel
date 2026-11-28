@@ -481,10 +481,25 @@ fn verify_opencode_inline(seat_dir: &Path, require_cursor: bool) -> Result<Deliv
         &active[0]
     };
     let (path, def_name, def_id, cursor, seen_count) = chosen;
+    let marker_path = state_dir.join("load-marker.json");
+    let marker = read_json_file(&marker_path)?;
+    let pid = marker
+        .get("pid")
+        .and_then(Value::as_u64)
+        .filter(|&pid| pid > 0)
+        .ok_or_else(|| {
+            anyhow!(
+                "opencode_inline load marker {} has no live plugin pid",
+                marker_path.display()
+            )
+        })?;
+    if !crate::daemon::process_alive(pid as u32) {
+        bail!("opencode_inline load marker pid {pid} is not alive");
+    }
     Ok(DeliveryReceipt {
         plugin: "opencode_inline".to_string(),
         path: path.display().to_string(),
-        pid: None,
+        pid: Some(pid),
         cursor: cursor.clone(),
         detail: format!("watch={def_name}, id={def_id}, seen={seen_count}"),
     })
@@ -764,7 +779,7 @@ mod tests {
 
         // opencode
         let oc = dir.path().join("oc");
-        fs::create_dir_all(oc.join("state")).unwrap();
+        write_load_marker(&oc, std::process::id());
         fs::write(
             oc.join("state/w1.json"),
             json!({
@@ -821,7 +836,7 @@ mod tests {
     fn opencode_verifier_accepts_the_plugin_state_dir_snapshot() {
         let dir = TempDir::new().unwrap();
         let seat = dir.path().join("seat");
-        fs::create_dir_all(seat.join("state")).unwrap();
+        write_load_marker(&seat, std::process::id());
         fs::write(
             seat.join("state/7c1b.json"),
             json!({
@@ -855,7 +870,22 @@ mod tests {
         assert!(verify_plugin_delivery_record("opencode_inline", &seat, true).is_err());
     }
 
+    fn write_load_marker(seat: &Path, pid: u32) {
+        let state = seat.join("state");
+        fs::create_dir_all(&state).unwrap();
+        fs::write(
+            state.join("load-marker.json"),
+            json!({
+                "package": "opencode-mcp-events", "version": "0.1.0", "rev": "abc1234",
+                "pid": pid, "ppid": std::process::id()
+            })
+            .to_string(),
+        )
+        .unwrap();
+    }
+
     fn write_oc_watch(seat: &Path, file: &str, watch_id: &str, cursor: &str) {
+        write_load_marker(seat, std::process::id());
         let state = seat.join("state");
         fs::create_dir_all(&state).unwrap();
         fs::write(
@@ -987,5 +1017,31 @@ mod tests {
                 .to_string();
             assert!(err.contains("urgent") && err.contains("normal"), "{err}");
         }
+    }
+
+    #[test]
+    fn opencode_receipt_carries_the_live_load_marker_pid() {
+        let dir = TempDir::new().unwrap();
+        let seat = dir.path().join("oc");
+        write_oc_watch(&seat, "a-urgent.json", "mail-addressed-urgent", "0");
+        write_oc_watch(&seat, "z-normal.json", "mail-addressed-normal", "142");
+        let receipt = verify_plugin_delivery_record("opencode_inline", &seat, true).unwrap();
+        assert_eq!(receipt.pid, Some(u64::from(std::process::id())));
+
+        write_load_marker(&seat, 9_999_999);
+        let err = verify_plugin_delivery_record("opencode_inline", &seat, true)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("not alive"), "{err}");
+
+        fs::write(
+            seat.join("state/load-marker.json"),
+            json!({"package": "opencode-mcp-events", "rev": "abc1234"}).to_string(),
+        )
+        .unwrap();
+        let err = verify_plugin_delivery_record("opencode_inline", &seat, true)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("no live plugin pid"), "{err}");
     }
 }
