@@ -100,7 +100,7 @@ serde_json = "1"
 flywheel-test-sandbox = { path = "crates/test-sandbox" }
 tempfile = "3.27.0"
 uuid = { version = "1", features = ["v4"] }
-tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "test-util"] }
 toron-core = { path = "../toron/crates/toron-core" }
 
 # Dependency debuginfo is the dominant cost of a cold dev build and of every

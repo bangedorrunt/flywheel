@@ -82,6 +82,28 @@ pub fn verify_plugin_delivery_record(
     }
 }
 
+/// One marker shape for every harness: the pid of the process that owns the
+/// events client (bridge / extension / inline plugin), checked for liveness.
+fn load_marker_pid(state_dir: &Path, plugin: &str) -> Result<u64> {
+    let marker_path = state_dir.join("load-marker.json");
+    let marker = read_json_file(&marker_path)
+        .with_context(|| format!("{plugin} load marker: {}", marker_path.display()))?;
+    let pid = marker
+        .get("pid")
+        .and_then(Value::as_u64)
+        .filter(|&pid| pid > 0)
+        .ok_or_else(|| {
+            anyhow!(
+                "{plugin} load marker {} has no live plugin pid",
+                marker_path.display()
+            )
+        })?;
+    if !crate::daemon::process_alive(pid as u32) {
+        bail!("{plugin} load marker pid {pid} is not alive");
+    }
+    Ok(pid)
+}
+
 fn read_json_file(path: &Path) -> Result<Value> {
     let raw = fs::read_to_string(path)
         .with_context(|| format!("missing or unreadable plugin record: {}", path.display()))?;
@@ -372,12 +394,13 @@ fn verify_claude_plugin(seat_dir: &Path, require_cursor: bool) -> Result<Deliver
         )
     })?;
     let cursor = select_cursor("claude_plugin", &cursor_rows, require_cursor)?;
+    let pid = load_marker_pid(&state_dir, "claude_plugin")?;
     Ok(DeliveryReceipt {
         plugin: "claude_plugin".to_string(),
         path: record_path.display().to_string(),
-        pid: None,
+        pid: Some(pid),
         cursor,
-        detail: "active claude-mcp-events watch".to_string(),
+        detail: format!("active claude-mcp-events watch, pid={pid}"),
     })
 }
 
@@ -655,18 +678,33 @@ mod tests {
         .unwrap();
     }
 
+    fn write_claude_load_marker(seat: &std::path::Path, pid: u32) {
+        let state = seat.join("state");
+        fs::create_dir_all(&state).unwrap();
+        fs::write(
+            state.join("load-marker.json"),
+            json!({
+                "package": "claude-mcp-events", "version": "0.1.0", "rev": "ce9b1549",
+                "pid": pid, "ppid": std::process::id()
+            })
+            .to_string(),
+        )
+        .unwrap();
+    }
+
     #[test]
     fn claude_verifier_accepts_the_real_cursors_layout() {
         let dir = TempDir::new().unwrap();
         let seat = dir.path().join("claude");
         write_claude_cursors(&seat, "0");
+        write_claude_load_marker(&seat, std::process::id());
         let connected = verify_plugin_delivery_record("claude_plugin", &seat, false).unwrap();
         assert!(
             connected.path.ends_with(".cursors.json"),
             "the cursors file is the positive record: {}",
             connected.path
         );
-        assert_eq!(connected.pid, None, "claude writes no load marker");
+        assert_eq!(connected.pid, Some(u64::from(std::process::id())));
         assert!(
             verify_plugin_delivery_record("claude_plugin", &seat, true).is_err(),
             "cursor 0 is not a delivery"
@@ -687,10 +725,33 @@ mod tests {
     }
 
     #[test]
+    fn claude_receipt_carries_the_live_bridge_pid_and_fails_dead() {
+        let dir = TempDir::new().unwrap();
+        let seat = dir.path().join("claude-pid");
+        write_claude_cursors(&seat, "142");
+        write_claude_load_marker(&seat, std::process::id());
+        let receipt = verify_plugin_delivery_record("claude_plugin", &seat, true).unwrap();
+        assert_eq!(receipt.pid, Some(u64::from(std::process::id())));
+
+        write_claude_load_marker(&seat, 9_999_999);
+        let err = verify_plugin_delivery_record("claude_plugin", &seat, true)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("not alive"), "{err}");
+
+        fs::remove_file(seat.join("state/load-marker.json")).unwrap();
+        let err = verify_plugin_delivery_record("claude_plugin", &seat, true)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("load marker"), "{err}");
+    }
+
+    #[test]
     fn claude_verifier_reads_the_npm_core_watches_file() {
         let dir = TempDir::new().unwrap();
         let seat = dir.path().join("claude");
         write_version_one_cursors(&seat);
+        write_claude_load_marker(&seat, std::process::id());
         fs::write(
             seat.join("state/session.json.watches.json"),
             json!({
@@ -743,7 +804,7 @@ mod tests {
 
         // claude
         let claude = dir.path().join("claude");
-        fs::create_dir_all(claude.join("state")).unwrap();
+        write_claude_load_marker(&claude, std::process::id());
         fs::write(
             claude.join("state/s1.watches.json"),
             json!([{ "id": "w1", "status": "stopped" }]).to_string(),
@@ -946,7 +1007,7 @@ mod tests {
             for order in [0, 1] {
                 let seat = dir.path().join(format!("{plugin}-{order}"));
                 if plugin == "claude_plugin" {
-                    fs::create_dir_all(seat.join("state")).unwrap();
+                    write_claude_load_marker(&seat, std::process::id());
                     fs::write(
                         seat.join("state/session.json.watches.json"),
                         json!({"version":1,"watches":[{"id":"w1","phase":"active"}],"overrides":{}})
