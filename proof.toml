@@ -12,7 +12,7 @@
 
 [[sibling]]
 path = "../toron"
-rev = "5e4f1bbd7a9fa8859de2e994d18ae0cd4c8b7217"
+rev = "cf4cd38aad450c823bbfcf5b865c09eb5f9f7c29"
 
 [[sibling]]
 path = "../elm-effect-rs"
@@ -29,7 +29,7 @@ rev = "5caa36d05dc5776a249be6980b4bf3c43feaac75"
 
 [[sibling]]
 path = "../opencode-mcp-events"
-rev = "a84c421585e8d7372775eb839c58cc2342f0932e"
+rev = "d0332f3c767889819cefe2312a6f555a25ca6d37"
 
 [[sibling]]
 path = "../agy-mcp-events"
