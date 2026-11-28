@@ -348,6 +348,8 @@ pub struct RtHost {
     deferred_audited: std::collections::BTreeSet<String>,
     /// Deferrals whose ack window expired and were already rung or escalated.
     deferred_expired: std::collections::BTreeSet<String>,
+    /// First sweep that saw a queued wake with no created stamp.
+    deferred_seen: std::collections::BTreeMap<String, i64>,
     /// bd-pbng7: the boot refold of journaled-but-unrung handoff rows runs
     /// once, on the first sweep, after the seed has told us which pins this
     /// host owns.
@@ -495,10 +497,12 @@ impl RtHost {
         if queued.is_empty() {
             return Vec::new();
         }
-        let mapped: std::collections::HashSet<String> = state::load_spawn_registry(&self.project)
-            .iter()
-            .filter_map(|e| e.mail_identity.clone())
-            .collect();
+        // The resolved plane, not a registry that may have been retired or
+        // keyed to another project, decides whether a pane exists.
+        let Some(mapped) = self.live_pins() else {
+            return Vec::new();
+        };
+        let mapped: std::collections::HashSet<String> = mapped.into_iter().collect();
         queued
             .into_iter()
             .filter(|pin| !mapped.contains(pin))
@@ -600,6 +604,7 @@ impl RtHost {
             conflict_seen: std::collections::BTreeSet::new(),
             deferred_audited: std::collections::BTreeSet::new(),
             deferred_expired: std::collections::BTreeSet::new(),
+            deferred_seen: std::collections::BTreeMap::new(),
             boot_refolded: false,
             conflict_checked_at: 0,
             pending_conflict_prompts: Vec::new(),
@@ -1455,62 +1460,70 @@ impl RtHost {
     fn expire_ack_deferrals(&mut self, live: Option<Vec<String>>) -> Vec<Effect> {
         let state_dir = self.state_dir.clone();
         let now_us = self.clock.now_micros();
-        let hosted: std::collections::BTreeSet<String> =
-            self.model.presence.keys().cloned().collect();
-        let pull_cursors: HashMap<String, Option<crate::doorbell::PullCursor>> = hosted
+        // The model queue is the ONE deferral set: it is what the sweep audit
+        // reads, and it also holds wakes that are never journalled as handoffs.
+        let queued: Vec<(String, doorbell_core::QueuedWake)> = self
+            .model
+            .doorbell
+            .queues
             .iter()
-            .map(|pin| (pin.clone(), self.read_toron_pull_cursor(pin)))
+            .flat_map(|(pin, wakes)| wakes.iter().map(move |w| (pin.clone(), w.clone())))
             .collect();
         let mut out = Vec::new();
-        for (pin, line, mail) in doorbell::unrung_deferrals_after(
-            &state_dir,
-            std::iter::once(self.workspace.clone()),
-            &|p| pull_cursors.get(p).cloned().unwrap_or_default(),
-        ) {
-            let Some(created_us) = mail.created_us.filter(|v| *v > 0) else {
-                continue;
-            };
-            if !hosted.contains(&pin) {
-                continue;
-            }
-            let key = if mail.id.is_empty() {
-                format!("{pin}|{line}")
+        for (pin, wake) in queued {
+            let id = wake.event_id.clone().unwrap_or_default();
+            let key = if !id.is_empty() {
+                id.clone()
             } else {
-                mail.id.clone()
+                format!("{pin}|{}", wake.core)
             };
-            if self.deferred_expired.contains(&key)
-                || crate::wake_rung::is_rung(&state_dir, &mail.id)
-            {
+            if self.deferred_expired.contains(&key) {
                 continue;
             }
-            let age_us = now_us.saturating_sub(created_us);
+            if !id.is_empty() && crate::wake_rung::is_rung(&state_dir, &id) {
+                self.deferred_expired.insert(key);
+                out.push(Effect::Audit {
+                    kind: "deferred_ack_expired_claimed".into(),
+                    pin: pin.clone(),
+                    detail: serde_json::json!({"id": id, "why": "native path already claimed the event"}),
+                });
+                continue;
+            }
+            let (age_us, clock_source) = match wake.created_us.filter(|v| *v > 0) {
+                Some(created) => (now_us.saturating_sub(created), "created_us"),
+                None => {
+                    let first = *self.deferred_seen.entry(key.clone()).or_insert(now_us);
+                    (now_us.saturating_sub(first), "first_seen")
+                }
+            };
             if age_us < EVENTS_ACK_BOUND_US as i64 {
                 continue;
             }
-            self.deferred_expired.insert(key);
+            self.deferred_expired.insert(key.clone());
+            self.deferred_seen.remove(&key);
             out.push(Effect::Audit {
                 kind: "deferred_ack_expired".into(),
                 pin: pin.clone(),
-                detail: serde_json::json!({"id": mail.id, "age_us": age_us}),
+                detail: serde_json::json!({"id": id, "age_us": age_us, "clock": clock_source}),
             });
             // A plane we cannot read is not evidence of a gone pane: fail
             // toward delivery and let the event-id claim decide the race.
             let has_pane = live.as_ref().is_none_or(|pins| pins.contains(&pin));
             if has_pane {
                 out.push(Effect::Prompt {
-                    event_id: (!mail.id.is_empty()).then_some(mail.id),
+                    event_id: wake.event_id,
                     pin,
-                    line,
+                    line: wake.line,
                 });
             } else {
                 out.push(Effect::Audit {
                     kind: "deferred_ack_expired_escalated".into(),
                     pin: pin.clone(),
                     detail: serde_json::json!({
-                        "project": self.project, "id": mail.id, "age_us": age_us,
+                        "project": self.project, "id": id, "age_us": age_us,
                     }),
                 });
-                self.escalate_captain(&pin, &mail.id, age_us);
+                self.escalate_captain(&pin, &id, age_us);
             }
         }
         out
@@ -5464,50 +5477,35 @@ mod events_pump_arming_tests {
         );
     }
 
-    fn ack_host(pin: &str, id: &str) -> (super::RtHost, tempfile::TempDir) {
+    fn ack_host() -> (super::RtHost, tempfile::TempDir) {
         let _home = crate::config::test_state_home();
         let tmp = tempfile::tempdir().expect("temp state dir");
         let (tx, _rx) = tokio::sync::mpsc::channel(64);
-        let mut host =
-            super::RtHost::new(crate::Config::default(), "ack-expiry", "ack-expiry-ws", tx)
-                .expect("host")
-                .with_clock(super::fixed_clock())
-                .with_state_dir(tmp.path().to_path_buf());
-        let (next, _) = crate::workspace::tick(
-            &host.model,
-            &crate::workspace::Msg::PlaneStatus {
-                pin: pin.into(),
-                status: "working".into(),
-                now_us: super::fixed_clock().now_micros() as u64,
-            },
-        );
-        host.model = next;
-        let mail = crate::doorbell::DeferredMailRef {
-            created_us: Some(
-                1_700_000_000_000_000 - (doorbell_core::EVENTS_ACK_BOUND_US as i64 + 5_000_000),
-            ),
-            id: id.into(),
-        };
-        let line = crate::doorbell::deferred_wake_line_for("ack-expiry", pin);
-        crate::doorbell::append_deferred_wake_with_mail(
-            tmp.path(),
-            "ack-expiry",
-            pin,
-            &line,
-            &mail,
-            None,
-        )
-        .expect("queue deferral");
-        crate::doorbell::journal_deferred_wake_mail(
-            tmp.path(),
-            "ack-expiry-ws",
-            pin,
-            &line,
-            &[],
-            &mail,
-        )
-        .expect("journal handoff");
+        let host = super::RtHost::new(crate::Config::default(), "ack-expiry", "ack-expiry-ws", tx)
+            .expect("host")
+            .with_clock(super::fixed_clock())
+            .with_state_dir(tmp.path().to_path_buf());
         (host, tmp)
+    }
+
+    fn queue_wake(host: &mut super::RtHost, pin: &str, id: &str, created_us: Option<i64>) {
+        let line = crate::doorbell::deferred_wake_line_for("ack-expiry", pin);
+        let mut wake = doorbell_core::QueuedWake::with_thread(
+            doorbell_core::WakeKind::AtIdle,
+            id,
+            None,
+            line,
+            Some(id.to_string()),
+        );
+        wake.created_us = created_us;
+        wake.pin = pin.to_string();
+        wake.project = "ack-expiry".to_string();
+        host.model
+            .doorbell
+            .queues
+            .entry(pin.to_string())
+            .or_default()
+            .push(wake);
     }
 
     fn is_ack_ring(effects: &[doorbell_rt::Effect]) -> bool {
@@ -5519,48 +5517,71 @@ mod events_pump_arming_tests {
         })
     }
 
+    fn is_audit(effects: &[doorbell_rt::Effect], kind: &str) -> bool {
+        effects.iter().any(|e| {
+            matches!(
+                e,
+                doorbell_rt::Effect::Audit { kind: k, .. } if k == kind
+            )
+        })
+    }
+
     #[test]
     fn a_deferral_past_the_ack_bound_rings_once() {
-        let (mut host, _tmp) = ack_host("CyanBluff", "evt-ack-expiry");
-        let effects = host.expire_ack_deferrals(Some(vec!["CyanBluff".into()]));
+        let (mut host, _tmp) = ack_host();
+        let old = super::fixed_clock().now_micros() - doorbell_core::EVENTS_ACK_BOUND_US as i64 - 1;
+        queue_wake(&mut host, "GoldBluff", "evt-ack-expiry", Some(old));
+        let effects = host.expire_ack_deferrals(Some(vec!["GoldBluff".into()]));
         assert!(is_ack_ring(&effects), "ack expiry must ring: {effects:?}");
+        assert!(is_audit(&effects, "deferred_ack_expired"));
         assert!(
-            effects.iter().any(|e| matches!(
-                e,
-                doorbell_rt::Effect::Audit { kind, .. } if kind == "deferred_ack_expired"
-            )),
-            "the ring is journaled with its reason"
-        );
-        assert!(
-            host.expire_ack_deferrals(Some(vec!["CyanBluff".into()]))
+            host.expire_ack_deferrals(Some(vec!["GoldBluff".into()]))
                 .is_empty()
         );
     }
 
     #[test]
     fn a_late_native_claim_stops_the_ack_ring() {
-        let (mut host, tmp) = ack_host("CyanBluff", "evt-ack-expiry");
+        let (mut host, tmp) = ack_host();
+        let old = super::fixed_clock().now_micros() - doorbell_core::EVENTS_ACK_BOUND_US as i64 - 1;
+        queue_wake(&mut host, "GoldBluff", "evt-ack-expiry", Some(old));
         assert!(crate::wake_rung::claim(tmp.path(), "evt-ack-expiry"));
-        host.deferred_expired.clear();
-        let effects = host.expire_ack_deferrals(Some(vec!["CyanBluff".into()]));
+        let effects = host.expire_ack_deferrals(Some(vec!["GoldBluff".into()]));
         assert!(!is_ack_ring(&effects), "a native claim must not be doubled");
+        assert!(is_audit(&effects, "deferred_ack_expired_claimed"));
     }
 
     #[test]
-    fn a_gone_pane_escalates_once_without_ringing() {
-        let (mut host, _tmp) = ack_host("CyanBluff", "evt-ack-expiry");
+    fn an_unknown_pin_without_presence_or_registry_escalates() {
+        let (mut host, _tmp) = ack_host();
+        let old = super::fixed_clock().now_micros() - doorbell_core::EVENTS_ACK_BOUND_US as i64 - 1;
+        queue_wake(&mut host, "GoldBluff", "evt-ack-expiry", Some(old));
+        assert!(!host.model.presence.contains_key("GoldBluff"));
         let effects = host.expire_ack_deferrals(Some(vec![]));
         assert!(!is_ack_ring(&effects), "a gone pane cannot be typed into");
         assert!(
-            effects.iter().any(|e| matches!(
-                e,
-                doorbell_rt::Effect::Audit { kind, .. } if kind == "deferred_ack_expired_escalated"
-            )),
-            "the human must be told: {effects:?}"
+            is_audit(&effects, "deferred_ack_expired_escalated"),
+            "{effects:?}"
         );
         assert!(
             host.expire_ack_deferrals(Some(vec![])).is_empty(),
             "no escalation spam"
         );
+    }
+
+    #[test]
+    fn a_wake_without_a_stamp_ages_from_first_seen() {
+        let (mut host, _tmp) = ack_host();
+        queue_wake(&mut host, "GoldBluff", "evt-ack-expiry", None);
+        host.deferred_seen.insert(
+            "evt-ack-expiry".into(),
+            super::fixed_clock().now_micros() - doorbell_core::EVENTS_ACK_BOUND_US as i64 - 1,
+        );
+        let effects = host.expire_ack_deferrals(Some(vec!["GoldBluff".into()]));
+        assert!(
+            is_ack_ring(&effects),
+            "missing created_us must not silently skip: {effects:?}"
+        );
+        assert!(is_audit(&effects, "deferred_ack_expired"));
     }
 }

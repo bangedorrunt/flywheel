@@ -1,11 +1,13 @@
 # Sourced by scripts/verify-mutations.sh. bd-2l90d.
-# Ack-expiry ring, claim gate and no-pane escalation are all load-bearing.
+# Ack-expiry ring, claim gate, no-pane escalation and first-seen clock are all
+# load-bearing in the live shape (deferral in the model queue).
 
 CARGO_ARGS=(-p flywheel --bin flywheel)
 TEST_FILTER=(
     a_deferral_past_the_ack_bound_rings_once
     a_late_native_claim_stops_the_ack_ring
-    a_gone_pane_escalates_once_without_ringing
+    an_unknown_pin_without_presence_or_registry_escalates
+    a_wake_without_a_stamp_ages_from_first_seen
 )
 
 mutation "D1  the ack-expiry ring never fires" \
@@ -17,13 +19,20 @@ mutation "D1  the ack-expiry ring never fires" \
 mutation "D2  an already-rung event can be doubled" \
     file=src/doorbell_host.rs \
     expect=a_late_native_claim_stops_the_ack_ring \
-    find='            if self.deferred_expired.contains(&key)
-                || crate::wake_rung::is_rung(&state_dir, &mail.id)
-            {' \
-    replace='            if self.deferred_expired.contains(&key) {'
+    find='            if !id.is_empty() && crate::wake_rung::is_rung(&state_dir, &id) {' \
+    replace='            if false {'
 
-mutation "D3  a gone pane is treated as present" \
+mutation "D3  an unknown pin is treated as having a pane" \
     file=src/doorbell_host.rs \
-    expect=a_gone_pane_escalates_once_without_ringing \
+    expect=an_unknown_pin_without_presence_or_registry_escalates \
     find='            let has_pane = live.as_ref().is_none_or(|pins| pins.contains(&pin));' \
     replace='            let has_pane = true;'
+
+mutation "D4  a wake without a stamp is silently skipped" \
+    file=src/doorbell_host.rs \
+    expect=a_wake_without_a_stamp_ages_from_first_seen \
+    find='                None => {
+                    let first = *self.deferred_seen.entry(key.clone()).or_insert(now_us);
+                    (now_us.saturating_sub(first), "first_seen")
+                }' \
+    replace='                None => { continue; }'
