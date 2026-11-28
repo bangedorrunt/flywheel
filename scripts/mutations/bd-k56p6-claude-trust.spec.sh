@@ -8,8 +8,8 @@ TEST_FILTER=(claude_)
 mutation "M1 claude ancestor trust ignored" \
     file=src/cmd/spawn.rs \
     expect=claude_trust_walks_ancestors_and_refuses_clearly \
-    find='            if accepted {' \
-    replace='            if false {'
+    find='        cursor = dir.parent();' \
+    replace='        cursor = None;'
 
 mutation "M2 claude config dir ignored" \
     file=src/cmd/spawn.rs \

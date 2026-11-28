@@ -80,15 +80,15 @@ pub(crate) fn check_claude_project_trust(
     let projects = doc.get("projects").and_then(Value::as_object);
     let mut cursor = Some(project_dir);
     while let Some(dir) = cursor {
-        if let Some(accepted) = projects
+        // Claude writes a false default entry for the child itself. That is
+        // not a veto: an accepted record on ANY ancestor covers the seat.
+        if projects
             .and_then(|map| map.get(&dir.to_string_lossy().to_string()))
             .and_then(|entry| entry.get("hasTrustDialogAccepted"))
             .and_then(Value::as_bool)
+            == Some(true)
         {
-            if accepted {
-                return Ok(());
-            }
-            break;
+            return Ok(());
         }
         cursor = dir.parent();
     }
@@ -11325,22 +11325,23 @@ mod claude_trust_tests {
         std::fs::write(&config_path, doc.to_string()).unwrap();
         assert!(check_claude_project_trust(&project_dir, &config_path).is_ok());
 
-        // A rejected parent is worse: no trust dialog appears there either.
-        doc["projects"][parent.to_string_lossy().as_ref()] =
+        // Claude writes a false default entry for the child; a true ancestor
+        // still covers it.
+        doc["projects"][project_dir.to_string_lossy().as_ref()] =
             json!({"hasTrustDialogAccepted": false});
         std::fs::write(&config_path, doc.to_string()).unwrap();
-        assert_eq!(
-            check_claude_project_trust(&project_dir, &config_path),
-            Err(ClaudeTrustRefusal::Untrusted {
-                project_dir: project_dir.clone()
-            })
-        );
-
-        // The child's own accepted record wins regardless of its parent.
-        doc["projects"][project_dir.to_string_lossy().as_ref()] =
-            json!({"hasTrustDialogAccepted": true});
-        std::fs::write(&config_path, doc.to_string()).unwrap();
         assert!(check_claude_project_trust(&project_dir, &config_path).is_ok());
+
+        // A far ancestor's true record also counts.
+        let mut far = json!({"projects": {}});
+        far["projects"][dir.path().to_string_lossy().as_ref()] =
+            json!({"hasTrustDialogAccepted": true});
+        std::fs::write(&config_path, far.to_string()).unwrap();
+        assert!(check_claude_project_trust(&project_dir, &config_path).is_ok());
+
+        // No true record anywhere refuses.
+        std::fs::write(&config_path, json!({"projects": {}}).to_string()).unwrap();
+        assert!(check_claude_project_trust(&project_dir, &config_path).is_err());
     }
 
     #[test]

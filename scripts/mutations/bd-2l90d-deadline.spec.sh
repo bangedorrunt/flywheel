@@ -6,6 +6,8 @@ CARGO_ARGS=(-p flywheel --bin flywheel -p doorbell-rt --lib)
 TEST_FILTER=(
     events_ack_deadline_expires_a_deferral_without_a_sweep
     busy_pane_defers_with_the_wake_event_id
+    prompt_refused_keeps_the_agy_wake_id_through_the_host
+    armed_events_ack_deadline_fires_without_a_sweep
 )
 
 mutation "M1 host ignores the armed events-ack deadline" \
@@ -19,3 +21,15 @@ mutation "M2 busy-pane deferral drops the wake event id" \
     expect=busy_pane_defers_with_the_wake_event_id \
     find='        inner.queue.push_back((pin.into(), line.into(), event_id));' \
     replace='        inner.queue.push_back((pin.into(), line.into(), None));'
+
+mutation "M4 enqueued wakes are never stamped" \
+    file=src/doorbell_host.rs \
+    expect=armed_events_ack_deadline_fires_without_a_sweep \
+    find='                    wake.created_us = Some(now_us);' \
+    replace='                    wake.created_us = None;'
+
+mutation "M3 host PromptRefused drops the wake id" \
+    file=src/doorbell_host.rs \
+    expect=prompt_refused_keeps_the_agy_wake_id_through_the_host \
+    find=$'            BrainMsg::PromptRefused {\n                pin,\n                line,\n                event_id,\n            } => (\n                workspace::Msg::PromptRefused {\n                    pin: pin.clone(),\n                    line: line.clone(),\n                    event_id: event_id.clone(),\n                },' \
+    replace=$'            BrainMsg::PromptRefused {\n                pin,\n                line,\n                event_id,\n            } => (\n                workspace::Msg::PromptRefused {\n                    pin: pin.clone(),\n                    line: line.clone(),\n                    event_id: None,\n                },'

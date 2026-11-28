@@ -1448,11 +1448,7 @@ impl RtHost {
     /// pure core cannot read a clock, and an inbox row may carry no stamp.
     fn stamp_enqueued(&mut self) {
         let now_us = self.clock.now_micros();
-        let events_pins = self.model.doorbell.events_door_pins.clone();
-        for (pin, wakes) in self.model.doorbell.queues.iter_mut() {
-            if !events_pins.contains(pin) {
-                continue;
-            }
+        for wakes in self.model.doorbell.queues.values_mut() {
             for wake in wakes {
                 if wake.created_us.unwrap_or(0) == 0 {
                     wake.created_us = Some(now_us);
@@ -1768,11 +1764,15 @@ impl Host for RtHost {
                 },
                 false,
             ),
-            BrainMsg::PromptRefused { pin, line, .. } => (
+            BrainMsg::PromptRefused {
+                pin,
+                line,
+                event_id,
+            } => (
                 workspace::Msg::PromptRefused {
                     pin: pin.clone(),
                     line: line.clone(),
-                    event_id: None,
+                    event_id: event_id.clone(),
                 },
                 false,
             ),
@@ -5550,6 +5550,8 @@ mod bd_8uozb_rearm_tests {
 
 #[cfg(test)]
 mod events_pump_arming_tests {
+    use std::sync::Arc;
+
     /// bd-rrlo2: the pump reads the spawn registry, which is keyed by PROJECT.
     /// Arming it with the workspace (session id) finds no seats and leaves the
     /// events path inert; the live witness cannot see a journal row then.
@@ -5625,6 +5627,120 @@ mod events_pump_arming_tests {
             .with_clock(super::fixed_clock())
             .with_state_dir(tmp.path().to_path_buf());
         (host, tmp)
+    }
+
+    struct MovingClock {
+        now_us: Arc<std::sync::atomic::AtomicI64>,
+    }
+
+    impl crate::authority::Clock for MovingClock {
+        fn now_unix(&self) -> u64 {
+            self.now_us.load(std::sync::atomic::Ordering::SeqCst).max(0) as u64 / 1_000_000
+        }
+
+        fn now_micros(&self) -> i64 {
+            self.now_us.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn armed_events_ack_deadline_fires_without_a_sweep() {
+        use doorbell_core::EVENTS_ACK_BOUND_US;
+        let _home = crate::config::test_state_home();
+        let tmp = tempfile::tempdir().expect("temp state dir");
+        let base = 1_700_000_000_000_000i64;
+        let now_us = Arc::new(std::sync::atomic::AtomicI64::new(base));
+        let clock: Arc<dyn crate::authority::Clock> = Arc::new(MovingClock {
+            now_us: Arc::clone(&now_us),
+        });
+        let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+        let mut host = super::RtHost::new(
+            crate::Config::default(),
+            "ack-timer",
+            "ack-timer-ws",
+            tx.clone(),
+        )
+        .expect("host")
+        .with_clock(Arc::clone(&clock))
+        .with_state_dir(tmp.path().to_path_buf());
+        super::arm_events_ack_deadline(
+            tx.clone(),
+            host.ack_deadline_slot(),
+            host.ack_deadline_notify(),
+            Arc::clone(&clock),
+        );
+
+        let line = crate::doorbell::deferred_wake_line_for("ack-timer", "TanDune");
+        doorbell_rt::Host::tick(
+            &mut host,
+            &doorbell_rt::BrainMsg::PromptRefused {
+                pin: "TanDune".into(),
+                line,
+                event_id: Some("evt-timer".into()),
+            },
+        );
+        assert_eq!(
+            host.next_events_ack_deadline_us(),
+            Some(base + EVENTS_ACK_BOUND_US as i64)
+        );
+
+        // No Sweep is sent. Advance only the timer's own duration.
+        let due = base + EVENTS_ACK_BOUND_US as i64 + 50_000;
+        now_us.store(due, std::sync::atomic::Ordering::SeqCst);
+        tokio::time::advance(std::time::Duration::from_micros(
+            50_000 + EVENTS_ACK_BOUND_US,
+        ))
+        .await;
+        let msg = tokio::time::timeout(std::time::Duration::from_secs(1), rx.recv())
+            .await
+            .expect("deadline task sent a message")
+            .expect("channel open");
+        assert!(
+            matches!(msg, doorbell_rt::BrainMsg::EventsAckDeadline { .. }),
+            "the armed deadline must fire without a sweep: {msg:?}"
+        );
+    }
+
+    #[test]
+    fn prompt_refused_keeps_the_agy_wake_id_through_the_host() {
+        use doorbell_core::EVENTS_ACK_BOUND_US;
+        let (mut host, _tmp) = ack_host();
+        let line = crate::doorbell::deferred_wake_line_for("ack-expiry", "TanDune");
+        doorbell_rt::Host::tick(
+            &mut host,
+            &doorbell_rt::BrainMsg::PromptRefused {
+                pin: "TanDune".into(),
+                line,
+                event_id: Some("evt-agy".into()),
+            },
+        );
+        let queued = host.model.doorbell.queues.get("TanDune").expect("queued");
+        assert!(
+            queued
+                .iter()
+                .any(|wake| wake.event_id.as_deref() == Some("evt-agy")),
+            "host must not drop the wake id: {queued:?}"
+        );
+
+        let old = super::fixed_clock().now_micros() - EVENTS_ACK_BOUND_US as i64 - 1;
+        for wake in host
+            .model
+            .doorbell
+            .queues
+            .get_mut("TanDune")
+            .expect("queued")
+        {
+            wake.created_us = Some(old);
+        }
+        let effects = host.expire_ack_deferrals(Some(vec!["TanDune".into()]));
+        assert!(
+            effects.iter().any(|effect| matches!(
+                effect,
+                crate::doorbell_host::Effect::Audit { kind, detail, .. }
+                    if kind == "deferred_ack_expired" && detail["id"] == "evt-agy"
+            )),
+            "expiry must name the wake id: {effects:?}"
+        );
     }
 
     #[test]
