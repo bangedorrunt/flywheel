@@ -138,27 +138,6 @@ fn cursor_pairs(doc: &Value) -> Vec<(String, String)> {
         .unwrap_or_default()
 }
 
-fn first_cursor_in_dir(state_dir: &Path) -> Result<Option<String>> {
-    if !state_dir.is_dir() {
-        return Ok(None);
-    }
-    for path in collect_json_files(state_dir)? {
-        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-            continue;
-        };
-        if !name.ends_with(".cursors.json") {
-            continue;
-        }
-        let doc = read_json_file(&path)?;
-        for (_, cursor) in cursor_pairs(&doc) {
-            if !cursor.is_empty() {
-                return Ok(Some(cursor));
-            }
-        }
-    }
-    Ok(None)
-}
-
 /// A version-1 cursors file exists once the harness subscribed its watches,
 /// even when every cursor is still "0".
 fn has_cursor_subscriptions(state_dir: &Path) -> Result<bool> {
@@ -175,6 +154,57 @@ fn has_cursor_subscriptions(state_dir: &Path) -> Result<bool> {
         }
     }
     Ok(false)
+}
+
+fn cursor_past_zero(cursor: Option<&str>) -> bool {
+    cursor.is_some_and(|value| !value.is_empty() && value != "0")
+}
+
+/// Delivery cursors from every `.cursors.json` row in a state dir, not just
+/// the first file in directory order.
+fn all_cursors_in_dir(state_dir: &Path) -> Result<Vec<(PathBuf, String, String)>> {
+    if !state_dir.is_dir() {
+        return Ok(Vec::new());
+    }
+    let mut rows = Vec::new();
+    for path in collect_json_files(state_dir)? {
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !name.ends_with(".cursors.json") {
+            continue;
+        }
+        let doc = read_json_file(&path)?;
+        for (key, cursor) in cursor_pairs(&doc) {
+            rows.push((path.clone(), key, cursor));
+        }
+    }
+    Ok(rows)
+}
+
+fn select_cursor(
+    plugin: &str,
+    rows: &[(PathBuf, String, String)],
+    require_cursor: bool,
+) -> Result<Option<String>> {
+    if !require_cursor {
+        return Ok(rows
+            .iter()
+            .find(|(_, _, cursor)| !cursor.is_empty())
+            .map(|(_, _, cursor)| cursor.clone()));
+    }
+    if let Some((_, _, cursor)) = rows
+        .iter()
+        .find(|(_, _, cursor)| cursor_past_zero(Some(cursor)))
+    {
+        return Ok(Some(cursor.clone()));
+    }
+    let named = rows
+        .iter()
+        .map(|(_, key, cursor)| format!("{key}={cursor}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    bail!("{plugin}: no delivery cursor past 0 among [{named}]")
 }
 
 fn require_cursor_if_requested(
@@ -288,10 +318,10 @@ fn verify_agy_bridge(seat_dir: &Path, require_cursor: bool) -> Result<DeliveryRe
         );
     }
 
-    let cursor = require_cursor_if_requested(
-        first_cursor_in_dir(&seat_dir.join("state"))?,
-        require_cursor,
+    let cursor = select_cursor(
         "agy_bridge",
+        &all_cursors_in_dir(&seat_dir.join("state"))?,
+        require_cursor,
     )?;
     Ok(DeliveryReceipt {
         plugin: "agy_bridge".to_string(),
@@ -348,10 +378,10 @@ fn verify_claude_plugin(seat_dir: &Path, require_cursor: bool) -> Result<Deliver
             state_dir.display()
         )
     })?;
-    let cursor = require_cursor_if_requested(
-        first_cursor_in_dir(&state_dir)?,
-        require_cursor,
+    let cursor = select_cursor(
         "claude_plugin",
+        &all_cursors_in_dir(&state_dir)?,
+        require_cursor,
     )?;
     Ok(DeliveryReceipt {
         plugin: "claude_plugin".to_string(),
@@ -365,6 +395,7 @@ fn verify_claude_plugin(seat_dir: &Path, require_cursor: bool) -> Result<Deliver
 fn verify_opencode_inline(seat_dir: &Path, require_cursor: bool) -> Result<DeliveryReceipt> {
     let state_dir = seat_dir.join("state");
     let files = collect_json_files(&state_dir)?;
+    let mut active: Vec<(PathBuf, String, String, Option<String>, usize)> = Vec::new();
     let mut last_error_reason = None;
 
     for path in &files {
@@ -381,6 +412,10 @@ fn verify_opencode_inline(seat_dir: &Path, require_cursor: bool) -> Result<Deliv
         let Some(def_name) = doc.pointer("/definition/name").and_then(Value::as_str) else {
             continue;
         };
+        let def_id = doc
+            .pointer("/definition/id")
+            .and_then(Value::as_str)
+            .unwrap_or(def_name);
         if doc.get("stopped").and_then(Value::as_bool) == Some(true) {
             last_error_reason = Some(format!("{}: watch stopped", path.display()));
             continue;
@@ -398,31 +433,61 @@ fn verify_opencode_inline(seat_dir: &Path, require_cursor: bool) -> Result<Deliv
             ));
             continue;
         }
-        let cursor = require_cursor_if_requested(
-            non_empty_str(doc.get("cursor")),
-            require_cursor,
-            "opencode_inline",
-        )?;
+        let cursor = non_empty_str(doc.get("cursor"));
         let seen_count = doc
             .get("seen")
             .and_then(Value::as_array)
             .map_or(0, Vec::len);
-        return Ok(DeliveryReceipt {
-            plugin: "opencode_inline".to_string(),
-            path: path.display().to_string(),
-            pid: None,
+        active.push((
+            path.clone(),
+            def_name.to_string(),
+            def_id.to_string(),
             cursor,
-            detail: format!("watch={def_name}, seen={seen_count}"),
-        });
+            seen_count,
+        ));
     }
 
-    bail!(
-        "{}",
-        last_error_reason.unwrap_or_else(|| format!(
-            "opencode_inline has no active watch state in {}",
-            state_dir.display()
-        ))
-    )
+    if active.is_empty() {
+        bail!(
+            "{}",
+            last_error_reason.unwrap_or_else(|| format!(
+                "opencode_inline has no active watch state in {}",
+                state_dir.display()
+            ))
+        )
+    }
+
+    let chosen = if require_cursor {
+        active
+            .iter()
+            .find(|(_, _, _, cursor, _)| cursor_past_zero(cursor.as_deref()))
+            .ok_or_else(|| {
+                let named = active
+                    .iter()
+                    .map(|(path, name, id, cursor, _)| {
+                        format!(
+                            "{} (watch={}, id={}, cursor={})",
+                            path.display(),
+                            name,
+                            id,
+                            cursor.as_deref().unwrap_or("none")
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                anyhow!("opencode_inline: no active watch delivered a cursor past 0: {named}")
+            })?
+    } else {
+        &active[0]
+    };
+    let (path, def_name, def_id, cursor, seen_count) = chosen;
+    Ok(DeliveryReceipt {
+        plugin: "opencode_inline".to_string(),
+        path: path.display().to_string(),
+        pid: None,
+        cursor: cursor.clone(),
+        detail: format!("watch={def_name}, id={def_id}, seen={seen_count}"),
+    })
 }
 
 fn verify_pi_extension(seat_dir: &Path, require_cursor: bool) -> Result<DeliveryReceipt> {
@@ -450,7 +515,7 @@ fn verify_pi_extension(seat_dir: &Path, require_cursor: bool) -> Result<Delivery
         });
     }
 
-    let cursor = first_cursor_in_dir(&state_dir)?;
+    let cursor_rows = all_cursors_in_dir(&state_dir)?;
     let subscribed = has_cursor_subscriptions(&state_dir)?;
     let files = collect_json_files(&state_dir)?;
     let has_active_watch = files.iter().any(|p| {
@@ -463,13 +528,16 @@ fn verify_pi_extension(seat_dir: &Path, require_cursor: bool) -> Result<Delivery
                 _ => false,
             })
     });
-    if !has_active_watch && !subscribed && cursor.is_none() {
+    if !has_active_watch
+        && !subscribed
+        && cursor_rows.iter().all(|(_, _, cursor)| cursor.is_empty())
+    {
         bail!(
             "pi_extension has neither flywheel-events.json nor active SessionState in {}",
             state_dir.display()
         );
     }
-    let cursor = require_cursor_if_requested(cursor, require_cursor, "pi_extension")?;
+    let cursor = select_cursor("pi_extension", &cursor_rows, require_cursor)?;
     Ok(DeliveryReceipt {
         plugin: "pi_extension".to_string(),
         path: state_dir.display().to_string(),
@@ -785,5 +853,139 @@ mod tests {
         assert_eq!(receipt.plugin, "opencode_inline");
         assert!(receipt.detail.contains("watch=mail.addressed"));
         assert!(verify_plugin_delivery_record("opencode_inline", &seat, true).is_err());
+    }
+
+    fn write_oc_watch(seat: &Path, file: &str, watch_id: &str, cursor: &str) {
+        let state = seat.join("state");
+        fs::create_dir_all(&state).unwrap();
+        fs::write(
+            state.join(file),
+            json!({
+                "version": 1,
+                "directory": "/tmp/seat",
+                "definition": {
+                    "id": watch_id, "server": "toron", "name": "mail.addressed",
+                    "arguments": {"project": "e2e"}, "mode": "push", "autoMode": false,
+                    "configured": true, "modeConfigured": true,
+                    "sessionDelivery": "steer", "payload": "full", "maxEvents": 50
+                },
+                "cursor": cursor, "pending": [], "seen": ["e1"],
+                "stopped": false, "status": "active"
+            })
+            .to_string(),
+        )
+        .unwrap();
+    }
+
+    fn write_cursors(seat: &Path, file: &str, key: &str, cursor: &str) {
+        let state = seat.join("state");
+        fs::create_dir_all(&state).unwrap();
+        fs::write(
+            state.join(file),
+            json!({"version": 1, "cursors": [[key, cursor]]}).to_string(),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn opencode_verifier_checks_every_active_watch_in_both_file_orders() {
+        let dir = TempDir::new().unwrap();
+        for (urgent_file, normal_file) in [
+            ("a-urgent.json", "z-normal.json"),
+            ("a-normal.json", "z-urgent.json"),
+        ] {
+            let seat = dir.path().join(format!("oc-{urgent_file}"));
+            write_oc_watch(&seat, urgent_file, "mail-addressed-urgent", "0");
+            write_oc_watch(&seat, normal_file, "mail-addressed-normal", "142");
+            let receipt = verify_plugin_delivery_record("opencode_inline", &seat, true).unwrap();
+            assert_eq!(receipt.cursor.as_deref(), Some("142"));
+            assert!(
+                receipt.detail.contains("id=mail-addressed-normal"),
+                "{}",
+                receipt.detail
+            );
+        }
+
+        let seat = dir.path().join("oc-both-zero");
+        write_oc_watch(&seat, "a-urgent.json", "mail-addressed-urgent", "0");
+        write_oc_watch(&seat, "z-normal.json", "mail-addressed-normal", "0");
+        let err = verify_plugin_delivery_record("opencode_inline", &seat, true)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("mail-addressed-urgent") && err.contains("mail-addressed-normal"),
+            "{err}"
+        );
+        assert!(
+            verify_plugin_delivery_record("opencode_inline", &seat, false).is_ok(),
+            "without --require-cursor an active watch at cursor 0 is still ready"
+        );
+    }
+
+    #[test]
+    fn cursor_verifiers_check_every_cursor_file_in_both_orders() {
+        let dir = TempDir::new().unwrap();
+        for plugin in ["claude_plugin", "pi_extension", "agy_bridge"] {
+            for order in [0, 1] {
+                let seat = dir.path().join(format!("{plugin}-{order}"));
+                if plugin == "claude_plugin" {
+                    fs::create_dir_all(seat.join("state")).unwrap();
+                    fs::write(
+                        seat.join("state/session.json.watches.json"),
+                        json!({"version":1,"watches":[{"id":"w1","phase":"active"}],"overrides":{}})
+                            .to_string(),
+                    )
+                    .unwrap();
+                }
+                if plugin == "agy_bridge" {
+                    fs::create_dir_all(seat.join("data")).unwrap();
+                    fs::write(
+                        seat.join("data/status.json"),
+                        json!({"version":1,"pid":9001,"watching":2,"failing":0,"degraded":false,"conversations":{}})
+                            .to_string(),
+                    )
+                    .unwrap();
+                }
+                if order == 0 {
+                    write_cursors(&seat, "a-zero.cursors.json", "urgent", "0");
+                    write_cursors(&seat, "z-delivered.cursors.json", "normal", "142");
+                } else {
+                    write_cursors(&seat, "a-delivered.cursors.json", "normal", "142");
+                    write_cursors(&seat, "z-zero.cursors.json", "urgent", "0");
+                }
+                let receipt = verify_plugin_delivery_record(plugin, &seat, true).unwrap();
+                assert_eq!(
+                    receipt.cursor.as_deref(),
+                    Some("142"),
+                    "{plugin} order {order}"
+                );
+            }
+
+            let seat = dir.path().join(format!("{plugin}-both-zero"));
+            if plugin == "claude_plugin" {
+                fs::create_dir_all(seat.join("state")).unwrap();
+                fs::write(
+                    seat.join("state/session.json.watches.json"),
+                    json!({"version":1,"watches":[{"id":"w1","phase":"active"}],"overrides":{}})
+                        .to_string(),
+                )
+                .unwrap();
+            }
+            if plugin == "agy_bridge" {
+                fs::create_dir_all(seat.join("data")).unwrap();
+                fs::write(
+                    seat.join("data/status.json"),
+                    json!({"version":1,"pid":9001,"watching":2,"failing":0,"degraded":false,"conversations":{}})
+                        .to_string(),
+                )
+                .unwrap();
+            }
+            write_cursors(&seat, "a-zero.cursors.json", "urgent", "0");
+            write_cursors(&seat, "z-zero.cursors.json", "normal", "0");
+            let err = verify_plugin_delivery_record(plugin, &seat, true)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("urgent") && err.contains("normal"), "{err}");
+        }
     }
 }
