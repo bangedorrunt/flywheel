@@ -347,6 +347,8 @@ pub struct RtHost {
     deferred_expired: std::collections::BTreeSet<String>,
     /// First sweep that saw a queued wake with no created stamp.
     deferred_seen: std::collections::BTreeMap<String, i64>,
+    /// Test-visible count of plane reads made to resolve live pins.
+    plane_reads: Arc<std::sync::atomic::AtomicUsize>,
     /// bd-2l90d: earliest pending events-ack deadline. Shared with the runner
     /// so it can fire at the bound instead of at the next coarse sweep.
     ack_deadline: Arc<Mutex<Option<i64>>>,
@@ -484,6 +486,11 @@ impl RtHost {
         self
     }
 
+    #[cfg(test)]
+    pub(crate) fn plane_reads(&self) -> usize {
+        self.plane_reads.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     /// Pins whose harness has an in-seat events client (`Plugin`).
     pub(crate) fn events_door_pins_from_registry(
         entries: &[crate::state::SpawnEntry],
@@ -520,12 +527,33 @@ impl RtHost {
         out
     }
 
-    fn events_door_pins(&self) -> std::collections::BTreeSet<String> {
+    /// Resolve events-door membership only for pins that actually need a
+    /// stamp. The plane read and both file reads happen only then.
+    fn events_door_pins(
+        &self,
+        candidates: &std::collections::BTreeSet<String>,
+    ) -> std::collections::BTreeSet<String> {
+        let mut out: std::collections::BTreeSet<String> = self
+            .model
+            .doorbell
+            .events_door_pins
+            .iter()
+            .filter(|pin| candidates.contains(*pin))
+            .cloned()
+            .collect();
         let registry = state::load_spawn_registry(&self.project);
         let named = state::load_agent_names(&crate::project_dir(&self.cfg, &self.project));
-        let bridged = self.live_pins().unwrap_or_default();
-        let mut out = self.model.doorbell.events_door_pins.clone();
-        out.extend(Self::events_door_pins_for(&registry, &named, &bridged));
+        let bridged: Vec<String> = self
+            .live_pins()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|pin| candidates.contains(pin))
+            .collect();
+        out.extend(
+            Self::events_door_pins_for(&registry, &named, &bridged)
+                .into_iter()
+                .filter(|pin| candidates.contains(pin)),
+        );
         out
     }
 
@@ -603,6 +631,7 @@ impl RtHost {
             conflict_seen: std::collections::BTreeSet::new(),
             deferred_expired: std::collections::BTreeSet::new(),
             deferred_seen: std::collections::BTreeMap::new(),
+            plane_reads: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             ack_deadline: Arc::new(Mutex::new(None)),
             ack_deadline_notify: Arc::new(tokio::sync::Notify::new()),
             boot_refolded: false,
@@ -1478,8 +1507,19 @@ impl RtHost {
     /// bd-2l90d: stamp an enqueue time once, from the injected clock. The
     /// pure core cannot read a clock, and an inbox row may carry no stamp.
     fn stamp_enqueued(&mut self) {
+        let unstamped: std::collections::BTreeSet<String> = self
+            .model
+            .doorbell
+            .queues
+            .iter()
+            .filter(|(_, wakes)| wakes.iter().any(|wake| wake.created_us.unwrap_or(0) == 0))
+            .map(|(pin, _)| pin.clone())
+            .collect();
+        if unstamped.is_empty() {
+            return;
+        }
         let now_us = self.clock.now_micros();
-        let events_pins = self.events_door_pins();
+        let events_pins = self.events_door_pins(&unstamped);
         for (pin, wakes) in self.model.doorbell.queues.iter_mut() {
             if !events_pins.contains(pin) {
                 continue;
@@ -1661,6 +1701,8 @@ impl Host for RtHost {
     }
 
     fn live_pins(&self) -> Option<Vec<String>> {
+        self.plane_reads
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let backend = crate::backend::multiplexer_backend(&self.cfg).ok()?;
         // A plane we cannot read is not evidence that every pin is gone.
         let agents = backend.agent_list().ok()?;
@@ -5676,6 +5718,56 @@ mod events_pump_arming_tests {
         fn now_micros(&self) -> i64 {
             self.now_us.load(std::sync::atomic::Ordering::SeqCst)
         }
+    }
+
+    #[test]
+    fn a_tick_with_nothing_to_stamp_never_reads_the_plane() {
+        let (mut host, _tmp) = ack_host();
+        queue_wake(
+            &mut host,
+            "GoldBluff",
+            "evt-stamped",
+            Some(1_700_000_000_000_000),
+        );
+        let before = host.plane_reads();
+        doorbell_rt::Host::tick(
+            &mut host,
+            &doorbell_rt::BrainMsg::PlaneStatus {
+                pin: "GoldBluff".into(),
+                status: "working".into(),
+                now_us: 1_700_000_000_000_000,
+            },
+        );
+        assert_eq!(
+            host.plane_reads(),
+            before,
+            "stamped-only tick must not resolve pins"
+        );
+
+        host.model
+            .doorbell
+            .events_door_pins
+            .insert("GoldBluff".into());
+        queue_wake(&mut host, "GoldBluff", "evt-unstamped", None);
+        doorbell_rt::Host::tick(
+            &mut host,
+            &doorbell_rt::BrainMsg::PlaneStatus {
+                pin: "GoldBluff".into(),
+                status: "working".into(),
+                now_us: 1_700_000_000_000_000,
+            },
+        );
+        assert!(
+            host.plane_reads() > before,
+            "an unstamped wake must trigger pin resolution"
+        );
+        assert!(
+            host.model.doorbell.queues["GoldBluff"]
+                .iter()
+                .any(|wake| wake.event_id.as_deref() == Some("evt-unstamped")
+                    && wake.created_us.is_some()),
+            "the new wake must be stamped"
+        );
     }
 
     #[test]

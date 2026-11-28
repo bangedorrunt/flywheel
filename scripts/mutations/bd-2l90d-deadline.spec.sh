@@ -9,6 +9,7 @@ TEST_FILTER=(
     prompt_refused_keeps_the_agy_wake_id_through_the_host
     armed_events_ack_deadline_fires_without_a_sweep
     events_door_pins_cover_a_bridge_only_seat_not_a_codex_seat
+    a_tick_with_nothing_to_stamp_never_reads_the_plane
 )
 
 mutation "M1 host ignores the armed events-ack deadline" \
@@ -22,6 +23,12 @@ mutation "M2 busy-pane deferral drops the wake event id" \
     expect=busy_pane_defers_with_the_wake_event_id \
     find='        inner.queue.push_back((pin.into(), line.into(), event_id));' \
     replace='        inner.queue.push_back((pin.into(), line.into(), None));'
+
+mutation "M6 stamp path resolves pins on every tick" \
+    file=src/doorbell_host.rs \
+    expect=a_tick_with_nothing_to_stamp_never_reads_the_plane \
+    find='        if unstamped.is_empty() {' \
+    replace='        if false {'
 
 mutation "M5 events-door filter admits a codex seat" \
     file=src/doorbell_host.rs \
