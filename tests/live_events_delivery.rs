@@ -323,6 +323,25 @@ fn workspace_for_pane(doc: &serde_json::Value, pane_id: &str) -> Option<String> 
         .map(str::to_string)
 }
 
+/// A fresh seat has no journal row yet at spawn. Wait bounded for its boot
+/// row (PlaneStatus/InboxFetched) before treating an empty journal as a bug.
+fn wait_for_seat_journal(path: &Path, pin: &str, timeout: Duration) -> Vec<String> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let lines = journal_lines(path);
+        if lines.iter().any(|line| line.contains(pin)) {
+            return lines;
+        }
+        if Instant::now() >= deadline {
+            panic!(
+                "doorbell journal {} never recorded a row for {pin} within {timeout:?}",
+                path.display()
+            );
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+}
+
 fn journal_lines_checked(path: &Path, pin: &str) -> Vec<String> {
     let lines = journal_lines(path);
     assert!(
@@ -592,7 +611,7 @@ fn verify_one_harness(env: &LiveEnv, row: &HarnessProofRow) {
     // 1. Wait for the plugin to be connected, then send addressed mail ->
     // positive plugin delivery record + 0 rings in ack window.
     wait_for_plugin_connected(env, plugin_kind, &seat_dir, &pin, Duration::from_secs(90));
-    let before_mail1 = journal_lines_checked(&journal_path, &pin).len();
+    let before_mail1 = wait_for_seat_journal(&journal_path, &pin, Duration::from_secs(30)).len();
     let marker1 = format!("pos-{}-{}-1", profile.spawn_kind, std::process::id());
     send_addressed_mail(env, &pin, &marker1, "mail send marker1");
 
@@ -757,7 +776,8 @@ fn live_events_positive_delivery_and_kill_fallback_per_plugin_harness() {
 #[cfg(test)]
 mod ring_slice_tests {
     use super::{
-        journal_lines_checked, seat_journal_path, slice_rings_for_pin, workspace_for_pane,
+        journal_lines_checked, seat_journal_path, slice_rings_for_pin, wait_for_seat_journal,
+        workspace_for_pane,
     };
 
     /// Real journal row 13 of session 01a22121-c771-72bb-9f10-4e010192d702:
@@ -822,5 +842,21 @@ mod ring_slice_tests {
             Some("session:01a1bd43-0cab-7f07-97a1-f98facc60cfe")
         );
         assert!(workspace_for_pane(&doc, "block:missing").is_none());
+    }
+
+    #[test]
+    fn a_fresh_seat_journal_is_waited_for_then_checked() {
+        let tmp = tempfile::tempdir().expect("temp state dir");
+        let path = seat_journal_path(tmp.path(), "session:fresh");
+        std::fs::create_dir_all(path.parent().expect("journals dir")).expect("create journals dir");
+        let timeout = std::time::Duration::from_millis(200);
+        assert!(
+            std::panic::catch_unwind(|| wait_for_seat_journal(&path, "GrayBluff", timeout))
+                .is_err(),
+            "an empty journal must fail loudly after the bound"
+        );
+        std::fs::write(&path, format!("{GRAY_SEEP_ROW}\n")).expect("write journal");
+        let rows = wait_for_seat_journal(&path, "GrayBluff", timeout);
+        assert_eq!(rows.len(), 1);
     }
 }
