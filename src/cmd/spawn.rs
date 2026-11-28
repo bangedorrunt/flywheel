@@ -21,6 +21,53 @@ use crate::pane_write;
 #[cfg(feature = "backend-superlogical")]
 use crate::partition_workspaces;
 use crate::state::EventKind;
+
+/// Claude Code stops at a first-run folder trust prompt; the plugin never
+/// loads and the seat has no watches. Refuse the spawn before reporting it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ClaudeTrustRefusal {
+    pub(crate) project_dir: PathBuf,
+}
+
+impl std::fmt::Display for ClaudeTrustRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "claude spawn refused: project directory {} is not trusted by Claude Code; \
+             open it in Claude Code and accept the folder trust prompt (or add \
+             hasTrustDialogAccepted for that path in ~/.claude.json), then respawn",
+            self.project_dir.display()
+        )
+    }
+}
+
+impl std::error::Error for ClaudeTrustRefusal {}
+
+/// Read-only trust check: a claude seat needs an accepted trust entry for its
+/// project dir in Claude Code's config before spawn.
+pub(crate) fn check_claude_project_trust(
+    project_dir: &Path,
+    config_path: &Path,
+) -> std::result::Result<(), ClaudeTrustRefusal> {
+    let trusted = std::fs::read_to_string(config_path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        .and_then(|doc| doc.get("projects").and_then(Value::as_object).cloned())
+        .and_then(|projects| {
+            projects
+                .get(&project_dir.to_string_lossy().to_string())
+                .cloned()
+        })
+        .and_then(|entry| entry.get("hasTrustDialogAccepted").and_then(Value::as_bool))
+        .unwrap_or(false);
+    if trusted {
+        Ok(())
+    } else {
+        Err(ClaudeTrustRefusal {
+            project_dir: project_dir.to_path_buf(),
+        })
+    }
+}
 #[cfg(test)]
 use crate::uncommitted_decision_docs;
 use crate::{
@@ -2273,6 +2320,17 @@ projects available: {}",
             }
         }
         bail!("{msg}");
+    }
+    let claude_seat = opts.counts.oc.unwrap_or(0) > 0
+        || opts
+            .kinds
+            .iter()
+            .any(|(kind, _)| kind == "claude" || kind == "oc");
+    if claude_seat {
+        let config_path = dirs::home_dir()
+            .map(|home| home.join(".claude.json"))
+            .unwrap_or_default();
+        check_claude_project_trust(&dir, &config_path).map_err(|e| anyhow!("{e}"))?;
     }
     let plane = crate::backend::resolve_plane(cfg);
     crate::backend::factory::require_mux_for_spawn(plane.configured.as_str())?;
@@ -11077,5 +11135,34 @@ mod prepare_seat_events_tests {
             agy_a_env["MCP_EVENTS_DATA_DIR"],
             agy_b_env["MCP_EVENTS_DATA_DIR"]
         );
+    }
+}
+
+#[cfg(test)]
+mod claude_trust_tests {
+    use super::check_claude_project_trust;
+    use serde_json::json;
+
+    #[test]
+    fn claude_spawn_refuses_an_untrusted_project_dir() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let config_path = dir.path().join("claude.json");
+        let project_dir = dir.path().join("scratch");
+        std::fs::write(&config_path, json!({"projects": {}}).to_string()).unwrap();
+
+        let refusal = check_claude_project_trust(&project_dir, &config_path).unwrap_err();
+        assert_eq!(refusal.project_dir, project_dir);
+        let message = refusal.to_string();
+        assert!(
+            message.contains(&project_dir.display().to_string()),
+            "{message}"
+        );
+        assert!(message.contains("trust"), "{message}");
+
+        let mut doc = json!({"projects": {}});
+        doc["projects"][project_dir.to_string_lossy().as_ref()] =
+            json!({"hasTrustDialogAccepted": true});
+        std::fs::write(&config_path, doc.to_string()).unwrap();
+        assert!(check_claude_project_trust(&project_dir, &config_path).is_ok());
     }
 }
