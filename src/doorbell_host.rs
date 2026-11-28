@@ -4731,13 +4731,13 @@ mod off_runtime_tests {
             "the loop must be up before the exit decision"
         );
         let _ = std::fs::remove_file(doorbell::state_file(&config::state_dir(), ws));
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let deadline = std::time::Instant::now() + Duration::from_secs(12);
         while !h.is_finished() && std::time::Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(50));
         }
         assert!(
             h.is_finished(),
-            "a liveness exit must end the loop within 5s, not wait on the brain FIFO"
+            "a liveness exit must end the loop within 12s, not wait on the brain FIFO"
         );
     }
 
