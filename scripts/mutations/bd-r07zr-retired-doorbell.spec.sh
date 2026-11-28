@@ -17,7 +17,7 @@ mutation "M1 retire leaves no marker" \
 mutation "M2 retire keeps a session door alive" \
     file=src/doorbell.rs \
     expect=retiring_a_project_stops_every_door_and_marks_the_project_retired \
-    find=$'    for (ws, _) in &doors {\n        stop(state_dir, ws);\n    }' \
+    find=$'    for (ws, _) in &doors {\n        stop_and_wait(state_dir, ws)?;\n    }' \
     replace=$'    for (ws, _) in &doors {\n        let _ = ws;\n    }'
 
 mutation "M3 lazy heal ignores the retired marker" \

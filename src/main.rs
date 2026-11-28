@@ -14618,7 +14618,7 @@ fn cmd_kill(
         _ => {}
     }
     close_kill_workspace(&*backend, &ws_id)?;
-    doorbell::stop(&config::state_dir(), &ws_label);
+    doorbell::stop_and_wait(&config::state_dir(), &ws_label)?;
     if kill_takes_last_seat(&registry, &captain_pin, policy, reap_crews) {
         let retired = doorbell::retire_project_dispatchers(&config::state_dir(), project)?;
         if retired > 0 {

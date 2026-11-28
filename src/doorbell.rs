@@ -269,7 +269,11 @@ pub fn project_dispatchers(state_dir: &Path, project: &str) -> Vec<(String, Opti
         let Some(state) = read_state(state_dir, ws) else {
             continue;
         };
-        if state.project.as_deref() != Some(project) {
+        if state
+            .project
+            .as_deref()
+            .is_none_or(|stored| project_key(stored) != project_key(project))
+        {
             continue;
         }
         out.push((ws.to_string(), state.pid));
@@ -295,12 +299,23 @@ pub fn canonical_project(project: &str) -> String {
         .unwrap_or_else(|| trimmed.to_string())
 }
 
+/// One project key for a path, a bare slug or a `flywheel-<slug>` label.
+/// Dispatcher state stores the slug while CLI callers pass the project path;
+/// both must name the same retired marker and the same set of doors.
+pub fn project_key(project: &str) -> String {
+    let canonical = canonical_project(project);
+    canonical
+        .strip_prefix("flywheel-")
+        .unwrap_or(&canonical)
+        .to_string()
+}
+
 /// bd-r07zr: durable "no seats left" intent. Every lazy heal checks this
 /// before arming a dispatcher, so a retired project stays retired.
 pub fn retired_project_file(state_dir: &Path, project: &str) -> PathBuf {
     state_dir
         .join("doorbell")
-        .join(format!("{}.retired.json", canonical_project(project)))
+        .join(format!("{}.retired.json", project_key(project)))
 }
 
 pub fn project_retired(state_dir: &Path, project: &str) -> bool {
@@ -332,7 +347,7 @@ pub fn retire_project_dispatchers(state_dir: &Path, project: &str) -> anyhow::Re
     mark_project_retired(state_dir, project)?;
     let doors = project_dispatchers(state_dir, project);
     for (ws, _) in &doors {
-        stop(state_dir, ws);
+        stop_and_wait(state_dir, ws)?;
     }
     Ok(doors.len())
 }
@@ -620,6 +635,47 @@ pub fn stop(state_dir: &Path, workspace: &str) {
     let _ = fs::remove_file(project_sidecar(state_dir, workspace));
 }
 
+/// Escalate a stubborn dispatcher to SIGKILL and fail loudly if it survives.
+fn terminate_pid(pid: u32, timeout: std::time::Duration) -> anyhow::Result<()> {
+    let deadline = std::time::Instant::now() + timeout;
+    while pid_alive(pid) && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    if pid_alive(pid) {
+        let _ = Command::new("kill")
+            .arg("-9")
+            .arg(pid.to_string())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        if pid_alive(pid) {
+            anyhow::bail!("doorbell pid {pid} is still alive after TERM and KILL");
+        }
+    }
+    Ok(())
+}
+
+/// Stop a dispatcher and WAIT for the process to exit before dropping its
+/// state. A stale state file with a live pid was the old failure mode.
+pub fn stop_and_wait_with_timeout(
+    state_dir: &Path,
+    workspace: &str,
+    timeout: std::time::Duration,
+) -> anyhow::Result<()> {
+    let pid = dispatcher_pid(state_dir, workspace);
+    let result = match pid {
+        Some(pid) => terminate_pid(pid, timeout).with_context(|| format!("stop {workspace}")),
+        None => Ok(()),
+    };
+    stop(state_dir, workspace);
+    result
+}
+
+pub fn stop_and_wait(state_dir: &Path, workspace: &str) -> anyhow::Result<()> {
+    stop_and_wait_with_timeout(state_dir, workspace, std::time::Duration::from_secs(5))
+}
+
 /// Drop a retired host's state record so `doorbell start`/`supervise` stop
 /// re-arming it. `doorbell_project_workspaces` arms exactly the workspaces
 /// that still carry a state file, so a host that confirmed `workspace-gone`
@@ -848,7 +904,11 @@ pub fn dispatcher_token_for_project(state_dir: &Path, project: &str) -> &'static
         let Ok(state) = serde_json::from_str::<DoorbellState>(&raw) else {
             continue;
         };
-        if state.project.as_deref() != Some(project) {
+        if state
+            .project
+            .as_deref()
+            .is_none_or(|stored| project_key(stored) != project_key(project))
+        {
             continue;
         }
         if state.pid.is_some_and(pid_alive) {
@@ -6147,6 +6207,46 @@ mod bd_r07zr_retired_project_tests {
         assert!(project_retired(&dir, "temp-proj"));
         clear_project_retired(&dir, "temp-proj").unwrap();
         assert!(!project_retired(&dir, "temp-proj"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stop_waits_for_a_dispatcher_that_ignores_term() {
+        let dir = scratch("stop-wait");
+        let spawned = Command::new("/bin/sh")
+            .args(["-c", "(trap '' TERM; sleep 30) & echo $!"])
+            .output()
+            .expect("spawn a TERM-ignoring stand-in");
+        let pid: u32 = String::from_utf8_lossy(&spawned.stdout)
+            .trim()
+            .parse()
+            .expect("stand-in pid");
+        write_door(&dir, "stubborn", "temp-proj", pid);
+        let result =
+            stop_and_wait_with_timeout(&dir, "stubborn", std::time::Duration::from_millis(200));
+        assert!(result.is_ok(), "the stand-in must be stopped: {result:?}");
+        assert!(!pid_alive(pid), "pid {pid} survived stop_and_wait");
+        assert!(!state_file(&dir, "stubborn").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_project_path_slug_and_label_name_the_same_dispatchers() {
+        let dir = scratch("project-key");
+        write_door(&dir, "session-key", "temp-proj", 9_999_999);
+        for name in [
+            "/Users/bangedorrunt/workspace/temp-proj",
+            "temp-proj",
+            "flywheel-temp-proj",
+        ] {
+            assert_eq!(project_key(name), "temp-proj", "{name}");
+            let doors = project_dispatchers(&dir, name);
+            assert_eq!(doors.len(), 1, "{name}: {doors:?}");
+        }
+        let stopped =
+            retire_project_dispatchers(&dir, "/Users/bangedorrunt/workspace/temp-proj").unwrap();
+        assert_eq!(stopped, 1, "a kill by full path stops the slug-keyed door");
+        assert!(project_retired(&dir, "temp-proj"));
         let _ = fs::remove_dir_all(&dir);
     }
 

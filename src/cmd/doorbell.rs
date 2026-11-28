@@ -1021,9 +1021,9 @@ pub(crate) fn cmd_doorbell_stop(cfg: &Config, project: &str, workspace: &str) ->
     };
     for ws in workspaces {
         let host_ws = doorbell_host_key(&ws, &live_label, &live_id);
-        crate::doorbell::stop(&crate::config::state_dir(), host_ws);
+        crate::doorbell::stop_and_wait(&crate::config::state_dir(), host_ws)?;
         if host_ws != ws {
-            crate::doorbell::stop(&crate::config::state_dir(), &ws);
+            crate::doorbell::stop_and_wait(&crate::config::state_dir(), &ws)?;
         }
         println!("{project}/{ws}: stopped");
     }
