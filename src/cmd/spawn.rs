@@ -97,11 +97,13 @@ pub(crate) fn check_claude_project_trust(
     })
 }
 
+pub(crate) fn item_is_claude(item: &crate::SpawnItem) -> bool {
+    crate::harness_registry::canonical(item.kind.as_deref().unwrap_or(&item.short)) == "claude"
+}
+
 /// Both spawn planes call this after the kind/profile harness is resolved.
 pub(crate) fn refuse_untrusted_claude_seats(dir: &Path, items: &[crate::SpawnItem]) -> Result<()> {
-    let claude_seat = items
-        .iter()
-        .any(|item| matches!(item.kind.as_deref().unwrap_or(&item.short), "claude" | "oc"));
+    let claude_seat = items.iter().any(item_is_claude);
     if claude_seat {
         let config_path =
             claude_config_path(dirs::home_dir(), std::env::var("CLAUDE_CONFIG_DIR").ok());
@@ -11172,7 +11174,9 @@ mod prepare_seat_events_tests {
 
 #[cfg(test)]
 mod claude_trust_tests {
-    use super::{ClaudeTrustRefusal, check_claude_project_trust, claude_config_path};
+    use super::{
+        ClaudeTrustRefusal, check_claude_project_trust, claude_config_path, item_is_claude,
+    };
     use serde_json::json;
     use std::path::PathBuf;
 
@@ -11189,6 +11193,27 @@ mod claude_trust_tests {
             claude_config_path(Some(PathBuf::from("/home/agent")), None),
             PathBuf::from("/home/agent/.claude.json")
         );
+    }
+
+    #[test]
+    fn claude_gate_uses_canonical_harness_not_the_oc_alias() {
+        let item = |short: &str, kind: Option<&str>| crate::SpawnItem {
+            short: short.to_string(),
+            count: 1,
+            kind: kind.map(str::to_string),
+            profile: None,
+        };
+        for opencode in ["oc", "opencode"] {
+            assert!(!item_is_claude(&item(opencode, None)), "{opencode}");
+        }
+        assert!(!item_is_claude(&item("coder-profile", Some("opencode"))));
+        for alias in ["claude", "cc", "claude-code"] {
+            assert!(item_is_claude(&item(alias, None)), "{alias} short");
+            assert!(
+                item_is_claude(&item("profile", Some(alias))),
+                "{alias} profile"
+            );
+        }
     }
 
     #[test]
