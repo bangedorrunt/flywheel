@@ -9956,10 +9956,10 @@ mod harness_default_model_tests {
         };
         let launch = crate::profile_launch_plan("opencode", &opencode, None)
             .expect("a harness-default profile launches");
-        assert!(
-            launch.args.iter().all(|a| a == "--standalone"),
-            "no model/effort argv, only the opencode standalone switch: {:?}",
-            launch.args
+        assert_eq!(
+            launch.args,
+            vec!["--standalone"],
+            "no model/effort argv, only the opencode standalone switch"
         );
         assert_eq!(launch.env_model_pin, None, "no env pin");
         assert_eq!(
