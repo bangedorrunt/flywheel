@@ -617,11 +617,8 @@ pub fn inspect_lock_generation(
     }
 }
 
-/// Kill the dispatcher and drop the pid + generation files (ADR-0005 D1).
-pub fn stop(state_dir: &Path, workspace: &str) {
-    if let Some(pid) = dispatcher_pid(state_dir, workspace) {
-        kill_pid(pid);
-    }
+/// Drop a workspace's dispatcher state files without signalling a process.
+fn drop_state_files(state_dir: &Path, workspace: &str) {
     let _ = fs::remove_file(unanswered_file(state_dir, workspace));
     let state_path = state_file(state_dir, workspace);
     if state_path.exists() {
@@ -635,13 +632,64 @@ pub fn stop(state_dir: &Path, workspace: &str) {
     let _ = fs::remove_file(project_sidecar(state_dir, workspace));
 }
 
-/// Escalate a stubborn dispatcher to SIGKILL and fail loudly if it survives.
-fn terminate_pid(pid: u32, timeout: std::time::Duration) -> anyhow::Result<()> {
+fn journal_stale_pid(state_dir: &Path, workspace: &str, pid: u32) {
+    audit_append(
+        state_dir,
+        workspace,
+        serde_json::json!({
+            "kind": "stop_stale_pid",
+            "workspace": workspace,
+            "pid": pid,
+            "why": "the recorded pid is no longer this workspace's __doorbell",
+        }),
+    );
+}
+
+/// Does `pid` still name this workspace's dispatcher? A recycled pid must
+/// never be signalled, especially with SIGKILL.
+fn pid_is_our_dispatcher(pid: u32, workspace: &str) -> bool {
+    if pid <= 1 || pid == std::process::id() {
+        return false;
+    }
+    let out = Command::new("ps")
+        .args(["-o", "command=", "-p", &pid.to_string()])
+        .output()
+        .map(|o| o.stdout)
+        .unwrap_or_default();
+    let cmd = String::from_utf8_lossy(&out);
+    cmd.contains("__doorbell") && cmd.contains(workspace)
+}
+
+/// Kill the dispatcher and drop the pid + generation files (ADR-0005 D1).
+pub fn stop(state_dir: &Path, workspace: &str) {
+    if let Some(pid) = dispatcher_pid(state_dir, workspace) {
+        if pid_is_our_dispatcher(pid, workspace) {
+            kill_pid(pid);
+        } else {
+            journal_stale_pid(state_dir, workspace, pid);
+        }
+    }
+    drop_state_files(state_dir, workspace);
+}
+
+/// Send TERM first, poll for a graceful exit, and only then escalate to
+/// KILL — and only while the pid still names this workspace's dispatcher.
+fn terminate_pid(
+    state_dir: &Path,
+    workspace: &str,
+    pid: u32,
+    timeout: std::time::Duration,
+) -> anyhow::Result<()> {
+    kill_pid(pid);
     let deadline = std::time::Instant::now() + timeout;
     while pid_alive(pid) && std::time::Instant::now() < deadline {
         std::thread::sleep(std::time::Duration::from_millis(25));
     }
     if pid_alive(pid) {
+        if !pid_is_our_dispatcher(pid, workspace) {
+            journal_stale_pid(state_dir, workspace, pid);
+            return Ok(());
+        }
         let _ = Command::new("kill")
             .arg("-9")
             .arg(pid.to_string())
@@ -663,12 +711,16 @@ pub fn stop_and_wait_with_timeout(
     workspace: &str,
     timeout: std::time::Duration,
 ) -> anyhow::Result<()> {
-    let pid = dispatcher_pid(state_dir, workspace);
-    let result = match pid {
-        Some(pid) => terminate_pid(pid, timeout).with_context(|| format!("stop {workspace}")),
+    let result = match dispatcher_pid(state_dir, workspace) {
+        Some(pid) if !pid_is_our_dispatcher(pid, workspace) => {
+            journal_stale_pid(state_dir, workspace, pid);
+            Ok(())
+        }
+        Some(pid) => terminate_pid(state_dir, workspace, pid, timeout)
+            .with_context(|| format!("stop {workspace}")),
         None => Ok(()),
     };
-    stop(state_dir, workspace);
+    drop_state_files(state_dir, workspace);
     result
 }
 
@@ -6210,23 +6262,84 @@ mod bd_r07zr_retired_project_tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    fn standin(ignore_term: bool, workspace: &str, dir: &std::path::Path) -> std::process::Child {
+        let marker = dir.join(format!("ready-{workspace}"));
+        let code = if ignore_term {
+            "import signal,time,sys; signal.signal(signal.SIGTERM, signal.SIG_IGN); open(sys.argv[1],'w').write('ok'); time.sleep(30)"
+        } else {
+            "import time,sys; open(sys.argv[1],'w').write('ok'); time.sleep(30)"
+        };
+        let child = Command::new("python3")
+            .args([
+                "-c",
+                code,
+                marker.to_str().expect("utf8 path"),
+                "__doorbell",
+                workspace,
+            ])
+            .spawn()
+            .expect("spawn a stand-in");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while !marker.exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(marker.exists(), "the stand-in never became ready");
+        child
+    }
+
+    #[test]
+    fn a_dispatcher_that_accepts_term_stops_well_under_the_timeout() {
+        let dir = scratch("stop-term");
+        let mut child = standin(false, "quick", &dir);
+        let pid = child.id();
+        write_door(&dir, "quick", "temp-proj", pid);
+        let started = std::time::Instant::now();
+        let result = stop_and_wait_with_timeout(&dir, "quick", std::time::Duration::from_secs(5));
+        assert!(result.is_ok(), "TERM must end the dispatcher: {result:?}");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "TERM must be tried before the timeout: {:?}",
+            started.elapsed()
+        );
+        assert!(!pid_alive(pid), "pid {pid} survived TERM");
+        assert!(!state_file(&dir, "quick").exists());
+        let _ = child.wait();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn stop_waits_for_a_dispatcher_that_ignores_term() {
         let dir = scratch("stop-wait");
-        let spawned = Command::new("/bin/sh")
-            .args(["-c", "(trap '' TERM; sleep 30) & echo $!"])
-            .output()
-            .expect("spawn a TERM-ignoring stand-in");
-        let pid: u32 = String::from_utf8_lossy(&spawned.stdout)
-            .trim()
-            .parse()
-            .expect("stand-in pid");
+        let mut child = standin(true, "stubborn", &dir);
+        let pid = child.id();
         write_door(&dir, "stubborn", "temp-proj", pid);
         let result =
             stop_and_wait_with_timeout(&dir, "stubborn", std::time::Duration::from_millis(200));
         assert!(result.is_ok(), "the stand-in must be stopped: {result:?}");
         assert!(!pid_alive(pid), "pid {pid} survived stop_and_wait");
         assert!(!state_file(&dir, "stubborn").exists());
+        let _ = child.wait();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_reused_pid_is_never_signalled() {
+        let dir = scratch("stop-reuse");
+        let mut child = standin(true, "someone-else", &dir);
+        let pid = child.id();
+        write_door(&dir, "reused", "temp-proj", pid);
+        let result =
+            stop_and_wait_with_timeout(&dir, "reused", std::time::Duration::from_millis(200));
+        assert!(result.is_ok(), "a stale record is not an error: {result:?}");
+        assert!(
+            pid_alive(pid),
+            "a recycled pid belonging to another workspace must not be signalled"
+        );
+        assert!(!state_file(&dir, "reused").exists());
+        let audit = std::fs::read_to_string(audit_file(&dir, "reused")).unwrap_or_default();
+        assert!(audit.contains("stop_stale_pid"), "audit: {audit}");
+        let _ = child.kill();
+        let _ = child.wait();
         let _ = std::fs::remove_dir_all(&dir);
     }
 
