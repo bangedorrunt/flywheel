@@ -56,6 +56,13 @@ pub fn claim(state_dir: &Path, event_id: &str) -> bool {
     claim_in_dir(&state_dir.join(RUNG_DIR), event_id)
 }
 
+/// Has ANY path (this host, another language, a native client) claimed the
+/// id? Unlike `owner_of` this does not require an owner string: `claim` creates
+/// an empty marker before the owner is written.
+pub fn is_rung(state_dir: &Path, event_id: &str) -> bool {
+    marker_path(state_dir, event_id).exists()
+}
+
 /// Write the owner into a marker we just claimed. O_TRUNC on our own marker
 /// only; a foreign claimer's marker is never touched by us.
 pub fn write_owner(state_dir: &Path, event_id: &str, owner: &str) -> bool {

@@ -17,6 +17,8 @@ pub enum EventsReadFallbackState {
     CheckingCursor,
     Consumed,
     Rung,
+    /// bd-2l90d: no pane in the resolved plane, so the captain was told.
+    Escalated,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -28,6 +30,10 @@ pub enum EventsReadFallbackEvent {
     ToronNext,
     CursorUnreadOrFailed,
     CursorPassed,
+    /// bd-2l90d: the ack bound expired with a live pane — ring once.
+    AckExpired,
+    /// bd-2l90d: the ack bound expired with no pane — escalate once.
+    AckExpiredNoPane,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -100,6 +106,16 @@ impl StatechartDefinition for EventsReadFallbackProgramDef {
             let toron_next = node
                 .transition(EventsReadFallbackState::Consumed)
                 .on(|e| matches!(e, EventsReadFallbackEvent::ToronNext));
+            let ack_ring = node
+                .transition(EventsReadFallbackState::Rung)
+                .on(|e| matches!(e, EventsReadFallbackEvent::AckExpired))
+                .action(|ctx, _, q: &mut ActionQueue<_, _>| {
+                    ctx.rings += 1;
+                    q.exec(EventsReadFallbackCmd::RingFallback);
+                });
+            let ack_escalate = node
+                .transition(EventsReadFallbackState::Escalated)
+                .on(|e| matches!(e, EventsReadFallbackEvent::AckExpiredNoPane));
             let timeout_idle = node
                 .transition(EventsReadFallbackState::CheckingCursor)
                 .on(|e| matches!(e, EventsReadFallbackEvent::AckWindowElapsed))
@@ -119,6 +135,8 @@ impl StatechartDefinition for EventsReadFallbackProgramDef {
                 .on(idle_check)
                 .on(foreign)
                 .on(toron_next)
+                .on(ack_ring)
+                .on(ack_escalate)
                 .on(timeout_idle)
                 .on(timeout_busy)
         })
@@ -145,6 +163,7 @@ impl StatechartDefinition for EventsReadFallbackProgramDef {
         })
         .final_state(EventsReadFallbackState::Consumed, |node| node)
         .final_state(EventsReadFallbackState::Rung, |node| node)
+        .final_state(EventsReadFallbackState::Escalated, |node| node)
         .build()
     }
 
@@ -234,5 +253,24 @@ mod tests {
                 EventsReadFallbackCmd::RingFallback
             ]
         ));
+    }
+
+    #[test]
+    fn bd_2l90d_ack_expiry_rings_once_or_escalates() {
+        let (state, cmds, ctx) = run(&[
+            EventsReadFallbackEvent::Arrive,
+            EventsReadFallbackEvent::AckExpired,
+        ]);
+        assert_eq!(state, EventsReadFallbackState::Rung);
+        assert_eq!(ctx.rings, 1, "one event id, one ring");
+        assert!(cmds.contains(&EventsReadFallbackCmd::RingFallback));
+
+        let (state, cmds, ctx) = run(&[
+            EventsReadFallbackEvent::Arrive,
+            EventsReadFallbackEvent::AckExpiredNoPane,
+        ]);
+        assert_eq!(state, EventsReadFallbackState::Escalated);
+        assert_eq!(ctx.rings, 0, "a gone pane is not typed into");
+        assert!(!cmds.contains(&EventsReadFallbackCmd::RingFallback));
     }
 }

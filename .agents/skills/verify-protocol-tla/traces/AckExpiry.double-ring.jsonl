@@ -1,0 +1,4 @@
+{"arrived":false,"queued":false,"rung":false,"escalated":false,"clock":0,"rings":0}
+{"action":"Arrive","arrived":true,"queued":true,"rung":false,"escalated":false,"clock":0,"rings":0}
+{"action":"Tick","arrived":true,"queued":false,"rung":true,"escalated":false,"clock":1,"rings":1}
+{"action":"Arrive","arrived":true,"queued":true,"rung":true,"escalated":false,"clock":1,"rings":1}
