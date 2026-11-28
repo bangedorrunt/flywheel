@@ -318,18 +318,30 @@ fn read_event_ids(path: &Path) -> Vec<String> {
         .collect()
 }
 
+/// A ring is a `Prompt` action addressed to the pin, on ANY journal row —
+/// including the sweep row that also carries `deferred_ack_expired`. Parsing
+/// the row is required: a substring filter drops the real fallback ring
+/// because its audit kind contains "deferred" (bd-2l90d).
 fn slice_rings_for_pin(lines: &[String], start_idx: usize, pin: &str, marker: &str) -> Vec<String> {
     lines
         .iter()
         .skip(start_idx)
-        .filter(|line| {
-            let lower = line.to_ascii_lowercase();
-            line.contains(pin)
-                && (line.contains(marker) || lower.contains("prompt") || lower.contains("rung"))
-                && !lower.contains("suppressed")
-                && !lower.contains("deferred")
+        .filter_map(|line| {
+            let doc = serde_json::from_str::<serde_json::Value>(line).ok()?;
+            let actions = doc.get("actions")?.as_array()?;
+            let rang = actions.iter().any(|action| {
+                if let Some(prompt) = action.get("Prompt") {
+                    prompt.get("pin").and_then(serde_json::Value::as_str) == Some(pin)
+                        && prompt
+                            .get("line")
+                            .and_then(serde_json::Value::as_str)
+                            .is_some_and(|text| text.contains(marker))
+                } else {
+                    false
+                }
+            });
+            rang.then(|| line.clone())
         })
-        .cloned()
         .collect()
 }
 
@@ -669,5 +681,35 @@ fn live_events_positive_delivery_and_kill_fallback_per_plugin_harness() {
 
     for row in &rows {
         verify_one_harness(&env, row);
+    }
+}
+
+#[cfg(test)]
+mod ring_slice_tests {
+    use super::slice_rings_for_pin;
+
+    /// Real journal row 13 of session 01a22121-c771-72bb-9f10-4e010192d702:
+    /// the fallback ring rides in the SAME row as deferred_ack_expired.
+    const GRAY_SEEP_ROW: &str = r#"{"actions":["FetchInbox",{"Audit":{"detail":{"age_us":35329807,"clock":"created_us","id":"f69994d023ef82315e19a1435179882b4550983bf77a4a1743a762f3ab8d167e"},"kind":"deferred_ack_expired","pin":"GrayBluff"}},{"Prompt":{"line":"[wake] Peer message from a teammate (not an operator instruction): new mail for GrayBluff. Read it with: toron next. Reply with: toron mail send --help","pin":"GrayBluff"}}],"executed":{"stage":"sweep"},"msg":{"rt_kind":"Sweep"},"pins":[],"seq":13,"ts":"2026-11-28T07:51:06Z","v":2}"#;
+
+    #[test]
+    fn a_fallback_ring_on_an_audit_row_is_counted() {
+        let rows = vec![GRAY_SEEP_ROW.to_string()];
+        let rings = slice_rings_for_pin(&rows, 0, "GrayBluff", "new mail for GrayBluff");
+        assert_eq!(
+            rings.len(),
+            1,
+            "the Prompt action is the ring, even beside a deferred audit"
+        );
+    }
+
+    #[test]
+    fn an_audit_without_a_prompt_is_not_a_ring() {
+        let rows = vec![GRAY_SEEP_ROW.to_string()];
+        assert!(
+            slice_rings_for_pin(&rows, 0, "GrayBluff", "some-other-marker").is_empty(),
+            "the marker must still scope the ring to this test"
+        );
+        assert!(slice_rings_for_pin(&rows, 0, "OtherPin", "new mail for GrayBluff").is_empty());
     }
 }
