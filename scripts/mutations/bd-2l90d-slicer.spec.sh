@@ -4,6 +4,7 @@ TEST_FILTER=(
     a_fallback_ring_on_an_audit_row_is_counted
     the_expired_event_id_scopes_the_ring
     a_missing_or_foreign_journal_is_loud
+    a_robot_status_row_names_the_seat_workspace
 )
 
 mutation "S1  restore the substring ring filter" \
@@ -20,3 +21,11 @@ mutation "S2  journal path derived from the project again" \
     expect=a_missing_or_foreign_journal_is_loud \
     find='    doorbell_rt::FileStore::new(state_dir).journal_file(workspace)' \
     replace='    state_dir.join("journals").join(format!("doorbell-journal-project.jsonl"))'
+
+mutation "S3  workspace read from the old top-level field" \
+    file=tests/live_events_delivery.rs \
+    expect=a_robot_status_row_names_the_seat_workspace \
+    find='    doc.get("agents")
+        .and_then(serde_json::Value::as_array)?' \
+    replace='    doc.get("workspace_id")
+        .and_then(serde_json::Value::as_array)?'

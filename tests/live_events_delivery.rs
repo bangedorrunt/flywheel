@@ -310,6 +310,19 @@ fn seat_journal_path(state_dir: &Path, workspace: &str) -> PathBuf {
     doorbell_rt::FileStore::new(state_dir).journal_file(workspace)
 }
 
+/// One helper for the seat's workspace: `flywheel --robot-status` reports
+/// agents with `pane_id` and `workspace_id`. `flywheel status --json` does not
+/// exist — using it made all four live legs fail in 40 s.
+fn workspace_for_pane(doc: &serde_json::Value, pane_id: &str) -> Option<String> {
+    doc.get("agents")
+        .and_then(serde_json::Value::as_array)?
+        .iter()
+        .find(|agent| agent.get("pane_id").and_then(serde_json::Value::as_str) == Some(pane_id))?
+        .get("workspace_id")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_string)
+}
+
 fn journal_lines_checked(path: &Path, pin: &str) -> Vec<String> {
     let lines = journal_lines(path);
     assert!(
@@ -566,15 +579,13 @@ fn verify_one_harness(env: &LiveEnv, row: &HarnessProofRow) {
         sanitize_seg(&pin)
     ));
     let status_json = run_ok(
-        Command::new(&env.flywheel_bin).args(["status", &env.project, "--json"]),
-        "flywheel status --json",
+        Command::new(&env.flywheel_bin).args(["--robot-status"]),
+        "flywheel --robot-status",
     );
     let status_doc: serde_json::Value =
-        serde_json::from_slice(&status_json).expect("parse flywheel status JSON");
-    let workspace = status_doc["workspace_id"]
-        .as_str()
-        .unwrap_or_else(|| panic!("no workspace_id for {}: {status_doc}", env.project))
-        .to_string();
+        serde_json::from_slice(&status_json).expect("parse flywheel --robot-status JSON");
+    let workspace = workspace_for_pane(&status_doc, &pane_id)
+        .unwrap_or_else(|| panic!("no workspace_id for pane {pane_id}: {status_doc}"));
     let journal_path = seat_journal_path(&env.state_dir, &workspace);
     let ack_window = Duration::from_micros(EVENTS_ACK_BOUND_US);
 
@@ -745,7 +756,9 @@ fn live_events_positive_delivery_and_kill_fallback_per_plugin_harness() {
 
 #[cfg(test)]
 mod ring_slice_tests {
-    use super::{journal_lines_checked, seat_journal_path, slice_rings_for_pin};
+    use super::{
+        journal_lines_checked, seat_journal_path, slice_rings_for_pin, workspace_for_pane,
+    };
 
     /// Real journal row 13 of session 01a22121-c771-72bb-9f10-4e010192d702:
     /// the fallback ring rides in the SAME row as deferred_ack_expired, and
@@ -789,5 +802,25 @@ mod ring_slice_tests {
         std::fs::write(&path, format!("{GRAY_SEEP_ROW}\n")).expect("write journal");
         assert_eq!(journal_lines_checked(&path, "GrayBluff").len(), 1);
         assert!(std::panic::catch_unwind(|| journal_lines_checked(&path, "OtherPin")).is_err());
+    }
+
+    /// Real output of `target/debug/flywheel --robot-status` in a sandbox
+    /// (temp HOME/XDG): an agents array of pane/workspace rows, not a single
+    /// top-level `workspace_id`.
+    const ROBOT_STATUS: &str = r#"{
+      "agents": [
+        {"kind":"com.superlogical.terminal","name":"shell","pane_id":"block:01a1bf72-c0da-776a-8db8-6e75dc3f303f","status":"idle","workspace_id":"session:01a1bd43-0cab-7f07-97a1-f98facc60cfe"},
+        {"kind":"com.superlogical.terminal","name":"shell","pane_id":"block:01a1bf8a-77ea-7a7b-9d11-08b5141514c2","status":"idle","workspace_id":"session:01a1bd43-0cab-7f07-97a1-f98facc60cfe"}
+      ]
+    }"#;
+
+    #[test]
+    fn a_robot_status_row_names_the_seat_workspace() {
+        let doc: serde_json::Value = serde_json::from_str(ROBOT_STATUS).unwrap();
+        assert_eq!(
+            workspace_for_pane(&doc, "block:01a1bf8a-77ea-7a7b-9d11-08b5141514c2").as_deref(),
+            Some("session:01a1bd43-0cab-7f07-97a1-f98facc60cfe")
+        );
+        assert!(workspace_for_pane(&doc, "block:missing").is_none());
     }
 }
