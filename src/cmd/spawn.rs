@@ -115,14 +115,14 @@ pub(crate) fn refuse_untrusted_claude_seats(dir: &Path, items: &[crate::SpawnIte
 use crate::uncommitted_decision_docs;
 use crate::{
     LaunchCtx, ProfileLaunchPlan, SpawnOpts, agent_name_n, bare_model_launch,
-    bind_pane_mail_identity, bind_spawn_role, boot_prime_line, check_project_spelling, cmd_arrive,
-    comms_inbox_on, dead_panes, ensure_and_join_channels, free_spawn_ordinal, is_still_booting,
-    log, needs_in_arg_prime, note_role_bind_result, pane_takes_hc_stamp, peer_prompt_template,
-    pinned_mail_identity, preflight_kind_integration, prime_bootstrap, prime_line_via_send_text,
-    probe_agent_liveness, profile_launch_plan, project_dir, project_workspaces,
-    publish_presence_for_registry, read_integration_statuses, recipe_counts, refuse_unpinned_spawn,
-    slugify_label, spawn_items_from_plan, spawn_join_notice, spawn_model_rows,
-    start_agent_with_retry_profile, swarm_label, utf8_path, verify_or_respawn_pane,
+    bind_pane_mail_identity, bind_spawn_role, check_project_spelling, cmd_arrive, comms_inbox_on,
+    dead_panes, ensure_and_join_channels, free_spawn_ordinal, is_still_booting, log,
+    note_role_bind_result, pane_takes_hc_stamp, peer_prompt_template, pinned_mail_identity,
+    preflight_kind_integration, prime_bootstrap, prime_line_via_send_text, probe_agent_liveness,
+    profile_launch_plan, project_dir, project_workspaces, publish_presence_for_registry,
+    read_integration_statuses, recipe_counts, refuse_unpinned_spawn, slugify_label,
+    spawn_items_from_plan, spawn_join_notice, spawn_model_rows, start_agent_with_retry_profile,
+    swarm_label, utf8_path, verify_or_respawn_pane,
 };
 use crate::{
     agent_ref, backend, captain_directory, config, doorbell, hc, models, pane, profile,
@@ -293,15 +293,8 @@ pub(crate) fn cmd_add_rex(
                 crate::refuse_unpinned_spawn(&name, None, backend::mail_backend(cfg).is_ok())?;
             }
             let identity = mail_identity.as_deref().unwrap_or(&name);
-            let (mut add_args, env_model_pin) = add_model_launch(&kind, model)?;
-            add_args.extend(crate::harness_registry::plugin_dir_args(&kind));
-            add_args.extend(crew_card_args_for(
-                &kind,
-                default_crew_card_path().as_deref(),
-            ));
-            if crate::needs_in_arg_prime(&kind) {
-                add_args.push(crate::boot_prime_line().to_string());
-            }
+            let (add_args_raw, env_model_pin) = add_model_launch(&kind, model)?;
+            let add_args = harness_launch_args(&kind, add_args_raw, false);
             let mut pane_env = crate::hc::plane_launch_env(cfg, mail_identity.as_deref());
             if let Some(m) = &env_model_pin {
                 crate::hc::apply_opencode_model_pin(&mut pane_env, m)?;
@@ -2097,6 +2090,24 @@ pub(crate) fn default_crew_card_path() -> Option<std::path::PathBuf> {
     card_path.is_file().then_some(card_path)
 }
 
+/// The harness args every launch path needs, in one place: pinned plugin dir,
+/// crew card, and the boot prime when no peer prime already covers it.
+pub(crate) fn harness_launch_args(
+    kind: &str,
+    mut base: Vec<String>,
+    has_peer_prime: bool,
+) -> Vec<String> {
+    base.extend(crate::harness_registry::plugin_dir_args(kind));
+    base.extend(crew_card_args_for(
+        kind,
+        default_crew_card_path().as_deref(),
+    ));
+    if crate::needs_in_arg_prime(kind) && !has_peer_prime {
+        base.push(crate::boot_prime_line().to_string());
+    }
+    base
+}
+
 /// Verbatim `add`-accepted flags from a spawn request (bd-gjtcw): the join
 /// hint hands back what the operator asked for, never a guessed harness.
 pub(crate) fn requested_spawn_flags(opts: &SpawnOpts) -> String {
@@ -2941,11 +2952,7 @@ projects available: {}",
                     &mut pane_env,
                 );
             }
-            agent_args.extend(crate::harness_registry::plugin_dir_args(&kind));
-            agent_args.extend(crew_card_args_for(
-                &kind,
-                default_crew_card_path().as_deref(),
-            ));
+
             if let Some(line) = crate::seat_resume::deprecation_notice(&kind) {
                 eprintln!("{line}");
             }
@@ -2988,9 +2995,7 @@ projects available: {}",
                 .and_then(|p| profile::skills_digest(&p.skills));
 
             let has_peer_prime = !peer_args.is_empty();
-            if needs_in_arg_prime(&kind) && !has_peer_prime {
-                agent_args.push(boot_prime_line().to_string());
-            }
+            agent_args = harness_launch_args(&kind, agent_args, has_peer_prime);
             let harness_session = mint_harness_session(&kind, &mut agent_args);
             let shell_ready = hc::wait_shell_prompt(&c, &pane_id, Duration::from_secs(15));
             if !shell_ready {
@@ -3870,9 +3875,7 @@ pub(crate) fn cmd_spawn_rex(
                 })
                 .unwrap_or_else(|| vec![doorbell::identity_prime(&name, identity)]);
             let has_peer_prime = !peer_args.is_empty();
-            if needs_in_arg_prime(&kind) && !has_peer_prime {
-                agent_args.push(boot_prime_line().to_string());
-            }
+            agent_args = harness_launch_args(&kind, agent_args, has_peer_prime);
             let harness_session = mint_harness_session(&kind, &mut agent_args);
             let command = crate::pane::rex_env_command(&pane_env, &kind, &agent_args);
             let pane_id = if first {
@@ -6073,6 +6076,82 @@ mod workspace_origin_tests {
             SpawnWorkspace::Join,
             "one live pin makes the project a fleet"
         );
+    }
+}
+
+#[cfg(test)]
+mod launch_args_tests {
+    use super::{crew_card_args_for, default_crew_card_path, harness_launch_args};
+    use crate::harness_registry::{REGISTRY, plugin_dir_args};
+
+    fn body_of<'a>(src: &'a str, start: &str, end: &str) -> &'a str {
+        let start = src
+            .find(start)
+            .unwrap_or_else(|| panic!("expected {start:?}"));
+        let end = src[start..]
+            .find(end)
+            .map(|at| start + at)
+            .unwrap_or(src.len());
+        &src[start..end]
+    }
+
+    #[test]
+    fn every_launch_path_uses_the_common_harness_args_helper() {
+        let src = include_str!("spawn.rs");
+        for (name, start, end) in [
+            (
+                "cmd_add_rex",
+                "pub(crate) fn cmd_add_rex(",
+                "\nfn add_model_launch(",
+            ),
+            (
+                "cmd_spawn",
+                "pub(crate) fn cmd_spawn(",
+                "\nfn poll_child_exit(",
+            ),
+            (
+                "cmd_spawn_rex",
+                "pub(crate) fn cmd_spawn_rex(",
+                "\npub(crate) fn doorbell_project_workspaces(",
+            ),
+        ] {
+            let body = body_of(src, start, end);
+            assert!(body.contains("harness_launch_args("), "{name} lacks helper");
+            assert!(
+                !body.contains("plugin_dir_args("),
+                "{name} still builds plugin args on its own"
+            );
+        }
+    }
+
+    #[test]
+    fn harness_launch_args_is_the_same_for_every_harness_spelling() {
+        for spec in REGISTRY {
+            let canonical_args = harness_launch_args(spec.canonical, vec!["base".into()], false);
+            let expected = {
+                let mut args = vec!["base".to_string()];
+                args.extend(plugin_dir_args(spec.canonical));
+                args.extend(crew_card_args_for(
+                    spec.canonical,
+                    default_crew_card_path().as_deref(),
+                ));
+                if crate::needs_in_arg_prime(spec.canonical) {
+                    args.push(crate::boot_prime_line().to_string());
+                }
+                args
+            };
+            assert_eq!(canonical_args, expected, "{}", spec.canonical);
+            for alias in spec.aliases {
+                assert_eq!(
+                    harness_launch_args(alias, vec!["base".into()], false),
+                    canonical_args,
+                    "{alias} vs {}",
+                    spec.canonical
+                );
+            }
+        }
+        let claude = harness_launch_args("claude", Vec::new(), false);
+        assert!(claude.iter().any(|arg| arg == "--plugin-dir"), "{claude:?}");
     }
 }
 

@@ -26,8 +26,8 @@ mutation "A1  the model launch helper is inert" \
 mutation "A2  the rex add path drops the model launch" \
     file=src/cmd/spawn.rs \
     expect=both_add_paths_wire_the_model_into_launch \
-    find='            let (mut add_args, env_model_pin) = add_model_launch(&kind, model)?;' \
-    replace='            let (mut add_args, env_model_pin): (Vec<String>, Option<String>) = (Vec::new(), None);'
+    find='            let (add_args_raw, env_model_pin) = add_model_launch(&kind, model)?;' \
+    replace='            let (add_args_raw, env_model_pin): (Vec<String>, Option<String>) = (Vec::new(), None);'
 
 mutation "A3  the hc add path drops the model launch" \
     file=src/cmd/spawn.rs \
