@@ -8,6 +8,8 @@ TEST_FILTER=(
     a_late_native_claim_stops_the_ack_ring
     an_unknown_pin_without_presence_or_registry_escalates
     a_wake_without_a_stamp_ages_from_first_seen
+    an_empty_registry_still_maps_a_pane_through_the_identity_bridge
+    an_unstamped_queue_entry_gets_the_injected_clock_at_enqueue
 )
 
 mutation "D1  the ack-expiry ring never fires" \
@@ -36,3 +38,23 @@ mutation "D4  a wake without a stamp is silently skipped" \
                     (now_us.saturating_sub(first), "first_seen")
                 }' \
     replace='                None => { continue; }'
+
+mutation "D5  the identity bridge is ignored for unmapped panes" \
+    file=src/doorbell_host.rs \
+    expect=an_empty_registry_still_maps_a_pane_through_the_identity_bridge \
+    find='        for pane in live_panes {
+            if !pin_by_pane.contains_key(pane)
+                && let Some(pin) = resolve(pane)
+                && !pin.is_empty()
+            {' \
+    replace='        for pane in live_panes {
+            if !pin_by_pane.contains_key(pane)
+                && let Some(pin) = None::<String>
+                && !pin.is_empty()
+            {'
+
+mutation "D6  enqueue entries are never stamped" \
+    file=src/doorbell_host.rs \
+    expect=an_unstamped_queue_entry_gets_the_injected_clock_at_enqueue \
+    find='                    wake.created_us = Some(now_us);' \
+    replace='                    let _ = now_us;'

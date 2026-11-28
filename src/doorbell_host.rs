@@ -343,9 +343,6 @@ pub struct RtHost {
     /// Advisory reservation-conflict digest (bd-coordination-awareness):
     /// one notice per overlap episode, pushed to the holders and the captain.
     conflict_seen: std::collections::BTreeSet<String>,
-    /// Pins already audited as holding a deferral with no observable pane
-    /// (bd-346jl: a stuck wake must be visible, once per pin).
-    deferred_audited: std::collections::BTreeSet<String>,
     /// Deferrals whose ack window expired and were already rung or escalated.
     deferred_expired: std::collections::BTreeSet<String>,
     /// First sweep that saw a queued wake with no created stamp.
@@ -483,39 +480,6 @@ impl RtHost {
         self
     }
 
-    /// Deferrals whose pin has no pane this host can observe: a stuck wake
-    /// must be visible, never a quiet queue (bd-346jl). One audit row per pin.
-    fn stalled_deferrals(&mut self) -> Vec<Effect> {
-        let queued: Vec<String> = self
-            .model
-            .doorbell
-            .queues
-            .iter()
-            .filter(|(_, q)| !q.is_empty())
-            .map(|(pin, _)| pin.clone())
-            .collect();
-        if queued.is_empty() {
-            return Vec::new();
-        }
-        // The resolved plane, not a registry that may have been retired or
-        // keyed to another project, decides whether a pane exists.
-        let Some(mapped) = self.live_pins() else {
-            return Vec::new();
-        };
-        let mapped: std::collections::HashSet<String> = mapped.into_iter().collect();
-        queued
-            .into_iter()
-            .filter(|pin| !mapped.contains(pin))
-            .filter(|pin| self.deferred_audited.insert(pin.clone()))
-            .map(|pin| Effect::Audit {
-                kind: "deferred_stalled".into(),
-                pin,
-                detail: serde_json::json!({
-                    "why": "deferred wake has no pane this host observes; the at-prompt drain cannot fire",
-                }),
-            })
-            .collect()
-    }
     /// Pins whose harness has an in-seat events client (`Plugin`).
     pub(crate) fn events_door_pins_from_registry(
         entries: &[crate::state::SpawnEntry],
@@ -602,7 +566,6 @@ impl RtHost {
             covered_panes: Arc::new(Mutex::new(HashSet::new())),
             presence_armed: false,
             conflict_seen: std::collections::BTreeSet::new(),
-            deferred_audited: std::collections::BTreeSet::new(),
             deferred_expired: std::collections::BTreeSet::new(),
             deferred_seen: std::collections::BTreeMap::new(),
             boot_refolded: false,
@@ -726,16 +689,38 @@ impl RtHost {
 
     /// Registry pins whose pane is still on the plane (bd-3vkpe). Pure, so the
     /// fixture tests pin the rule: a retired/gone pin has no pane and no ring.
+    #[cfg(test)]
     pub(crate) fn live_pins_from(
         registry: &[state::SpawnEntry],
         live_panes: &[String],
     ) -> Vec<String> {
+        Self::live_pins_with(registry, live_panes, |_| None)
+    }
+
+    /// bd-2l90d: pane -> pin from the spawn registry first, then from a
+    /// resolver (toron's pane identity bridge) for panes the registry does not
+    /// know. Pure, so the live mismatch is testable without a plane.
+    pub(crate) fn live_pins_with(
+        registry: &[state::SpawnEntry],
+        live_panes: &[String],
+        resolve: impl Fn(&str) -> Option<String>,
+    ) -> Vec<String> {
         let live: std::collections::BTreeSet<&String> = live_panes.iter().collect();
-        registry
+        let mut pin_by_pane: HashMap<String, String> = registry
             .iter()
             .filter(|e| live.contains(&e.pane_id))
-            .filter_map(|e| e.mail_identity.clone())
-            .filter(|pin| !pin.is_empty())
+            .filter_map(|e| e.mail_identity.clone().map(|pin| (e.pane_id.clone(), pin)))
+            .collect();
+        for pane in live_panes {
+            if !pin_by_pane.contains_key(pane)
+                && let Some(pin) = resolve(pane)
+                && !pin.is_empty()
+            {
+                pin_by_pane.insert(pane.clone(), pin);
+            }
+        }
+        pin_by_pane
+            .into_values()
             .collect::<std::collections::BTreeSet<_>>()
             .into_iter()
             .collect()
@@ -1453,6 +1438,23 @@ fn cmds_to_effects(cmds: Vec<workspace::Cmd>) -> Vec<Effect> {
 }
 
 impl RtHost {
+    /// bd-2l90d: stamp an enqueue time once, from the injected clock. The
+    /// pure core cannot read a clock, and an inbox row may carry no stamp.
+    fn stamp_enqueued(&mut self) {
+        let now_us = self.clock.now_micros();
+        let events_pins = self.model.doorbell.events_door_pins.clone();
+        for (pin, wakes) in self.model.doorbell.queues.iter_mut() {
+            if !events_pins.contains(pin) {
+                continue;
+            }
+            for wake in wakes {
+                if wake.created_us.unwrap_or(0) == 0 {
+                    wake.created_us = Some(now_us);
+                }
+            }
+        }
+    }
+
     /// bd-2l90d: a deferral past the events ack bound cannot wait on an
     /// at-prompt edge nobody will produce. Ring once (the shared event-id
     /// claim in the rt path prevents a late native delivery from doubling),
@@ -1516,6 +1518,17 @@ impl RtHost {
                     line: wake.line,
                 });
             } else {
+                // First step of the same rule: the pin had no observable
+                // pane, then the bound expired and we escalated. One reason
+                // row per deferral, never a second independent sweep path.
+                out.push(Effect::Audit {
+                    kind: "deferred_stalled".into(),
+                    pin: pin.clone(),
+                    detail: serde_json::json!({
+                        "why": "deferred wake has no pane this host observes; the at-prompt drain cannot fire",
+                        "id": id, "age_us": age_us,
+                    }),
+                });
                 out.push(Effect::Audit {
                     kind: "deferred_ack_expired_escalated".into(),
                     pin: pin.clone(),
@@ -1565,12 +1578,19 @@ impl Host for RtHost {
     }
 
     fn live_pins(&self) -> Option<Vec<String>> {
-        let registry = state::load_spawn_registry(&self.project);
         let backend = crate::backend::multiplexer_backend(&self.cfg).ok()?;
         // A plane we cannot read is not evidence that every pin is gone.
         let agents = backend.agent_list().ok()?;
         let panes: Vec<String> = agents.into_iter().map(|a| a.pane_id).collect();
-        Some(Self::live_pins_from(&registry, &panes))
+        // The spawn registry can be retired or keyed to a gone workspace
+        // while the seats are live (bd-2l90d). Resolve pane -> pin through
+        // toron's pane identity bridge first; the registry is only a fallback.
+        let registry = state::load_spawn_registry(&self.project);
+        let mut bridged: HashMap<String, String> = HashMap::new();
+        Self::extend_with_pane_bindings(&self.cfg, &self.project, &mut bridged, &panes);
+        Some(Self::live_pins_with(&registry, &panes, |pane| {
+            bridged.get(pane).cloned()
+        }))
     }
 
     fn claim_wake(&self, id: Option<&str>) -> bool {
@@ -1808,6 +1828,7 @@ impl Host for RtHost {
         }
         let (next, cmds) = workspace::tick(&self.model, &wmsg);
         self.model = next;
+        self.stamp_enqueued();
         let snap = crate::backend::run_mail_off_runtime_sync(|| {
             crate::live_decide_snapshot(&self.cfg, &self.project)
         });
@@ -1869,7 +1890,6 @@ impl Host for RtHost {
                         line,
                     }),
             );
-            effects.extend(self.stalled_deferrals());
             effects.extend(self.expire_ack_deferrals(self.live_pins()));
         }
         effects
@@ -5583,5 +5603,33 @@ mod events_pump_arming_tests {
             "missing created_us must not silently skip: {effects:?}"
         );
         assert!(is_audit(&effects, "deferred_ack_expired"));
+    }
+
+    #[test]
+    fn an_empty_registry_still_maps_a_pane_through_the_identity_bridge() {
+        let panes = vec!["block:goldbluff".to_string()];
+        let pins = super::RtHost::live_pins_with(&[], &panes, |pane| {
+            (pane == "block:goldbluff").then(|| "GoldBluff".to_string())
+        });
+        assert_eq!(
+            pins,
+            vec!["GoldBluff"],
+            "a live pane with no registry row is still a seat"
+        );
+    }
+
+    #[test]
+    fn an_unstamped_queue_entry_gets_the_injected_clock_at_enqueue() {
+        let (mut host, _tmp) = ack_host();
+        host.model
+            .doorbell
+            .events_door_pins
+            .insert("GoldBluff".to_string());
+        queue_wake(&mut host, "GoldBluff", "evt-ack-expiry", None);
+        host.stamp_enqueued();
+        assert_eq!(
+            host.model.doorbell.queues["GoldBluff"][0].created_us,
+            Some(super::fixed_clock().now_micros())
+        );
     }
 }
