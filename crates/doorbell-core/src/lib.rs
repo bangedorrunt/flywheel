@@ -1580,7 +1580,11 @@ pub fn tick(model: &DoorbellModel, msg: &DoorbellMsg) -> (DoorbellModel, Vec<Doo
                             key.clone(),
                             queue_thread.clone(),
                             line_out.clone(),
-                            watch_id(line),
+                            // bd-2l90d: the mid is the identity toron's pull
+                            // cursor records. Carrying the bus event id (or
+                            // nothing) here left the queue entry id-less, so
+                            // expiry could never match it in cursor_ids.
+                            Some(key.clone()),
                             Some(us),
                         ),
                     );

@@ -33,6 +33,30 @@ use tokio::sync::mpsc;
 type WakeTaskSlot =
     Arc<Mutex<Option<(tokio::task::AbortHandle, Arc<std::sync::atomic::AtomicBool>)>>>;
 
+/// bd-2l90d: how long an expiry cursor answer may be absent before the wait
+/// fails toward ringing. A lost wake is worse than a duplicate, so the timeout
+/// rings and journals the reason instead of silently dropping the wake.
+const EXPIRY_CURSOR_TIMEOUT_US: i64 = 10 * 1_000_000;
+
+/// One due wake taken out of the model queue at expiry. The decision waits for
+/// a fresh `ToronCursor` answer — a cached read from an earlier beat must never
+/// decide it (bd-2l90d).
+struct PendingExpiryWake {
+    wake: doorbell_core::QueuedWake,
+    age_us: i64,
+    clock_source: &'static str,
+}
+
+/// The pending cursor read for one pin. At most one per pin: a second deadline
+/// cannot stack another ask while this one is unanswered.
+struct PendingExpiryRead {
+    wakes: Vec<PendingExpiryWake>,
+    asked_us: i64,
+    /// Plane state at ask time: a pin with no pane escalates when the fresh
+    /// answer says the mail is unread.
+    has_pane: bool,
+}
+
 /// bd-8uozb: backoff between push re-arm attempts (2/4/8/16/32 s, capped).
 pub(crate) fn push_rearm_backoff(failures: u32) -> Duration {
     Duration::from_secs(2u64 << failures.min(4))
@@ -347,6 +371,9 @@ pub struct RtHost {
     deferred_expired: std::collections::BTreeSet<String>,
     /// First sweep that saw a queued wake with no created stamp.
     deferred_seen: std::collections::BTreeMap<String, i64>,
+    /// bd-2l90d: due wakes parked on a journaled ReadToronCursor. Decided only
+    /// by the fresh answer (or the timeout), never by a synchronous cache read.
+    pending_expiry_reads: std::collections::BTreeMap<String, PendingExpiryRead>,
     /// Test-visible count of plane reads made to resolve live pins.
     plane_reads: Arc<std::sync::atomic::AtomicUsize>,
     /// Pins already audited as unclassifiable (one loud row per pin).
@@ -649,6 +676,7 @@ impl RtHost {
             conflict_seen: std::collections::BTreeSet::new(),
             deferred_expired: std::collections::BTreeSet::new(),
             deferred_seen: std::collections::BTreeMap::new(),
+            pending_expiry_reads: std::collections::BTreeMap::new(),
             plane_reads: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             unclassified_events_pins: std::collections::BTreeSet::new(),
             ack_deadline: Arc::new(Mutex::new(None)),
@@ -1610,60 +1638,134 @@ impl RtHost {
         self.ack_deadline_notify.notify_one();
     }
 
-    /// bd-2l90d: a deferral past the events ack bound cannot wait on an
-    /// at-prompt edge nobody will produce. Ring once (the shared event-id
-    /// claim in the rt path prevents a late native delivery from doubling),
-    /// or escalate once when the resolved plane proves there is no pane.
+    /// bd-2l90d: a due deferral no longer decides from a synchronous cursor
+    /// read. Ask through the journaled ReadToronCursor effect and park the
+    /// wakes; only resolve_expiry_cursor (the fresh answer) or the answer
+    /// timeout may ring them. A cached read from an earlier beat cannot make a
+    /// mail the seat pulled with `toron next` look unread.
     fn expire_ack_deferrals(&mut self, live: Option<Vec<String>>) -> Vec<Effect> {
-        let state_dir = self.state_dir.clone();
         let now_us = self.clock.now_micros();
-        // The model queue is the ONE deferral set: it is what the sweep audit
-        // reads, and it also holds wakes that are never journalled as handoffs.
-        let queued: Vec<(String, doorbell_core::QueuedWake)> = self
-            .model
-            .doorbell
-            .queues
-            .iter()
-            .flat_map(|(pin, wakes)| wakes.iter().map(move |w| (pin.clone(), w.clone())))
-            .collect();
         let mut out = Vec::new();
-        for (pin, wake) in queued {
+
+        // An answer that never re-enters fails toward ringing, loudly: a lost
+        // wake is worse than a duplicate. The reason rides in the journal row.
+        let timed_out: Vec<String> = self
+            .pending_expiry_reads
+            .iter()
+            .filter(|(_, pending)| {
+                now_us.saturating_sub(pending.asked_us) >= EXPIRY_CURSOR_TIMEOUT_US
+            })
+            .map(|(pin, _)| pin.clone())
+            .collect();
+        for pin in timed_out {
+            let Some(pending) = self.pending_expiry_reads.remove(&pin) else {
+                continue;
+            };
+            let has_pane = live.as_ref().is_none_or(|pins| pins.contains(&pin));
+            for parked in pending.wakes {
+                self.expire_one_wake(&pin, parked, has_pane, "cursor-answer-timeout", &mut out);
+            }
+        }
+
+        // Take due wakes out of the model queue, one pending read per pin. The
+        // answer path resolves plane state when the answer arrives; `live` is
+        // used only by the timeout path above.
+        let mut due_by_pin: std::collections::BTreeMap<String, Vec<PendingExpiryWake>> =
+            std::collections::BTreeMap::new();
+        for (pin, wakes) in self.model.doorbell.queues.iter_mut() {
+            if self.pending_expiry_reads.contains_key(pin) {
+                continue;
+            }
+            let mut keep = Vec::new();
+            for wake in wakes.drain(..) {
+                let id = wake.event_id.clone().unwrap_or_default();
+                let key = if !id.is_empty() {
+                    id.clone()
+                } else {
+                    format!("{pin}|{}", wake.core)
+                };
+                if self.deferred_expired.contains(&key) {
+                    continue;
+                }
+                let (age_us, clock_source) = match wake.created_us.filter(|v| *v > 0) {
+                    Some(created) => (now_us.saturating_sub(created), "created_us"),
+                    None => {
+                        let first = *self.deferred_seen.entry(key).or_insert(now_us);
+                        (now_us.saturating_sub(first), "first_seen")
+                    }
+                };
+                if age_us < EVENTS_ACK_BOUND_US as i64 {
+                    keep.push(wake);
+                    continue;
+                }
+                due_by_pin
+                    .entry(pin.clone())
+                    .or_default()
+                    .push(PendingExpiryWake {
+                        wake,
+                        age_us,
+                        clock_source,
+                    });
+            }
+            *wakes = keep;
+        }
+
+        for (pin, wakes) in due_by_pin {
+            if wakes.is_empty() || self.pending_expiry_reads.contains_key(&pin) {
+                continue;
+            }
+            let has_pane = live.as_ref().is_none_or(|pins| pins.contains(&pin));
+            self.pending_expiry_reads.insert(
+                pin.clone(),
+                PendingExpiryRead {
+                    wakes,
+                    asked_us: now_us,
+                    has_pane,
+                },
+            );
+            out.push(Effect::ReadToronCursor { pin });
+        }
+        out
+    }
+
+    /// The fresh `ToronCursor` answer decides every wake parked at expiry.
+    /// Either identity on the wake (event id or mail key) in `cursor_ids`, or a
+    /// `created_us` older than the committed cursor, means the seat pulled it.
+    fn resolve_expiry_cursor(
+        &mut self,
+        pin: &str,
+        cursor_us: Option<i64>,
+        cursor_ids: &[String],
+    ) -> Vec<Effect> {
+        let Some(pending) = self.pending_expiry_reads.remove(pin) else {
+            return Vec::new();
+        };
+        let has_pane = pending.has_pane;
+        let state_dir = self.state_dir.clone();
+        let mut out = Vec::new();
+        for parked in pending.wakes {
+            let wake = parked.wake;
             let id = wake.event_id.clone().unwrap_or_default();
             let key = if !id.is_empty() {
                 id.clone()
             } else {
                 format!("{pin}|{}", wake.core)
             };
-            if self.deferred_expired.contains(&key) {
-                continue;
-            }
-            let (age_us, clock_source) = match wake.created_us.filter(|v| *v > 0) {
-                Some(created) => (now_us.saturating_sub(created), "created_us"),
-                None => {
-                    let first = *self.deferred_seen.entry(key.clone()).or_insert(now_us);
-                    (now_us.saturating_sub(first), "first_seen")
-                }
-            };
-            if age_us < EVENTS_ACK_BOUND_US as i64 {
-                continue;
-            }
-            // A pulled mail is never re-ringed; fail closed and say why.
-            let cursor = self.read_toron_pull_cursor(&pin);
-            let was_read = cursor.as_ref().is_some_and(|pull| {
-                (!id.is_empty() && pull.cursor_ids.iter().any(|read| read == &id))
-                    || wake
-                        .created_us
-                        .is_some_and(|created| created < pull.cursor_us)
-            });
+            let was_read = [id.as_str(), wake.key.as_str()]
+                .iter()
+                .any(|wanted| !wanted.is_empty() && cursor_ids.iter().any(|read| read == wanted))
+                || wake
+                    .created_us
+                    .is_some_and(|created| cursor_us.is_some_and(|cursor| created < cursor));
             if was_read {
                 self.deferred_expired.insert(key.clone());
                 self.deferred_seen.remove(&key);
                 out.push(Effect::Audit {
                     kind: "deferred_ack_expired_read".into(),
-                    pin: pin.clone(),
+                    pin: pin.to_string(),
                     detail: serde_json::json!({
                         "id": id,
-                        "why": "mail already pulled by the seat; not re-ringed"
+                        "why": "fresh cursor answer shows toron next already pulled the mail"
                     }),
                 });
                 continue;
@@ -1672,50 +1774,80 @@ impl RtHost {
                 self.deferred_expired.insert(key);
                 out.push(Effect::Audit {
                     kind: "deferred_ack_expired_claimed".into(),
-                    pin: pin.clone(),
+                    pin: pin.to_string(),
                     detail: serde_json::json!({"id": id, "why": "native path already claimed the event"}),
                 });
                 continue;
             }
-            self.deferred_expired.insert(key.clone());
-            self.deferred_seen.remove(&key);
-            out.push(Effect::Audit {
-                kind: "deferred_ack_expired".into(),
-                pin: pin.clone(),
-                detail: serde_json::json!({"id": id, "age_us": age_us, "clock": clock_source}),
-            });
-            // A plane we cannot read is not evidence of a gone pane: fail
-            // toward delivery and let the event-id claim decide the race.
-            let has_pane = live.as_ref().is_none_or(|pins| pins.contains(&pin));
-            if has_pane {
-                out.push(Effect::Prompt {
-                    event_id: wake.event_id,
-                    pin,
-                    line: wake.line,
-                });
-            } else {
-                // First step of the same rule: the pin had no observable
-                // pane, then the bound expired and we escalated. One reason
-                // row per deferral, never a second independent sweep path.
-                out.push(Effect::Audit {
-                    kind: "deferred_stalled".into(),
-                    pin: pin.clone(),
-                    detail: serde_json::json!({
-                        "why": "deferred wake has no pane this host observes; the at-prompt drain cannot fire",
-                        "id": id, "age_us": age_us,
-                    }),
-                });
-                out.push(Effect::Audit {
-                    kind: "deferred_ack_expired_escalated".into(),
-                    pin: pin.clone(),
-                    detail: serde_json::json!({
-                        "project": self.project, "id": id, "age_us": age_us,
-                    }),
-                });
-                self.escalate_captain(&pin, &id, age_us);
-            }
+            self.expire_one_wake(
+                pin,
+                PendingExpiryWake {
+                    wake,
+                    age_us: parked.age_us,
+                    clock_source: parked.clock_source,
+                },
+                has_pane,
+                "fresh-cursor-unread",
+                &mut out,
+            );
         }
         out
+    }
+
+    /// Ring or escalate one unread due wake. Shared by the fresh answer and
+    /// the answer timeout so both carry the same journaled reason.
+    fn expire_one_wake(
+        &mut self,
+        pin: &str,
+        parked: PendingExpiryWake,
+        has_pane: bool,
+        reason: &str,
+        out: &mut Vec<Effect>,
+    ) {
+        let PendingExpiryWake {
+            wake,
+            age_us,
+            clock_source,
+        } = parked;
+        let id = wake.event_id.clone().unwrap_or_default();
+        let key = if !id.is_empty() {
+            id.clone()
+        } else {
+            format!("{pin}|{}", wake.core)
+        };
+        self.deferred_expired.insert(key.clone());
+        self.deferred_seen.remove(&key);
+        out.push(Effect::Audit {
+            kind: "deferred_ack_expired".into(),
+            pin: pin.to_string(),
+            detail: serde_json::json!({
+                "id": id, "age_us": age_us, "clock": clock_source, "reason": reason
+            }),
+        });
+        if has_pane {
+            out.push(Effect::Prompt {
+                event_id: wake.event_id,
+                pin: pin.to_string(),
+                line: wake.line,
+            });
+        } else {
+            out.push(Effect::Audit {
+                kind: "deferred_stalled".into(),
+                pin: pin.to_string(),
+                detail: serde_json::json!({
+                    "why": "deferred wake has no pane this host observes; the at-prompt drain cannot fire",
+                    "id": id, "age_us": age_us,
+                }),
+            });
+            out.push(Effect::Audit {
+                kind: "deferred_ack_expired_escalated".into(),
+                pin: pin.to_string(),
+                detail: serde_json::json!({
+                    "project": self.project, "id": id, "age_us": age_us, "reason": reason,
+                }),
+            });
+            self.escalate_captain(pin, &id, age_us);
+        }
     }
 
     fn escalate_captain(&self, pin: &str, id: &str, age_us: i64) {
@@ -2087,6 +2219,17 @@ impl Host for RtHost {
                     }),
             );
             effects.extend(self.expire_ack_deferrals(self.live_pins()));
+        }
+        // bd-2l90d: the expiry ask is answered here, on the fresh cursor row.
+        // Nothing that expired may have rung before this answer arrived.
+        if let BrainMsg::ToronCursor {
+            pin,
+            cursor_us,
+            cursor_ids,
+            ..
+        } = msg
+        {
+            effects.extend(self.resolve_expiry_cursor(pin, *cursor_us, cursor_ids));
         }
         self.refresh_ack_deadline();
         effects
@@ -5818,6 +5961,19 @@ mod events_pump_arming_tests {
         now_us: Arc<std::sync::atomic::AtomicI64>,
     }
 
+    impl MovingClock {
+        fn new(now_us: i64) -> Self {
+            Self {
+                now_us: Arc::new(std::sync::atomic::AtomicI64::new(now_us)),
+            }
+        }
+
+        fn advance(&self, delta_us: i64) {
+            self.now_us
+                .fetch_add(delta_us, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
     impl crate::authority::Clock for MovingClock {
         fn now_unix(&self) -> u64 {
             self.now_us.load(std::sync::atomic::Ordering::SeqCst).max(0) as u64 / 1_000_000
@@ -6061,7 +6217,7 @@ mod events_pump_arming_tests {
         {
             wake.created_us = Some(old);
         }
-        let effects = host.expire_ack_deferrals(Some(vec!["TanDune".into()]));
+        let effects = expire_and_answer(&mut host, Some(vec!["TanDune".into()]));
         assert!(
             effects.iter().any(|effect| matches!(
                 effect,
@@ -6088,7 +6244,7 @@ mod events_pump_arming_tests {
                 cursor_ids: vec!["evt-read".to_string()],
             })
         });
-        let effects = host.expire_ack_deferrals(Some(vec!["PlumDune".into()]));
+        let effects = expire_and_answer(&mut host, Some(vec!["PlumDune".into()]));
         assert!(
             effects.iter().any(|effect| matches!(
                 effect,
@@ -6121,7 +6277,7 @@ mod events_pump_arming_tests {
                 cursor_ids: Vec::new(),
             })
         });
-        let effects = host.expire_ack_deferrals(Some(vec!["PlumDune".into()]));
+        let effects = expire_and_answer(&mut host, Some(vec!["PlumDune".into()]));
         assert!(
             effects.iter().any(|effect| matches!(
                 effect,
@@ -6144,7 +6300,7 @@ mod events_pump_arming_tests {
             None
         });
         queue_wake(&mut host, "FreshPin", "evt-fresh", Some(now));
-        let effects = host.expire_ack_deferrals(Some(vec!["FreshPin".into()]));
+        let effects = expire_and_answer(&mut host, Some(vec!["FreshPin".into()]));
         assert_eq!(
             reads.load(std::sync::atomic::Ordering::SeqCst),
             0,
@@ -6153,7 +6309,7 @@ mod events_pump_arming_tests {
 
         let old = now - EVENTS_ACK_BOUND_US as i64 - 1;
         queue_wake(&mut host, "DuePin", "evt-due", Some(old));
-        let effects = host.expire_ack_deferrals(Some(vec!["DuePin".into(), "FreshPin".into()]));
+        let effects = expire_and_answer(&mut host, Some(vec!["DuePin".into(), "FreshPin".into()]));
         assert_eq!(
             reads.load(std::sync::atomic::Ordering::SeqCst),
             1,
@@ -6173,10 +6329,27 @@ mod events_pump_arming_tests {
             Some(old + EVENTS_ACK_BOUND_US as i64)
         );
 
-        let effects = doorbell_rt::Host::tick(
+        let asks = doorbell_rt::Host::tick(
             &mut host,
             &doorbell_rt::BrainMsg::EventsAckDeadline {
                 now_us: clock.now_micros() as u64,
+            },
+        );
+        assert!(
+            asks.iter().any(|effect| matches!(
+                effect,
+                crate::doorbell_host::Effect::ReadToronCursor { pin } if pin == "GoldBluff"
+            )),
+            "the deadline must ask for a fresh cursor: {asks:?}"
+        );
+        // The brain answers that ask on the ToronCursor row; no Sweep needed.
+        let effects = doorbell_rt::Host::tick(
+            &mut host,
+            &doorbell_rt::BrainMsg::ToronCursor {
+                pin: "GoldBluff".into(),
+                cursor_us: None,
+                cursor_ids: Vec::new(),
+                read_at_secs: clock.now_unix(),
             },
         );
         assert!(
@@ -6188,6 +6361,31 @@ mod events_pump_arming_tests {
             "deadline must expire by itself, no Sweep: {effects:?}"
         );
         assert!(host.next_events_ack_deadline_us().is_none());
+    }
+
+    /// Drive the journaled ask -> fresh answer shape the brain uses, so a
+    /// unit test sees the same decision the live doorbell journals.
+    fn expire_and_answer(
+        host: &mut super::RtHost,
+        live: Option<Vec<String>>,
+    ) -> Vec<doorbell_rt::Effect> {
+        let asks = host.expire_ack_deferrals(live);
+        let pins: Vec<String> = asks
+            .iter()
+            .filter_map(|effect| match effect {
+                doorbell_rt::Effect::ReadToronCursor { pin } => Some(pin.clone()),
+                _ => None,
+            })
+            .collect();
+        let mut out = asks;
+        for pin in pins {
+            let (cursor_us, cursor_ids) = host
+                .read_toron_pull_cursor(&pin)
+                .map(|pull| (Some(pull.cursor_us), pull.cursor_ids))
+                .unwrap_or((None, Vec::new()));
+            out.extend(host.resolve_expiry_cursor(&pin, cursor_us, &cursor_ids));
+        }
+        out
     }
 
     fn queue_wake(host: &mut super::RtHost, pin: &str, id: &str, created_us: Option<i64>) {
@@ -6233,13 +6431,10 @@ mod events_pump_arming_tests {
         let (mut host, _tmp) = ack_host();
         let old = super::fixed_clock().now_micros() - doorbell_core::EVENTS_ACK_BOUND_US as i64 - 1;
         queue_wake(&mut host, "GoldBluff", "evt-ack-expiry", Some(old));
-        let effects = host.expire_ack_deferrals(Some(vec!["GoldBluff".into()]));
+        let effects = expire_and_answer(&mut host, Some(vec!["GoldBluff".into()]));
         assert!(is_ack_ring(&effects), "ack expiry must ring: {effects:?}");
         assert!(is_audit(&effects, "deferred_ack_expired"));
-        assert!(
-            host.expire_ack_deferrals(Some(vec!["GoldBluff".into()]))
-                .is_empty()
-        );
+        assert!(expire_and_answer(&mut host, Some(vec!["GoldBluff".into()])).is_empty());
     }
 
     #[test]
@@ -6248,7 +6443,7 @@ mod events_pump_arming_tests {
         let old = super::fixed_clock().now_micros() - doorbell_core::EVENTS_ACK_BOUND_US as i64 - 1;
         queue_wake(&mut host, "GoldBluff", "evt-ack-expiry", Some(old));
         assert!(crate::wake_rung::claim(tmp.path(), "evt-ack-expiry"));
-        let effects = host.expire_ack_deferrals(Some(vec!["GoldBluff".into()]));
+        let effects = expire_and_answer(&mut host, Some(vec!["GoldBluff".into()]));
         assert!(!is_ack_ring(&effects), "a native claim must not be doubled");
         assert!(is_audit(&effects, "deferred_ack_expired_claimed"));
     }
@@ -6259,14 +6454,14 @@ mod events_pump_arming_tests {
         let old = super::fixed_clock().now_micros() - doorbell_core::EVENTS_ACK_BOUND_US as i64 - 1;
         queue_wake(&mut host, "GoldBluff", "evt-ack-expiry", Some(old));
         assert!(!host.model.presence.contains_key("GoldBluff"));
-        let effects = host.expire_ack_deferrals(Some(vec![]));
+        let effects = expire_and_answer(&mut host, Some(vec![]));
         assert!(!is_ack_ring(&effects), "a gone pane cannot be typed into");
         assert!(
             is_audit(&effects, "deferred_ack_expired_escalated"),
             "{effects:?}"
         );
         assert!(
-            host.expire_ack_deferrals(Some(vec![])).is_empty(),
+            expire_and_answer(&mut host, Some(vec![])).is_empty(),
             "no escalation spam"
         );
     }
@@ -6279,7 +6474,7 @@ mod events_pump_arming_tests {
             "evt-ack-expiry".into(),
             super::fixed_clock().now_micros() - doorbell_core::EVENTS_ACK_BOUND_US as i64 - 1,
         );
-        let effects = host.expire_ack_deferrals(Some(vec!["GoldBluff".into()]));
+        let effects = expire_and_answer(&mut host, Some(vec!["GoldBluff".into()]));
         assert!(
             is_ack_ring(&effects),
             "missing created_us must not silently skip: {effects:?}"
@@ -6312,6 +6507,173 @@ mod events_pump_arming_tests {
         assert_eq!(
             host.model.doorbell.queues["GoldBluff"][0].created_us,
             Some(super::fixed_clock().now_micros())
+        );
+    }
+
+    /// bd-2l90d replay of the SunnyDune journal (session:01a2224f, 13:20):
+    /// plugin wake with a mid, the seat's `toron next`, then the ack deadline.
+    /// The cached cursor at ask time predates the mail; only the fresh answer
+    /// carries the mid. No ring after the pull. On 40af0dac the expiry decided
+    /// synchronously from the stale cache and rang — this test goes RED.
+    #[test]
+    fn the_sunny_dune_trace_never_rings_after_the_fresh_pull() {
+        use doorbell_core::EVENTS_ACK_BOUND_US;
+
+        let (mut host, _tmp) = ack_host();
+        let clock = super::fixed_clock();
+        let now = clock.now_micros();
+        let mid = "f69994d023ef82315e19a1435179882b4550983bf77a4a1743a762f3ab8d167e";
+        let watch = format!(
+            r#"{{"kind":9,"id":"3623125620f407288ebd92c0993dd72fca3ce3573b204793154be728d90bdfc7","pubkey":"{}","created_at":{},"tags":[["p","{}"],["toron-kind","mail-delivered"],["mid","{mid}"],["ts_ms",{}]],"content":""}}"#,
+            "a".repeat(64),
+            now / 1_000_000,
+            "b".repeat(64),
+            now / 1_000,
+        );
+        host.model
+            .doorbell
+            .index
+            .insert_pin("SunnyDune".into(), Some("b".repeat(64)));
+        host.model
+            .doorbell
+            .events_door_pins
+            .insert("SunnyDune".into());
+
+        // Plugin wake arrives; an events-door seat defers silently in-window.
+        let arrival = doorbell_rt::Host::tick(&mut host, &doorbell_rt::BrainMsg::Watch(watch));
+        assert!(
+            !arrival
+                .iter()
+                .any(|effect| matches!(effect, doorbell_rt::Effect::Prompt { .. })),
+            "the wake must defer during the ack window: {arrival:?}"
+        );
+        assert_eq!(
+            host.model.doorbell.queues["SunnyDune"][0]
+                .event_id
+                .as_deref(),
+            Some(mid),
+            "the deferral must carry the mid so cursor_ids can prove the pull"
+        );
+
+        // The reader is stale at ask time (before toron next), fresh after.
+        let reads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = reads.clone();
+        let stale = now - EVENTS_ACK_BOUND_US as i64 - 2_000_000;
+        host = host.with_pull_cursor(move |_pin| {
+            let n = counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+            if n == 1 {
+                Some(crate::doorbell::PullCursor {
+                    cursor_us: stale,
+                    cursor_ids: Vec::new(),
+                })
+            } else {
+                Some(crate::doorbell::PullCursor {
+                    cursor_us: now + 1_000_000,
+                    cursor_ids: vec![mid.to_string()],
+                })
+            }
+        });
+        for wake in host
+            .model
+            .doorbell
+            .queues
+            .get_mut("SunnyDune")
+            .expect("queued")
+        {
+            wake.created_us = Some(now - EVENTS_ACK_BOUND_US as i64 - 1);
+        }
+
+        // Deadline asks for a fresh cursor; it must not ring from the cache.
+        let asks = doorbell_rt::Host::tick(
+            &mut host,
+            &doorbell_rt::BrainMsg::EventsAckDeadline {
+                now_us: clock.now_unix(),
+            },
+        );
+        assert!(
+            asks.iter().any(|effect| matches!(
+                effect,
+                doorbell_rt::Effect::ReadToronCursor { pin } if pin == "SunnyDune"
+            )),
+            "expiry must journal a cursor ask: {asks:?}"
+        );
+        assert!(
+            !asks
+                .iter()
+                .any(|effect| matches!(effect, doorbell_rt::Effect::Prompt { .. })),
+            "no ring before the fresh answer: {asks:?}"
+        );
+
+        // toron next pulled the mail; the fresh answer decides as read.
+        let decided = doorbell_rt::Host::tick(
+            &mut host,
+            &doorbell_rt::BrainMsg::ToronCursor {
+                pin: "SunnyDune".into(),
+                cursor_us: Some(now + 1_000_000),
+                cursor_ids: vec![mid.to_string()],
+                read_at_secs: clock.now_unix(),
+            },
+        );
+        assert!(
+            is_audit(&decided, "deferred_ack_expired_read"),
+            "the fresh answer must record the pull: {decided:?}"
+        );
+        assert!(
+            !decided
+                .iter()
+                .any(|effect| matches!(effect, doorbell_rt::Effect::Prompt { .. })),
+            "a pulled mail must never ring: {decided:?}"
+        );
+    }
+
+    /// A cursor answer that never arrives fails toward ringing, with the
+    /// timeout named in the journal row (a lost wake beats a duplicate).
+    #[test]
+    fn an_unanswered_expiry_cursor_rings_with_a_timeout_reason() {
+        use doorbell_core::EVENTS_ACK_BOUND_US;
+
+        let (mut host, _tmp) = ack_host();
+        use crate::authority::Clock;
+        let clock = std::sync::Arc::new(MovingClock::new(1_700_000_000_000_000));
+        host = host.with_clock(clock.clone());
+        let old = 1_700_000_000_000_000 - EVENTS_ACK_BOUND_US as i64 - 1;
+        queue_wake(&mut host, "SunnyDune", "evt-lost-answer", Some(old));
+
+        let asks = doorbell_rt::Host::tick(
+            &mut host,
+            &doorbell_rt::BrainMsg::EventsAckDeadline {
+                now_us: clock.now_micros() as u64,
+            },
+        );
+        assert!(
+            asks.iter().any(|effect| matches!(
+                effect,
+                doorbell_rt::Effect::ReadToronCursor { pin } if pin == "SunnyDune"
+            )),
+            "the deadline must ask first: {asks:?}"
+        );
+        assert!(
+            !asks
+                .iter()
+                .any(|effect| matches!(effect, doorbell_rt::Effect::Prompt { .. })),
+            "no ring while the answer is pending: {asks:?}"
+        );
+
+        clock.advance(super::EXPIRY_CURSOR_TIMEOUT_US);
+        let timed_out = host.expire_ack_deferrals(Some(vec!["SunnyDune".into()]));
+        assert!(
+            timed_out.iter().any(|effect| matches!(
+                effect,
+                doorbell_rt::Effect::Audit { detail, .. }
+                    if detail["reason"] == "cursor-answer-timeout"
+            )),
+            "the timeout must name its reason: {timed_out:?}"
+        );
+        assert!(
+            timed_out
+                .iter()
+                .any(|effect| matches!(effect, doorbell_rt::Effect::Prompt { .. })),
+            "a lost answer must ring: {timed_out:?}"
         );
     }
 }

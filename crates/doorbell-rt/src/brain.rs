@@ -645,6 +645,23 @@ impl<H: Host> Brain<H> {
             BrainMsg::AckSlaTick { now } => self.on_ack_sla(now).await,
             BrainMsg::EventsAckDeadline { now_us } => {
                 let effects = self.host.tick(&BrainMsg::EventsAckDeadline { now_us });
+                // bd-2l90d: expiry now asks for a fresh cursor instead of
+                // deciding from a synchronous cache read. Answer the journaled
+                // ReadToronCursor through the same reader as the watch and idle
+                // paths; the ToronCursor row decides the parked deferral.
+                for answer in self.answer_cursor_reads(&effects) {
+                    let BrainMsg::ToronCursor {
+                        pin,
+                        cursor_us,
+                        cursor_ids,
+                        read_at_secs,
+                    } = answer
+                    else {
+                        continue;
+                    };
+                    self.on_toron_cursor(pin, cursor_us, cursor_ids, read_at_secs)
+                        .await;
+                }
                 self.deliver(effects, "events-ack-deadline").await;
             }
             BrainMsg::Presence { pin, state } => {

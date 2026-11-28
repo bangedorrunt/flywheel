@@ -15,6 +15,8 @@ TEST_FILTER=(
     a_pulled_mail_never_rings_at_expiry
     a_busy_p2p_handoff_carries_a_non_empty_wake_id
     a_non_due_wake_never_reads_the_pull_cursor
+    the_sunny_dune_trace_never_rings_after_the_fresh_pull
+    an_unanswered_expiry_cursor_rings_with_a_timeout_reason
 )
 
 mutation "M1 host ignores the armed events-ack deadline" \
@@ -82,3 +84,30 @@ mutation "M3 host PromptRefused drops the wake id" \
     expect=prompt_refused_keeps_the_agy_wake_id_through_the_host \
     find=$'            BrainMsg::PromptRefused {\n                pin,\n                line,\n                event_id,\n            } => (\n                workspace::Msg::PromptRefused {\n                    pin: pin.clone(),\n                    line: line.clone(),\n                    event_id: event_id.clone(),\n                },' \
     replace=$'            BrainMsg::PromptRefused {\n                pin,\n                line,\n                event_id,\n            } => (\n                workspace::Msg::PromptRefused {\n                    pin: pin.clone(),\n                    line: line.clone(),\n                    event_id: None,\n                },'
+
+
+mutation "M12 expiry rings from the cache instead of asking" \
+    file=src/doorbell_host.rs \
+    expect=the_sunny_dune_trace_never_rings_after_the_fresh_pull \
+    find='        out.push(Effect::ReadToronCursor { pin });' \
+    replace='        out.push(Effect::Audit { kind: "stale-cache-ring".into(), pin: pin.clone(), detail: serde_json::json!({}) });'
+
+mutation "M13 the fresh cursor answer cannot mark the wake read" \
+    file=src/doorbell_host.rs \
+    expect=the_sunny_dune_trace_never_rings_after_the_fresh_pull \
+    find='            if was_read {' \
+    replace='            if false {'
+
+mutation "M14 the deferral drops the mid again" \
+    file=crates/doorbell-core/src/lib.rs \
+    expect=the_sunny_dune_trace_never_rings_after_the_fresh_pull \
+    find='                            Some(key.clone()),
+                            Some(us),' \
+    replace='                            watch_id(line),
+                            Some(us),'
+
+mutation "M15 an unanswered expiry wait never times out to a ring" \
+    file=src/doorbell_host.rs \
+    expect=an_unanswered_expiry_cursor_rings_with_a_timeout_reason \
+    find='                now_us.saturating_sub(pending.asked_us) >= EXPIRY_CURSOR_TIMEOUT_US' \
+    replace='                false'

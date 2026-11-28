@@ -27,17 +27,17 @@ mutation "D2  an already-rung event can be doubled" \
 mutation "D3  an unknown pin is treated as having a pane" \
     file=src/doorbell_host.rs \
     expect=an_unknown_pin_without_presence_or_registry_escalates \
-    find='            let has_pane = live.as_ref().is_none_or(|pins| pins.contains(&pin));' \
-    replace='            let has_pane = true;'
+    find=$'            let has_pane = live.as_ref().is_none_or(|pins| pins.contains(&pin));\n            self.pending_expiry_reads.insert(' \
+    replace=$'            let has_pane = true;\n            self.pending_expiry_reads.insert('
 
 mutation "D4  a wake without a stamp is silently skipped" \
     file=src/doorbell_host.rs \
     expect=a_wake_without_a_stamp_ages_from_first_seen \
-    find='                None => {
-                    let first = *self.deferred_seen.entry(key.clone()).or_insert(now_us);
-                    (now_us.saturating_sub(first), "first_seen")
-                }' \
-    replace='                None => { continue; }'
+    find='                    None => {
+                        let first = *self.deferred_seen.entry(key).or_insert(now_us);
+                        (now_us.saturating_sub(first), "first_seen")
+                    }' \
+    replace='                    None => { continue; }'
 
 mutation "D5  the identity bridge is ignored for unmapped panes" \
     file=src/doorbell_host.rs \
