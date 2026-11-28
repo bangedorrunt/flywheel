@@ -10,6 +10,8 @@ TEST_FILTER=(
     armed_events_ack_deadline_fires_without_a_sweep
     events_door_pins_cover_a_bridge_only_seat_not_a_codex_seat
     a_tick_with_nothing_to_stamp_never_reads_the_plane
+    events_door_pins_come_from_the_toron_agent_profile
+    an_unclassifiable_queued_wake_is_audited_loudly
 )
 
 mutation "M1 host ignores the armed events-ack deadline" \
@@ -24,6 +26,18 @@ mutation "M2 busy-pane deferral drops the wake event id" \
     find='        inner.queue.push_back((pin.into(), line.into(), event_id));' \
     replace='        inner.queue.push_back((pin.into(), line.into(), None));'
 
+mutation "M7 toron agent profile harness ignored" \
+    file=src/doorbell_host.rs \
+    expect=events_door_pins_come_from_the_toron_agent_profile \
+    find='                .or_else(|| program_for_pin(pin));' \
+    replace='                .or_else(|| None);'
+
+mutation "M8 unclassified wake stays silent" \
+    file=src/doorbell_host.rs \
+    expect=an_unclassifiable_queued_wake_is_audited_loudly \
+    find='            if !events_pins.contains(pin) && self.unclassified_events_pins.insert(pin.clone()) {' \
+    replace='            if !events_pins.contains(pin) && false {'
+
 mutation "M6 stamp path resolves pins on every tick" \
     file=src/doorbell_host.rs \
     expect=a_tick_with_nothing_to_stamp_never_reads_the_plane \
@@ -33,8 +47,8 @@ mutation "M6 stamp path resolves pins on every tick" \
 mutation "M5 events-door filter admits a codex seat" \
     file=src/doorbell_host.rs \
     expect=events_door_pins_cover_a_bridge_only_seat_not_a_codex_seat \
-    find='            if harness.is_some_and(crate::harness_registry::is_events_door_pin) {' \
-    replace='            if true {'
+    find=$'            if harness\n                .as_deref()\n                .is_some_and(crate::harness_registry::is_events_door_pin)\n            {' \
+    replace=$'            if true\n            {'
 
 mutation "M4 enqueued wakes are never stamped" \
     file=src/doorbell_host.rs \

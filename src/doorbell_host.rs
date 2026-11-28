@@ -349,6 +349,8 @@ pub struct RtHost {
     deferred_seen: std::collections::BTreeMap<String, i64>,
     /// Test-visible count of plane reads made to resolve live pins.
     plane_reads: Arc<std::sync::atomic::AtomicUsize>,
+    /// Pins already audited as unclassifiable (one loud row per pin).
+    unclassified_events_pins: std::collections::BTreeSet<String>,
     /// bd-2l90d: earliest pending events-ack deadline. Shared with the runner
     /// so it can fire at the bound instead of at the next coarse sweep.
     ack_deadline: Arc<Mutex<Option<i64>>>,
@@ -512,6 +514,7 @@ impl RtHost {
         registry: &[state::SpawnEntry],
         named: &[state::SpawnEntry],
         bridged_pins: &[String],
+        program_for_pin: impl Fn(&str) -> Option<String>,
     ) -> std::collections::BTreeSet<String> {
         let mut out = Self::events_door_pins_from_registry(registry);
         for pin in bridged_pins {
@@ -519,8 +522,12 @@ impl RtHost {
                 .iter()
                 .chain(named.iter())
                 .find(|entry| entry.mail_identity.as_deref() == Some(pin.as_str()))
-                .and_then(|entry| entry.harness.as_deref());
-            if harness.is_some_and(crate::harness_registry::is_events_door_pin) {
+                .and_then(|entry| entry.harness.clone())
+                .or_else(|| program_for_pin(pin));
+            if harness
+                .as_deref()
+                .is_some_and(crate::harness_registry::is_events_door_pin)
+            {
                 out.insert(pin.clone());
             }
         }
@@ -549,8 +556,19 @@ impl RtHost {
             .into_iter()
             .filter(|pin| candidates.contains(pin))
             .collect();
+        // The harness may exist only in toron's agent profile for a live seat.
+        let program = |pin: &str| -> Option<String> {
+            let key = crate::project_dir_str(&self.cfg, &self.project).ok()?;
+            let mail = crate::cmd::mail::mail_or_die(&self.cfg).ok()?;
+            let profile = mail.whois(&key, pin).ok()?;
+            profile
+                .get("program")
+                .and_then(serde_json::Value::as_str)
+                .filter(|value| !value.is_empty())
+                .map(str::to_string)
+        };
         out.extend(
-            Self::events_door_pins_for(&registry, &named, &bridged)
+            Self::events_door_pins_for(&registry, &named, &bridged, program)
                 .into_iter()
                 .filter(|pin| candidates.contains(pin)),
         );
@@ -632,6 +650,7 @@ impl RtHost {
             deferred_expired: std::collections::BTreeSet::new(),
             deferred_seen: std::collections::BTreeMap::new(),
             plane_reads: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            unclassified_events_pins: std::collections::BTreeSet::new(),
             ack_deadline: Arc::new(Mutex::new(None)),
             ack_deadline_notify: Arc::new(tokio::sync::Notify::new()),
             boot_refolded: false,
@@ -1506,7 +1525,7 @@ fn cmds_to_effects(cmds: Vec<workspace::Cmd>) -> Vec<Effect> {
 impl RtHost {
     /// bd-2l90d: stamp an enqueue time once, from the injected clock. The
     /// pure core cannot read a clock, and an inbox row may carry no stamp.
-    fn stamp_enqueued(&mut self) {
+    fn stamp_enqueued(&mut self) -> Vec<Effect> {
         let unstamped: std::collections::BTreeSet<String> = self
             .model
             .doorbell
@@ -1516,10 +1535,22 @@ impl RtHost {
             .map(|(pin, _)| pin.clone())
             .collect();
         if unstamped.is_empty() {
-            return;
+            return Vec::new();
         }
         let now_us = self.clock.now_micros();
         let events_pins = self.events_door_pins(&unstamped);
+        let mut out = Vec::new();
+        for pin in &unstamped {
+            if !events_pins.contains(pin) && self.unclassified_events_pins.insert(pin.clone()) {
+                out.push(Effect::Audit {
+                    kind: "events_door_unclassified".into(),
+                    pin: pin.clone(),
+                    detail: serde_json::json!({
+                        "why": "queued wake has no events-door classification; not stamped for ack expiry"
+                    }),
+                });
+            }
+        }
         for (pin, wakes) in self.model.doorbell.queues.iter_mut() {
             if !events_pins.contains(pin) {
                 continue;
@@ -1530,6 +1561,7 @@ impl RtHost {
                 }
             }
         }
+        out
     }
 
     /// Earliest absolute deadline among queued events deferrals that have a
@@ -1970,7 +2002,7 @@ impl Host for RtHost {
         }
         let (next, cmds) = workspace::tick(&self.model, &wmsg);
         self.model = next;
-        self.stamp_enqueued();
+        let stamp_effects = self.stamp_enqueued();
         let snap = crate::backend::run_mail_off_runtime_sync(|| {
             crate::live_decide_snapshot(&self.cfg, &self.project)
         });
@@ -2017,6 +2049,7 @@ impl Host for RtHost {
             eprintln!("flywheel: run-state boundary not recorded: {refusal}");
         }
         let mut effects = cmds_to_effects(cmds);
+        effects.extend(stamp_effects);
         // bd-tdpix: the boot drain carries no event id and joins the list as
         // it did before; claims now happen in the rt delivery path.
         effects.extend(boot_drain_effects);
@@ -2622,7 +2655,7 @@ async fn run_embedded_async(
     let stale_binary_cb = std::sync::Arc::clone(&stale_binary);
     let workspace_gone = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let workspace_gone_cb = std::sync::Arc::clone(&workspace_gone);
-    let _liveness = tokio::spawn(async move {
+    let mut liveness = tokio::spawn(async move {
         let mut gone_streak = 0u32;
         let mut ticks = 0u64;
         loop {
@@ -2679,9 +2712,18 @@ async fn run_embedded_async(
         let _ = shutdown_tx.send(BrainMsg::Shutdown).await;
     });
     // wave7-a2: the one runner drives the brain; producers above only send.
-    let report = runner
-        .drive(host, sinks, store, std::future::pending())
-        .await;
+    // bd-r07zr: a liveness exit must end the process now. A BrainMsg::Shutdown
+    // rides the same FIFO as mail and can sit behind minutes of queued
+    // dispatches, so completion of the liveness task wins the race directly.
+    let drive = runner.drive(host, sinks, store, std::future::pending());
+    tokio::pin!(drive);
+    let report = tokio::select! {
+        report = &mut drive => Some(report),
+        exited = &mut liveness => {
+            let _ = exited;
+            None
+        }
+    };
     if stale_binary.load(std::sync::atomic::Ordering::SeqCst) {
         return stale_binary_exit();
     }
@@ -2693,10 +2735,14 @@ async fn run_embedded_async(
     if let Ok(mut g) = watch_slot.lock() {
         let _ = g.take();
     }
-    eprintln!(
-        "flywheel doorbell: embedded loop exited (injects={} sheds={} degraded={})",
-        report.stats.injects, report.stats.sheds, report.stats.degraded
-    );
+    if let Some(report) = &report {
+        eprintln!(
+            "flywheel doorbell: embedded loop exited (injects={} sheds={} degraded={})",
+            report.stats.injects, report.stats.sheds, report.stats.degraded
+        );
+    } else {
+        eprintln!("flywheel doorbell: embedded loop exited on liveness decision");
+    }
     Ok(())
 }
 
@@ -4667,6 +4713,47 @@ mod off_runtime_tests {
             h.join().map(|r| r.map_err(|e| e.to_string()))
         );
     }
+
+    /// bd-r07zr: the liveness task's exit decision ends the real loop, rather
+    /// than waiting for a FIFO BrainMsg::Shutdown behind queued mail.
+    #[test]
+    fn a_liveness_exit_ends_the_embedded_loop_promptly() {
+        let _home = crate::config::test_state_home();
+        let _mail = crate::mail::Mail::from_config(None)
+            .expect("in-process mail")
+            .expect("some");
+        let ws = "offrt-liveness-exit";
+        let cfg = Config::default();
+        let h = std::thread::spawn(move || run_embedded(&cfg, ws, ws));
+        std::thread::sleep(Duration::from_secs(4));
+        assert!(
+            !h.is_finished(),
+            "the loop must be up before the exit decision"
+        );
+        let _ = std::fs::remove_file(doorbell::state_file(&config::state_dir(), ws));
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !h.is_finished() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(
+            h.is_finished(),
+            "a liveness exit must end the loop within 5s, not wait on the brain FIFO"
+        );
+    }
+
+    #[test]
+    fn liveness_exit_wins_over_the_brain_fifo() {
+        let src = include_str!("doorbell_host.rs");
+        let a = src
+            .find("async fn run_embedded_async(")
+            .expect("the embedded loop");
+        let window = &src[a..a + 12_000];
+        assert!(
+            window.contains("exited = &mut liveness =>"),
+            "the liveness task's completion must win the race against drive"
+        );
+        assert!(window.contains("tokio::pin!(drive)"));
+    }
 }
 
 #[cfg(test)]
@@ -5771,6 +5858,50 @@ mod events_pump_arming_tests {
     }
 
     #[test]
+    fn events_door_pins_come_from_the_toron_agent_profile() {
+        let registry: Vec<crate::state::SpawnEntry> = Vec::new();
+        let named: Vec<crate::state::SpawnEntry> = Vec::new();
+        let bridged = vec![
+            "IndigoBluff".to_string(),
+            "ChartreuseBass".to_string(),
+            "CreamDune".to_string(),
+        ];
+        let pins =
+            super::RtHost::events_door_pins_for(&registry, &named, &bridged, |pin| match pin {
+                "IndigoBluff" => Some("opencode".into()),
+                "ChartreuseBass" => Some("pi".into()),
+                "CreamDune" => Some("antigravity".into()),
+                _ => None,
+            });
+        assert_eq!(pins.len(), 3, "live pins known only via whois: {pins:?}");
+        for pin in &bridged {
+            assert!(pins.contains(pin), "{pin} missing from {pins:?}");
+        }
+    }
+
+    #[test]
+    fn an_unclassifiable_queued_wake_is_audited_loudly() {
+        let (mut host, _tmp) = ack_host();
+        let line = crate::doorbell::deferred_wake_line_for("ack-timer", "GrayBluff");
+        let effects = doorbell_rt::Host::tick(
+            &mut host,
+            &doorbell_rt::BrainMsg::PromptRefused {
+                pin: "GrayBluff".into(),
+                line,
+                event_id: Some("evt-unclassified".into()),
+            },
+        );
+        assert!(
+            effects.iter().any(|effect| matches!(
+                effect,
+                crate::doorbell_host::Effect::Audit { kind, pin, .. }
+                    if kind == "events_door_unclassified" && pin == "GrayBluff"
+            )),
+            "skip must be loud: {effects:?}"
+        );
+    }
+
+    #[test]
     fn events_door_pins_cover_a_bridge_only_seat_not_a_codex_seat() {
         let registry: Vec<crate::state::SpawnEntry> = Vec::new();
         let named = vec![
@@ -5790,7 +5921,7 @@ mod events_pump_arming_tests {
             ),
         ];
         let bridged = vec!["TanDune".to_string(), "GrayBluff".to_string()];
-        let pins = super::RtHost::events_door_pins_for(&registry, &named, &bridged);
+        let pins = super::RtHost::events_door_pins_for(&registry, &named, &bridged, |_| None);
         assert!(
             pins.contains("TanDune"),
             "bridge-only events seat: {pins:?}"
