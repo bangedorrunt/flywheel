@@ -352,20 +352,29 @@ fn verify_claude_plugin(seat_dir: &Path, require_cursor: bool) -> Result<Deliver
         }
     }
 
-    let watch_path = active_watch_path.ok_or_else(|| {
+    let cursor_rows = all_cursors_in_dir(&state_dir)?;
+    let cursors_path = if has_cursor_subscriptions(&state_dir)? {
+        files
+            .iter()
+            .find(|path| {
+                path.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.ends_with(".cursors.json"))
+            })
+            .cloned()
+    } else {
+        None
+    };
+    let record_path = active_watch_path.or(cursors_path).ok_or_else(|| {
         anyhow!(
             "claude_plugin has no active watch in {}",
             state_dir.display()
         )
     })?;
-    let cursor = select_cursor(
-        "claude_plugin",
-        &all_cursors_in_dir(&state_dir)?,
-        require_cursor,
-    )?;
+    let cursor = select_cursor("claude_plugin", &cursor_rows, require_cursor)?;
     Ok(DeliveryReceipt {
         plugin: "claude_plugin".to_string(),
-        path: watch_path.display().to_string(),
+        path: record_path.display().to_string(),
         pid: None,
         cursor,
         detail: "active claude-mcp-events watch".to_string(),
@@ -627,6 +636,54 @@ mod tests {
             verify_plugin_delivery_record("pi_extension", &seat, true).is_err(),
             "a cursor still at 0 is not a positive delivery"
         );
+    }
+
+    fn write_claude_cursors(seat: &std::path::Path, cursor: &str) {
+        let state = seat.join("state");
+        fs::create_dir_all(&state).unwrap();
+        fs::write(
+            state.join("340552a2558f11b972a4fd58a2537b02d8680fba2338dd68b118ea5def9c0d57.json.cursors.json"),
+            json!({
+                "version": 1,
+                "cursors": [
+                    ["[\"mail-addressed-urgent\",\"toron\",\"7dccb06b\",\"push\",\"mail.addressed\",{\"importance\":\"urgent\",\"project\":\"e2e-live-five-events\"},null]", cursor],
+                    ["[\"mail-addressed-normal\",\"toron\",\"7dccb06b\",\"push\",\"mail.addressed\",{\"importance_not\":\"urgent\",\"project\":\"e2e-live-five-events\"},null]", cursor]
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn claude_verifier_accepts_the_real_cursors_layout() {
+        let dir = TempDir::new().unwrap();
+        let seat = dir.path().join("claude");
+        write_claude_cursors(&seat, "0");
+        let connected = verify_plugin_delivery_record("claude_plugin", &seat, false).unwrap();
+        assert!(
+            connected.path.ends_with(".cursors.json"),
+            "the cursors file is the positive record: {}",
+            connected.path
+        );
+        assert_eq!(connected.pid, None, "claude writes no load marker");
+        assert!(
+            verify_plugin_delivery_record("claude_plugin", &seat, true).is_err(),
+            "cursor 0 is not a delivery"
+        );
+
+        write_claude_cursors(&seat, "142");
+        let delivered = verify_plugin_delivery_record("claude_plugin", &seat, true).unwrap();
+        assert_eq!(delivered.cursor.as_deref(), Some("142"));
+
+        fs::remove_file(
+            seat.join("state/340552a2558f11b972a4fd58a2537b02d8680fba2338dd68b118ea5def9c0d57.json.cursors.json"),
+        )
+        .unwrap();
+        let err = verify_plugin_delivery_record("claude_plugin", &seat, false)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("no active watch"), "{err}");
     }
 
     #[test]
