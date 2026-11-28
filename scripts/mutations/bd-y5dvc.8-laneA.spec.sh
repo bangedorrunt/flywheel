@@ -24,8 +24,8 @@ mutation "L2  presence stamp reads the wall clock" \
 mutation "L3  hook turn state reads the wall clock" \
     file=src/doorbell_host.rs \
     expect=allowlist_counts_are_exact \
-    find='    let now = clock.now_micros();' \
-    replace='    let now = crate::turn_hooks::now_us();'
+    find=$'    let state_dir = config::state_dir();\n    let now = clock.now_micros();' \
+    replace=$'    let state_dir = config::state_dir();\n    let now = crate::turn_hooks::now_us();'
 
 mutation "L4  events-lost reconcile reads the wall clock" \
     file=src/doorbell_host.rs \

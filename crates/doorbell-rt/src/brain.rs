@@ -643,6 +643,10 @@ impl<H: Host> Brain<H> {
             BrainMsg::RoleBound { role, pin } => self.on_rolebound(role, pin).await,
             BrainMsg::Fact { summary } => self.on_fact(summary).await,
             BrainMsg::AckSlaTick { now } => self.on_ack_sla(now).await,
+            BrainMsg::EventsAckDeadline { now_us } => {
+                let effects = self.host.tick(&BrainMsg::EventsAckDeadline { now_us });
+                self.deliver(effects, "events-ack-deadline").await;
+            }
             BrainMsg::Presence { pin, state } => {
                 let effects = self.host.tick(&BrainMsg::Presence {
                     pin: pin.clone(),
@@ -1455,6 +1459,17 @@ impl<H: Host> Brain<H> {
     async fn deliver(&mut self, effects: Vec<Effect>, _stage: &str) -> Vec<String> {
         let effects = self.claim_effects(effects);
         self.absorb_digests(&effects);
+        let ids: std::collections::HashMap<(String, String), Option<String>> = effects
+            .iter()
+            .filter_map(|effect| match effect {
+                Effect::Prompt {
+                    pin,
+                    line,
+                    event_id,
+                } => Some(((pin.clone(), line.clone()), event_id.clone())),
+                _ => None,
+            })
+            .collect();
         let raw = self.prompts_of(&effects);
         if raw.is_empty() {
             self.maybe_flush_digest().await;
@@ -1466,7 +1481,7 @@ impl<H: Host> Brain<H> {
             self.stats.drops += (raw.len() - injects.len()) as u64;
         }
         self.flush_journal("deliver");
-        self.deliver_prompts(injects).await
+        self.deliver_prompts_with_ids(injects, &ids).await
     }
 
     /// Per-subscriber budget gate (D5): new pins inherit the owning
@@ -1520,13 +1535,23 @@ impl<H: Host> Brain<H> {
     }
 
     async fn deliver_prompts(&mut self, injects: Vec<(String, String)>) -> Vec<String> {
+        let none = std::collections::HashMap::new();
+        self.deliver_prompts_with_ids(injects, &none).await
+    }
+
+    async fn deliver_prompts_with_ids(
+        &mut self,
+        injects: Vec<(String, String)>,
+        ids: &std::collections::HashMap<(String, String), Option<String>>,
+    ) -> Vec<String> {
         let mut queued = Vec::new();
         for (pin, line) in injects {
             if !self.host.inject_allowed(&pin) {
                 continue;
             }
             let sink = self.sink_for(&pin);
-            match self.sinks.send(&sink, &pin, &line).await {
+            let event_id = ids.get(&(pin.clone(), line.clone())).cloned().flatten();
+            match self.sinks.send_with_id(&sink, &pin, &line, event_id).await {
                 crate::sinks::SendOutcome::Queued => {
                     self.stats.injects += 1;
                     queued.push(pin);
@@ -2027,6 +2052,7 @@ fn brain_msg_label(msg: &BrainMsg) -> &'static str {
         BrainMsg::RoleBound { .. } => "rolebound",
         BrainMsg::Fact { .. } => "fact",
         BrainMsg::AckSlaTick { .. } => "ack-sla",
+        BrainMsg::EventsAckDeadline { .. } => "events-ack-deadline",
         BrainMsg::Presence { .. } => "presence",
         BrainMsg::InboxFetched { .. } => "inbox-fetched",
         BrainMsg::SlaFired { .. } => "sla-fired",

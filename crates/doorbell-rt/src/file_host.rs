@@ -1818,6 +1818,7 @@ impl Host for FileHost {
                 self.reducer.model = next;
                 self.normalize(actions)
             }
+            BrainMsg::EventsAckDeadline { .. } => Vec::new(),
             BrainMsg::Presence { pin, state } => {
                 self.presence
                     .insert(pin.clone(), doorbell_core::parse_presence_word(state));

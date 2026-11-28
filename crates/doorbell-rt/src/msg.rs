@@ -24,6 +24,9 @@ pub enum BrainMsg {
     Fact { summary: String },
     /// 60s ack-SLA beat (30-min SLA needs no faster scan).
     AckSlaTick { now: u64 },
+    /// Host-armed events-ack deadline: expires deferrals at the bound instead
+    /// of waiting for the next coarse sweep (bd-2l90d).
+    EventsAckDeadline { now_us: u64 },
     /// Presence projection row (trusted internal edge).
     Presence { pin: String, state: String },
     /// Inbox rows fetched off-loop re-enter here (pipe pattern).

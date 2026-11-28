@@ -411,7 +411,8 @@ impl CoreReducer {
             BrainMsg::Sweep { now } => DoorbellMsg::Sweep {
                 now_us: now.saturating_mul(1_000_000),
             },
-            BrainMsg::RoleBound { .. }
+            BrainMsg::EventsAckDeadline { .. }
+            | BrainMsg::RoleBound { .. }
             | BrainMsg::Presence { .. }
             | BrainMsg::InboxFetched { .. }
             | BrainMsg::SlaFired { .. }

@@ -21,7 +21,7 @@ pub trait PromptSink: Send + 'static {
     fn name(&self) -> &str;
 }
 
-type Intent = (String, String);
+type Intent = (String, String, Option<String>);
 
 /// Builds a fresh adapter for a sink. Supervision (audit P1): without a
 /// factory a parked sink could never be restarted — the failed endpoint
@@ -164,6 +164,18 @@ impl SinkManager {
     /// The worker reports `BrainMsg::Delivered` after adapter.send succeeds;
     /// hear/deaf tracking keys off that receipt, never this return.
     pub async fn send(&mut self, sink: &str, pin: &str, line: &str) -> SendOutcome {
+        self.send_with_id(sink, pin, line, None).await
+    }
+
+    /// Carry the wake's event id into the intent so a busy-pane deferral can
+    /// hand the same id back to the reducer (bd-2l90d).
+    pub async fn send_with_id(
+        &mut self,
+        sink: &str,
+        pin: &str,
+        line: &str,
+        event_id: Option<String>,
+    ) -> SendOutcome {
         let Some(st) = self.sinks.get_mut(sink) else {
             return SendOutcome::Absent;
         };
@@ -182,7 +194,7 @@ impl SinkManager {
                 line: line.into(),
             };
         }
-        inner.queue.push_back((pin.into(), line.into()));
+        inner.queue.push_back((pin.into(), line.into(), event_id));
         inner.sends += 1;
         inner.notify.notify_one();
         SendOutcome::Queued
@@ -253,7 +265,7 @@ impl SinkManager {
         let mut out = Vec::new();
         for (name, st) in self.sinks.iter_mut() {
             let mut inner = st.inner.lock().await;
-            for (pin, line) in inner.shed_overflow.drain(..) {
+            for (pin, line, _event_id) in inner.shed_overflow.drain(..) {
                 out.push(Undelivered {
                     sink: name.clone(),
                     pin,
@@ -283,14 +295,14 @@ impl SinkManager {
             {
                 let mut inner = st.inner.lock().await;
                 inner.closed = true;
-                for (pin, line) in inner.queue.drain(..) {
+                for (pin, line, _event_id) in inner.queue.drain(..) {
                     out.push(Undelivered {
                         sink: name.clone(),
                         pin,
                         line,
                     });
                 }
-                for (pin, line) in inner.shed_overflow.drain(..) {
+                for (pin, line, _event_id) in inner.shed_overflow.drain(..) {
                     out.push(Undelivered {
                         sink: name.clone(),
                         pin,
@@ -356,7 +368,7 @@ async fn worker_loop(
                 }
             }
         };
-        let (pin, line) = next;
+        let (pin, line, event_id) = next;
         if let Err(e) = adapter.send(&pin, &line) {
             // bd-9mjla: a busy pane is a DEFERRAL, not a sink failure. Keep
             // the worker alive, hand the wake to the reducer (one per pin),
@@ -366,7 +378,7 @@ async fn worker_loop(
                     .send(BrainMsg::PromptRefused {
                         pin: pin.clone(),
                         line: line.clone(),
-                        event_id: None,
+                        event_id,
                     })
                     .await;
                 continue;
@@ -374,7 +386,7 @@ async fn worker_loop(
             let mut guard = inner.lock().await;
             guard.parked = true;
             guard.sheds += (guard.queue.len() + 1) as u64;
-            guard.shed_overflow.push((pin, line));
+            guard.shed_overflow.push((pin, line, event_id));
             let rest: Vec<Intent> = guard.queue.drain(..).collect();
             guard.shed_overflow.extend(rest);
             drop(guard);
@@ -400,6 +412,7 @@ pub struct MockSink {
     pub sent: SentLog,
     pub stall_ms: u64,
     pub fail_after: Option<usize>,
+    pub busy: bool,
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -411,6 +424,7 @@ impl MockSink {
                 sent: sent.clone(),
                 stall_ms: 0,
                 fail_after: None,
+                busy: false,
             },
             sent,
         )
@@ -424,6 +438,9 @@ impl MockSink {
 #[cfg(any(test, feature = "test-support"))]
 impl PromptSink for MockSink {
     fn send(&mut self, pin: &str, line: &str) -> Result<(), RtError> {
+        if self.busy {
+            return Err(RtError::PaneBusy(pin.to_string()));
+        }
         if self.stall_ms > 0 {
             std::thread::sleep(std::time::Duration::from_millis(self.stall_ms));
         }
@@ -1173,5 +1190,31 @@ mod tests {
             "no factory: restart refuses loudly (false)",
         );
         assert!(mgr.parked("webhook").await, "still parked");
+    }
+
+    /// bd-2l90d: a busy pane is a deferral, and the wake's id must ride into
+    /// PromptRefused so wake_rung can dedupe when the deadline fires.
+    #[tokio::test]
+    async fn busy_pane_defers_with_the_wake_event_id() {
+        let (degraded_tx, mut degraded_rx) = mpsc::channel(8);
+        let mut mgr = SinkManager::with_cap(degraded_tx, 8);
+        let (mut busy, _sent) = MockSink::new();
+        busy.busy = true;
+        mgr.add_sink("hc", Box::new(busy));
+        assert!(matches!(
+            mgr.send_with_id("hc", "PinkGrove", "[wake] mail", Some("evt-defer".into()))
+                .await,
+            SendOutcome::Queued
+        ));
+        let msg = tokio::time::timeout(std::time::Duration::from_secs(2), degraded_rx.recv())
+            .await
+            .expect("worker answered")
+            .expect("message");
+        match msg {
+            BrainMsg::PromptRefused { event_id, .. } => {
+                assert_eq!(event_id.as_deref(), Some("evt-defer"));
+            }
+            other => panic!("expected PromptRefused, got {other:?}"),
+        }
     }
 }

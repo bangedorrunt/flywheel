@@ -347,6 +347,10 @@ pub struct RtHost {
     deferred_expired: std::collections::BTreeSet<String>,
     /// First sweep that saw a queued wake with no created stamp.
     deferred_seen: std::collections::BTreeMap<String, i64>,
+    /// bd-2l90d: earliest pending events-ack deadline. Shared with the runner
+    /// so it can fire at the bound instead of at the next coarse sweep.
+    ack_deadline: Arc<Mutex<Option<i64>>>,
+    ack_deadline_notify: Arc<tokio::sync::Notify>,
     /// bd-pbng7: the boot refold of journaled-but-unrung handoff rows runs
     /// once, on the first sweep, after the seed has told us which pins this
     /// host owns.
@@ -568,6 +572,8 @@ impl RtHost {
             conflict_seen: std::collections::BTreeSet::new(),
             deferred_expired: std::collections::BTreeSet::new(),
             deferred_seen: std::collections::BTreeMap::new(),
+            ack_deadline: Arc::new(Mutex::new(None)),
+            ack_deadline_notify: Arc::new(tokio::sync::Notify::new()),
             boot_refolded: false,
             conflict_checked_at: 0,
             pending_conflict_prompts: Vec::new(),
@@ -1455,6 +1461,52 @@ impl RtHost {
         }
     }
 
+    /// Earliest absolute deadline among queued events deferrals that have a
+    /// stamp and have not already expired. Pure read of the model.
+    pub(crate) fn next_events_ack_deadline_us(&self) -> Option<i64> {
+        let mut earliest: Option<i64> = None;
+        for (pin, wake) in self
+            .model
+            .doorbell
+            .queues
+            .iter()
+            .flat_map(|(pin, wakes)| wakes.iter().map(move |wake| (pin.clone(), wake.clone())))
+        {
+            let id = wake.event_id.clone().unwrap_or_default();
+            let key = if id.is_empty() {
+                format!("{pin}|{}", wake.core)
+            } else {
+                id
+            };
+            if self.deferred_expired.contains(&key) {
+                continue;
+            }
+            let created = wake
+                .created_us
+                .filter(|v| *v > 0)
+                .or_else(|| self.deferred_seen.get(&key).copied());
+            if let Some(created) = created {
+                let deadline = created.saturating_add(EVENTS_ACK_BOUND_US as i64);
+                earliest = Some(earliest.map_or(deadline, |old| old.min(deadline)));
+            }
+        }
+        earliest
+    }
+
+    pub fn ack_deadline_slot(&self) -> Arc<Mutex<Option<i64>>> {
+        Arc::clone(&self.ack_deadline)
+    }
+
+    pub fn ack_deadline_notify(&self) -> Arc<tokio::sync::Notify> {
+        Arc::clone(&self.ack_deadline_notify)
+    }
+
+    fn refresh_ack_deadline(&self) {
+        let next = self.next_events_ack_deadline_us();
+        *self.ack_deadline.lock().expect("ack deadline slot") = next;
+        self.ack_deadline_notify.notify_one();
+    }
+
     /// bd-2l90d: a deferral past the events ack bound cannot wait on an
     /// at-prompt edge nobody will produce. Ring once (the shared event-id
     /// claim in the rt path prevents a late native delivery from doubling),
@@ -1617,6 +1669,13 @@ impl Host for RtHost {
     }
 
     fn tick(&mut self, msg: &BrainMsg) -> Vec<Effect> {
+        // bd-2l90d: the host-armed deadline must act now, not at the next
+        // sweep. The sweep arm below stays only as a backstop.
+        if let BrainMsg::EventsAckDeadline { .. } = msg {
+            let expired = self.expire_ack_deferrals(self.live_pins());
+            self.refresh_ack_deadline();
+            return expired;
+        }
         // bd-yc6jf: feed the pure fold the one notion of consumed — each
         // hosted pin's plane-P pull cursor from WakeState.since_by_pin, in
         // micros. A mail watch at or below it is already pulled and must not
@@ -1649,6 +1708,12 @@ impl Host for RtHost {
             ),
             BrainMsg::Died => (workspace::Msg::WatchDied, false),
             BrainMsg::Sweep { now } => (workspace::Msg::Sweep { now: *now }, true),
+            BrainMsg::EventsAckDeadline { now_us } => (
+                workspace::Msg::AckSlaTick {
+                    now: now_us.saturating_div(1_000_000),
+                },
+                false,
+            ),
             BrainMsg::RoleBound { role, pin } => (
                 workspace::Msg::RoleBound {
                     role: role.clone(),
@@ -1892,6 +1957,7 @@ impl Host for RtHost {
             );
             effects.extend(self.expire_ack_deferrals(self.live_pins()));
         }
+        self.refresh_ack_deadline();
         effects
     }
 
@@ -2248,6 +2314,53 @@ pub fn run_embedded(cfg: &Config, project: &str, workspace: &str) -> anyhow::Res
     res
 }
 
+/// One timer for the earliest pending events-ack deadline. The host publishes
+/// the absolute deadline (from its injected clock); this task only converts
+/// the remaining distance into a tokio sleep and sends the brain message.
+fn arm_events_ack_deadline(
+    tx: mpsc::Sender<BrainMsg>,
+    slot: Arc<Mutex<Option<i64>>>,
+    notify: Arc<tokio::sync::Notify>,
+    clock: Arc<dyn crate::authority::Clock>,
+) {
+    tokio::spawn(async move {
+        loop {
+            let at = *slot.lock().expect("ack deadline slot");
+            let Some(at) = at else {
+                notify.notified().await;
+                continue;
+            };
+            let now = clock.now_micros();
+            if at <= now {
+                *slot.lock().expect("ack deadline slot") = None;
+                if tx
+                    .send(BrainMsg::EventsAckDeadline { now_us: now as u64 })
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+                continue;
+            }
+            let sleep = tokio::time::sleep(std::time::Duration::from_micros((at - now) as u64));
+            tokio::select! {
+                _ = notify.notified() => {}
+                _ = sleep => {
+                    let now = clock.now_micros();
+                    *slot.lock().expect("ack deadline slot") = None;
+                    if tx
+                        .send(BrainMsg::EventsAckDeadline { now_us: now as u64 })
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                }
+            }
+        }
+    });
+}
+
 async fn run_embedded_async(
     cfg: Config,
     project: &str,
@@ -2263,6 +2376,12 @@ async fn run_embedded_async(
     let died_bell = runner.died_bell();
     let mut host =
         RtHost::new(cfg.clone(), project, workspace, tx.clone())?.with_clock(clock.clone());
+    arm_events_ack_deadline(
+        tx.clone(),
+        host.ack_deadline_slot(),
+        host.ack_deadline_notify(),
+        clock.clone(),
+    );
     host.set_died_bell(std::sync::Arc::clone(&died_bell));
     // bd-0uzrq.17: plane statuses ride their own lane, polled by the brain
     // before mail, so a status cannot queue behind a mail-bound dispatch.
@@ -5506,6 +5625,35 @@ mod events_pump_arming_tests {
             .with_clock(super::fixed_clock())
             .with_state_dir(tmp.path().to_path_buf());
         (host, tmp)
+    }
+
+    #[test]
+    fn events_ack_deadline_expires_a_deferral_without_a_sweep() {
+        use doorbell_core::EVENTS_ACK_BOUND_US;
+        let (mut host, _tmp) = ack_host();
+        let clock = super::fixed_clock();
+        let old = clock.now_micros() - EVENTS_ACK_BOUND_US as i64 - 1;
+        queue_wake(&mut host, "GoldBluff", "evt-deadline", Some(old));
+        assert_eq!(
+            host.next_events_ack_deadline_us(),
+            Some(old + EVENTS_ACK_BOUND_US as i64)
+        );
+
+        let effects = doorbell_rt::Host::tick(
+            &mut host,
+            &doorbell_rt::BrainMsg::EventsAckDeadline {
+                now_us: clock.now_micros() as u64,
+            },
+        );
+        assert!(
+            effects.iter().any(|effect| matches!(
+                effect,
+                crate::doorbell_host::Effect::Audit { kind, detail, .. }
+                    if kind == "deferred_ack_expired" && detail["id"] == "evt-deadline"
+            )),
+            "deadline must expire by itself, no Sweep: {effects:?}"
+        );
+        assert!(host.next_events_ack_deadline_us().is_none());
     }
 
     fn queue_wake(host: &mut super::RtHost, pin: &str, id: &str, created_us: Option<i64>) {
