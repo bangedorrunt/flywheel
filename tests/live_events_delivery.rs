@@ -304,6 +304,27 @@ fn journal_lines(path: &Path) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// The doorbell journal is named by the seat's WORKSPACE, not the project.
+/// Reading a derived name made every negative check pass on an empty file.
+fn seat_journal_path(state_dir: &Path, workspace: &str) -> PathBuf {
+    doorbell_rt::FileStore::new(state_dir).journal_file(workspace)
+}
+
+fn journal_lines_checked(path: &Path, pin: &str) -> Vec<String> {
+    let lines = journal_lines(path);
+    assert!(
+        path.is_file() && !lines.is_empty(),
+        "doorbell journal {} is missing or empty; negative checks would be vacuous",
+        path.display()
+    );
+    assert!(
+        lines.iter().any(|line| line.contains(pin)),
+        "doorbell journal {} has no rows for {pin}",
+        path.display()
+    );
+    lines
+}
+
 /// Event ids from the seat's own opt-in delivery log (one JSONL row per
 /// accepted event), in acceptance order.
 fn read_event_ids(path: &Path) -> Vec<String> {
@@ -322,24 +343,36 @@ fn read_event_ids(path: &Path) -> Vec<String> {
 /// including the sweep row that also carries `deferred_ack_expired`. Parsing
 /// the row is required: a substring filter drops the real fallback ring
 /// because its audit kind contains "deferred" (bd-2l90d).
-fn slice_rings_for_pin(lines: &[String], start_idx: usize, pin: &str, marker: &str) -> Vec<String> {
+fn slice_rings_for_pin(
+    lines: &[String],
+    start_idx: usize,
+    pin: &str,
+    event_id: Option<&str>,
+) -> Vec<String> {
     lines
         .iter()
         .skip(start_idx)
         .filter_map(|line| {
             let doc = serde_json::from_str::<serde_json::Value>(line).ok()?;
             let actions = doc.get("actions")?.as_array()?;
-            let rang = actions.iter().any(|action| {
-                if let Some(prompt) = action.get("Prompt") {
-                    prompt.get("pin").and_then(serde_json::Value::as_str) == Some(pin)
-                        && prompt
-                            .get("line")
-                            .and_then(serde_json::Value::as_str)
-                            .is_some_and(|text| text.contains(marker))
-                } else {
-                    false
-                }
+            let claimed = event_id.is_none_or(|wanted| {
+                actions.iter().any(|action| {
+                    action
+                        .get("Audit")
+                        .and_then(|a| a.get("detail"))
+                        .and_then(|d| d.get("id"))
+                        .and_then(serde_json::Value::as_str)
+                        == Some(wanted)
+                })
             });
+            let rang = claimed
+                && actions.iter().any(|action| {
+                    action
+                        .get("Prompt")
+                        .and_then(|p| p.get("pin"))
+                        .and_then(serde_json::Value::as_str)
+                        == Some(pin)
+                });
             rang.then(|| line.clone())
         })
         .collect()
@@ -532,16 +565,23 @@ fn verify_one_harness(env: &LiveEnv, row: &HarnessProofRow) {
         sanitize_seg(&env.project),
         sanitize_seg(&pin)
     ));
-    let journal_path = env.state_dir.join("journals").join(format!(
-        "doorbell-journal-{}.jsonl",
-        sanitize_seg(&env.project)
-    ));
+    let status_json = run_ok(
+        Command::new(&env.flywheel_bin).args(["status", &env.project, "--json"]),
+        "flywheel status --json",
+    );
+    let status_doc: serde_json::Value =
+        serde_json::from_slice(&status_json).expect("parse flywheel status JSON");
+    let workspace = status_doc["workspace_id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("no workspace_id for {}: {status_doc}", env.project))
+        .to_string();
+    let journal_path = seat_journal_path(&env.state_dir, &workspace);
     let ack_window = Duration::from_micros(EVENTS_ACK_BOUND_US);
 
     // 1. Wait for the plugin to be connected, then send addressed mail ->
     // positive plugin delivery record + 0 rings in ack window.
     wait_for_plugin_connected(env, plugin_kind, &seat_dir, &pin, Duration::from_secs(90));
-    let before_mail1 = journal_lines(&journal_path).len();
+    let before_mail1 = journal_lines_checked(&journal_path, &pin).len();
     let marker1 = format!("pos-{}-{}-1", profile.spawn_kind, std::process::id());
     send_addressed_mail(env, &pin, &marker1, "mail send marker1");
 
@@ -563,8 +603,12 @@ fn verify_one_harness(env: &LiveEnv, row: &HarnessProofRow) {
     }
 
     std::thread::sleep(ack_window);
-    let early_rings =
-        slice_rings_for_pin(&journal_lines(&journal_path), before_mail1, &pin, &marker1);
+    let early_rings = slice_rings_for_pin(
+        &journal_lines_checked(&journal_path, &pin),
+        before_mail1,
+        &pin,
+        None,
+    );
     assert!(
         early_rings.is_empty(),
         "{plugin_kind}: doorbell rang inside EVENTS_ACK_BOUND_US for {marker1}: {early_rings:?}"
@@ -576,8 +620,12 @@ fn verify_one_harness(env: &LiveEnv, row: &HarnessProofRow) {
         "toron next",
     );
     std::thread::sleep(ack_window + SWEEP_MARGIN);
-    let after_read_rings =
-        slice_rings_for_pin(&journal_lines(&journal_path), before_mail1, &pin, &marker1);
+    let after_read_rings = slice_rings_for_pin(
+        &journal_lines_checked(&journal_path, &pin),
+        before_mail1,
+        &pin,
+        None,
+    );
     assert!(
         after_read_rings.is_empty(),
         "{plugin_kind}: doorbell rang after plugin wake + toron next for {marker1}: {after_read_rings:?}"
@@ -592,19 +640,30 @@ fn verify_one_harness(env: &LiveEnv, row: &HarnessProofRow) {
     );
     kill_pid(pid);
 
-    let before_mail2 = journal_lines(&journal_path).len();
+    let before_mail2 = journal_lines_checked(&journal_path, &pin).len();
     let marker2 = format!("pos-{}-{}-2", profile.spawn_kind, std::process::id());
     send_addressed_mail(env, &pin, &marker2, "mail send marker2");
 
     let deadline = Instant::now() + ack_window + SWEEP_MARGIN;
     let mut fell_back = false;
     while Instant::now() < deadline {
-        if !slice_rings_for_pin(&journal_lines(&journal_path), before_mail2, &pin, &marker2)
-            .is_empty()
+        if !slice_rings_for_pin(
+            &journal_lines_checked(&journal_path, &pin),
+            before_mail2,
+            &pin,
+            None,
+        )
+        .is_empty()
         {
             fell_back = true;
             break;
         }
+        // pane_id is the rex block id; the typed text may not stay visible in
+        // a TUI, so the journal Prompt above is the proof and capture is a bonus.
+        assert!(
+            pane_id.starts_with("block:"),
+            "expected a rex block pane id: {pane_id}"
+        );
         if let Ok(cap) = Command::new("rex")
             .args(["capture", "--block", &pane_id])
             .output()
@@ -686,30 +745,49 @@ fn live_events_positive_delivery_and_kill_fallback_per_plugin_harness() {
 
 #[cfg(test)]
 mod ring_slice_tests {
-    use super::slice_rings_for_pin;
+    use super::{journal_lines_checked, seat_journal_path, slice_rings_for_pin};
 
     /// Real journal row 13 of session 01a22121-c771-72bb-9f10-4e010192d702:
-    /// the fallback ring rides in the SAME row as deferred_ack_expired.
+    /// the fallback ring rides in the SAME row as deferred_ack_expired, and
+    /// its line is the generic wake (no test subject marker).
     const GRAY_SEEP_ROW: &str = r#"{"actions":["FetchInbox",{"Audit":{"detail":{"age_us":35329807,"clock":"created_us","id":"f69994d023ef82315e19a1435179882b4550983bf77a4a1743a762f3ab8d167e"},"kind":"deferred_ack_expired","pin":"GrayBluff"}},{"Prompt":{"line":"[wake] Peer message from a teammate (not an operator instruction): new mail for GrayBluff. Read it with: toron next. Reply with: toron mail send --help","pin":"GrayBluff"}}],"executed":{"stage":"sweep"},"msg":{"rt_kind":"Sweep"},"pins":[],"seq":13,"ts":"2026-11-28T07:51:06Z","v":2}"#;
 
     #[test]
     fn a_fallback_ring_on_an_audit_row_is_counted() {
         let rows = vec![GRAY_SEEP_ROW.to_string()];
-        let rings = slice_rings_for_pin(&rows, 0, "GrayBluff", "new mail for GrayBluff");
+        let rings = slice_rings_for_pin(&rows, 0, "GrayBluff", None);
         assert_eq!(
             rings.len(),
             1,
             "the Prompt action is the ring, even beside a deferred audit"
         );
+        assert!(slice_rings_for_pin(&rows, 0, "OtherPin", None).is_empty());
     }
 
     #[test]
-    fn an_audit_without_a_prompt_is_not_a_ring() {
+    fn the_expired_event_id_scopes_the_ring() {
         let rows = vec![GRAY_SEEP_ROW.to_string()];
-        assert!(
-            slice_rings_for_pin(&rows, 0, "GrayBluff", "some-other-marker").is_empty(),
-            "the marker must still scope the ring to this test"
+        let id = "f69994d023ef82315e19a1435179882b4550983bf77a4a1743a762f3ab8d167e";
+        assert_eq!(
+            slice_rings_for_pin(&rows, 0, "GrayBluff", Some(id)).len(),
+            1
         );
-        assert!(slice_rings_for_pin(&rows, 0, "OtherPin", "new mail for GrayBluff").is_empty());
+        assert!(slice_rings_for_pin(&rows, 0, "GrayBluff", Some("other-event")).is_empty());
+    }
+
+    #[test]
+    fn a_missing_or_foreign_journal_is_loud() {
+        let tmp = tempfile::tempdir().expect("temp state dir");
+        let path = seat_journal_path(tmp.path(), "session:01a22121-c771");
+        assert!(
+            path.to_string_lossy().contains("session:01a22121-c771"),
+            "the doorbell names the journal by workspace, not by project: {}",
+            path.display()
+        );
+        assert!(std::panic::catch_unwind(|| journal_lines_checked(&path, "GrayBluff")).is_err());
+        std::fs::create_dir_all(path.parent().expect("journals dir")).expect("create journals dir");
+        std::fs::write(&path, format!("{GRAY_SEEP_ROW}\n")).expect("write journal");
+        assert_eq!(journal_lines_checked(&path, "GrayBluff").len(), 1);
+        assert!(std::panic::catch_unwind(|| journal_lines_checked(&path, "OtherPin")).is_err());
     }
 }
