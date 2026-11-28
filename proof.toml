@@ -25,7 +25,7 @@ rev = "ce9b15495b9a284b81870e3f5e60d8cd9eaef546"
 
 [[sibling]]
 path = "../pi-mcp-events"
-rev = "5caa36d05dc5776a249be6980b4bf3c43feaac75"
+rev = "06d2050060e3b531846d435c7f7420a358df2d68"
 
 [[sibling]]
 path = "../opencode-mcp-events"
