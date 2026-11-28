@@ -169,6 +169,12 @@ fn overlapping_holders(project: &str, path: &str, sender: &str) -> Vec<String> {
 /// A busy pane is a DEFERRAL, not a drop: the directive rides the ONE
 /// handoff the doorbell drains (bd-s0uxh), so the peer hears it at the next
 /// prompt instead of never.
+/// Stable, non-empty id for a busy-pane handoff so wake_rung and the ack-expiry
+/// read rule can identify the mail (bd-2l90d).
+fn deferred_wake_id(directive: &P2pDirective) -> String {
+    directive.subject()
+}
+
 fn defer_busy_p2p_wake(
     directive: &P2pDirective,
     pin: &str,
@@ -186,7 +192,7 @@ fn defer_busy_p2p_wake(
         line,
         &crate::doorbell::DeferredMailRef {
             created_us: i64::try_from(crate::doorbell::now_micros()).ok(),
-            id: String::new(),
+            id: deferred_wake_id(directive),
         },
         Some(directive.verb),
     )
@@ -822,5 +828,23 @@ mod tests {
             overlapping_holders(&project, "src/peer.rs", "CyanCove").is_empty(),
             "a peer never receives its own intent"
         );
+    }
+
+    #[test]
+    fn a_busy_p2p_handoff_carries_a_non_empty_wake_id() {
+        let directive = P2pDirective {
+            project: "toron".into(),
+            verb: "review",
+            sender: "AzureGorge".into(),
+            target_pin: None,
+            path: "src/doorbell_host.rs".into(),
+            body: serde_json::json!({}),
+        };
+        let id = super::deferred_wake_id(&directive);
+        assert!(
+            !id.is_empty(),
+            "id-less handoffs break the ack-expiry read rule"
+        );
+        assert!(id.contains("review"), "{id}");
     }
 }

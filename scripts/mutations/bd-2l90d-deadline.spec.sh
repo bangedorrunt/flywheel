@@ -12,6 +12,8 @@ TEST_FILTER=(
     a_tick_with_nothing_to_stamp_never_reads_the_plane
     events_door_pins_come_from_the_toron_agent_profile
     an_unclassifiable_queued_wake_is_audited_loudly
+    a_pulled_mail_never_rings_at_expiry
+    a_busy_p2p_handoff_carries_a_non_empty_wake_id
 )
 
 mutation "M1 host ignores the armed events-ack deadline" \
@@ -25,6 +27,18 @@ mutation "M2 busy-pane deferral drops the wake event id" \
     expect=busy_pane_defers_with_the_wake_event_id \
     find='        inner.queue.push_back((pin.into(), line.into(), event_id));' \
     replace='        inner.queue.push_back((pin.into(), line.into(), None));'
+
+mutation "M9 ack expiry ignores the pull cursor" \
+    file=src/doorbell_host.rs \
+    expect=a_pulled_mail_never_rings_at_expiry \
+    find='            if was_read {' \
+    replace='            if false {'
+
+mutation "M10 busy p2p handoff loses its wake id" \
+    file=src/cmd/peer.rs \
+    expect=a_busy_p2p_handoff_carries_a_non_empty_wake_id \
+    find='    directive.subject()' \
+    replace='    String::new()'
 
 mutation "M7 toron agent profile harness ignored" \
     file=src/doorbell_host.rs \

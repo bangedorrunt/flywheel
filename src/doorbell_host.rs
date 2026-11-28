@@ -1637,6 +1637,28 @@ impl RtHost {
             if self.deferred_expired.contains(&key) {
                 continue;
             }
+            // Read rule: a mail the seat already pulled must never be typed
+            // again. Fail closed toward not ringing; the row says why.
+            let cursor = self.read_toron_pull_cursor(&pin);
+            let was_read = cursor.as_ref().is_some_and(|pull| {
+                (!id.is_empty() && pull.cursor_ids.iter().any(|read| read == &id))
+                    || wake
+                        .created_us
+                        .is_some_and(|created| created < pull.cursor_us)
+            });
+            if was_read {
+                self.deferred_expired.insert(key.clone());
+                self.deferred_seen.remove(&key);
+                out.push(Effect::Audit {
+                    kind: "deferred_ack_expired_read".into(),
+                    pin: pin.clone(),
+                    detail: serde_json::json!({
+                        "id": id,
+                        "why": "mail already pulled by the seat; not re-ringed"
+                    }),
+                });
+                continue;
+            }
             if !id.is_empty() && crate::wake_rung::is_rung(&state_dir, &id) {
                 self.deferred_expired.insert(key);
                 out.push(Effect::Audit {
@@ -6048,6 +6070,66 @@ mod events_pump_arming_tests {
                     if kind == "deferred_ack_expired" && detail["id"] == "evt-agy"
             )),
             "expiry must name the wake id: {effects:?}"
+        );
+    }
+
+    #[test]
+    fn a_pulled_mail_never_rings_at_expiry() {
+        use doorbell_core::EVENTS_ACK_BOUND_US;
+        let (host, _tmp) = ack_host();
+        let old = super::fixed_clock().now_micros() - EVENTS_ACK_BOUND_US as i64 - 1;
+        let mut host = {
+            let mut h = host;
+            queue_wake(&mut h, "PlumDune", "evt-read", Some(old));
+            h
+        };
+        host = host.with_pull_cursor(move |_pin| {
+            Some(crate::doorbell::PullCursor {
+                cursor_us: old + 1,
+                cursor_ids: vec!["evt-read".to_string()],
+            })
+        });
+        let effects = host.expire_ack_deferrals(Some(vec!["PlumDune".into()]));
+        assert!(
+            effects.iter().any(|effect| matches!(
+                effect,
+                crate::doorbell_host::Effect::Audit { kind, .. }
+                    if kind == "deferred_ack_expired_read"
+            )),
+            "read mail must be journaled: {effects:?}"
+        );
+        assert!(
+            !effects
+                .iter()
+                .any(|effect| matches!(effect, crate::doorbell_host::Effect::Prompt { .. })),
+            "a pulled mail must never ring: {effects:?}"
+        );
+    }
+
+    #[test]
+    fn a_cursor_past_the_mail_stamp_also_counts_as_read() {
+        use doorbell_core::EVENTS_ACK_BOUND_US;
+        let (host, _tmp) = ack_host();
+        let old = super::fixed_clock().now_micros() - EVENTS_ACK_BOUND_US as i64 - 1;
+        let mut host = {
+            let mut h = host;
+            queue_wake(&mut h, "PlumDune", "evt-by-stamp", Some(old));
+            h
+        };
+        host = host.with_pull_cursor(move |_pin| {
+            Some(crate::doorbell::PullCursor {
+                cursor_us: old + 1,
+                cursor_ids: Vec::new(),
+            })
+        });
+        let effects = host.expire_ack_deferrals(Some(vec!["PlumDune".into()]));
+        assert!(
+            effects.iter().any(|effect| matches!(
+                effect,
+                crate::doorbell_host::Effect::Audit { kind, .. }
+                    if kind == "deferred_ack_expired_read"
+            )),
+            "stamp behind cursor must count as read: {effects:?}"
         );
     }
 
