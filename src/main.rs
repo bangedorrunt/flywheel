@@ -7254,6 +7254,35 @@ mod spawn_boot_reliability_tests {
     }
 
     #[test]
+    fn kill_retires_the_doorbell_only_when_the_last_seat_goes() {
+        let crew = state::SpawnEntry::profiled("w:crew", "crew", "coder", "opencode", None);
+        let captain = state::SpawnEntry::profiled("w:cap", "captain", "captain", "opencode", None);
+        let seats = vec![crew.clone(), captain.clone()];
+        assert!(
+            !kill_takes_last_seat(&seats, "captain", config::OnCaptainDeath::Continue, false),
+            "a captain-only kill leaves the crew seat, so its doorbell stays"
+        );
+        assert!(
+            kill_takes_last_seat(&seats, "captain", config::OnCaptainDeath::Stop, false),
+            "stop kills every seat, so the doorbell retires"
+        );
+        assert!(
+            kill_takes_last_seat(&seats, "captain", config::OnCaptainDeath::Continue, true),
+            "--reap-crews kills the last seat too"
+        );
+        assert!(
+            kill_takes_last_seat(
+                std::slice::from_ref(&captain),
+                "captain",
+                config::OnCaptainDeath::Continue,
+                false
+            ),
+            "a project with only the captain has no crew door left"
+        );
+        let _ = crew;
+    }
+
+    #[test]
     /// bd-t38jb: a fake rex backend that mirrors the production refusal of a
     /// narrow close. The kill teardown must use the whole-session scope or it
     /// leaves the registry rows and the session behind.
@@ -14463,6 +14492,17 @@ fn working_agent_names(agents: &[AgentInfo]) -> Vec<String> {
         .collect()
 }
 
+/// `kill` retires the project doorbell only when no crew seat survives the
+/// kill; a captain-only kill leaves the crew's dispatcher running.
+fn kill_takes_last_seat(
+    registry: &[state::SpawnEntry],
+    captain_pin: &str,
+    policy: config::OnCaptainDeath,
+    reap_crews: bool,
+) -> bool {
+    reap_crews || config::registry_after_captain_death(registry, captain_pin, policy).is_empty()
+}
+
 fn cmd_kill(
     cfg: &Config,
     project: &str,
@@ -14579,6 +14619,12 @@ fn cmd_kill(
     }
     close_kill_workspace(&*backend, &ws_id)?;
     doorbell::stop(&config::state_dir(), &ws_label);
+    if kill_takes_last_seat(&registry, &captain_pin, policy, reap_crews) {
+        let retired = doorbell::retire_project_dispatchers(&config::state_dir(), project)?;
+        if retired > 0 {
+            println!("{project}: stopped {retired} retired dispatcher(s)");
+        }
+    }
     {
         use doorbell_rt::subscribe::{Actor, SubscriptionStore};
         let prefix = format!("spawn-{ws_label}-");

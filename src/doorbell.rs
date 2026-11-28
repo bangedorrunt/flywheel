@@ -295,6 +295,48 @@ pub fn canonical_project(project: &str) -> String {
         .unwrap_or_else(|| trimmed.to_string())
 }
 
+/// bd-r07zr: durable "no seats left" intent. Every lazy heal checks this
+/// before arming a dispatcher, so a retired project stays retired.
+pub fn retired_project_file(state_dir: &Path, project: &str) -> PathBuf {
+    state_dir
+        .join("doorbell")
+        .join(format!("{}.retired.json", canonical_project(project)))
+}
+
+pub fn project_retired(state_dir: &Path, project: &str) -> bool {
+    retired_project_file(state_dir, project).is_file()
+}
+
+pub fn mark_project_retired(state_dir: &Path, project: &str) -> anyhow::Result<()> {
+    let path = retired_project_file(state_dir, project);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("retired marker dir {}", parent.display()))?;
+    }
+    crate::project_state::write_atomic(&path, b"{}")
+        .with_context(|| format!("retired marker {}", path.display()))
+}
+
+pub fn clear_project_retired(state_dir: &Path, project: &str) -> anyhow::Result<()> {
+    let path = retired_project_file(state_dir, project);
+    if path.exists() {
+        fs::remove_file(&path)
+            .with_context(|| format!("clear retired marker {}", path.display()))?;
+    }
+    Ok(())
+}
+
+/// Stop every dispatcher this project still owns, then mark it retired. A
+/// kill used to stop only the label's door, leaving session doors behind.
+pub fn retire_project_dispatchers(state_dir: &Path, project: &str) -> anyhow::Result<usize> {
+    mark_project_retired(state_dir, project)?;
+    let doors = project_dispatchers(state_dir, project);
+    for (ws, _) in &doors {
+        stop(state_dir, ws);
+    }
+    Ok(doors.len())
+}
+
 /// `workspaces` collapsed to their canonical dispatcher keys, order kept,
 /// first occurrence wins. Every register/start/stop/heal/report path folds
 /// through this so a label and its session id never act as two workspaces.
@@ -1669,6 +1711,11 @@ pub fn ensure_running(
     project: &str,
 ) -> Result<LockAction> {
     let project = &canonical_project(project);
+    if project_retired(state_dir, project) {
+        return Err(anyhow::anyhow!(
+            "doorbell: project {project} is retired — no dispatcher will be started"
+        ));
+    }
     let _ = cleanup_legacy_sidecars(state_dir);
     let loaded = crate::config::Config::load().ok();
     let comms_on = match &loaded {
@@ -2080,6 +2127,9 @@ pub async fn heal_tick_body() -> anyhow::Result<Vec<String>> {
     let exe = std::env::current_exe()?;
     let mut healed = Vec::new();
     for (label, project) in dead_dispatchers(&state_dir) {
+        if project_retired(&state_dir, &project) {
+            continue;
+        }
         if let Err(e) = ensure_running(&exe, &state_dir, &label, &project) {
             return Err(anyhow::anyhow!("supervisor heal {label}: {e:#}"));
         }
@@ -6031,5 +6081,100 @@ mod bd_gefp_host_exit_tests {
             );
             let _ = std::fs::remove_dir_all(&dir);
         }
+    }
+}
+
+/// bd-r07zr: a project whose last seat is gone must never be re-armed.
+#[cfg(test)]
+mod bd_r07zr_retired_project_tests {
+    use super::*;
+
+    fn scratch(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "fw-r07zr-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(dir.join("doorbell")).unwrap();
+        dir
+    }
+
+    fn write_door(dir: &Path, ws: &str, project: &str, pid: u32) {
+        fs::write(
+            state_file(dir, ws),
+            format!(r#"{{"pid":{pid},"project":"{project}"}}"#),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn retiring_a_project_stops_every_door_and_marks_the_project_retired() {
+        let dir = scratch("all-doors");
+        write_door(&dir, "session-a", "temp-proj", 9_999_999);
+        write_door(&dir, "session-b", "temp-proj", 9_999_998);
+        write_door(&dir, "keep", "other-proj", 9_999_997);
+
+        let stopped = retire_project_dispatchers(&dir, "temp-proj").unwrap();
+
+        assert_eq!(stopped, 2, "every door of the retired project is stopped");
+        assert!(project_retired(&dir, "temp-proj"));
+        assert!(!state_file(&dir, "session-a").exists());
+        assert!(!state_file(&dir, "session-b").exists());
+        assert!(state_file(&dir, "keep").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_retired_project_refuses_to_arm_a_dispatcher() {
+        let dir = scratch("no-heal");
+        mark_project_retired(&dir, "temp-proj").unwrap();
+        let exe = std::env::current_exe().unwrap();
+        let err = ensure_running(&exe, &dir, "session-a", "temp-proj")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("retired"), "{err}");
+        assert!(!state_file(&dir, "session-a").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn registering_a_seat_revives_a_retired_project() {
+        let dir = scratch("revive");
+        mark_project_retired(&dir, "temp-proj").unwrap();
+        assert!(project_retired(&dir, "temp-proj"));
+        clear_project_retired(&dir, "temp-proj").unwrap();
+        assert!(!project_retired(&dir, "temp-proj"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_fresh_spawn_into_a_retired_project_clears_the_mark_before_arming() {
+        let _home = crate::config::test_state_home();
+        let state_dir = crate::config::state_dir();
+        let project = "revived-proj";
+        mark_project_retired(&state_dir, project).unwrap();
+        assert!(project_retired(&state_dir, project));
+        crate::state::save_spawn_registry(
+            project,
+            &[crate::state::SpawnEntry::profiled(
+                "w:revived",
+                "crew",
+                "coder",
+                "opencode",
+                None,
+            )],
+        )
+        .unwrap();
+        assert!(
+            !project_retired(&state_dir, project),
+            "the spawn registry save clears the retired mark"
+        );
+        let action = ensure_running(Path::new("/usr/bin/true"), &state_dir, "w:revived", project)
+            .expect("a revived project arms its doorbell");
+        assert_eq!(action, LockAction::Start);
+        assert!(state_file(&state_dir, "w:revived").exists());
     }
 }

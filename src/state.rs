@@ -1104,6 +1104,9 @@ pub fn save_spawn_registry(project: &str, entries: &[SpawnEntry]) -> Result<()> 
     }
     let body = serde_json::to_string_pretty(&merged)?;
     crate::project_state::write_atomic(&path, body.as_bytes())?;
+    if !merged.is_empty() {
+        crate::doorbell::clear_project_retired(&crate::config::state_dir(), project)?;
+    }
     Ok(())
 }
 
