@@ -5219,4 +5219,41 @@ mod legacy_log_shape_tests {
             "the loader must not warn on old shapes"
         );
     }
+
+    /// bd-2l90d item 2: spawn writes with the project spelling it was called
+    /// with; the doorbell child is launched with --project <canonical slug>.
+    /// Both must land on the SAME registry file, or the host sees no seats.
+    #[test]
+    fn spawn_and_doorbell_child_agree_on_the_registry_key() {
+        let tmp = tempfile::tempdir().expect("temp workspace root");
+        let root = tmp.path();
+        let workspace = root.join("e2e-live-five-events");
+        std::fs::create_dir_all(&workspace).expect("live project workspace");
+
+        let spawn_slug = super::spawn_registry_key_with(root, "e2e-live-five-events");
+        let child_project = crate::doorbell::canonical_project("e2e-live-five-events");
+        let child_slug = super::spawn_registry_key_with(root, &child_project);
+        assert_eq!(
+            spawn_slug, child_slug,
+            "slug spelling must survive --project"
+        );
+
+        let spawn_path = super::spawn_registry_key_with(root, workspace.to_str().unwrap());
+        let child_path = super::spawn_registry_key_with(
+            root,
+            &crate::doorbell::canonical_project(workspace.to_str().unwrap()),
+        );
+        assert_eq!(
+            spawn_path, child_path,
+            "absolute spelling must canonicalise to the same key"
+        );
+        assert_eq!(
+            spawn_path, spawn_slug,
+            "both spellings address one registry file"
+        );
+        assert_ne!(
+            spawn_slug, "e2e-live-five-events",
+            "the live key is path-hashed, not bare slug"
+        );
+    }
 }
