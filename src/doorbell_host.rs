@@ -1637,8 +1637,17 @@ impl RtHost {
             if self.deferred_expired.contains(&key) {
                 continue;
             }
-            // Read rule: a mail the seat already pulled must never be typed
-            // again. Fail closed toward not ringing; the row says why.
+            let (age_us, clock_source) = match wake.created_us.filter(|v| *v > 0) {
+                Some(created) => (now_us.saturating_sub(created), "created_us"),
+                None => {
+                    let first = *self.deferred_seen.entry(key.clone()).or_insert(now_us);
+                    (now_us.saturating_sub(first), "first_seen")
+                }
+            };
+            if age_us < EVENTS_ACK_BOUND_US as i64 {
+                continue;
+            }
+            // A pulled mail is never re-ringed; fail closed and say why.
             let cursor = self.read_toron_pull_cursor(&pin);
             let was_read = cursor.as_ref().is_some_and(|pull| {
                 (!id.is_empty() && pull.cursor_ids.iter().any(|read| read == &id))
@@ -1666,16 +1675,6 @@ impl RtHost {
                     pin: pin.clone(),
                     detail: serde_json::json!({"id": id, "why": "native path already claimed the event"}),
                 });
-                continue;
-            }
-            let (age_us, clock_source) = match wake.created_us.filter(|v| *v > 0) {
-                Some(created) => (now_us.saturating_sub(created), "created_us"),
-                None => {
-                    let first = *self.deferred_seen.entry(key.clone()).or_insert(now_us);
-                    (now_us.saturating_sub(first), "first_seen")
-                }
-            };
-            if age_us < EVENTS_ACK_BOUND_US as i64 {
                 continue;
             }
             self.deferred_expired.insert(key.clone());
@@ -6130,6 +6129,35 @@ mod events_pump_arming_tests {
                     if kind == "deferred_ack_expired_read"
             )),
             "stamp behind cursor must count as read: {effects:?}"
+        );
+    }
+
+    #[test]
+    fn a_non_due_wake_never_reads_the_pull_cursor() {
+        use doorbell_core::EVENTS_ACK_BOUND_US;
+        let (host, _tmp) = ack_host();
+        let now = super::fixed_clock().now_micros();
+        let reads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = reads.clone();
+        let mut host = host.with_pull_cursor(move |_pin| {
+            counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            None
+        });
+        queue_wake(&mut host, "FreshPin", "evt-fresh", Some(now));
+        let effects = host.expire_ack_deferrals(Some(vec!["FreshPin".into()]));
+        assert_eq!(
+            reads.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "a wake inside the ack window must not spawn a cursor read: {effects:?}"
+        );
+
+        let old = now - EVENTS_ACK_BOUND_US as i64 - 1;
+        queue_wake(&mut host, "DuePin", "evt-due", Some(old));
+        let effects = host.expire_ack_deferrals(Some(vec!["DuePin".into(), "FreshPin".into()]));
+        assert_eq!(
+            reads.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "only the due wake reads the cursor: {effects:?}"
         );
     }
 

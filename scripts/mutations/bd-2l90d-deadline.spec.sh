@@ -14,6 +14,7 @@ TEST_FILTER=(
     an_unclassifiable_queued_wake_is_audited_loudly
     a_pulled_mail_never_rings_at_expiry
     a_busy_p2p_handoff_carries_a_non_empty_wake_id
+    a_non_due_wake_never_reads_the_pull_cursor
 )
 
 mutation "M1 host ignores the armed events-ack deadline" \
@@ -27,6 +28,12 @@ mutation "M2 busy-pane deferral drops the wake event id" \
     expect=busy_pane_defers_with_the_wake_event_id \
     find='        inner.queue.push_back((pin.into(), line.into(), event_id));' \
     replace='        inner.queue.push_back((pin.into(), line.into(), None));'
+
+mutation "M11 ack expiry reads the cursor for a wake inside the window" \
+    file=src/doorbell_host.rs \
+    expect=a_non_due_wake_never_reads_the_pull_cursor \
+    find='            if age_us < EVENTS_ACK_BOUND_US as i64 {' \
+    replace='            if false {'
 
 mutation "M9 ack expiry ignores the pull cursor" \
     file=src/doorbell_host.rs \
