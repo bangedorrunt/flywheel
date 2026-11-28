@@ -12,26 +12,27 @@ TEST_FILTER=(
     pi_verifier_reads_the_real_version_one_cursors_file
     claude_verifier_reads_the_npm_core_watches_file
     agy_verifier_reads_the_real_version_one_cursors_file
+    events_proof::tests::agy_verifier_reads_the_real_cursor_and_pid_layout
 )
 
 PROOF=src/events_proof.rs
 
-mutation "P1  verify_agy_bridge accepts degraded status.json" \
+mutation "P1  agy verifier ignores a dead load-marker pid" \
     file=$PROOF \
     expect=events_proof::tests::agy_verifier_enforces_pid_health_watch_and_optional_cursor \
-    find='    if doc.get("degraded").and_then(Value::as_bool) == Some(true) {' \
-    replace='    if false {'
+    find=$'    if !crate::daemon::process_alive(pid as u32) {\n        bail!("agy_bridge load marker pid {pid} is not alive");' \
+    replace=$'    if pid == u64::MAX {\n        bail!("agy_bridge load marker pid {pid} is not alive");'
 
-mutation "P2  verify_agy_bridge ignores failing watch count" \
+mutation "P2  agy verifier drops the marker pid from the receipt" \
     file=$PROOF \
     expect=events_proof::tests::agy_verifier_enforces_pid_health_watch_and_optional_cursor \
-    find='    if failing > 0 {' \
-    replace='    if false {'
+    find=$'        path: marker_path.display().to_string(),\n        pid: Some(pid),' \
+    replace=$'        path: marker_path.display().to_string(),\n        pid: None,'
 
-mutation "P3  verify_agy_bridge accepts zero watching subscriptions" \
+mutation "P3  agy verifier accepts a seat with no subscriptions" \
     file=$PROOF \
-    expect=events_proof::tests::agy_verifier_enforces_pid_health_watch_and_optional_cursor \
-    find='    if top_watching == 0 && !conv_watching {' \
+    expect=events_proof::tests::agy_verifier_reads_the_real_cursor_and_pid_layout \
+    find='    if !has_cursor_subscriptions(&state_dir)? {' \
     replace='    if false {'
 
 mutation "P4  require_cursor_if_requested skips missing cursor check" \

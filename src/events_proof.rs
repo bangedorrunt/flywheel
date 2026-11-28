@@ -278,57 +278,37 @@ pub fn collect_delivery_ids(path: &Path) -> Result<Vec<String>> {
 }
 
 fn verify_agy_bridge(seat_dir: &Path, require_cursor: bool) -> Result<DeliveryReceipt> {
-    let status_path = seat_dir.join("data/status.json");
-    let doc = read_json_file(&status_path)?;
-
-    if doc.get("degraded").and_then(Value::as_bool) == Some(true) {
-        bail!("agy_bridge status is degraded: {}", status_path.display());
-    }
-    let failing = doc.get("failing").and_then(Value::as_u64).ok_or_else(|| {
-        anyhow!(
-            "agy_bridge missing failing count: {}",
-            status_path.display()
-        )
-    })?;
-    if failing > 0 {
-        bail!(
-            "agy_bridge has failing watches ({failing}): {}",
-            status_path.display()
-        );
-    }
-    let pid = doc
+    let state_dir = seat_dir.join("state");
+    let marker_path = state_dir.join("load-marker.json");
+    let marker = read_json_file(&marker_path)
+        .with_context(|| format!("agy_bridge load marker: {}", marker_path.display()))?;
+    let pid = marker
         .get("pid")
         .and_then(Value::as_u64)
-        .filter(|&p| p > 0)
-        .ok_or_else(|| anyhow!("agy_bridge missing live pid: {}", status_path.display()))?;
-
-    let top_watching = doc.get("watching").and_then(Value::as_u64).unwrap_or(0);
-    let conv_watching = doc
-        .get("conversations")
-        .and_then(Value::as_object)
-        .is_some_and(|convs| {
-            convs
-                .values()
-                .any(|c| c.get("watching").and_then(Value::as_u64).unwrap_or(0) > 0)
-        });
-    if top_watching == 0 && !conv_watching {
+        .filter(|&pid| pid > 0)
+        .ok_or_else(|| {
+            anyhow!(
+                "agy_bridge load marker {} has no live pid",
+                marker_path.display()
+            )
+        })?;
+    if !crate::daemon::process_alive(pid as u32) {
+        bail!("agy_bridge load marker pid {pid} is not alive");
+    }
+    if !has_cursor_subscriptions(&state_dir)? {
         bail!(
-            "agy_bridge reports zero watching subscriptions: {}",
-            status_path.display()
+            "agy_bridge has no subscribed watches in {}",
+            state_dir.display()
         );
     }
-
-    let cursor = select_cursor(
-        "agy_bridge",
-        &all_cursors_in_dir(&seat_dir.join("state"))?,
-        require_cursor,
-    )?;
+    let rows = all_cursors_in_dir(&state_dir)?;
+    let cursor = select_cursor("agy_bridge", &rows, require_cursor)?;
     Ok(DeliveryReceipt {
         plugin: "agy_bridge".to_string(),
-        path: status_path.display().to_string(),
+        path: marker_path.display().to_string(),
         pid: Some(pid),
         cursor,
-        detail: format!("pid={pid}, watching={top_watching}"),
+        detail: format!("pid={pid}, subscriptions={}", rows.len()),
     })
 }
 
@@ -507,6 +487,21 @@ fn verify_opencode_inline(seat_dir: &Path, require_cursor: bool) -> Result<Deliv
 
 fn verify_pi_extension(seat_dir: &Path, require_cursor: bool) -> Result<DeliveryReceipt> {
     let state_dir = seat_dir.join("state");
+    let marker_path = state_dir.join("load-marker.json");
+    let marker = read_json_file(&marker_path)?;
+    let pid = marker
+        .get("pid")
+        .and_then(Value::as_u64)
+        .filter(|&pid| pid > 0)
+        .ok_or_else(|| {
+            anyhow!(
+                "pi_extension load marker {} has no live plugin pid",
+                marker_path.display()
+            )
+        })?;
+    if !crate::daemon::process_alive(pid as u32) {
+        bail!("pi_extension load marker pid {pid} is not alive");
+    }
     let legacy_file = state_dir.join("flywheel-events.json");
     if legacy_file.is_file() {
         let doc = read_json_file(&legacy_file)?;
@@ -524,7 +519,7 @@ fn verify_pi_extension(seat_dir: &Path, require_cursor: bool) -> Result<Delivery
         return Ok(DeliveryReceipt {
             plugin: "pi_extension".to_string(),
             path: legacy_file.display().to_string(),
-            pid: None,
+            pid: Some(pid),
             cursor,
             detail: format!("subscriptionId={sub_id}"),
         });
@@ -556,7 +551,7 @@ fn verify_pi_extension(seat_dir: &Path, require_cursor: bool) -> Result<Delivery
     Ok(DeliveryReceipt {
         plugin: "pi_extension".to_string(),
         path: state_dir.display().to_string(),
-        pid: None,
+        pid: Some(pid),
         cursor,
         detail: "pi SessionState active".to_string(),
     })
@@ -623,6 +618,7 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let seat = dir.path().join("pi");
         write_version_one_cursors(&seat);
+        write_pi_load_marker(&seat, std::process::id());
         assert!(
             verify_plugin_delivery_record("pi_extension", &seat, false).is_ok(),
             "subscribed watches count as connected even at cursor 0"
@@ -662,17 +658,10 @@ mod tests {
     fn agy_verifier_reads_the_real_version_one_cursors_file() {
         let dir = TempDir::new().unwrap();
         let seat = dir.path().join("agy");
-        write_version_one_cursors(&seat);
-        fs::create_dir_all(seat.join("data")).unwrap();
-        fs::write(
-            seat.join("data/status.json"),
-            json!({"version":1,"pid":9001,"watching":2,"failing":0,"degraded":false,"conversations":{}})
-                .to_string(),
-        )
-        .unwrap();
+        write_agy_layout(&seat, std::process::id(), "0");
         assert!(
             verify_plugin_delivery_record("agy_bridge", &seat, false).is_ok(),
-            "agy status plus a real cursors file is connected"
+            "a subscribed watch at cursor 0 is connected"
         );
         assert!(verify_plugin_delivery_record("agy_bridge", &seat, true).is_err());
     }
@@ -681,73 +670,13 @@ mod tests {
     fn agy_verifier_enforces_pid_health_watch_and_optional_cursor() {
         let dir = TempDir::new().unwrap();
         let seat = dir.path();
-        fs::create_dir_all(seat.join("data")).unwrap();
 
-        let status = seat.join("data/status.json");
-        fs::write(
-            &status,
-            json!({
-                "version": 1, "pid": 111, "watching": 1, "failing": 1, "degraded": false,
-                "conversations": {}
-            })
-            .to_string(),
-        )
-        .unwrap();
+        write_agy_layout(seat, 9_999_999, "cursor-1");
         assert!(verify_plugin_delivery_record("agy_bridge", seat, false).is_err());
 
-        fs::write(
-            &status,
-            json!({
-                "version": 1, "pid": 111, "watching": 1, "failing": 0, "degraded": true,
-                "conversations": {}
-            })
-            .to_string(),
-        )
-        .unwrap();
-        assert!(verify_plugin_delivery_record("agy_bridge", seat, false).is_err());
-
-        fs::write(
-            &status,
-            json!({
-                "version": 1, "pid": 0, "watching": 1, "failing": 0, "degraded": false,
-                "conversations": {}
-            })
-            .to_string(),
-        )
-        .unwrap();
-        assert!(verify_plugin_delivery_record("agy_bridge", seat, false).is_err());
-
-        fs::write(
-            &status,
-            json!({
-                "version": 1, "pid": 9001, "watching": 0, "failing": 0, "degraded": false,
-                "conversations": {}
-            })
-            .to_string(),
-        )
-        .unwrap();
-        assert!(verify_plugin_delivery_record("agy_bridge", seat, false).is_err());
-
-        fs::write(
-            &status,
-            json!({
-                "version": 1, "pid": 9001, "watching": 1, "failing": 0, "degraded": false,
-                "conversations": {}
-            })
-            .to_string(),
-        )
-        .unwrap();
-        assert!(verify_plugin_delivery_record("agy_bridge", seat, false).is_ok());
-        assert!(verify_plugin_delivery_record("agy_bridge", seat, true).is_err());
-
-        fs::create_dir_all(seat.join("state")).unwrap();
-        fs::write(
-            seat.join("state/conv1.cursors.json"),
-            json!({ "toron:mail": "cursor-1" }).to_string(),
-        )
-        .unwrap();
+        write_agy_layout(seat, std::process::id(), "cursor-1");
         let ok = verify_plugin_delivery_record("agy_bridge", seat, true).unwrap();
-        assert_eq!(ok.pid, Some(9001));
+        assert_eq!(ok.pid, Some(u64::from(std::process::id())));
         assert_eq!(ok.cursor.as_deref(), Some("cursor-1"));
     }
 
@@ -811,6 +740,7 @@ mod tests {
         // pi
         let pi = dir.path().join("pi");
         fs::create_dir_all(pi.join("state")).unwrap();
+        write_pi_load_marker(&pi, std::process::id());
         fs::write(
             pi.join("state/flywheel-events.json"),
             json!({ "subscriptionId": "", "cursor": "1" }).to_string(),
@@ -976,6 +906,24 @@ mod tests {
                     )
                     .unwrap();
                 }
+                if plugin == "agy_bridge" {
+                    fs::create_dir_all(seat.join("state")).unwrap();
+                    fs::write(
+                        seat.join("state/load-marker.json"),
+                        json!({"package":"agy-mcp-events","pid":std::process::id(),"ppid":std::process::id()})
+                            .to_string(),
+                    )
+                    .unwrap();
+                }
+                if plugin == "pi_extension" {
+                    fs::create_dir_all(seat.join("state")).unwrap();
+                    fs::write(
+                        seat.join("state/load-marker.json"),
+                        json!({"package":"pi-mcp-events","version":"0.2.0","rev":"abc1234","pid":std::process::id(),"ppid":std::process::id()})
+                            .to_string(),
+                    )
+                    .unwrap();
+                }
                 if order == 0 {
                     write_cursors(&seat, "a-zero.cursors.json", "urgent", "0");
                     write_cursors(&seat, "z-delivered.cursors.json", "normal", "142");
@@ -992,6 +940,24 @@ mod tests {
             }
 
             let seat = dir.path().join(format!("{plugin}-both-zero"));
+            if plugin == "agy_bridge" {
+                fs::create_dir_all(seat.join("state")).unwrap();
+                fs::write(
+                    seat.join("state/load-marker.json"),
+                    json!({"package":"agy-mcp-events","pid":std::process::id(),"ppid":std::process::id()})
+                        .to_string(),
+                )
+                .unwrap();
+            }
+            if plugin == "pi_extension" {
+                fs::create_dir_all(seat.join("state")).unwrap();
+                fs::write(
+                    seat.join("state/load-marker.json"),
+                    json!({"package":"pi-mcp-events","version":"0.2.0","rev":"abc1234","pid":std::process::id(),"ppid":std::process::id()})
+                        .to_string(),
+                )
+                .unwrap();
+            }
             if plugin == "claude_plugin" {
                 fs::create_dir_all(seat.join("state")).unwrap();
                 fs::write(
@@ -1010,6 +976,9 @@ mod tests {
                 )
                 .unwrap();
             }
+            if plugin == "pi_extension" {
+                write_pi_load_marker(&seat, std::process::id());
+            }
             write_cursors(&seat, "a-zero.cursors.json", "urgent", "0");
             write_cursors(&seat, "z-zero.cursors.json", "normal", "0");
             let err = verify_plugin_delivery_record(plugin, &seat, true)
@@ -1017,6 +986,100 @@ mod tests {
                 .to_string();
             assert!(err.contains("urgent") && err.contains("normal"), "{err}");
         }
+    }
+
+    fn write_agy_layout(seat: &Path, pid: u32, cursor: &str) {
+        let state = seat.join("state");
+        fs::create_dir_all(&state).unwrap();
+        fs::write(
+            state.join("bbf30d5d.json.cursors.json"),
+            json!({"version":1,"cursors":[["[\"watch\",\"toron\",{},\"push\"]", cursor]]})
+                .to_string(),
+        )
+        .unwrap();
+        fs::write(
+            state.join("load-marker.json"),
+            json!({"package":"agy-mcp-events","pid":pid,"ppid":std::process::id()}).to_string(),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn agy_verifier_reads_the_real_cursor_and_pid_layout() {
+        let dir = TempDir::new().unwrap();
+        let seat = dir.path().join("agy");
+        write_agy_layout(&seat, std::process::id(), "0");
+        let receipt = verify_plugin_delivery_record("agy_bridge", &seat, false).unwrap();
+        assert_eq!(receipt.pid, Some(u64::from(std::process::id())));
+        assert!(verify_plugin_delivery_record("agy_bridge", &seat, true).is_err());
+
+        write_agy_layout(&seat, std::process::id(), "142");
+        let receipt = verify_plugin_delivery_record("agy_bridge", &seat, true).unwrap();
+        assert_eq!(receipt.cursor.as_deref(), Some("142"));
+
+        write_agy_layout(&seat, 9_999_999, "142");
+        let err = verify_plugin_delivery_record("agy_bridge", &seat, true)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("not alive"), "{err}");
+
+        write_agy_layout(&seat, std::process::id(), "142");
+        fs::remove_file(seat.join("state/bbf30d5d.json.cursors.json")).unwrap();
+        let err = verify_plugin_delivery_record("agy_bridge", &seat, false)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("no subscribed"), "{err}");
+
+        write_agy_layout(&seat, std::process::id(), "142");
+        fs::remove_file(seat.join("state/load-marker.json")).unwrap();
+        let err = verify_plugin_delivery_record("agy_bridge", &seat, false)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("load marker"), "{err}");
+    }
+
+    fn write_pi_load_marker(seat: &Path, pid: u32) {
+        let state = seat.join("state");
+        fs::create_dir_all(&state).unwrap();
+        fs::write(
+            state.join("load-marker.json"),
+            json!({
+                "package": "pi-mcp-events", "version": "0.2.0", "rev": "abc1234",
+                "pid": pid, "ppid": std::process::id()
+            })
+            .to_string(),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn pi_receipt_carries_the_live_load_marker_pid() {
+        let dir = TempDir::new().unwrap();
+        let seat = dir.path().join("pi");
+        write_pi_load_marker(&seat, std::process::id());
+        fs::write(
+            seat.join("state/flywheel-events.json"),
+            json!({ "subscriptionId": "sub-pi", "cursor": "1" }).to_string(),
+        )
+        .unwrap();
+        let receipt = verify_plugin_delivery_record("pi_extension", &seat, false).unwrap();
+        assert_eq!(receipt.pid, Some(u64::from(std::process::id())));
+
+        write_pi_load_marker(&seat, 9_999_999);
+        let err = verify_plugin_delivery_record("pi_extension", &seat, false)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("not alive"), "{err}");
+
+        fs::write(
+            seat.join("state/load-marker.json"),
+            json!({ "package": "pi-mcp-events", "rev": "abc1234" }).to_string(),
+        )
+        .unwrap();
+        let err = verify_plugin_delivery_record("pi_extension", &seat, false)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("no live plugin pid"), "{err}");
     }
 
     #[test]
