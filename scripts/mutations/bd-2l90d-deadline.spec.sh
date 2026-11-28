@@ -8,6 +8,7 @@ TEST_FILTER=(
     busy_pane_defers_with_the_wake_event_id
     prompt_refused_keeps_the_agy_wake_id_through_the_host
     armed_events_ack_deadline_fires_without_a_sweep
+    events_door_pins_cover_a_bridge_only_seat_not_a_codex_seat
 )
 
 mutation "M1 host ignores the armed events-ack deadline" \
@@ -21,6 +22,12 @@ mutation "M2 busy-pane deferral drops the wake event id" \
     expect=busy_pane_defers_with_the_wake_event_id \
     find='        inner.queue.push_back((pin.into(), line.into(), event_id));' \
     replace='        inner.queue.push_back((pin.into(), line.into(), None));'
+
+mutation "M5 events-door filter admits a codex seat" \
+    file=src/doorbell_host.rs \
+    expect=events_door_pins_cover_a_bridge_only_seat_not_a_codex_seat \
+    find='            if harness.is_some_and(crate::harness_registry::is_events_door_pin) {' \
+    replace='            if true {'
 
 mutation "M4 enqueued wakes are never stamped" \
     file=src/doorbell_host.rs \

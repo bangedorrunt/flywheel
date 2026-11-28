@@ -498,6 +498,37 @@ impl RtHost {
             .collect()
     }
 
+    /// Events-door pins beyond the spawn registry: panes named by toron's
+    /// identity bridge, with the harness read from the registry or the
+    /// project's agent-names file. A bridge-only seat still gets its stamp.
+    pub(crate) fn events_door_pins_for(
+        registry: &[state::SpawnEntry],
+        named: &[state::SpawnEntry],
+        bridged_pins: &[String],
+    ) -> std::collections::BTreeSet<String> {
+        let mut out = Self::events_door_pins_from_registry(registry);
+        for pin in bridged_pins {
+            let harness = registry
+                .iter()
+                .chain(named.iter())
+                .find(|entry| entry.mail_identity.as_deref() == Some(pin.as_str()))
+                .and_then(|entry| entry.harness.as_deref());
+            if harness.is_some_and(crate::harness_registry::is_events_door_pin) {
+                out.insert(pin.clone());
+            }
+        }
+        out
+    }
+
+    fn events_door_pins(&self) -> std::collections::BTreeSet<String> {
+        let registry = state::load_spawn_registry(&self.project);
+        let named = state::load_agent_names(&crate::project_dir(&self.cfg, &self.project));
+        let bridged = self.live_pins().unwrap_or_default();
+        let mut out = self.model.doorbell.events_door_pins.clone();
+        out.extend(Self::events_door_pins_for(&registry, &named, &bridged));
+        out
+    }
+
     pub fn new(
         cfg: Config,
         project: &str,
@@ -1448,7 +1479,11 @@ impl RtHost {
     /// pure core cannot read a clock, and an inbox row may carry no stamp.
     fn stamp_enqueued(&mut self) {
         let now_us = self.clock.now_micros();
-        for wakes in self.model.doorbell.queues.values_mut() {
+        let events_pins = self.events_door_pins();
+        for (pin, wakes) in self.model.doorbell.queues.iter_mut() {
+            if !events_pins.contains(pin) {
+                continue;
+            }
             for wake in wakes {
                 if wake.created_us.unwrap_or(0) == 0 {
                     wake.created_us = Some(now_us);
@@ -5643,6 +5678,34 @@ mod events_pump_arming_tests {
         }
     }
 
+    #[test]
+    fn events_door_pins_cover_a_bridge_only_seat_not_a_codex_seat() {
+        let registry: Vec<crate::state::SpawnEntry> = Vec::new();
+        let named = vec![
+            crate::state::SpawnEntry::profiled(
+                "p1",
+                "name-a",
+                "role",
+                "claude",
+                Some("TanDune".into()),
+            ),
+            crate::state::SpawnEntry::profiled(
+                "p2",
+                "name-b",
+                "role",
+                "codex",
+                Some("GrayBluff".into()),
+            ),
+        ];
+        let bridged = vec!["TanDune".to_string(), "GrayBluff".to_string()];
+        let pins = super::RtHost::events_door_pins_for(&registry, &named, &bridged);
+        assert!(
+            pins.contains("TanDune"),
+            "bridge-only events seat: {pins:?}"
+        );
+        assert!(!pins.contains("GrayBluff"), "codex seat has no events door");
+    }
+
     #[tokio::test(start_paused = true)]
     async fn armed_events_ack_deadline_fires_without_a_sweep() {
         use doorbell_core::EVENTS_ACK_BOUND_US;
@@ -5669,6 +5732,11 @@ mod events_pump_arming_tests {
             host.ack_deadline_notify(),
             Arc::clone(&clock),
         );
+        // The events seat is live even though the spawn registry has no row.
+        host.model
+            .doorbell
+            .events_door_pins
+            .insert("TanDune".into());
 
         let line = crate::doorbell::deferred_wake_line_for("ack-timer", "TanDune");
         doorbell_rt::Host::tick(
@@ -5682,6 +5750,23 @@ mod events_pump_arming_tests {
         assert_eq!(
             host.next_events_ack_deadline_us(),
             Some(base + EVENTS_ACK_BOUND_US as i64)
+        );
+
+        // A seat with no events client must never be stamped or ack-ringed.
+        let other_line = crate::doorbell::deferred_wake_line_for("ack-timer", "GrayBluff");
+        doorbell_rt::Host::tick(
+            &mut host,
+            &doorbell_rt::BrainMsg::PromptRefused {
+                pin: "GrayBluff".into(),
+                line: other_line,
+                event_id: Some("evt-no-events".into()),
+            },
+        );
+        assert!(
+            host.model.doorbell.queues["GrayBluff"]
+                .iter()
+                .all(|wake| wake.created_us.is_none()),
+            "non-events seat must not get a deadline stamp"
         );
 
         // No Sweep is sent. Advance only the timer's own duration.
