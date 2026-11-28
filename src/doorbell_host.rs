@@ -57,6 +57,22 @@ struct PendingExpiryRead {
     has_pane: bool,
 }
 
+/// One wake per expiry decision. An id-less wake must NOT collapse onto the
+/// generic line core: two mails render the same line, so mail2 after mail1's
+/// read verdict would be swallowed by the empty-key dedupe (bd-2l90d live).
+fn expiry_key(pin: &str, wake: &doorbell_core::QueuedWake) -> String {
+    if let Some(id) = wake.event_id.as_deref().filter(|id| !id.is_empty()) {
+        return id.to_string();
+    }
+    if let Some(mid) = wake.mid.as_deref().filter(|mid| !mid.is_empty()) {
+        return mid.to_string();
+    }
+    if !wake.key.is_empty() {
+        return wake.key.clone();
+    }
+    format!("{pin}|{}|{}", wake.core, wake.created_us.unwrap_or(0))
+}
+
 /// bd-8uozb: backoff between push re-arm attempts (2/4/8/16/32 s, capped).
 pub(crate) fn push_rearm_backoff(failures: u32) -> Duration {
     Duration::from_secs(2u64 << failures.min(4))
@@ -376,6 +392,10 @@ pub struct RtHost {
     pending_expiry_reads: std::collections::BTreeMap<String, PendingExpiryRead>,
     /// Test-visible count of plane reads made to resolve live pins.
     plane_reads: Arc<std::sync::atomic::AtomicUsize>,
+    /// Test-only plane override: the sandbox has no multiplexer, so a replay
+    /// can name the seat that still has a pane after its events client dies.
+    #[cfg(test)]
+    live_pins_override: Option<Vec<String>>,
     /// Pins already audited as unclassifiable (one loud row per pin).
     unclassified_events_pins: std::collections::BTreeSet<String>,
     /// bd-2l90d: earliest pending events-ack deadline. Shared with the runner
@@ -678,6 +698,8 @@ impl RtHost {
             deferred_seen: std::collections::BTreeMap::new(),
             pending_expiry_reads: std::collections::BTreeMap::new(),
             plane_reads: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            #[cfg(test)]
+            live_pins_override: None,
             unclassified_events_pins: std::collections::BTreeSet::new(),
             ack_deadline: Arc::new(Mutex::new(None)),
             ack_deadline_notify: Arc::new(tokio::sync::Notify::new()),
@@ -706,6 +728,12 @@ impl RtHost {
         reader: impl Fn(&str) -> Option<crate::doorbell::PullCursor> + Send + Sync + 'static,
     ) -> Self {
         self.pull_cursor = Some(Arc::new(reader));
+        self
+    }
+
+    #[cfg(test)]
+    pub fn with_live_pins(mut self, pins: &[&str]) -> Self {
+        self.live_pins_override = Some(pins.iter().map(|p| p.to_string()).collect());
         self
     }
 
@@ -749,17 +777,13 @@ impl RtHost {
     /// per-message bookkeeping. FactMiss keeps today's path: the final match
     /// in tick still renders it as Effect::Audit for the rt journal.
     ///
-    /// The deferral trail also stays on the rt journal: `doorbell why` folds
-    /// those rows to explain a wake that did not ring now, and an audit the
-    /// journal never saw cannot be explained.
+    /// Every audit stays on the rt journal: `doorbell why` folds those rows to
+    /// explain a wake that did not ring now. An audit the journal never saw is
+    /// a silent enqueue or a silent drop (bd-2l90d live: the deferral trail was
+    /// missing because only three audit kinds survived this filter).
     fn run_durable_audit(&mut self, cmds: Vec<workspace::Cmd>) -> Vec<workspace::Cmd> {
         let mut rest = Vec::with_capacity(cmds.len());
         for cmd in cmds {
-            let journaled = matches!(
-                &cmd,
-                workspace::Cmd::Audit { kind, .. }
-                    if matches!(kind.as_str(), "deferred" | "drained" | "queued")
-            );
             if !matches!(cmd, workspace::Cmd::Audit { .. }) {
                 rest.push(cmd);
                 continue;
@@ -778,9 +802,7 @@ impl RtHost {
                 ),
             };
             self.model = next;
-            if journaled {
-                rest.push(cmd);
-            }
+            rest.push(cmd);
         }
         rest
     }
@@ -1703,13 +1725,17 @@ impl RtHost {
             }
             let mut keep = Vec::new();
             for wake in wakes.drain(..) {
-                let id = wake.event_id.clone().unwrap_or_default();
-                let key = if !id.is_empty() {
-                    id.clone()
-                } else {
-                    format!("{pin}|{}", wake.core)
-                };
+                let key = expiry_key(pin, &wake);
                 if self.deferred_expired.contains(&key) {
+                    out.push(Effect::Audit {
+                        kind: "deferred_ack_expired_dropped".into(),
+                        pin: pin.clone(),
+                        detail: serde_json::json!({
+                            "id": wake.event_id,
+                            "mid": wake.mid,
+                            "why": "wake was already expired; not re-ringed"
+                        }),
+                    });
                     continue;
                 }
                 let (age_us, clock_source) = match wake.created_us.filter(|v| *v > 0) {
@@ -1771,11 +1797,7 @@ impl RtHost {
         for parked in pending.wakes {
             let wake = parked.wake;
             let id = wake.event_id.clone().unwrap_or_default();
-            let key = if !id.is_empty() {
-                id.clone()
-            } else {
-                format!("{pin}|{}", wake.core)
-            };
+            let key = expiry_key(pin, &wake);
             let mut identities = vec![id.as_str(), wake.key.as_str()];
             if let Some(mid) = wake.mid.as_deref() {
                 identities.push(mid);
@@ -1794,6 +1816,7 @@ impl RtHost {
                     pin: pin.to_string(),
                     detail: serde_json::json!({
                         "id": id,
+                        "mid": wake.mid,
                         "why": "fresh cursor answer shows toron next already pulled the mail"
                     }),
                 });
@@ -1804,7 +1827,7 @@ impl RtHost {
                 out.push(Effect::Audit {
                     kind: "deferred_ack_expired_claimed".into(),
                     pin: pin.to_string(),
-                    detail: serde_json::json!({"id": id, "why": "native path already claimed the event"}),
+                    detail: serde_json::json!({"id": id, "mid": wake.mid, "why": "native path already claimed the event"}),
                 });
                 continue;
             }
@@ -1850,7 +1873,8 @@ impl RtHost {
             kind: "deferred_ack_expired".into(),
             pin: pin.to_string(),
             detail: serde_json::json!({
-                "id": id, "age_us": age_us, "clock": clock_source, "reason": reason
+                "id": id, "mid": wake.mid, "age_us": age_us, "clock": clock_source,
+                "reason": reason
             }),
         });
         if has_pane {
@@ -1915,6 +1939,10 @@ impl Host for RtHost {
     }
 
     fn live_pins(&self) -> Option<Vec<String>> {
+        #[cfg(test)]
+        if let Some(pins) = &self.live_pins_override {
+            return Some(pins.clone());
+        }
         self.plane_reads
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let backend = crate::backend::multiplexer_backend(&self.cfg).ok()?;
@@ -6732,6 +6760,143 @@ mod events_pump_arming_tests {
                 .any(|effect| matches!(effect, doorbell_rt::Effect::Prompt { .. })),
             "one mail, one turn: {decided:?}"
         );
+    }
+
+    /// Replay of the 9b58a739 live run (MagentaBluff 15:30-15:32): mail1 is
+    /// pulled and must not ring, then the client dies and mail2 arrives with
+    /// the same generic wake line. On 9b58a739 both wakes keyed on the empty
+    /// event id + line core, so mail1's read verdict swallowed mail2 — no
+    /// fallback ring. This test goes RED there.
+    #[test]
+    fn mail2_after_the_kill_rings_even_after_mail1_was_read() {
+        use crate::authority::Clock;
+        use doorbell_core::EVENTS_ACK_BOUND_US;
+
+        let (mut host, _tmp) = ack_host();
+        let clock = std::sync::Arc::new(MovingClock::new(1_700_000_000_000_000));
+        host = host.with_clock(clock.clone());
+        // The pane survives the client kill; only the events client is gone.
+        host = host.with_live_pins(&["MagentaBluff"]);
+        host.model
+            .doorbell
+            .events_door_pins
+            .insert("MagentaBluff".into());
+        let mid1 = "a".repeat(64);
+        let mid2 = "b".repeat(64);
+        let row = |mid: &str, at: i64| {
+            serde_json::json!({
+                "id": mid, "created_ts_us": at,
+                "tags": [["mid", mid]], "importance": "normal", "subject": "pos-live-1"
+            })
+        };
+
+        // mail1: inbox fetch is the live enqueue path (no Watch line after the
+        // client is gone), and it carries only the mid, no bus event id.
+        let t1 = clock.now_micros();
+        doorbell_rt::Host::tick(
+            &mut host,
+            &doorbell_rt::BrainMsg::InboxFetched {
+                pin: "MagentaBluff".into(),
+                rows: vec![row(&mid1, t1)],
+            },
+        );
+        assert_eq!(
+            host.model.doorbell.queues["MagentaBluff"][0].mid.as_deref(),
+            Some(mid1.as_str()),
+            "the live inbox path must carry the mid"
+        );
+
+        clock.advance(EVENTS_ACK_BOUND_US as i64 + 1);
+        let asks = doorbell_rt::Host::tick(
+            &mut host,
+            &doorbell_rt::BrainMsg::EventsAckDeadline {
+                now_us: clock.now_unix(),
+            },
+        );
+        assert!(
+            asks.iter().any(|effect| matches!(
+                effect,
+                doorbell_rt::Effect::ReadToronCursor { pin } if pin == "MagentaBluff"
+            )),
+            "mail1 must ask: {asks:?}"
+        );
+        let read = doorbell_rt::Host::tick(
+            &mut host,
+            &doorbell_rt::BrainMsg::ToronCursor {
+                pin: "MagentaBluff".into(),
+                cursor_us: Some(t1 + 1),
+                cursor_ids: vec![mid1.clone()],
+                read_at_secs: clock.now_unix(),
+            },
+        );
+        assert!(is_audit(&read, "deferred_ack_expired_read"));
+        assert!(
+            !read
+                .iter()
+                .any(|effect| matches!(effect, doorbell_rt::Effect::Prompt { .. })),
+            "mail1 was pulled: {read:?}"
+        );
+
+        // Client killed; mail2 arrives with the same generic line, new mid.
+        clock.advance(2_000_000);
+        let t2 = clock.now_micros();
+        doorbell_rt::Host::tick(
+            &mut host,
+            &doorbell_rt::BrainMsg::InboxFetched {
+                pin: "MagentaBluff".into(),
+                rows: vec![row(&mid2, t2)],
+            },
+        );
+        assert!(
+            host.model.doorbell.queues["MagentaBluff"]
+                .iter()
+                .any(|w| w.mid.as_deref() == Some(mid2.as_str())),
+            "mail2 must be enqueued, not swallowed by mail1's read key: {:?}",
+            host.model.doorbell.queues
+        );
+
+        clock.advance(EVENTS_ACK_BOUND_US as i64 + 1);
+        let asks2 = doorbell_rt::Host::tick(
+            &mut host,
+            &doorbell_rt::BrainMsg::EventsAckDeadline {
+                now_us: clock.now_unix(),
+            },
+        );
+        assert!(
+            asks2.iter().any(|effect| matches!(
+                effect,
+                doorbell_rt::Effect::ReadToronCursor { pin } if pin == "MagentaBluff"
+            )),
+            "mail2 must ask too: {asks2:?}"
+        );
+        let ring = doorbell_rt::Host::tick(
+            &mut host,
+            &doorbell_rt::BrainMsg::ToronCursor {
+                pin: "MagentaBluff".into(),
+                cursor_us: Some(t2 - 1),
+                cursor_ids: Vec::new(),
+                read_at_secs: clock.now_unix(),
+            },
+        );
+        assert!(is_audit(&ring, "deferred_ack_expired"), "{ring:?}");
+        assert!(
+            ring.iter()
+                .any(|effect| matches!(effect, doorbell_rt::Effect::Prompt { .. })),
+            "an unread mail2 must ring after the kill: {ring:?}"
+        );
+    }
+
+    /// The deferral trail must reach the journal even when its audit kind is
+    /// not one of the three the durable edge used to let through.
+    #[test]
+    fn events_deferred_audit_reaches_the_rt_journal() {
+        let (mut host, _tmp) = ack_host();
+        let kept = host.run_durable_audit(vec![crate::workspace::Cmd::Audit {
+            kind: "events_deferred".into(),
+            pin: "MagentaBluff".into(),
+            detail: "mid=abcdef".into(),
+        }]);
+        assert_eq!(kept.len(), 1, "every audit must stay for the journal");
     }
 
     /// A cursor answer that never arrives fails toward ringing, with the

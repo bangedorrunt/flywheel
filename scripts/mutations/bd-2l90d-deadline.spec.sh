@@ -16,6 +16,8 @@ TEST_FILTER=(
     a_busy_p2p_handoff_carries_a_non_empty_wake_id
     a_non_due_wake_never_reads_the_pull_cursor
     the_sunny_dune_trace_never_rings_after_the_fresh_pull
+    mail2_after_the_kill_rings_even_after_mail1_was_read
+    events_deferred_audit_reaches_the_rt_journal
     a_plugin_claimed_bus_id_stops_the_deferral_ring
     an_unanswered_expiry_cursor_rings_with_a_timeout_reason
 )
@@ -118,3 +120,33 @@ mutation "M15 an unanswered expiry wait never times out to a ring" \
     expect=an_unanswered_expiry_cursor_rings_with_a_timeout_reason \
     find='                now_us.saturating_sub(pending.asked_us) >= EXPIRY_CURSOR_TIMEOUT_US' \
     replace='                false'
+
+
+mutation "M17 empty-id wakes collapse onto the line core again" \
+    file=src/doorbell_host.rs \
+    expect=mail2_after_the_kill_rings_even_after_mail1_was_read \
+    find='    if let Some(mid) = wake.mid.as_deref().filter(|mid| !mid.is_empty()) {
+        return mid.to_string();
+    }
+    if !wake.key.is_empty() {
+        return wake.key.clone();
+    }
+    format!("{pin}|{}|{}", wake.core, wake.created_us.unwrap_or(0))' \
+    replace='    format!("{pin}|{}", wake.core)'
+
+mutation "M18 the deferral audit is dropped from the journal again" \
+    file=src/doorbell_host.rs \
+    expect=events_deferred_audit_reaches_the_rt_journal \
+    find='            self.model = next;
+            rest.push(cmd);
+        }
+        rest' \
+    replace='            self.model = next;
+            if let crate::workspace::Cmd::Audit { kind, .. } = &cmd
+                && !matches!(kind.as_str(), "deferred" | "drained" | "queued")
+            {
+                continue;
+            }
+            rest.push(cmd);
+        }
+        rest'
