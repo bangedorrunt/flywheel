@@ -1638,6 +1638,31 @@ impl RtHost {
         self.ack_deadline_notify.notify_one();
     }
 
+    /// bd-2l90d: a handoff row carries the rumor id and stamp separately from
+    /// the bus event id. Restore both on the queued wake so the fresh-cursor
+    /// read can match the mid and age uses mail time, not local enqueue time.
+    fn stamp_deferred_mail(
+        &mut self,
+        pin: &str,
+        line: &str,
+        mail: &crate::doorbell::DeferredMailRef,
+    ) {
+        let core = doorbell_core::wake_key(line);
+        if let Some(wake) = self.model.doorbell.queues.get_mut(pin).and_then(|queue| {
+            queue
+                .iter_mut()
+                .rev()
+                .find(|w| w.core == core || (!w.key.is_empty() && w.key == mail.id))
+        }) {
+            if !mail.id.is_empty() {
+                wake.mid = Some(mail.id.clone());
+            }
+            if wake.created_us.is_none() {
+                wake.created_us = mail.created_us;
+            }
+        }
+    }
+
     /// bd-2l90d: a due deferral no longer decides from a synchronous cursor
     /// read. Ask through the journaled ReadToronCursor effect and park the
     /// wakes; only resolve_expiry_cursor (the fresh answer) or the answer
@@ -1751,7 +1776,11 @@ impl RtHost {
             } else {
                 format!("{pin}|{}", wake.core)
             };
-            let was_read = [id.as_str(), wake.key.as_str()]
+            let mut identities = vec![id.as_str(), wake.key.as_str()];
+            if let Some(mid) = wake.mid.as_deref() {
+                identities.push(mid);
+            }
+            let was_read = identities
                 .iter()
                 .any(|wanted| !wanted.is_empty() && cursor_ids.iter().any(|read| read == wanted))
                 || wake
@@ -2094,6 +2123,7 @@ impl Host for RtHost {
                         },
                     );
                     self.model = next;
+                    self.stamp_deferred_mail(&pin, &line, &mail);
                     if let Err(e) = crate::doorbell::journal_deferred_wake_mail(
                         &state_dir,
                         &self.workspace,
@@ -2137,6 +2167,7 @@ impl Host for RtHost {
                     },
                 );
                 self.model = next;
+                self.stamp_deferred_mail(&pin, &line, &mail);
                 if let Err(e) = crate::doorbell::journal_deferred_wake_mail(
                     &state_dir,
                     &self.workspace,
@@ -6547,12 +6578,16 @@ mod events_pump_arming_tests {
                 .any(|effect| matches!(effect, doorbell_rt::Effect::Prompt { .. })),
             "the wake must defer during the ack window: {arrival:?}"
         );
+        let queued = &host.model.doorbell.queues["SunnyDune"][0];
         assert_eq!(
-            host.model.doorbell.queues["SunnyDune"][0]
-                .event_id
-                .as_deref(),
+            queued.event_id.as_deref(),
+            Some("3623125620f407288ebd92c0993dd72fca3ce3573b204793154be728d90bdfc7"),
+            "the bus id stays on event_id so wake_rung can dedupe"
+        );
+        assert_eq!(
+            queued.mid.as_deref(),
             Some(mid),
-            "the deferral must carry the mid so cursor_ids can prove the pull"
+            "the mid rides beside it so cursor_ids can prove the pull"
         );
 
         // The reader is stale at ask time (before toron next), fresh after.
@@ -6623,6 +6658,79 @@ mod events_pump_arming_tests {
                 .iter()
                 .any(|effect| matches!(effect, doorbell_rt::Effect::Prompt { .. })),
             "a pulled mail must never ring: {decided:?}"
+        );
+    }
+
+    /// bd-2l90d: wake_rung claims the BUS event id. If the native path already
+    /// claimed it, the fallback deferral must not ring a second turn even
+    /// though a different mid is present for the pull-cursor read.
+    #[test]
+    fn a_plugin_claimed_bus_id_stops_the_deferral_ring() {
+        use doorbell_core::EVENTS_ACK_BOUND_US;
+
+        let (mut host, tmp) = ack_host();
+        let clock = super::fixed_clock();
+        let now = clock.now_micros();
+        let bus_id = "3623125620f407288ebd92c0993dd72fca3ce3573b204793154be728d90bdfc7";
+        let mid = "f69994d023ef82315e19a1435179882b4550983bf77a4a1743a762f3ab8d167e";
+        let watch = format!(
+            r#"{{"kind":9,"id":"{bus_id}","pubkey":"{}","created_at":{},"tags":[["p","{}"],["toron-kind","mail-delivered"],["mid","{mid}"],["ts_ms",{}]],"content":""}}"#,
+            "a".repeat(64),
+            now / 1_000_000,
+            "b".repeat(64),
+            now / 1_000,
+        );
+        host.model
+            .doorbell
+            .index
+            .insert_pin("SunnyDune".into(), Some("b".repeat(64)));
+        host.model
+            .doorbell
+            .events_door_pins
+            .insert("SunnyDune".into());
+        doorbell_rt::Host::tick(&mut host, &doorbell_rt::BrainMsg::Watch(watch));
+        assert!(crate::wake_rung::claim(tmp.path(), bus_id));
+        for wake in host
+            .model
+            .doorbell
+            .queues
+            .get_mut("SunnyDune")
+            .expect("queued")
+        {
+            wake.created_us = Some(now - EVENTS_ACK_BOUND_US as i64 - 1);
+        }
+
+        let asks = doorbell_rt::Host::tick(
+            &mut host,
+            &doorbell_rt::BrainMsg::EventsAckDeadline {
+                now_us: clock.now_unix(),
+            },
+        );
+        assert!(
+            asks.iter().any(|effect| matches!(
+                effect,
+                doorbell_rt::Effect::ReadToronCursor { pin } if pin == "SunnyDune"
+            )),
+            "expiry must ask: {asks:?}"
+        );
+        let decided = doorbell_rt::Host::tick(
+            &mut host,
+            &doorbell_rt::BrainMsg::ToronCursor {
+                pin: "SunnyDune".into(),
+                cursor_us: None,
+                cursor_ids: Vec::new(),
+                read_at_secs: clock.now_unix(),
+            },
+        );
+        assert!(
+            is_audit(&decided, "deferred_ack_expired_claimed"),
+            "the bus-id claim must stop the ring: {decided:?}"
+        );
+        assert!(
+            !decided
+                .iter()
+                .any(|effect| matches!(effect, doorbell_rt::Effect::Prompt { .. })),
+            "one mail, one turn: {decided:?}"
         );
     }
 

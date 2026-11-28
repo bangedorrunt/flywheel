@@ -824,6 +824,11 @@ pub struct QueuedWake {
     /// deferred/boot drain still claims the same marker (bd-ofa1s).
     #[serde(default)]
     pub event_id: Option<String>,
+    /// The mail id (mid) a watch/handoff carried. Separate from `event_id`:
+    /// wake_rung claims the BUS id, while toron's pull cursor records the mid.
+    /// bd-2l90d.
+    #[serde(default)]
+    pub mid: Option<String>,
     /// The message identity the producer could give: the inbox row's mail id,
     /// or the event id for a watch line. Empty when the producer has none — the
     /// CLI's refused-handoff line carries only text (bd-x3pqw).
@@ -881,6 +886,7 @@ impl QueuedWake {
             thread,
             line,
             event_id,
+            mid: None,
             count: 1,
             created_us: None,
             pin: String::new(),
@@ -904,6 +910,19 @@ fn tag_source(queue: &mut [QueuedWake], pin: &str, project: &str, created_us: Op
         wake.pin = pin.to_string();
         wake.project = project.to_string();
         wake.created_us = created_us;
+    }
+}
+
+/// Keep the mail id beside (not instead of) the bus event id: wake_rung needs
+/// the bus id, the pull-cursor read needs the mid (bd-2l90d).
+fn tag_mid(queue: &mut [QueuedWake], key: &str, mid: Option<&str>) {
+    if let Some(mid) = mid.filter(|m| !m.is_empty())
+        && let Some(wake) = queue
+            .iter_mut()
+            .rev()
+            .find(|w| !w.key.is_empty() && w.key == key)
+    {
+        wake.mid = Some(mid.to_string());
     }
 }
 
@@ -1580,11 +1599,9 @@ pub fn tick(model: &DoorbellModel, msg: &DoorbellMsg) -> (DoorbellModel, Vec<Doo
                             key.clone(),
                             queue_thread.clone(),
                             line_out.clone(),
-                            // bd-2l90d: the mid is the identity toron's pull
-                            // cursor records. Carrying the bus event id (or
-                            // nothing) here left the queue entry id-less, so
-                            // expiry could never match it in cursor_ids.
-                            Some(key.clone()),
+                            // wake_rung claims the BUS id: the native hint and
+                            // the fallback ring must share one marker.
+                            watch_id(line),
                             Some(us),
                         ),
                     );
@@ -2154,7 +2171,8 @@ fn defer_events_door_mail(
         return;
     }
     let queue = next.queues.entry(pin.clone()).or_default();
-    let fold = queue_line(queue, key, thread, line.clone(), event_id);
+    let fold = queue_line(queue, key.clone(), thread, line.clone(), event_id);
+    tag_mid(queue, &key, Some(&key));
     tag_source(queue, &pin, &project, created_us);
     actions.push(DoorbellAction::Audit {
         kind: match fold {
@@ -2457,6 +2475,7 @@ mod tests {
                 vec![QueuedWake {
                     kind: WakeKind::AtIdle,
                     event_id: Some("wake-1".into()),
+                    mid: None,
                     key: "wake-1".into(),
                     core: "mail".into(),
                     thread: None,
@@ -2581,6 +2600,7 @@ mod tests {
             vec![QueuedWake {
                 kind: WakeKind::AtIdle,
                 event_id: Some("wake-1".into()),
+                mid: None,
                 key: "wake-1".into(),
                 core: "mail".into(),
                 thread: None,

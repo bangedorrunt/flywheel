@@ -16,6 +16,7 @@ TEST_FILTER=(
     a_busy_p2p_handoff_carries_a_non_empty_wake_id
     a_non_due_wake_never_reads_the_pull_cursor
     the_sunny_dune_trace_never_rings_after_the_fresh_pull
+    a_plugin_claimed_bus_id_stops_the_deferral_ring
     an_unanswered_expiry_cursor_rings_with_a_timeout_reason
 )
 
@@ -98,12 +99,18 @@ mutation "M13 the fresh cursor answer cannot mark the wake read" \
     find='            if was_read {' \
     replace='            if false {'
 
-mutation "M14 the deferral drops the mid again" \
+mutation "M14 the deferral drops the mid" \
     file=crates/doorbell-core/src/lib.rs \
     expect=the_sunny_dune_trace_never_rings_after_the_fresh_pull \
-    find='                            Some(key.clone()),
+    find='    tag_mid(queue, &key, Some(&key));' \
+    replace='    tag_mid(queue, &key, None);'
+
+mutation "M16 the mid is swapped into event_id, losing the bus claim" \
+    file=crates/doorbell-core/src/lib.rs \
+    expect=a_plugin_claimed_bus_id_stops_the_deferral_ring \
+    find='                            watch_id(line),
                             Some(us),' \
-    replace='                            watch_id(line),
+    replace='                            Some(key.clone()),
                             Some(us),'
 
 mutation "M15 an unanswered expiry wait never times out to a ring" \

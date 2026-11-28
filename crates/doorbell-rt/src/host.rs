@@ -471,6 +471,7 @@ mod tests {
             vec![QueuedWake {
                 kind: WakeKind::AtIdle,
                 event_id: None,
+                mid: None,
                 key: String::new(),
                 core: String::new(),
                 thread: None,
