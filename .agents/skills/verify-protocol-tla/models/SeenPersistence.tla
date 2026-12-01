@@ -1,137 +1,191 @@
 ---- MODULE SeenPersistence ----
-\* MCP Events seen-persistence on one seat, two bridges (bd-events-plugins-uniform-05zl7).
-\* Rust/TS correspondence (../mcp-events, docs/plans/mcp-events-unify.md, docs/state-layout.md):
-\*   store-before-ack         persist event/seen/pending before cursor checkpoint/ack
-\*   seen bounded dedup       seen.json bounded set; restart reloads seen+cursors under lock
-\*   seat-shared lock         lock+seen prevent redelivery across two bridges on one seat
-\* Boundary: two bridges, one seat, small fixed event ids, crash/restart. Transport,
-\* fsync errors, cursor encoding, and seen eviction policy are abstracted; seen is bounded
-\* by MaxSeen. "Acked" is the durable cursor checkpoint. "Pending" is durably stored and
-\* awaiting delivery. "Delivered" is the volatile consumer effect lost on crash.
-EXTENDS Naturals, FiniteSets, TLC
+\* MCP Events seen-persistence on one seat (bd-events-plugins-uniform-05zl7).
+\* Rust/TS correspondence (../mcp-events packages/core/src/state/store.ts, docs/state-layout.md):
+\*   store-before-ack         storeBeforeAck: write pending, seen, then cursor under one lock
+\*   cursor at store          durable cursor advances in Store lock-hold, not at Ack; Ack drops pending
+\*   seen bounded FIFO        seen.json bounded FIFO; evict oldest when over max
+\*   restart reload           reload seen+cursors under lock; drop already-seen
+\*   seat-shared lock         lock+seen prevent redelivery across bridges on one seat
+\*   shared seen, per-watch   seen shared across watches; cursors per watch
+\* Boundary: small ordered event ids, crash/restart. Transport, fsync errors, cursor encoding
+\* abstracted; seen FIFO bounded by MaxSeen. Server streams in order per watch from durable
+\* cursor (reconnect at cursor). Bridges never skip events in watch stream; protocol gaps out
+\* of scope. Crash allowed between Store(seen+pending) and CursorWrite(cursor) in same lock hold.
+EXTENDS Naturals, FiniteSets, Sequences, TLC
 
-CONSTANTS Bridges, Events, MaxSeen, Bug
-\* Bug \in {"none", "ack-before-store", "no-lock"}.
-\* "none"             = store before ack; lock required for the seat critical section.
-\* "ack-before-store" = cursor checkpoint (ack) may be written before seen+pending store.
-\* "no-lock"          = two bridges may enter the critical section concurrently.
+CONSTANTS Bridges, Events, Watches, W1Events, W2Events, W1Watch, W2Watch, MaxSeen, Bug
+\* W1Events/W2Events partition Events; W1Watch/W2Watch are watch values in Watches.
+\* Bug \in {"none","ack-before-store","no-lock","no-cursor-check"}.
+\* "none"             = Store then CursorWrite; lock required; reconnect at durable cursor.
+\* "ack-before-store" = CursorWrite may happen before Store (cursor advances before durable store).
+\* "no-lock"          = bridges may enter critical section concurrently.
+\* "no-cursor-check"  = reconnect/scan ignores durable cursor (starts at 0).
 
-VARIABLES dSeen, dPending, dAcked, pc, ev, delivered, repeat, lock
+VARIABLES dSeenQ, dPending, dCursor, pc, ev, bw, delivered, repeat, lock, sp
 
-vars == <<dSeen, dPending, dAcked, pc, ev, delivered, repeat, lock>>
+vars == <<dSeenQ, dPending, dCursor, pc, ev, bw, delivered, repeat, lock, sp>>
+
+Range(seq) == {seq[i] : i \in DOMAIN seq}
+InSeen(e) == e \in Range(dSeenQ)
+MaxEvent == CHOOSE m \in Events : \A e \in Events : e <= m
+WOf == [e \in Events |-> IF e \in W1Events THEN W1Watch ELSE W2Watch]
 
 Init ==
-    /\ dSeen = {}
+    /\ dSeenQ = << >>
     /\ dPending = {}
-    /\ dAcked = {}
+    /\ dCursor = [w \in Watches |-> 0]
     /\ pc = [b \in Bridges |-> "idle"]
     /\ ev = [b \in Bridges |-> 0]
+    /\ bw = [b \in Bridges |-> CHOOSE w \in Watches : TRUE]
     /\ delivered = {}
     /\ repeat = FALSE
     /\ lock = "none"
+    /\ sp = [b \in Bridges |-> 0]
 
 CanEnter(b) == Bug = "no-lock" \/ lock = "none" \/ lock = b
 
-\* Bridge acquires seat lock and enters fetch phase.
-Acquire(b) ==
+AppendBounded(seq, e) ==
+    LET s1 == IF \E i \in DOMAIN seq : seq[i] = e THEN seq ELSE Append(seq, e)
+    IN IF Len(s1) > MaxSeen THEN SubSeq(s1, 2, Len(s1)) ELSE s1
+
+\* Acquire lock and connect stream for a watch at its durable cursor.
+Acquire(b, w) ==
     /\ pc[b] = "idle"
+    /\ w \in Watches
     /\ CanEnter(b)
     /\ lock' = IF Bug = "no-lock" THEN lock ELSE b
+    /\ bw' = [bw EXCEPT ![b] = w]
+    /\ sp' = [sp EXCEPT ![b] = IF Bug = "no-cursor-check" THEN 0 ELSE dCursor[w]]
     /\ pc' = [pc EXCEPT ![b] = "fetch"]
-    /\ UNCHANGED <<dSeen, dPending, dAcked, ev, delivered, repeat>>
+    /\ UNCHANGED <<dSeenQ, dPending, dCursor, ev, delivered, repeat>>
 
-\* Fetch an event not durably seen/acked. Without lock, two bridges can fetch same event.
+\* Fetch next in-order event for bridge's watch, not durably seen.
 Fetch(b, e) ==
     /\ pc[b] = "fetch"
     /\ CanEnter(b)
     /\ ev[b] = 0
-    /\ e \notin dSeen
-    /\ e \notin dAcked
+    /\ e = sp[b] + 1
+    /\ e \in Events
+    /\ WOf[e] = bw[b]
+    /\ ~InSeen(e)
     /\ ev' = [ev EXCEPT ![b] = e]
+    /\ sp' = [sp EXCEPT ![b] = e]
     /\ pc' = [pc EXCEPT ![b] = "fetched"]
-    /\ UNCHANGED <<dSeen, dPending, dAcked, delivered, repeat, lock>>
+    /\ UNCHANGED <<dSeenQ, dPending, dCursor, bw, delivered, repeat, lock>>
 
-\* Already-seen/acked event: drop and release.
-FetchDrop(b, e) ==
+\* Skip an event not belonging to this watch.
+FetchSkip(b, e) ==
     /\ pc[b] = "fetch"
     /\ CanEnter(b)
     /\ ev[b] = 0
-    /\ e \in dSeen \/ e \in dAcked
+    /\ e = sp[b] + 1
+    /\ e \in Events
+    /\ WOf[e] /= bw[b]
+    /\ sp' = [sp EXCEPT ![b] = e]
+    /\ IF e >= MaxEvent
+          THEN /\ pc' = [pc EXCEPT ![b] = "idle"]
+               /\ lock' = IF Bug = "no-lock" \/ lock /= b THEN lock ELSE "none"
+          ELSE /\ pc' = [pc EXCEPT ![b] = "fetch"]
+               /\ lock' = lock
+    /\ UNCHANGED <<dSeenQ, dPending, dCursor, ev, bw, delivered, repeat>>
+
+\* Already-seen in-order event: advance stream past it.
+FetchDropSeen(b, e) ==
+    /\ pc[b] = "fetch"
+    /\ CanEnter(b)
+    /\ ev[b] = 0
+    /\ e = sp[b] + 1
+    /\ e \in Events
+    /\ WOf[e] = bw[b]
+    /\ InSeen(e)
+    /\ sp' = [sp EXCEPT ![b] = e]
+    /\ IF e >= MaxEvent
+          THEN /\ pc' = [pc EXCEPT ![b] = "idle"]
+               /\ lock' = IF Bug = "no-lock" \/ lock /= b THEN lock ELSE "none"
+          ELSE /\ pc' = [pc EXCEPT ![b] = "fetch"]
+               /\ lock' = lock
+    /\ UNCHANGED <<dSeenQ, dPending, dCursor, ev, bw, delivered, repeat>>
+
+\* End of stream.
+FetchEnd(b) ==
+    /\ pc[b] = "fetch"
+    /\ CanEnter(b)
+    /\ ev[b] = 0
+    /\ sp[b] >= MaxEvent
     /\ pc' = [pc EXCEPT ![b] = "idle"]
     /\ lock' = IF Bug = "no-lock" \/ lock /= b THEN lock ELSE "none"
-    /\ UNCHANGED <<dSeen, dPending, dAcked, ev, delivered, repeat>>
+    /\ UNCHANGED <<dSeenQ, dPending, dCursor, ev, bw, delivered, repeat, sp>>
 
-\* Store-before-ack: persist seen+pending durably.
+\* Store: persist seen+pending under lock (before cursor write).
 Store(b) ==
     /\ pc[b] = "fetched"
     /\ CanEnter(b)
     /\ ev[b] /= 0
-    /\ Cardinality(dSeen) < MaxSeen \/ ev[b] \in dSeen
-    /\ dSeen' = dSeen \cup {ev[b]}
+    /\ dSeenQ' = AppendBounded(dSeenQ, ev[b])
     /\ dPending' = dPending \cup {ev[b]}
     /\ pc' = [pc EXCEPT ![b] = "stored"]
-    /\ UNCHANGED <<dAcked, ev, delivered, repeat, lock>>
+    /\ UNCHANGED <<dCursor, ev, bw, delivered, repeat, lock, sp>>
 
-\* Ack/checkpoint cursor. Correct only after store; broken path allows before store.
-Ack(b) ==
+\* CursorWrite: durable cursor advances in same lock hold. Crash allowed between Store and this.
+CursorWrite(b) ==
     /\ ev[b] /= 0
     /\ CanEnter(b)
     /\ IF Bug = "ack-before-store"
           THEN pc[b] = "fetched"
           ELSE pc[b] = "stored"
-    /\ dAcked' = dAcked \cup {ev[b]}
-    /\ pc' = [pc EXCEPT ![b] = "acked"]
-    /\ UNCHANGED <<dSeen, dPending, ev, delivered, repeat, lock>>
+    /\ dCursor' = [dCursor EXCEPT ![bw[b]] = IF ev[b] > @ THEN ev[b] ELSE @]
+    /\ pc' = [pc EXCEPT ![b] = "cursorWritten"]
+    /\ UNCHANGED <<dSeenQ, dPending, ev, bw, delivered, repeat, lock, sp>>
 
-\* Broken path: after ack-before-store, the bridge still persists seen+pending late.
-StoreAfterAck(b) ==
+\* Broken path: store after cursor write.
+StoreAfterCursorWrite(b) ==
     /\ Bug = "ack-before-store"
-    /\ pc[b] = "acked"
+    /\ pc[b] = "cursorWritten"
     /\ CanEnter(b)
     /\ ev[b] /= 0
-    /\ Cardinality(dSeen) < MaxSeen \/ ev[b] \in dSeen
-    /\ dSeen' = dSeen \cup {ev[b]}
+    /\ dSeenQ' = AppendBounded(dSeenQ, ev[b])
     /\ dPending' = dPending \cup {ev[b]}
-    /\ pc' = [pc EXCEPT ![b] = "stored-after-ack"]
-    /\ UNCHANGED <<dAcked, ev, delivered, repeat, lock>>
+    /\ pc' = [pc EXCEPT ![b] = "stored-after-cw"]
+    /\ UNCHANGED <<dCursor, ev, bw, delivered, repeat, lock, sp>>
 
-\* Deliver to consumer. Delivering the same event twice is a repeat.
+\* Deliver to consumer. Delivering same event twice is a repeat. Drops pending (ack).
 Deliver(b) ==
-    /\ pc[b] \in {"stored", "acked", "stored-after-ack"}
+    /\ pc[b] \in {"cursorWritten", "stored-after-cw"}
     /\ CanEnter(b)
     /\ ev[b] /= 0
     /\ repeat' = (repeat \/ ev[b] \in delivered)
     /\ delivered' = delivered \cup {ev[b]}
     /\ dPending' = dPending \ {ev[b]}
     /\ pc' = [pc EXCEPT ![b] = "done"]
-    /\ UNCHANGED <<dSeen, dAcked, ev, lock>>
+    /\ UNCHANGED <<dSeenQ, dCursor, ev, bw, lock, sp>>
 
-\* Release seat lock after work is done or dropped.
 Release(b) ==
     /\ pc[b] = "done"
     /\ pc' = [pc EXCEPT ![b] = "idle"]
     /\ ev' = [ev EXCEPT ![b] = 0]
     /\ lock' = IF Bug = "no-lock" \/ lock /= b THEN lock ELSE "none"
-    /\ UNCHANGED <<dSeen, dPending, dAcked, delivered, repeat>>
+    /\ UNCHANGED <<dSeenQ, dPending, dCursor, bw, delivered, repeat, sp>>
 
-\* Crash/restart: volatile bridge state is lost; durable seen/pending/acked survive.
-\* Volatile delivery effect is lost unless durably acked. Any seen-but-not-acked event
-\* becomes durably pending again so restart can replay it.
+\* Crash/restart: volatile state lost; durable seen/cursors survive. Delivered lost unless
+\* protected by its watch's durable cursor. Seen events at/after watch cursor become pending.
 Crash ==
     /\ pc' = [b \in Bridges |-> "idle"]
     /\ ev' = [b \in Bridges |-> 0]
     /\ lock' = "none"
-    /\ delivered' = delivered \cap dAcked
-    /\ dPending' = dPending \cup (dSeen \ dAcked)
-    /\ UNCHANGED <<dSeen, dAcked, repeat>>
+    /\ sp' = [b \in Bridges |-> 0]
+    /\ delivered' = {e \in delivered : e <= dCursor[WOf[e]]}
+    /\ dPending' = dPending \cup {e \in Range(dSeenQ) : e >= dCursor[WOf[e]]}
+    /\ UNCHANGED <<dSeenQ, dCursor, bw, repeat>>
 
 Next ==
-    \/ \E b \in Bridges : Acquire(b)
+    \/ \E b \in Bridges, w \in Watches : Acquire(b, w)
     \/ \E b \in Bridges, e \in Events : Fetch(b, e)
-    \/ \E b \in Bridges, e \in Events : FetchDrop(b, e)
+    \/ \E b \in Bridges, e \in Events : FetchSkip(b, e)
+    \/ \E b \in Bridges, e \in Events : FetchDropSeen(b, e)
+    \/ \E b \in Bridges : FetchEnd(b)
     \/ \E b \in Bridges : Store(b)
-    \/ \E b \in Bridges : Ack(b)
-    \/ \E b \in Bridges : StoreAfterAck(b)
+    \/ \E b \in Bridges : CursorWrite(b)
+    \/ \E b \in Bridges : StoreAfterCursorWrite(b)
     \/ \E b \in Bridges : Deliver(b)
     \/ \E b \in Bridges : Release(b)
     \/ Crash
@@ -139,19 +193,22 @@ Next ==
 Spec == Init /\ [][Next]_vars
 
 TypeOK ==
-    /\ dSeen \subseteq Events
+    /\ dSeenQ \in Seq(Events)
+    /\ Len(dSeenQ) <= MaxSeen
     /\ dPending \subseteq Events
-    /\ dAcked \subseteq Events
-    /\ pc \in [Bridges -> {"idle", "fetch", "fetched", "stored", "acked", "stored-after-ack", "done"}]
+    /\ dCursor \in [Watches -> 0..MaxEvent]
+    /\ pc \in [Bridges -> {"idle","fetch","fetched","stored","cursorWritten","stored-after-cw","done"}]
     /\ ev \in [Bridges -> Events \cup {0}]
+    /\ bw \in [Bridges -> Watches]
     /\ delivered \subseteq Events
     /\ repeat \in BOOLEAN
     /\ lock \in Bridges \cup {"none"}
+    /\ sp \in [Bridges -> 0..MaxEvent]
 
 \* No event is delivered to the consumer twice.
 NoRepeat == repeat = FALSE
 
-\* Every acked event was delivered or is still pending durably.
-NoLoss == \A e \in dAcked : e \in delivered \/ e \in dPending
+\* Every event covered by its watch's durable cursor was delivered or is durably pending.
+NoLoss == \A e \in Events : e <= dCursor[WOf[e]] => e \in delivered \/ e \in dPending
 
 ====
