@@ -904,9 +904,12 @@ print(json.load(sys.stdin)["seats"][0]["pin"])')"
   # Unknown presence never prompts) and a sandbox pane reports `unknown`, so
   # this leg stops at the handoff outcome. The at-prompt ring is the pure fold,
   # mutation-proven (`scripts/mutations/doorbell-deferral.spec.sh`).
-  if [ "$l3_deferred" -ne 1 ]; then
+  if [ "$l3_delivered" -eq 1 ]; then
     echo "  NOTE: L4 N/A — L3 delivered, not deferred; deferral was not exercised in this run" | tee -a "$LOG"
     echo "  PASS  L4 N/A (L3 delivered, not deferred; no deferral to take/journal)" | tee -a "$LOG"
+  elif [ "$l3_deferred" -ne 1 ]; then
+    live_fail "L4 N/A requires l3_delivered; L3 neither delivered nor deferred"
+    rc=1
   else
     local waited=0 taken=0 journaled=0
     while [ "$waited" -lt 60 ]; do
