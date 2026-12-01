@@ -21,15 +21,15 @@ rev = "3387c446ee5a0a2729274415272587d98d085fb8"
 # bd-events-plugin-pins-5h110: the four reviewed events-plugin builds.
 [[sibling]]
 path = "../claude-mcp-events"
-rev = "7aab0b404ddb3f2290c1e3c420531b09e2bf7687"
+rev = "3486d74f1718be252db0e5199ff13397bf285ca6"
 
 [[sibling]]
 path = "../pi-mcp-events"
-rev = "06d2050060e3b531846d435c7f7420a358df2d68"
+rev = "8e7396dbdddc05c8c6bcf6c4f38edaea41642c84"
 
 [[sibling]]
 path = "../opencode-mcp-events"
-rev = "a79caa9ae42774dd4c4c89315fd58e269bd28a82"
+rev = "3e4da30f6039a36c74c4aa9e08e82333954c6a71"
 
 [[sibling]]
 path = "../agy-mcp-events"
