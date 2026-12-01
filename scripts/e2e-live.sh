@@ -681,6 +681,26 @@ print(json.load(sys.stdin)["seats"][0]["pin"])')"
   printf '{"pin":"%s","line":"[doorbell] plane-P mail. Pull: toron next"}\n' "$pin" \
     >>"$state/doorbell-deferred-$project.jsonl"
 
+  # Arm only after the pin is statically idle: a transient Busy at first sample
+  # would make working->idle a real transition and page (flake).
+  local settle=0
+  while [ "$settle" -lt 30 ]; do
+    if "$FLYWHEEL_BIN" swarm status "$project" --json 2>/dev/null | "$PYTHON_BIN" -c '
+import json, sys
+d=json.load(sys.stdin)
+pin=sys.argv[1]
+for s in d.get("seats",[]):
+    if s.get("pin")==pin:
+        v=str(s.get("verdict",""))
+        raise SystemExit(0 if not v.startswith("Busy") else 1)
+raise SystemExit(1)
+' "$pin"; then
+      break
+    fi
+    settle="$((settle + 1))"
+    sleep 1
+  done
+
   : >"$SANDBOX/watch.out"
   "$FLYWHEEL_BIN" captain watch "$project" --interval 1 --json \
     >"$SANDBOX/watch.out" 2>>"$LOG" &
@@ -690,6 +710,36 @@ print(json.load(sys.stdin)["seats"][0]["pin"])')"
     if ! kill -0 "$watch_pid" 2>/dev/null; then
       kill "$watch_pid" 2>/dev/null
       wait "$watch_pid" 2>/dev/null
+      echo "  DIAG idle-page deferred: $(cat "$state/doorbell-deferred-$project.jsonl" 2>/dev/null || echo '<missing>')" | tee -a "$LOG"
+      echo "  DIAG idle-page journals:" | tee -a "$LOG"
+      "$PYTHON_BIN" - "$XDG_STATE_HOME/flywheel/journals" "$pin" >>"$LOG" 2>&1 <<'IDLEDIAG'
+import json, os, sys, glob
+journals_dir, pin = sys.argv[1], sys.argv[2]
+for path in sorted(glob.glob(os.path.join(journals_dir, "doorbell-journal-*.jsonl"))):
+    try:
+        rows = open(path, encoding="utf-8")
+    except FileNotFoundError:
+        continue
+    for raw in rows:
+        try:
+            row = json.loads(raw)
+        except Exception:
+            continue
+        actions = row.get("actions") or []
+        if not any((a.get("Prompt") or {}).get("pin")==pin for a in actions) and row.get("seat")!=pin:
+            continue
+        out = {"journal": os.path.basename(path), "ts": row.get("ts"), "rt_kind": row.get("rt_kind")}
+        out["executed.stage"] = (row.get("executed") or {}).get("stage")
+        out["actions"] = actions
+        print("DIAG idle-page row " + json.dumps(out, ensure_ascii=True))
+IDLEDIAG
+      echo "  DIAG idle-page seat: $("$FLYWHEEL_BIN" swarm status "$project" --json 2>/dev/null | "$PYTHON_BIN" -c '
+import json, sys
+d=json.load(sys.stdin); pin=sys.argv[1]
+for s in d.get("seats",[]):
+    if s.get("pin")==pin:
+        print(json.dumps({"pin":s.get("pin"),"verdict":s.get("verdict"),"state":s.get("state"),"busy":s.get("busy"),"pane_alive":s.get("pane_alive")}, ensure_ascii=True))
+' "$pin" 2>/dev/null || echo '<unavailable>')" | tee -a "$LOG"
       live_fail "the watch paged on a statically idle pin: $(cat "$SANDBOX/watch.out")"
       return 1
     fi
@@ -699,6 +749,14 @@ print(json.load(sys.stdin)["seats"][0]["pin"])')"
   kill "$watch_pid" 2>/dev/null
   wait "$watch_pid" 2>/dev/null
   if [ -s "$SANDBOX/watch.out" ]; then
+    echo "  DIAG idle-page deferred: $(cat "$state/doorbell-deferred-$project.jsonl" 2>/dev/null || echo '<missing>')" | tee -a "$LOG"
+    echo "  DIAG idle-page seat: $("$FLYWHEEL_BIN" swarm status "$project" --json 2>/dev/null | "$PYTHON_BIN" -c '
+import json, sys
+d=json.load(sys.stdin); pin=sys.argv[1]
+for s in d.get("seats",[]):
+    if s.get("pin")==pin:
+        print(json.dumps({"pin":s.get("pin"),"verdict":s.get("verdict"),"state":s.get("state"),"busy":s.get("busy"),"pane_alive":s.get("pane_alive")}, ensure_ascii=True))
+' "$pin" 2>/dev/null || echo '<unavailable>')" | tee -a "$LOG"
     live_fail "the watch printed a page while the pin never worked: $(cat "$SANDBOX/watch.out")"
     return 1
   fi
@@ -895,6 +953,42 @@ print(json.load(sys.stdin)["seats"][0]["pin"])')"
   elif [ "$l3_delivered" -eq 1 ]; then
     echo "  PASS  L3 holder (request-release to $seat delivered as typed Prompt, not dropped; seat idle) match=$l3_match" | tee -a "$LOG"
   else
+    echo "  DIAG L3 deferred file: $(cat "$deferred" 2>/dev/null || echo '<missing>')" | tee -a "$LOG"
+    echo "  DIAG L3 journals: $(ls "$journals"/doorbell-journal-*.jsonl 2>/dev/null | tr '\n' ' ')" | tee -a "$LOG"
+    "$PYTHON_BIN" - "$journals" "$seat" "$ask_ts" >>"$LOG" 2>&1 <<'L3DIAG'
+import json, os, sys, calendar, time, glob
+journals_dir, seat, ask_ts = sys.argv[1], sys.argv[2], int(sys.argv[3])
+for path in sorted(glob.glob(os.path.join(journals_dir, "doorbell-journal-*.jsonl"))):
+    try:
+        rows = open(path, encoding="utf-8")
+    except FileNotFoundError:
+        continue
+    for raw in rows:
+        try:
+            row = json.loads(raw)
+        except Exception:
+            continue
+        ts = row.get("ts")
+        try:
+            epoch = calendar.timegm(time.strptime(ts, "%Y-%m-%dT%H:%M:%SZ"))
+        except Exception:
+            continue
+        if epoch < ask_ts:
+            continue
+        out = {"journal": os.path.basename(path), "ts": ts, "rt_kind": row.get("rt_kind")}
+        executed = row.get("executed") or {}
+        out["executed.stage"] = executed.get("stage")
+        out["actions"] = row.get("actions")
+        print("DIAG L3 row " + json.dumps(out, ensure_ascii=True))
+L3DIAG
+    echo "  DIAG L3 seat state: $("$FLYWHEEL_BIN" swarm status "$project" --json 2>/dev/null | "$PYTHON_BIN" -c '
+import json, sys
+d=json.load(sys.stdin)
+for s in d.get("seats",[]):
+    if s.get("pin")==sys.argv[1]:
+        print(json.dumps({"pin":s.get("pin"),"state":s.get("state"),"busy":s.get("busy"),"pane_alive":s.get("pane_alive"),"session":s.get("session")}, ensure_ascii=True))
+        break
+' "$seat" 2>/dev/null || echo '<unavailable>')" | tee -a "$LOG"
     live_fail "L3 the ask to $seat was neither delivered nor deferred (deferred=$(cat "$deferred" 2>/dev/null | head -2); journals=$(ls "$journals"/doorbell-journal-session:*.jsonl 2>/dev/null | head -5 | tr '\n' ' '))"
     rc=1
   fi
@@ -933,6 +1027,7 @@ print(json.load(sys.stdin)["seats"][0]["pin"])')"
       rc=1
     fi
   fi
+  rm -f "$deferred"
   return "$rc"
 }
 
