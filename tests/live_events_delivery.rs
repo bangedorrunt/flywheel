@@ -435,6 +435,31 @@ fn find_connected_client_pid(receipt: &DeliveryReceipt, seat_dir: &Path, proc_hi
     );
 }
 
+fn find_seat_bridge_pids(seat_dir: &Path, proc_hint: &str) -> Vec<u64> {
+    let needle = seat_dir.to_string_lossy();
+    let Ok(out) = Command::new("pgrep")
+        .args(["-af", needle.as_ref()])
+        .output()
+    else {
+        return vec![];
+    };
+    if !out.status.success() {
+        return vec![];
+    }
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|line| {
+            let (pid_s, cmd) = line.split_once(' ')?;
+            let pid = pid_s.trim().parse::<u64>().ok()?;
+            if cmd.contains(proc_hint) {
+                Some(pid)
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
 fn kill_pid(pid: u64) {
     let status = Command::new("kill")
         .args(["-KILL", &pid.to_string()])
@@ -662,13 +687,41 @@ fn verify_one_harness(env: &LiveEnv, row: &HarnessProofRow) {
     );
 
     // 3. Kill connected client -> send second mail -> doorbell types fallback within ACK + sweep.
-    let pid = find_connected_client_pid(&receipt, &seat_dir, profile.verify_client_process);
     let pre_kill_count = read_event_ids(&delivery_log_path).len();
     assert!(
         pre_kill_count > 0,
         "{plugin_kind}: no delivery rows before the kill, so the in-flight batch cannot be identified"
     );
-    kill_pid(pid);
+    let kill_pids: Vec<u64> = if plugin_kind == "agy_bridge" {
+        let mut pids = find_seat_bridge_pids(&seat_dir, profile.verify_client_process);
+        if let Some(pid) = receipt.pid.filter(|&p| p > 0)
+            && !pids.contains(&pid)
+        {
+            pids.push(pid);
+        }
+        pids.sort_unstable();
+        pids.dedup();
+        eprintln!(
+            "{plugin_kind}: killing agy bridge pid(s) for seat {}: {:?}",
+            seat_dir.display(),
+            pids
+        );
+        pids
+    } else {
+        vec![find_connected_client_pid(
+            &receipt,
+            &seat_dir,
+            profile.verify_client_process,
+        )]
+    };
+    assert!(
+        !kill_pids.is_empty(),
+        "{plugin_kind}: no bridge pid(s) found to kill for seat {}",
+        seat_dir.display()
+    );
+    for pid in &kill_pids {
+        kill_pid(*pid);
+    }
 
     let before_mail2 = journal_lines_checked(&journal_path, &pin).len();
     let marker2 = format!("pos-{}-{}-2", profile.spawn_kind, std::process::id());
