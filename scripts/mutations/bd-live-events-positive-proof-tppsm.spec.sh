@@ -20,8 +20,8 @@ PROOF=src/events_proof.rs
 mutation "P1  agy verifier ignores a dead load-marker pid" \
     file=$PROOF \
     expect=events_proof::tests::agy_verifier_enforces_pid_health_watch_and_optional_cursor \
-    find=$'    if !crate::daemon::process_alive(pid as u32) {\n        bail!("agy_bridge load marker pid {pid} is not alive");' \
-    replace=$'    if pid == u64::MAX {\n        bail!("agy_bridge load marker pid {pid} is not alive");'
+    find=$'    if crate::daemon::process_alive(pid as u32) {\n        return Ok((pid, None));\n    }' \
+    replace=$'    if true {\n        return Ok((pid, None));\n    }'
 
 mutation "P2  agy verifier drops the marker pid from the receipt" \
     file=$PROOF \

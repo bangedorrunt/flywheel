@@ -83,9 +83,28 @@ pub fn verify_plugin_delivery_record(
 }
 
 /// One marker shape for every harness: the pid of the process that owns the
-/// events client (bridge / extension / inline plugin), checked for liveness.
-fn load_marker_pid(state_dir: &Path, plugin: &str) -> Result<u64> {
+/// events client (bridge / extension / inline plugin). The marker must be
+/// fresher than the seat start; the pid must be alive, OR, if it is dead, a
+/// cursor/watch state file must be newer than the marker (the plugin kept
+/// working) and the receipt detail says so.
+fn load_marker_pid(state_dir: &Path, plugin: &str) -> Result<(u64, Option<String>)> {
     let marker_path = state_dir.join("load-marker.json");
+    let marker_meta = fs::metadata(&marker_path)
+        .with_context(|| format!("{plugin} load marker: {}", marker_path.display()))?;
+    let marker_mtime = marker_meta.modified().ok();
+    if let Some(seat_dir) = state_dir.parent() {
+        let seat_start = fs::metadata(seat_dir)
+            .and_then(|m| m.created().or_else(|_| m.modified()))
+            .ok();
+        if let (Some(marker_mtime), Some(seat_start)) = (marker_mtime, seat_start)
+            && marker_mtime < seat_start
+        {
+            bail!(
+                "{plugin} load marker {} is older than the seat start",
+                marker_path.display()
+            );
+        }
+    }
     let marker = read_json_file(&marker_path)
         .with_context(|| format!("{plugin} load marker: {}", marker_path.display()))?;
     let pid = marker
@@ -98,10 +117,30 @@ fn load_marker_pid(state_dir: &Path, plugin: &str) -> Result<u64> {
                 marker_path.display()
             )
         })?;
-    if !crate::daemon::process_alive(pid as u32) {
-        bail!("{plugin} load marker pid {pid} is not alive");
+    if crate::daemon::process_alive(pid as u32) {
+        return Ok((pid, None));
     }
-    Ok(pid)
+    if let Some(marker_mtime) = marker_mtime {
+        for path in collect_json_files(state_dir)? {
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if name == "load-marker.json" || name == "secrets.json" {
+                continue;
+            }
+            if let Ok(mtime) = fs::metadata(&path).and_then(|m| m.modified())
+                && mtime > marker_mtime
+            {
+                return Ok((
+                    pid,
+                    Some(format!(
+                        "pid {pid} dead but {name} progressed after load marker"
+                    )),
+                ));
+            }
+        }
+    }
+    bail!("{plugin} load marker pid {pid} is not alive")
 }
 
 fn read_json_file(path: &Path) -> Result<Value> {
@@ -302,21 +341,7 @@ pub fn collect_delivery_ids(path: &Path) -> Result<Vec<String>> {
 fn verify_agy_bridge(seat_dir: &Path, require_cursor: bool) -> Result<DeliveryReceipt> {
     let state_dir = seat_dir.join("state");
     let marker_path = state_dir.join("load-marker.json");
-    let marker = read_json_file(&marker_path)
-        .with_context(|| format!("agy_bridge load marker: {}", marker_path.display()))?;
-    let pid = marker
-        .get("pid")
-        .and_then(Value::as_u64)
-        .filter(|&pid| pid > 0)
-        .ok_or_else(|| {
-            anyhow!(
-                "agy_bridge load marker {} has no live pid",
-                marker_path.display()
-            )
-        })?;
-    if !crate::daemon::process_alive(pid as u32) {
-        bail!("agy_bridge load marker pid {pid} is not alive");
-    }
+    let (pid, progress) = load_marker_pid(&state_dir, "agy_bridge")?;
     if !has_cursor_subscriptions(&state_dir)? {
         bail!(
             "agy_bridge has no subscribed watches in {}",
@@ -325,12 +350,17 @@ fn verify_agy_bridge(seat_dir: &Path, require_cursor: bool) -> Result<DeliveryRe
     }
     let rows = all_cursors_in_dir(&state_dir)?;
     let cursor = select_cursor("agy_bridge", &rows, require_cursor)?;
+    let mut detail = format!("pid={pid}, subscriptions={}", rows.len());
+    if let Some(note) = progress {
+        detail.push_str(", ");
+        detail.push_str(&note);
+    }
     Ok(DeliveryReceipt {
         plugin: "agy_bridge".to_string(),
         path: marker_path.display().to_string(),
         pid: Some(pid),
         cursor,
-        detail: format!("pid={pid}, subscriptions={}", rows.len()),
+        detail,
     })
 }
 
@@ -394,13 +424,17 @@ fn verify_claude_plugin(seat_dir: &Path, require_cursor: bool) -> Result<Deliver
         )
     })?;
     let cursor = select_cursor("claude_plugin", &cursor_rows, require_cursor)?;
-    let pid = load_marker_pid(&state_dir, "claude_plugin")?;
+    let (pid, progress) = load_marker_pid(&state_dir, "claude_plugin")?;
+    let detail = match progress {
+        Some(note) => format!("active claude-mcp-events watch, {note}"),
+        None => format!("active claude-mcp-events watch, pid={pid}"),
+    };
     Ok(DeliveryReceipt {
         plugin: "claude_plugin".to_string(),
         path: record_path.display().to_string(),
         pid: Some(pid),
         cursor,
-        detail: format!("active claude-mcp-events watch, pid={pid}"),
+        detail,
     })
 }
 
@@ -493,47 +527,24 @@ fn verify_opencode_inline(seat_dir: &Path, require_cursor: bool) -> Result<Deliv
         &active[0]
     };
     let (path, def_name, def_id, cursor, seen_count) = chosen;
-    let marker_path = state_dir.join("load-marker.json");
-    let marker = read_json_file(&marker_path)?;
-    let pid = marker
-        .get("pid")
-        .and_then(Value::as_u64)
-        .filter(|&pid| pid > 0)
-        .ok_or_else(|| {
-            anyhow!(
-                "opencode_inline load marker {} has no live plugin pid",
-                marker_path.display()
-            )
-        })?;
-    if !crate::daemon::process_alive(pid as u32) {
-        bail!("opencode_inline load marker pid {pid} is not alive");
+    let (pid, progress) = load_marker_pid(&state_dir, "opencode_inline")?;
+    let mut detail = format!("watch={def_name}, id={def_id}, seen={seen_count}");
+    if let Some(note) = progress {
+        detail.push_str(", ");
+        detail.push_str(&note);
     }
     Ok(DeliveryReceipt {
         plugin: "opencode_inline".to_string(),
         path: path.display().to_string(),
         pid: Some(pid),
         cursor: cursor.clone(),
-        detail: format!("watch={def_name}, id={def_id}, seen={seen_count}"),
+        detail,
     })
 }
 
 fn verify_pi_extension(seat_dir: &Path, require_cursor: bool) -> Result<DeliveryReceipt> {
     let state_dir = seat_dir.join("state");
-    let marker_path = state_dir.join("load-marker.json");
-    let marker = read_json_file(&marker_path)?;
-    let pid = marker
-        .get("pid")
-        .and_then(Value::as_u64)
-        .filter(|&pid| pid > 0)
-        .ok_or_else(|| {
-            anyhow!(
-                "pi_extension load marker {} has no live plugin pid",
-                marker_path.display()
-            )
-        })?;
-    if !crate::daemon::process_alive(pid as u32) {
-        bail!("pi_extension load marker pid {pid} is not alive");
-    }
+    let (pid, progress) = load_marker_pid(&state_dir, "pi_extension")?;
     let legacy_file = state_dir.join("flywheel-events.json");
     if legacy_file.is_file() {
         let doc = read_json_file(&legacy_file)?;
@@ -548,12 +559,17 @@ fn verify_pi_extension(seat_dir: &Path, require_cursor: bool) -> Result<Delivery
             require_cursor,
             "pi_extension",
         )?;
+        let mut detail = format!("subscriptionId={sub_id}");
+        if let Some(note) = &progress {
+            detail.push_str(", ");
+            detail.push_str(note);
+        }
         return Ok(DeliveryReceipt {
             plugin: "pi_extension".to_string(),
             path: legacy_file.display().to_string(),
             pid: Some(pid),
             cursor,
-            detail: format!("subscriptionId={sub_id}"),
+            detail,
         });
     }
 
@@ -580,12 +596,17 @@ fn verify_pi_extension(seat_dir: &Path, require_cursor: bool) -> Result<Delivery
         );
     }
     let cursor = select_cursor("pi_extension", &cursor_rows, require_cursor)?;
+    let mut detail = "pi SessionState active".to_string();
+    if let Some(note) = progress {
+        detail.push_str(", ");
+        detail.push_str(&note);
+    }
     Ok(DeliveryReceipt {
         plugin: "pi_extension".to_string(),
         path: state_dir.display().to_string(),
         pid: Some(pid),
         cursor,
-        detail: "pi SessionState active".to_string(),
+        detail,
     })
 }
 
@@ -1224,5 +1245,46 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("no live plugin pid"), "{err}");
+    }
+
+    #[test]
+    fn dead_pid_but_cursor_progress_passes_with_detail() {
+        let dir = TempDir::new().unwrap();
+        let seat = dir.path().join("pi-progress");
+        write_pi_load_marker(&seat, 9_999_999);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        write_version_one_cursors(&seat);
+        // Advance one cursor so the file is both newer and shows progress.
+        let state = seat.join("state");
+        fs::write(
+            state.join("session.json.cursors.json"),
+            json!({
+                "version": 1,
+                "cursors": [["[\"mail-addressed-normal\",\"toron\",{\"project\":\"p\",\"importance_not\":\"urgent\"},\"push\"]", "42"]]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let receipt = verify_plugin_delivery_record("pi_extension", &seat, true).unwrap();
+        assert_eq!(receipt.pid, Some(9_999_999));
+        assert!(
+            receipt.detail.contains("dead but")
+                && receipt.detail.contains("progressed after load marker"),
+            "{}",
+            receipt.detail
+        );
+    }
+
+    #[test]
+    fn dead_pid_no_cursor_progress_fails() {
+        let dir = TempDir::new().unwrap();
+        let seat = dir.path().join("pi-stale");
+        write_version_one_cursors(&seat);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        write_pi_load_marker(&seat, 9_999_999);
+        let err = verify_plugin_delivery_record("pi_extension", &seat, false)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("not alive"), "{err}");
     }
 }

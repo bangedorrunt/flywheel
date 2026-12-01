@@ -14,5 +14,5 @@ mutation "M1 pi receipt drops the marker pid" \
 mutation "M2 pi marker liveness ignored" \
     file=src/events_proof.rs \
     expect=pi_receipt_carries_the_live_load_marker_pid \
-    find=$'    if !crate::daemon::process_alive(pid as u32) {\n        bail!("pi_extension load marker pid {pid} is not alive");' \
-    replace=$'    if pid == u64::MAX {\n        bail!("pi_extension load marker pid {pid} is not alive");'
+    find=$'    if crate::daemon::process_alive(pid as u32) {\n        return Ok((pid, None));\n    }' \
+    replace=$'    if true {\n        return Ok((pid, None));\n    }'
