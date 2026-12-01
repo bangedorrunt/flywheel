@@ -13,15 +13,16 @@ TEST_FILTER=(
     claude_verifier_reads_the_npm_core_watches_file
     agy_verifier_reads_the_real_version_one_cursors_file
     events_proof::tests::agy_verifier_reads_the_real_cursor_and_pid_layout
+    no_delivery_evidence_fails
 )
 
 PROOF=src/events_proof.rs
 
-mutation "P1  agy verifier ignores a dead load-marker pid" \
+mutation "P1  dead agy marker pid is a hard gate again" \
     file=$PROOF \
     expect=events_proof::tests::agy_verifier_enforces_pid_health_watch_and_optional_cursor \
-    find=$'    if crate::daemon::process_alive(pid as u32) {\n        return Ok((pid, None));\n    }' \
-    replace=$'    if true {\n        return Ok((pid, None));\n    }'
+    find=$'    let detail = if crate::daemon::process_alive(pid as u32) {\n        format!("pid {pid} alive")\n    } else {\n        match ppid {\n            Some(ppid) if crate::daemon::process_alive(ppid as u32) => {\n                format!("pid {pid} exited (ppid {ppid} alive)")\n            }\n            Some(ppid) => format!("pid {pid} exited (ppid {ppid} dead)"),\n            None => format!("pid {pid} exited"),\n        }\n    };' \
+    replace=$'    if !crate::daemon::process_alive(pid as u32) {\n        bail!("{plugin} load marker pid {pid} is not alive");\n    }\n    let detail = format!("pid {pid} alive");' 
 
 mutation "P2  agy verifier drops the marker pid from the receipt" \
     file=$PROOF \
@@ -35,15 +36,11 @@ mutation "P3  agy verifier accepts a seat with no subscriptions" \
     find='    if !has_cursor_subscriptions(&state_dir)? {' \
     replace='    if false {'
 
-mutation "P4  require_cursor_if_requested skips missing cursor check" \
+mutation "P4  select_cursor accepts missing delivery evidence" \
     file=$PROOF \
-    expect=events_proof::tests::agy_verifier_enforces_pid_health_watch_and_optional_cursor \
-    find='    if require_cursor
-        && cursor
-            .as_deref()
-            .is_none_or(|value| value.is_empty() || value == "0")
-    {' \
-    replace='    if false {'
+    expect=no_delivery_evidence_fails \
+    find=$'    if rows.is_empty() {\n        bail!("{plugin}: no delivery evidence");\n    }' \
+    replace=$'    if false {\n        bail!("{plugin}: no delivery evidence");\n    }' 
 
 mutation "P5  watch_entry_is_active treats stopped or failed watches as active" \
     file=$PROOF \
