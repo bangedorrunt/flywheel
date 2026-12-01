@@ -33,7 +33,7 @@ rev = "3e4da30f6039a36c74c4aa9e08e82333954c6a71"
 
 [[sibling]]
 path = "../agy-mcp-events"
-rev = "eb53e6d5ce812fc8837dc2c0b59fe03d56aeeac1"
+rev = "ee912149d5b59d273f19b505c2e84620c45cadf9"
 
 # bd-b2yg7: the mutation base is derived automatically from the newest GREEN
 # receipt that is an ancestor of the proven sha (archived under
