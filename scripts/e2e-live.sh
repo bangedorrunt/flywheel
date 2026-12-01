@@ -21,12 +21,13 @@
 # a dirty working tree can never break or fake a leg. The exported flywheel/toron
 # binaries are built into the sandbox target dir.
 #
-# Usage: bash scripts/e2e-live.sh [--sha <rev>|--head] [--mutate|--contention]
+# Usage: bash scripts/e2e-live.sh [--sha <rev>|--head] [--mutate|--contention|--self-test]
 #   --sha <rev>  prove this revision (default: HEAD)
 #   --head       prove HEAD explicitly
 #   --mutate     run ONLY the live leg with FLYWHEEL_ALLOW_EXEC=0 and REQUIRE it
 #                to fail: the seat must not move when the dry arm suppresses it.
 #   --contention run ONLY the contention legs
+#   --self-test  run fixture checks for L3 prompt matching (no sandbox)
 # Requires a git checkout (rev lookup and git archive fail in an export).
 # Exit: 0 all legs green, 1 a leg failed, 2 a tool or dir was missing.
 set -euo pipefail
@@ -37,6 +38,7 @@ cd "$ROOT"
 
 MUTATE=0
 CONTENTION_ONLY=0
+SELF_TEST=0
 TARGET_REV="HEAD"
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -44,6 +46,7 @@ while [ $# -gt 0 ]; do
     --head) TARGET_REV="HEAD"; shift ;;
     --mutate) MUTATE=1; shift ;;
     --contention) CONTENTION_ONLY=1; shift ;;
+    --self-test) SELF_TEST=1; shift ;;
     --five) exec "$ROOT/scripts/e2e-live-five.sh" --sha "$TARGET_REV" "${@:2}" ;;
     *) echo "e2e-live: unknown arg: $1" >&2; exit 2 ;;
   esac
@@ -51,6 +54,63 @@ done
 
 REAL_HOME="$HOME"
 die() { printf 'e2e-live: %s\n' "$*" >&2; exit 2; }
+
+self_test_l3_match() {
+  local py="${PYTHON_BIN:-$(command -v python3 || command -v python)}"
+  "$py" - <<'PY'
+import json, os, tempfile, calendar, time, subprocess, sys
+def match(path, seat, ask_ts):
+    try:
+        rows = open(path, encoding="utf-8")
+    except FileNotFoundError:
+        return None
+    for raw in rows:
+        try:
+            row = json.loads(raw)
+        except Exception:
+            continue
+        ts = row.get("ts")
+        try:
+            epoch = calendar.timegm(time.strptime(ts, "%Y-%m-%dT%H:%M:%SZ"))
+        except Exception:
+            continue
+        if epoch < ask_ts:
+            continue
+        for a in row.get("actions") or []:
+            p = a.get("Prompt") or {}
+            if p.get("pin") != seat:
+                continue
+            line = p.get("line") or ""
+            if "request-release" in line or "e2e-l3" in line:
+                return {"ts": ts, "pin": seat, "line": line}
+    return None
+
+with tempfile.TemporaryDirectory() as d:
+    j = os.path.join(d, "doorbell-journal-e2e-live-seat.jsonl")
+    ask_ts = calendar.timegm(time.strptime("2026-01-01T00:00:10Z", "%Y-%m-%dT%H:%M:%SZ"))
+    rows = [
+        {"ts":"2026-01-01T00:00:09Z","actions":[{"Prompt":{"pin":"Seat","line":"request-release e2e-l3 old"}}]},
+        {"ts":"2026-01-01T00:00:10Z","actions":[{"Prompt":{"pin":"Other","line":"request-release e2e-l3"}}]},
+        {"ts":"2026-01-01T00:00:10Z","actions":[{"Prompt":{"pin":"Seat","line":"unrelated"}}]},
+        {"ts":"2026-01-01T00:00:11Z","actions":[{"Prompt":{"pin":"Seat","line":"please request-release e2e-l3 now"}}]},
+    ]
+    open(j,"w",encoding="utf-8").write("".join(json.dumps(r)+"\n" for r in rows))
+    assert match(j, "Seat", ask_ts)["ts"] == "2026-01-01T00:00:11Z", "should match at/after ask, correct pin+line"
+    assert match(j, "Seat", ask_ts+5) is None, "should reject pre-ask-by-filter"
+    assert match(os.path.join(d,"doorbell-journal-other.jsonl"), "Seat", ask_ts) is None, "wrong workspace file"
+    # pre-ask only
+    j2 = os.path.join(d, "pre.jsonl")
+    open(j2,"w",encoding="utf-8").write(json.dumps(rows[0])+"\n")
+    assert match(j2, "Seat", ask_ts) is None, "pre-ask row must not match"
+print("e2e-live: self-test ok")
+PY
+}
+
+if [ "$SELF_TEST" -eq 1 ]; then
+  self_test_l3_match
+  exit 0
+fi
+
 if [ "$CONTENTION_ONLY" -eq 0 ]; then
   : "${AGENT_NAME:?set AGENT_NAME to your pin — spawn refuses without a sender}"
 fi
@@ -789,18 +849,53 @@ print(json.load(sys.stdin)["seats"][0]["pin"])')"
     { live_fail "registering the requester failed (log $LOG)"; rc=1; }
   "$TORON_BIN" reserve acquire --project "$project" --as "$seat" \
     --paths src/asked.rs --exclusive --reason e2e-l3 --json >>"$LOG" 2>&1 || true
+  local ask_ts
+  ask_ts="$("$PYTHON_BIN" -c 'import time; print(int(time.time()))')"
   "$FLYWHEEL_BIN" peer request-release --project "$project" --path src/asked.rs \
     --bead e2e-l3 --as CobaltRidge "$seat" >>"$LOG" 2>&1 || true
   # bd-5b8ak: assert the STRUCTURED verb, never the agent-facing wake wording.
-  local l3_deferred=0 l3_delivered=0 l3_wait=0
+  # Match only Prompt rows at/after ask_ts in the contention workspace journal
+  # whose line is this ask (request-release/e2e-l3), so pre-ask rows cannot
+  # pass L3.
+  local contention_journal="$journals/doorbell-journal-$project.jsonl"
+  local l3_deferred=0 l3_delivered=0 l3_wait=0 l3_match=""
   while [ "$l3_wait" -lt 30 ]; do
     if [ -f "$deferred" ] && jq -e --arg pin "$seat" \
       'select(.pin == $pin and .verb == "request-release")' "$deferred" >/dev/null 2>&1; then
       l3_deferred=1
+      l3_match="$(jq -c --arg pin "$seat" 'select(.pin==$pin and .verb=="request-release")' "$deferred" 2>/dev/null | head -1)"
       break
     fi
-    if grep -h '"Prompt"' "$journals"/doorbell-journal-*.jsonl 2>/dev/null \
-      | grep -v '"PromptRefused"' | grep -q "\"pin\":\"$seat\""; then
+    l3_match="$("$PYTHON_BIN" - "$contention_journal" "$seat" "$ask_ts" <<'PY'
+import json, sys, calendar, time
+path, seat, ask_ts = sys.argv[1], sys.argv[2], int(sys.argv[3])
+try:
+    fh = open(path, encoding="utf-8")
+except FileNotFoundError:
+    raise SystemExit(0)
+for raw in fh:
+    try:
+        row = json.loads(raw)
+    except Exception:
+        continue
+    ts = row.get("ts")
+    try:
+        epoch = calendar.timegm(time.strptime(ts, "%Y-%m-%dT%H:%M:%SZ"))
+    except Exception:
+        continue
+    if epoch < ask_ts:
+        continue
+    for a in row.get("actions") or []:
+        p = a.get("Prompt") or {}
+        if p.get("pin") != seat:
+            continue
+        line = p.get("line") or ""
+        if "request-release" in line or "e2e-l3" in line:
+            print(json.dumps({"ts": ts, "pin": seat, "line": line}, ensure_ascii=True))
+            raise SystemExit(0)
+PY
+)" || true
+    if [ -n "$l3_match" ]; then
       l3_delivered=1
       break
     fi
@@ -808,11 +903,11 @@ print(json.load(sys.stdin)["seats"][0]["pin"])')"
     sleep 1
   done
   if [ "$l3_deferred" -eq 1 ]; then
-    echo "  PASS  L3 busy holder (request-release to $seat deferred into the handoff, not dropped)" | tee -a "$LOG"
+    echo "  PASS  L3 busy holder (request-release to $seat deferred into the handoff, not dropped) match=$l3_match" | tee -a "$LOG"
   elif [ "$l3_delivered" -eq 1 ]; then
-    echo "  PASS  L3 holder (request-release to $seat delivered as typed Prompt, not dropped; seat idle)" | tee -a "$LOG"
+    echo "  PASS  L3 holder (request-release to $seat delivered as typed Prompt, not dropped; seat idle) match=$l3_match" | tee -a "$LOG"
   else
-    live_fail "L3 the ask to $seat was neither delivered nor deferred (deferred=$(cat "$deferred" 2>/dev/null | head -2); journal prompt=$(grep -h '"Prompt"' "$journals"/doorbell-journal-*.jsonl 2>/dev/null | tail -1))"
+    live_fail "L3 the ask to $seat was neither delivered nor deferred (deferred=$(cat "$deferred" 2>/dev/null | head -2); contention_journal=$(tail -1 "$contention_journal" 2>/dev/null))"
     rc=1
   fi
 
@@ -822,6 +917,7 @@ print(json.load(sys.stdin)["seats"][0]["pin"])')"
   # this leg stops at the handoff outcome. The at-prompt ring is the pure fold,
   # mutation-proven (`scripts/mutations/doorbell-deferral.spec.sh`).
   if [ "$l3_deferred" -ne 1 ]; then
+    echo "  NOTE: L4 N/A — L3 delivered, not deferred; deferral was not exercised in this run" | tee -a "$LOG"
     echo "  PASS  L4 N/A (L3 delivered, not deferred; no deferral to take/journal)" | tee -a "$LOG"
   else
     local waited=0 taken=0 journaled=0
