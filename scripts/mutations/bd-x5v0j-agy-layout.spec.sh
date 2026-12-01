@@ -1,12 +1,11 @@
 # Sourced by scripts/verify-mutations.sh.
-# bd-x5v0j: the agy verifier must report the live pid stamped by the bridge,
-# not read data/status.json which the pinned build no longer writes.
+# bd-x5v0j: v1 verifier must read cursors from state/cursors.json.
 
 CARGO_ARGS=(--bin flywheel)
-TEST_FILTER=(agy_verifier)
+TEST_FILTER=(v1_verifier_reads_load_marker_and_cursors_for_all_harnesses)
 
-mutation "M1 agy receipt drops the load-marker pid" \
+mutation "M1 v1 verifier ignores cursor files" \
     file=src/events_proof.rs \
-    expect=agy_verifier_reads_the_real_cursor_and_pid_layout \
-    find=$'        path: marker_path.display().to_string(),\n        pid: Some(pid),\n        cursor,' \
-    replace=$'        path: marker_path.display().to_string(),\n        pid: None,\n        cursor,'
+    expect=v1_verifier_reads_load_marker_and_cursors_for_all_harnesses \
+    find='    let cursor_rows = all_v1_cursors(&state_dir)?;' \
+    replace='    let cursor_rows: Vec<(PathBuf, String, String)> = Vec::new();'

@@ -1,12 +1,11 @@
 # Sourced by scripts/verify-mutations.sh.
-# bd-jpugt: the opencode verifier must report the pid stamped by the plugin's
-# load marker. Dropping it leaves the live kill step with no pid to kill.
+# bd-jpugt: v1 verifier must report the pid stamped by load-marker.json.
 
 CARGO_ARGS=(--bin flywheel)
-TEST_FILTER=(opencode_receipt_carries_the_live_load_marker_pid)
+TEST_FILTER=(v1_verifier_liveness_report_only_and_marker_required)
 
-mutation "M1 opencode receipt drops the marker pid" \
+mutation "M1 v1 receipt drops the marker pid" \
     file=src/events_proof.rs \
-    expect=opencode_receipt_carries_the_live_load_marker_pid \
-    find=$'        path: path.display().to_string(),\n        pid: Some(pid),\n        cursor: cursor.clone(),' \
-    replace=$'        path: path.display().to_string(),\n        pid: None,\n        cursor: cursor.clone(),'
+    expect=v1_verifier_liveness_report_only_and_marker_required \
+    find=$'        pid: Some(pid),\n        cursor,' \
+    replace=$'        pid: None,\n        cursor,'

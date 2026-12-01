@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
-# bd-events-plugin-pins-5h110: build the four reviewed events-plugin revisions
-# into a caller-supplied data home. Git archive, not a checkout; npm ci and the
-# build run in the temp export, never in the working plugin repos.
+# bd-events-plugins-uniform-05zl7: build the four MCP Events adapters from the
+# unified ../mcp-events monorepo into a caller-supplied data home. Git archive,
+# not a checkout; npm ci and build run in the temp export, never in the working
+# repo.
 set -euo pipefail
 
 PINS_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -10,15 +11,40 @@ REAL_ROOT="${CLEAN_PROOF_REPO_ROOT:-$PINS_ROOT}"
 # shellcheck source=proof-lib.sh
 . "$PINS_ROOT/scripts/proof-lib.sh"
 
-PLUGIN_NAMES="claude-mcp-events pi-mcp-events opencode-mcp-events agy-mcp-events"
+# Adapter name -> install artifact inside mcp-events archive.
+adapter_build_src() { # name -> subdir inside the archive
+  case "$1" in
+    claude-mcp-events) printf 'adapters/claude/plugins/mcp-events\n' ;;
+    agy-mcp-events) printf 'adapters/agy/plugins/mcp-events\n' ;;
+    pi-mcp-events) printf 'adapters/pi\n' ;;
+    opencode-mcp-events) printf 'adapters/opencode\n' ;;
+    *) echo "plugin-pins: unknown adapter $1" >&2; return 2 ;;
+  esac
+}
 
-plugin_pin() { # name -> rev
-  local name="$1" rel rev
+ADAPTER_NAMES="claude-mcp-events pi-mcp-events opencode-mcp-events agy-mcp-events"
+
+require_lockfile() { # archive dir — npm ci needs the committed lockfile
+  [ -f "$1/package-lock.json" ] || {
+    echo "plugin-pins: archive has no package-lock.json: $1" >&2
+    return 1
+  }
+}
+
+mcp_events_pin() { # -> rev
+  local rel rev
   while IFS=$'\t' read -r rel rev; do
-    [ "${rel##*/}" = "$name" ] && { printf '%s\n' "$rev"; return 0; }
+    [ "${rel##*/}" = "mcp-events" ] && { printf '%s\n' "$rev"; return 0; }
   done < <(proof_siblings "$PINS_ROOT")
-  echo "plugin-pins: no proof.toml pin for $name" >&2
+  echo "plugin-pins: no proof.toml pin for ../mcp-events" >&2
   return 2
+}
+
+plugin_pin() { # name -> rev (all adapters share monorepo rev)
+  case "$1" in
+    claude-mcp-events|pi-mcp-events|opencode-mcp-events|agy-mcp-events) mcp_events_pin ;;
+    *) echo "plugin-pins: unknown plugin $1" >&2; return 2 ;;
+  esac
 }
 
 plugin_install_path() { # root name -> absolute-ish path
@@ -29,20 +55,6 @@ plugin_install_path() { # root name -> absolute-ish path
     opencode-mcp-events) printf '%s/flywheel/plugins/opencode-mcp-events\n' "$root" ;;
     agy-mcp-events) printf '%s/.gemini/config/plugins/mcp-events\n' "${HOME:?HOME must be set for the agy plugin target}" ;;
     *) echo "plugin-pins: unknown plugin $name" >&2; return 2 ;;
-  esac
-}
-
-require_lockfile() { # archive dir — npm ci needs the committed lockfile
-  [ -f "$1/package-lock.json" ] || {
-    echo "plugin-pins: archive has no package-lock.json: $1" >&2
-    return 1
-  }
-}
-
-plugin_build_src() { # name -> subdir inside the archive
-  case "$1" in
-    claude-mcp-events|agy-mcp-events) printf 'plugins/mcp-events\n' ;;
-    *) printf '.\n' ;;
   esac
 }
 
@@ -94,8 +106,8 @@ stamp_plugin_revision() { # dest rev — the installer owns the rev stamp for al
 
 stamp_installed_revisions() { # root — stamp every pinned copy, including the agy mirror
   local root="$1" name dest mirror rev
-  for name in $PLUGIN_NAMES; do
-    rev="$(plugin_pin "$name")"
+  rev="$(mcp_events_pin)"
+  for name in $ADAPTER_NAMES; do
     dest="$(plugin_install_path "$root" "$name")"
     stamp_plugin_revision "$dest" "$rev"
     if [ "$name" = "agy-mcp-events" ]; then
@@ -108,7 +120,7 @@ stamp_installed_revisions() { # root — stamp every pinned copy, including the 
 }
 
 install_prebuilt_plugins() { # src-root -> install-root (no git, no npm)
-  local src="$1" root="$2" dest backup
+  local src="$1" root="$2" dest
   [ -d "$src" ] || {
     echo "plugin-pins: prebuilt root missing: $src" >&2
     return 1
@@ -131,34 +143,32 @@ install_prebuilt_plugins() { # src-root -> install-root (no git, no npm)
 }
 
 build_plugin_pins() { # root
-  local root="$1" name rev repo work src dest backup mirror
+  local root="$1" rev repo work src dest mirror name
   [ -n "$root" ] || { echo "plugin-pins: empty data home" >&2; return 2; }
   mkdir -p "$root"
   relocate_legacy "$root"
   relocate_agy_backups
-  # A build ALWAYS archives and builds the pinned rev. Prebuilt copies are an
-  # install-only path (install_prebuilt_plugins), never a build shortcut.
+  rev="$(mcp_events_pin)"
+  repo="$REAL_ROOT/../mcp-events"
+  git -C "$repo" cat-file -e "$rev^{commit}" 2>/dev/null || {
+    echo "plugin-pins: repo $repo has no pinned rev $rev" >&2
+    return 1
+  }
   work="$(mktemp -d "${TMPDIR:-/tmp}/flywheel-plugin-pins.XXXXXX")"
-  for name in $PLUGIN_NAMES; do
-    rev="$(plugin_pin "$name")"
-    repo="$REAL_ROOT/../$name"
-    git -C "$repo" cat-file -e "$rev^{commit}" 2>/dev/null || {
-      echo "plugin-pins: repo $repo has no pinned rev $rev" >&2
-      rm -rf "$work"
+  trap 'rm -rf "$work"' RETURN
+  git -C "$repo" archive "$rev" | tar -x -C "$work"
+  echo "plugin-pins: building mcp-events @ $rev from $repo"
+  require_lockfile "$work" || return 1
+  ( cd "$work" && npm ci --no-audit --no-fund && npm run build ) || {
+    echo "plugin-pins: build failed for mcp-events @ $rev" >&2
+    return 1
+  }
+  for name in $ADAPTER_NAMES; do
+    src="$work/$(adapter_build_src "$name")"
+    [ -d "$src" ] || {
+      echo "plugin-pins: missing adapter artifact $src" >&2
       return 1
     }
-    git -C "$repo" archive "$rev" | tar -x -C "$work"
-    echo "plugin-pins: building $name @ $rev from $repo"
-    require_lockfile "$work" || {
-      rm -rf "$work"
-      return 1
-    }
-    ( cd "$work" && npm ci --no-audit --no-fund && npm run build ) || {
-      rm -rf "$work"
-      echo "plugin-pins: build failed for $name @ $rev" >&2
-      return 1
-    }
-    src="$work/$(plugin_build_src "$name")"
     dest="$(plugin_install_path "$root" "$name")"
     mkdir -p "${dest%/*}"
     if [ "$name" = "agy-mcp-events" ]; then
@@ -167,8 +177,6 @@ build_plugin_pins() { # root
     rm -rf "$dest"
     cp -R "$src" "$dest"
     if [ "$name" = "agy-mcp-events" ]; then
-      # A transport mirror so a prebuilt data home can install agy under a
-      # different HOME without rebuilding.
       mirror="$root/.gemini/config/plugins/mcp-events"
       if [ "$mirror" != "$dest" ]; then
         mkdir -p "${mirror%/*}"
@@ -176,25 +184,22 @@ build_plugin_pins() { # root
         cp -R "$dest" "$mirror"
       fi
     fi
-    rm -rf "$work"
-    work="$(mktemp -d "${TMPDIR:-/tmp}/flywheel-plugin-pins.XXXXXX")"
   done
-  rm -rf "$work"
   stamp_installed_revisions "$root"
   check_plugin_pins "$root"
 }
 
 check_plugin_pins() { # root — every copy must have both hooks in its bundle
-  local root="$1" name dest plugins backup legacy
-  for name in $PLUGIN_NAMES; do
+  local root="$1" name dest plugins backup legacy rev pin loaded
+  rev="$(mcp_events_pin)"
+  for name in $ADAPTER_NAMES; do
+    pin="$rev"
     dest="$(plugin_install_path "$root" "$name")"
     [ -d "$dest/dist" ] || { echo "plugin-pins: missing install $dest" >&2; return 1; }
     grep -Rqs 'tokenFile' "$dest/dist" || {
       echo "plugin-pins: $name bundle has no tokenFile" >&2; return 1; }
     grep -Rqs 'MCP_EVENTS_DELIVERY_LOG' "$dest/dist" || {
       echo "plugin-pins: $name bundle has no delivery-log hook" >&2; return 1; }
-    local pin loaded
-    pin="$(plugin_pin "$name")"
     if [ -f "$dest/dist/REVISION" ]; then
       loaded="$(tr -d '[:space:]' < "$dest/dist/REVISION")"
     else
@@ -230,6 +235,6 @@ if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
     relocate) shift; relocate_legacy "${1:?usage: plugin-pins.sh relocate <data-home>}"; relocate_agy_backups ;;
     aside) shift; move_agy_plugin_aside "${1:?usage: plugin-pins.sh aside <dest>}" ;;
     stamp) shift; stamp_installed_revisions "${1:?usage: plugin-pins.sh stamp <data-home>}" ;;
-    *) echo "usage: plugin-pins.sh {build|check|lockfile|prebuilt-install|relocate} <dir>" >&2; exit 2 ;;
+    *) echo "usage: plugin-pins.sh {build|check|prebuilt-install|relocate|aside|stamp} <dir>" >&2; exit 2 ;;
   esac
 fi

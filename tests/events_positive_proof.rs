@@ -64,8 +64,19 @@ fn harness_spec_manifest_covers_target_harnesses_from_registry() {
 #[test]
 fn spawn_dry_run_json_plans_every_target_events_harness() {
     let sandbox = TestSandbox::new();
-    std::fs::create_dir_all(sandbox.root().join("home/workspace/e2e-proof"))
-        .expect("create e2e-proof workspace");
+    let ws = sandbox.root().join("home/workspace/e2e-proof");
+    std::fs::create_dir_all(&ws).expect("create e2e-proof workspace");
+    let claude_json = sandbox.root().join("home/.claude.json");
+    std::fs::write(
+        &claude_json,
+        serde_json::json!({
+            "projects": {
+                ws.to_string_lossy(): { "hasTrustDialogAccepted": true }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
     for (flag_kind, canonical) in [
         ("agy", "antigravity"),
         ("opencode", "opencode"),
@@ -108,256 +119,109 @@ fn spawn_dry_run_json_plans_every_target_events_harness() {
 #[test]
 fn plugin_delivery_verifier_accepts_positive_records_and_rejects_missing_or_failing() {
     let sandbox = TestSandbox::new();
-    let base = sandbox.root().join("mcp-events-seats");
+    let base = sandbox.root().join("home/seats");
 
-    // 1. agy: status.json positive vs failing vs missing
-    let agy_dir = base.join("agy");
-    std::fs::create_dir_all(agy_dir.join("data")).unwrap();
-    let fail_missing = sandbox
-        .command(flywheel_bin())
-        .args([
-            "__events-verify-delivery",
-            "--plugin",
-            "agy_bridge",
-            "--seat-dir",
-        ])
-        .arg(&agy_dir)
-        .output()
-        .expect("verify missing agy");
-    assert!(
-        !fail_missing.status.success(),
-        "missing status.json must fail"
-    );
+    let write_marker = |seat: &std::path::Path, pid: u32| {
+        std::fs::create_dir_all(seat.join("state")).unwrap();
+        std::fs::write(
+            seat.join("state/load-marker.json"),
+            serde_json::json!({"v":1,"package":"mcp-events","version":"0.0.0","rev":"0006069","pid":pid,"ppid":std::process::id()}).to_string(),
+        ).unwrap();
+    };
+    let write_cursors = |seat: &std::path::Path, cursor: &str| {
+        std::fs::create_dir_all(seat.join("state")).unwrap();
+        std::fs::write(
+            seat.join("state/cursors.json"),
+            serde_json::json!({"v":1,"cursors":{"wk1": cursor}}).to_string(),
+        )
+        .unwrap();
+    };
+    let write_watches = |seat: &std::path::Path| {
+        std::fs::create_dir_all(seat.join("state")).unwrap();
+        std::fs::write(
+            seat.join("state/watches.json"),
+            serde_json::json!({"v":1,"watches":[{"id":"w1","phase":"active"}]}).to_string(),
+        )
+        .unwrap();
+    };
 
-    std::fs::write(
-        agy_dir.join("data/status.json"),
-        serde_json::json!({
-            "version": 1,
-            "updatedAt": 1_700_000_000_000i64,
-            "pid": 4242,
-            "watching": 1,
-            "queued": 0,
-            "failing": 1,
-            "degraded": false,
-            "conversations": {}
-        })
-        .to_string(),
-    )
-    .unwrap();
-    let fail_failing = sandbox
-        .command(flywheel_bin())
-        .args([
-            "__events-verify-delivery",
-            "--plugin",
-            "agy_bridge",
-            "--seat-dir",
-        ])
-        .arg(&agy_dir)
-        .output()
-        .expect("verify failing agy");
-    assert!(!fail_failing.status.success(), "failing > 0 must fail");
+    for (plugin, name) in [
+        ("agy_bridge", "agy"),
+        ("claude_plugin", "claude"),
+        ("opencode_inline", "opencode"),
+        ("pi_extension", "pi"),
+    ] {
+        let seat = base.join(name);
+        write_marker(&seat, std::process::id());
+        write_cursors(&seat, "0");
+        write_watches(&seat);
 
-    std::fs::write(
-        agy_dir.join("data/status.json"),
-        serde_json::json!({
-            "version": 1,
-            "updatedAt": 1_700_000_000_000i64,
-            "pid": 4242,
-            "watching": 1,
-            "queued": 1,
-            "failing": 0,
-            "degraded": false,
-            "conversations": {
-                "conv-1": { "watching": 1, "queued": 1, "failing": 0, "persistence": "persistent" }
-            }
-        })
-        .to_string(),
-    )
-    .unwrap();
-    let ok_agy = sandbox
-        .command(flywheel_bin())
-        .args([
-            "__events-verify-delivery",
-            "--plugin",
-            "agy_bridge",
-            "--seat-dir",
-        ])
-        .arg(&agy_dir)
-        .output()
-        .expect("verify positive agy");
-    assert!(
-        ok_agy.status.success(),
-        "valid agy status.json must pass: {}",
-        String::from_utf8_lossy(&ok_agy.stderr)
-    );
-    let agy_receipt: serde_json::Value =
-        serde_json::from_slice(&ok_agy.stdout).expect("agy receipt json");
-    assert_eq!(agy_receipt["pid"], 4242);
+        let ok = sandbox
+            .command(flywheel_bin())
+            .args(["__events-verify-delivery", "--plugin", plugin, "--seat-dir"])
+            .arg(&seat)
+            .output()
+            .expect("verify");
+        assert!(
+            ok.status.success(),
+            "{plugin} connected must pass: {}",
+            String::from_utf8_lossy(&ok.stderr)
+        );
 
-    // 2. claude: *.watches.json + *.cursors.json positive delivery state
-    let claude_dir = base.join("claude");
-    std::fs::create_dir_all(claude_dir.join("state")).unwrap();
-    std::fs::write(
-        claude_dir.join("state/session1.watches.json"),
-        serde_json::json!([
-            { "id": "w-mail", "server": "toron", "name": "mail.addressed", "mode": "push", "phase": "active" }
-        ])
-        .to_string(),
-    )
-    .unwrap();
-    std::fs::write(
-        claude_dir.join("state/session1.cursors.json"),
-        serde_json::json!({ "toron:mail.addressed": "12" }).to_string(),
-    )
-    .unwrap();
-    let ok_claude = sandbox
-        .command(flywheel_bin())
-        .args([
-            "__events-verify-delivery",
-            "--plugin",
-            "claude_plugin",
-            "--seat-dir",
-        ])
-        .arg(&claude_dir)
-        .output()
-        .expect("verify claude");
-    assert!(
-        ok_claude.status.success(),
-        "valid claude plugin state must pass: {}",
-        String::from_utf8_lossy(&ok_claude.stderr)
-    );
+        let fail = sandbox
+            .command(flywheel_bin())
+            .args(["__events-verify-delivery", "--plugin", plugin, "--seat-dir"])
+            .arg(&seat)
+            .args(["--require-cursor"])
+            .output()
+            .expect("verify");
+        assert!(
+            !fail.status.success(),
+            "{plugin} cursor 0 must fail with --require-cursor"
+        );
 
-    // 3. opencode: watch state JSON (stopped vs active with cursor/seen)
-    let oc_dir = base.join("opencode");
-    std::fs::create_dir_all(oc_dir.join("state")).unwrap();
-    std::fs::write(
-        oc_dir.join("state/watch1.json"),
-        serde_json::json!({
-            "version": 1,
-            "directory": "/tmp/ws",
-            "definition": {
-                "id": "mail-addressed",
-                "server": "toron",
-                "name": "mail.addressed",
-                "arguments": { "project": "e2e-proof" },
-                "mode": "push",
-                "sessionDelivery": "steer",
-                "maxEvents": 50
-            },
-            "cursor": null,
-            "pending": [],
-            "seen": [],
-            "stopped": true,
-            "status": "failed",
-            "lastError": "disconnected"
-        })
-        .to_string(),
-    )
-    .unwrap();
-    let fail_oc = sandbox
-        .command(flywheel_bin())
-        .args([
-            "__events-verify-delivery",
-            "--plugin",
-            "opencode_inline",
-            "--seat-dir",
-        ])
-        .arg(&oc_dir)
-        .output()
-        .expect("verify failed opencode");
-    assert!(
-        !fail_oc.status.success(),
-        "failed/stopped opencode state must fail"
-    );
+        write_cursors(&seat, "142");
+        let ok2 = sandbox
+            .command(flywheel_bin())
+            .args(["__events-verify-delivery", "--plugin", plugin, "--seat-dir"])
+            .arg(&seat)
+            .args(["--require-cursor"])
+            .output()
+            .expect("verify");
+        assert!(
+            ok2.status.success(),
+            "{plugin} cursor past 0 must pass: {}",
+            String::from_utf8_lossy(&ok2.stderr)
+        );
 
-    std::fs::write(
-        oc_dir.join("state/watch1.json"),
-        serde_json::json!({
-            "version": 1,
-            "directory": "/tmp/ws",
-            "definition": {
-                "id": "mail-addressed",
-                "server": "toron",
-                "name": "mail.addressed",
-                "arguments": { "project": "e2e-proof" },
-                "mode": "push",
-                "sessionDelivery": "steer",
-                "maxEvents": 50
-            },
-            "cursor": "7",
-            "pending": [],
-            "seen": ["evt-1"],
-            "stopped": false,
-            "status": "active"
-        })
-        .to_string(),
-    )
-    .unwrap();
-    let ok_oc = sandbox
-        .command(flywheel_bin())
-        .args([
-            "__events-verify-delivery",
-            "--plugin",
-            "opencode_inline",
-            "--seat-dir",
-        ])
-        .arg(&oc_dir)
-        .output()
-        .expect("verify positive opencode");
-    assert!(
-        ok_oc.status.success(),
-        "active opencode state with cursor must pass: {}",
-        String::from_utf8_lossy(&ok_oc.stderr)
-    );
-
-    // 4. pi: SessionState cursors OR flywheel-events.json
-    let pi_dir = base.join("pi");
-    std::fs::create_dir_all(pi_dir.join("state")).unwrap();
-    std::fs::write(
-        pi_dir.join("state/flywheel-events.json"),
-        serde_json::json!({
-            "subscriptionId": "sub-1",
-            "cursor": "5",
-            "seen": ["evt-pi-1"]
-        })
-        .to_string(),
-    )
-    .unwrap();
-    let ok_pi = sandbox
-        .command(flywheel_bin())
-        .args([
-            "__events-verify-delivery",
-            "--plugin",
-            "pi_extension",
-            "--seat-dir",
-        ])
-        .arg(&pi_dir)
-        .output()
-        .expect("verify pi");
-    assert!(
-        ok_pi.status.success(),
-        "valid pi plugin state must pass: {}",
-        String::from_utf8_lossy(&ok_pi.stderr)
-    );
+        // missing marker fails
+        std::fs::remove_file(seat.join("state/load-marker.json")).unwrap();
+        let miss = sandbox
+            .command(flywheel_bin())
+            .args(["__events-verify-delivery", "--plugin", plugin, "--seat-dir"])
+            .arg(&seat)
+            .output()
+            .expect("verify");
+        assert!(!miss.status.success(), "{plugin} missing marker must fail");
+    }
 }
 
 #[test]
 fn delivery_replay_counting_uses_the_kill_point_and_a_delivery_log() {
     let sandbox = TestSandbox::new();
     let seat = sandbox.root().join("mcp-events-seats/replay");
-    std::fs::create_dir_all(seat.join("state")).unwrap();
+    let state = seat.join("state");
+    std::fs::create_dir_all(&state).unwrap();
     std::fs::write(
-        seat.join("state/watch1.json"),
-        serde_json::json!({
-            "definition": { "name": "mail.addressed" },
-            "status": "active",
-            "stopped": false,
-            "cursor": "9",
-        })
-        .to_string(),
+        state.join("load-marker.json"),
+        serde_json::json!({"v":1,"package":"mcp-events","version":"0.0.0","rev":"0006069","pid":std::process::id(),"ppid":std::process::id()}).to_string(),
+    ).unwrap();
+    std::fs::write(
+        state.join("cursors.json"),
+        serde_json::json!({"v":1,"cursors":{"wk1":"9"}}).to_string(),
     )
     .unwrap();
-    let log = seat.join("state/deliveries.jsonl");
+    let log = state.join("deliveries.jsonl");
 
     let verify = |delivered: &[&str]| -> (bool, String) {
         let rows = delivered

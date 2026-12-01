@@ -1,5 +1,5 @@
 //! Data-driven harness manifest and positive MCP Events delivery verifier
-//! (`bd-live-events-positive-proof-tppsm`).
+//! (`bd-live-events-positive-proof-tppsm`, bd-events-plugins-uniform-05zl7).
 
 use crate::harness_registry::{EventsClient, EventsPlugin, REGISTRY};
 use anyhow::{Context, Result, anyhow, bail};
@@ -32,12 +32,14 @@ pub struct DeliveryReceipt {
 
 const fn plugin_meta(plugin: EventsPlugin) -> (&'static str, Option<&'static str>, &'static str) {
     match plugin {
-        EventsPlugin::OpencodeInline => ("opencode_inline", None, "state"),
-        EventsPlugin::ClaudePlugin { plugin_rel_dir } => {
-            ("claude_plugin", Some(plugin_rel_dir), "state")
-        }
-        EventsPlugin::AgyBridge => ("agy_bridge", None, "data/status.json"),
-        EventsPlugin::PiExtension => ("pi_extension", None, "state"),
+        EventsPlugin::OpencodeInline => ("opencode_inline", None, "state/load-marker.json"),
+        EventsPlugin::ClaudePlugin { plugin_rel_dir } => (
+            "claude_plugin",
+            Some(plugin_rel_dir),
+            "state/load-marker.json",
+        ),
+        EventsPlugin::AgyBridge => ("agy_bridge", None, "state/load-marker.json"),
+        EventsPlugin::PiExtension => ("pi_extension", None, "state/load-marker.json"),
     }
 }
 
@@ -68,46 +70,66 @@ pub fn harness_proof_specs() -> Vec<HarnessProofSpec> {
         .collect()
 }
 
+/// Unified v1 verifier: reads state/load-marker.json for every harness.
+/// Marker and evidence must be at or after the seat dir start; liveness is
+/// report-only and never fails the check. Delivery evidence is the proof, not pid liveness.
 pub fn verify_plugin_delivery_record(
     plugin: &str,
     seat_dir: &Path,
     require_cursor: bool,
 ) -> Result<DeliveryReceipt> {
     match plugin {
-        "agy_bridge" => verify_agy_bridge(seat_dir, require_cursor),
-        "claude_plugin" => verify_claude_plugin(seat_dir, require_cursor),
-        "opencode_inline" => verify_opencode_inline(seat_dir, require_cursor),
-        "pi_extension" => verify_pi_extension(seat_dir, require_cursor),
+        "agy_bridge" | "claude_plugin" | "opencode_inline" | "pi_extension" => {
+            verify_v1_plugin(plugin, seat_dir, require_cursor)
+        }
         other => bail!("unknown events plugin kind: {other}"),
     }
 }
 
-/// Marker freshness and liveness for one harness. The marker must be at or
-/// after the seat dir start; liveness is report-only and never fails the check.
-/// Delivery evidence is the proof, not pid liveness.
+fn read_json_file(path: &Path) -> Result<Value> {
+    let raw = fs::read_to_string(path)
+        .with_context(|| format!("missing or unreadable plugin record: {}", path.display()))?;
+    serde_json::from_str(&raw)
+        .with_context(|| format!("invalid JSON in plugin record: {}", path.display()))
+}
+
+fn mtime(path: &Path) -> Result<std::time::SystemTime> {
+    let meta = fs::metadata(path).with_context(|| format!("metadata: {}", path.display()))?;
+    meta.modified()
+        .or_else(|_| meta.created())
+        .with_context(|| format!("mtime: {}", path.display()))
+}
+
+fn ensure_not_before_seat_start(
+    path: &Path,
+    seat_dir: &Path,
+    plugin: &str,
+    label: &str,
+) -> Result<()> {
+    let seat_start = fs::metadata(seat_dir)
+        .and_then(|m| m.created().or_else(|_| m.modified()))
+        .ok();
+    let file_time = mtime(path).ok();
+    if let (Some(seat_start), Some(file_time)) = (seat_start, file_time)
+        && file_time < seat_start
+    {
+        bail!(
+            "{plugin} {label} {} is older than the seat start",
+            path.display()
+        );
+    }
+    Ok(())
+}
+
 fn load_marker_info(
     state_dir: &Path,
     plugin: &str,
 ) -> Result<(u64, String, std::time::SystemTime)> {
     let marker_path = state_dir.join("load-marker.json");
-    let marker_meta = fs::metadata(&marker_path)
+    let marker_mtime = mtime(&marker_path)
         .with_context(|| format!("{plugin} load marker: {}", marker_path.display()))?;
-    let marker_mtime = marker_meta
-        .modified()
-        .or_else(|_| marker_meta.created())
-        .with_context(|| format!("{plugin} load marker mtime: {}", marker_path.display()))?;
     if let Some(seat_dir) = state_dir.parent() {
-        let seat_start = fs::metadata(seat_dir)
-            .and_then(|m| m.created().or_else(|_| m.modified()))
-            .ok();
-        if let Some(seat_start) = seat_start
-            && marker_mtime < seat_start
-        {
-            bail!(
-                "{plugin} load marker {} is older than the seat start",
-                marker_path.display()
-            );
-        }
+        ensure_not_before_seat_start(&marker_path, seat_dir, plugin, "load marker")?;
     }
     let marker = read_json_file(&marker_path)
         .with_context(|| format!("{plugin} load marker: {}", marker_path.display()))?;
@@ -136,11 +158,8 @@ fn load_marker_info(
     Ok((pid, detail, marker_mtime))
 }
 
-fn read_json_file(path: &Path) -> Result<Value> {
-    let raw = fs::read_to_string(path)
-        .with_context(|| format!("missing or unreadable plugin record: {}", path.display()))?;
-    serde_json::from_str(&raw)
-        .with_context(|| format!("invalid JSON in plugin record: {}", path.display()))
+fn cursor_past_zero(cursor: Option<&str>) -> bool {
+    cursor.is_some_and(|value| !value.is_empty() && value != "0")
 }
 
 fn collect_json_files(dir: &Path) -> Result<Vec<PathBuf>> {
@@ -157,18 +176,13 @@ fn collect_json_files(dir: &Path) -> Result<Vec<PathBuf>> {
     Ok(paths)
 }
 
-fn non_empty_str(value: Option<&Value>) -> Option<String> {
-    value
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-}
-
-/// Cursor rows written by the pi core and by agy's SessionState: either the
-/// version-1 shape `{version:1,cursors:[[key,cursor],...]}` or the older
-/// `{key: cursor}` object map. Both are delivery records, not dedup sets.
 fn cursor_pairs(doc: &Value) -> Vec<(String, String)> {
+    if let Some(obj) = doc.get("cursors").and_then(Value::as_object) {
+        return obj
+            .iter()
+            .filter_map(|(k, v)| v.as_str().map(|c| (k.clone(), c.to_string())))
+            .collect();
+    }
     if let Some(rows) = doc.get("cursors").and_then(Value::as_array) {
         return rows
             .iter()
@@ -183,82 +197,150 @@ fn cursor_pairs(doc: &Value) -> Vec<(String, String)> {
     doc.as_object()
         .map(|map| {
             map.iter()
-                .filter_map(|(key, val)| {
-                    let cursor = non_empty_str(Some(val))?;
-                    Some((key.clone(), cursor))
-                })
+                .filter_map(|(key, val)| val.as_str().map(|c| (key.clone(), c.to_string())))
                 .collect()
         })
         .unwrap_or_default()
 }
 
-/// A version-1 cursors file exists once the harness subscribed its watches,
-/// even when every cursor is still "0".
-fn has_cursor_subscriptions(state_dir: &Path) -> Result<bool> {
-    if !state_dir.is_dir() {
-        return Ok(false);
+fn all_v1_cursors(state_dir: &Path) -> Result<Vec<(PathBuf, String, String)>> {
+    let path = state_dir.join("cursors.json");
+    if !path.is_file() {
+        // fallback: any *.cursors.json for compat
+        let mut rows = Vec::new();
+        if state_dir.is_dir() {
+            for p in collect_json_files(state_dir)? {
+                let is_cursors = p
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.ends_with(".cursors.json"));
+                if is_cursors {
+                    let doc = read_json_file(&p)?;
+                    for (k, c) in cursor_pairs(&doc) {
+                        rows.push((p.clone(), k, c));
+                    }
+                }
+            }
+        }
+        return Ok(rows);
     }
-    for path in collect_json_files(state_dir)? {
-        let is_cursors = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .is_some_and(|n| n.ends_with(".cursors.json"));
-        if is_cursors && !cursor_pairs(&read_json_file(&path)?).is_empty() {
-            return Ok(true);
+    let doc = read_json_file(&path)?;
+    Ok(cursor_pairs(&doc)
+        .into_iter()
+        .map(|(k, c)| (path.clone(), k, c))
+        .collect())
+}
+
+fn has_v1_watches(state_dir: &Path) -> Result<bool> {
+    let path = state_dir.join("watches.json");
+    if path.is_file() {
+        let doc = read_json_file(&path)?;
+        let watches = doc
+            .get("watches")
+            .and_then(Value::as_array)
+            .cloned()
+            .or_else(|| doc.as_array().cloned())
+            .unwrap_or_default();
+        return Ok(watches.iter().any(watch_entry_is_active));
+    }
+    // compat: *.watches.json
+    if state_dir.is_dir() {
+        for p in collect_json_files(state_dir)? {
+            let is_watches = p
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.ends_with(".watches.json"));
+            if !is_watches {
+                continue;
+            }
+            let doc = read_json_file(&p)?;
+            let watches = doc
+                .get("watches")
+                .and_then(Value::as_array)
+                .cloned()
+                .or_else(|| doc.as_array().cloned())
+                .or_else(|| doc.as_object().map(|m| m.values().cloned().collect()));
+            if watches
+                .unwrap_or_default()
+                .iter()
+                .any(watch_entry_is_active)
+            {
+                return Ok(true);
+            }
         }
     }
     Ok(false)
 }
 
-fn cursor_past_zero(cursor: Option<&str>) -> bool {
-    cursor.is_some_and(|value| !value.is_empty() && value != "0")
+fn watch_entry_is_active(entry: &Value) -> bool {
+    let phase_or_status = entry
+        .get("phase")
+        .or_else(|| entry.get("status"))
+        .and_then(Value::as_str);
+    entry.get("stopped").and_then(Value::as_bool) != Some(true)
+        && !matches!(phase_or_status, Some("failed" | "stopped" | "error"))
+        && matches!(phase_or_status, Some("active") | None)
 }
 
-/// Delivery cursors from every `.cursors.json` row in a state dir, not just
-/// the first file in directory order.
-fn all_cursors_in_dir(state_dir: &Path) -> Result<Vec<(PathBuf, String, String)>> {
-    if !state_dir.is_dir() {
-        return Ok(Vec::new());
-    }
-    let mut rows = Vec::new();
-    for path in collect_json_files(state_dir)? {
-        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-            continue;
-        };
-        if !name.ends_with(".cursors.json") {
-            continue;
-        }
-        let doc = read_json_file(&path)?;
-        for (key, cursor) in cursor_pairs(&doc) {
-            rows.push((path.clone(), key, cursor));
-        }
-    }
-    Ok(rows)
-}
-
-fn select_cursor(
+fn verify_v1_plugin(
     plugin: &str,
-    rows: &[(PathBuf, String, String)],
+    seat_dir: &Path,
     require_cursor: bool,
-) -> Result<Option<String>> {
-    if let Some((_, _, cursor)) = rows
+) -> Result<DeliveryReceipt> {
+    let state_dir = seat_dir.join("state");
+    let (pid, liveness, _marker_mtime) = load_marker_info(&state_dir, plugin)?;
+
+    let cursor_rows = all_v1_cursors(&state_dir)?;
+    let has_watches = has_v1_watches(&state_dir)?;
+    let has_subscriptions = !cursor_rows.is_empty() || has_watches;
+    if !has_subscriptions {
+        bail!(
+            "{plugin} has no active watch/subscription in {}",
+            state_dir.display()
+        );
+    }
+
+    let cursor = if let Some((_, _, c)) = cursor_rows
         .iter()
-        .find(|(_, _, cursor)| cursor_past_zero(Some(cursor)))
+        .find(|(_, _, c)| cursor_past_zero(Some(c)))
     {
-        return Ok(Some(cursor.clone()));
-    }
-    if rows.is_empty() {
-        bail!("{plugin}: no delivery evidence");
-    }
-    if !require_cursor {
-        return Ok(rows.first().map(|(_, _, cursor)| cursor.clone()));
-    }
-    let named = rows
+        Some(c.clone())
+    } else if require_cursor {
+        if cursor_rows.is_empty() {
+            bail!(
+                "{plugin}: no delivery cursor past 0 in {}",
+                state_dir.display()
+            );
+        }
+        let named = cursor_rows
+            .iter()
+            .map(|(_, k, c)| format!("{k}={c}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        bail!("{plugin}: no delivery cursor past 0 among [{named}]");
+    } else {
+        cursor_rows.first().map(|(_, _, c)| c.clone())
+    };
+
+    let record_path = state_dir.join("load-marker.json");
+    if let Some((path, _, _)) = cursor_rows
         .iter()
-        .map(|(_, key, cursor)| format!("{key}={cursor}"))
-        .collect::<Vec<_>>()
-        .join(", ");
-    bail!("{plugin}: no delivery cursor past 0 among [{named}]")
+        .find(|(_, _, c)| cursor_past_zero(Some(c)))
+    {
+        ensure_not_before_seat_start(path, seat_dir, plugin, "cursor file")?;
+    }
+    ensure_not_before_seat_start(&record_path, seat_dir, plugin, "load marker")?;
+
+    Ok(DeliveryReceipt {
+        plugin: plugin.to_string(),
+        path: record_path.display().to_string(),
+        pid: Some(pid),
+        cursor,
+        detail: format!(
+            "v1 state, {liveness}, subscriptions={}",
+            cursor_rows.len().max(usize::from(has_watches))
+        ),
+    })
 }
 
 /// At-least-once delivery after an events client restart. `pre_kill` are the
@@ -308,7 +390,10 @@ pub fn collect_delivery_ids(path: &Path) -> Result<Vec<String>> {
         let id = doc
             .get("mid")
             .or_else(|| doc.get("event_id"))
-            .and_then(|value| non_empty_str(Some(value)));
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
         if let Some(id) = id {
             ids.push(id);
         }
@@ -316,303 +401,45 @@ pub fn collect_delivery_ids(path: &Path) -> Result<Vec<String>> {
     Ok(ids)
 }
 
-fn ensure_not_before_seat_start(
-    path: &Path,
-    state_dir: &Path,
-    plugin: &str,
-    label: &str,
-) -> Result<()> {
-    let Some(seat_dir) = state_dir.parent() else {
-        return Ok(());
-    };
-    let seat_start = fs::metadata(seat_dir)
-        .and_then(|m| m.created().or_else(|_| m.modified()))
-        .ok();
-    let mtime = fs::metadata(path)
-        .and_then(|m| m.modified().or_else(|_| m.created()))
-        .ok();
-    if let (Some(seat_start), Some(mtime)) = (seat_start, mtime)
-        && mtime < seat_start
-    {
-        bail!(
-            "{plugin} {label} {} is older than the seat start",
-            path.display()
-        );
-    }
-    Ok(())
-}
-
-fn verify_agy_bridge(seat_dir: &Path, require_cursor: bool) -> Result<DeliveryReceipt> {
-    let state_dir = seat_dir.join("state");
-    let marker_path = state_dir.join("load-marker.json");
-    let (pid, liveness, _marker_mtime) = load_marker_info(&state_dir, "agy_bridge")?;
-    if !has_cursor_subscriptions(&state_dir)? {
-        bail!(
-            "agy_bridge has no subscribed watches in {}",
-            state_dir.display()
-        );
-    }
-    let rows = all_cursors_in_dir(&state_dir)?;
-    let cursor = select_cursor("agy_bridge", &rows, require_cursor)?;
-    if let Some((path, _, _)) = rows.iter().find(|(_, _, c)| cursor_past_zero(Some(c))) {
-        ensure_not_before_seat_start(path, &state_dir, "agy_bridge", "cursor file")?;
-    }
-    Ok(DeliveryReceipt {
-        plugin: "agy_bridge".to_string(),
-        path: marker_path.display().to_string(),
-        pid: Some(pid),
-        cursor,
-        detail: format!("{liveness}, subscriptions={}", rows.len()),
-    })
-}
-
-fn watch_entry_is_active(entry: &Value) -> bool {
-    let phase_or_status = entry
-        .get("phase")
-        .or_else(|| entry.get("status"))
-        .and_then(Value::as_str);
-    !matches!(phase_or_status, Some("failed" | "stopped" | "error"))
-        && phase_or_status == Some("active")
-        && entry.get("stopped").and_then(Value::as_bool) != Some(true)
-}
-
-fn verify_claude_plugin(seat_dir: &Path, require_cursor: bool) -> Result<DeliveryReceipt> {
-    let state_dir = seat_dir.join("state");
-    let files = collect_json_files(&state_dir)?;
-    let mut active_watch_path: Option<PathBuf> = None;
-
-    for path in &files {
-        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-            continue;
-        };
-        if !name.ends_with(".watches.json") {
-            continue;
-        }
-        let doc = read_json_file(path)?;
-        // The npm pi core writes {version:1,watches:[...],overrides:{}};
-        // older fixtures use a bare array or a map of watch entries.
-        let entries: Vec<&Value> = match &doc {
-            Value::Array(arr) => arr.iter().collect(),
-            Value::Object(map) => map
-                .get("watches")
-                .and_then(Value::as_array)
-                .map(|rows| rows.iter().collect())
-                .unwrap_or_else(|| map.values().collect()),
-            _ => Vec::new(),
-        };
-        if entries.iter().any(|entry| watch_entry_is_active(entry)) {
-            active_watch_path = Some(path.clone());
-            break;
-        }
-    }
-
-    let cursor_rows = all_cursors_in_dir(&state_dir)?;
-    let cursors_path = if has_cursor_subscriptions(&state_dir)? {
-        files
-            .iter()
-            .find(|path| {
-                path.file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(|n| n.ends_with(".cursors.json"))
-            })
-            .cloned()
-    } else {
-        None
-    };
-    let record_path = active_watch_path.or(cursors_path).ok_or_else(|| {
-        anyhow!(
-            "claude_plugin has no active watch in {}",
-            state_dir.display()
-        )
-    })?;
-    let cursor = select_cursor("claude_plugin", &cursor_rows, require_cursor)?;
-    ensure_not_before_seat_start(&record_path, &state_dir, "claude_plugin", "delivery record")?;
-    let (pid, liveness, _marker_mtime) = load_marker_info(&state_dir, "claude_plugin")?;
-    Ok(DeliveryReceipt {
-        plugin: "claude_plugin".to_string(),
-        path: record_path.display().to_string(),
-        pid: Some(pid),
-        cursor,
-        detail: format!("active claude-mcp-events watch, {liveness}"),
-    })
-}
-
-fn verify_opencode_inline(seat_dir: &Path, _require_cursor: bool) -> Result<DeliveryReceipt> {
-    let state_dir = seat_dir.join("state");
-    let files = collect_json_files(&state_dir)?;
-    let mut active: Vec<(PathBuf, String, String, Option<String>, usize)> = Vec::new();
-    let mut last_error_reason = None;
-
-    for path in &files {
-        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-            continue;
-        };
-        if name.ends_with(".cursors.json")
-            || name.ends_with(".watches.json")
-            || name == "secrets.json"
-        {
-            continue;
-        }
-        let doc = read_json_file(path)?;
-        let Some(def_name) = doc.pointer("/definition/name").and_then(Value::as_str) else {
-            continue;
-        };
-        let def_id = doc
-            .pointer("/definition/id")
-            .and_then(Value::as_str)
-            .unwrap_or(def_name);
-        if doc.get("stopped").and_then(Value::as_bool) == Some(true) {
-            last_error_reason = Some(format!("{}: watch stopped", path.display()));
-            continue;
-        }
-        if non_empty_str(doc.get("lastError")).is_some() {
-            last_error_reason = Some(format!("{}: watch reported lastError", path.display()));
-            continue;
-        }
-        let status = doc.get("status").and_then(Value::as_str);
-        if status != Some("active") {
-            last_error_reason = Some(format!(
-                "{}: status is {:?}, expected active",
-                path.display(),
-                status
-            ));
-            continue;
-        }
-        let cursor = non_empty_str(doc.get("cursor"));
-        let seen_count = doc
-            .get("seen")
-            .and_then(Value::as_array)
-            .map_or(0, Vec::len);
-        active.push((
-            path.clone(),
-            def_name.to_string(),
-            def_id.to_string(),
-            cursor,
-            seen_count,
-        ));
-    }
-
-    if active.is_empty() {
-        bail!(
-            "{}",
-            last_error_reason.unwrap_or_else(|| format!(
-                "opencode_inline has no active watch state in {}",
-                state_dir.display()
-            ))
-        )
-    }
-
-    let chosen = active
-        .iter()
-        .find(|(_, _, _, cursor, seen_count)| {
-            cursor_past_zero(cursor.as_deref()) || *seen_count > 0
-        })
-        .or_else(|| {
-            if _require_cursor {
-                None
-            } else {
-                active.first()
-            }
-        })
-        .ok_or_else(|| {
-            let named = active
-                .iter()
-                .map(|(path, name, id, cursor, seen_count)| {
-                    format!(
-                        "{} (watch={}, id={}, cursor={}, seen={})",
-                        path.display(),
-                        name,
-                        id,
-                        cursor.as_deref().unwrap_or("none"),
-                        seen_count
-                    )
-                })
-                .collect::<Vec<_>>()
-                .join(", ");
-            anyhow!("opencode_inline: no delivery evidence: {named}")
-        })?;
-    let (path, def_name, def_id, cursor, seen_count) = chosen;
-    ensure_not_before_seat_start(path, &state_dir, "opencode_inline", "delivery record")?;
-    let (pid, liveness, _marker_mtime) = load_marker_info(&state_dir, "opencode_inline")?;
-    let detail = format!("watch={def_name}, id={def_id}, seen={seen_count}, {liveness}");
-    Ok(DeliveryReceipt {
-        plugin: "opencode_inline".to_string(),
-        path: path.display().to_string(),
-        pid: Some(pid),
-        cursor: cursor.clone(),
-        detail,
-    })
-}
-
-fn verify_pi_extension(seat_dir: &Path, require_cursor: bool) -> Result<DeliveryReceipt> {
-    let state_dir = seat_dir.join("state");
-    let (pid, liveness, _marker_mtime) = load_marker_info(&state_dir, "pi_extension")?;
-    let legacy_file = state_dir.join("flywheel-events.json");
-    if legacy_file.is_file() {
-        let doc = read_json_file(&legacy_file)?;
-        let sub_id = non_empty_str(doc.get("subscriptionId")).ok_or_else(|| {
-            anyhow!(
-                "pi_extension missing subscriptionId: {}",
-                legacy_file.display()
-            )
-        })?;
-        let cursor = non_empty_str(doc.get("cursor"));
-        if require_cursor && !cursor_past_zero(cursor.as_deref()) {
-            bail!(
-                "pi_extension: no delivery evidence in {}",
-                legacy_file.display()
-            );
-        }
-        ensure_not_before_seat_start(&legacy_file, &state_dir, "pi_extension", "delivery record")?;
-        return Ok(DeliveryReceipt {
-            plugin: "pi_extension".to_string(),
-            path: legacy_file.display().to_string(),
-            pid: Some(pid),
-            cursor,
-            detail: format!("subscriptionId={sub_id}, {liveness}"),
-        });
-    }
-
-    let cursor_rows = all_cursors_in_dir(&state_dir)?;
-    let subscribed = has_cursor_subscriptions(&state_dir)?;
-    let files = collect_json_files(&state_dir)?;
-    let has_active_watch = files.iter().any(|p| {
-        p.file_name()
-            .and_then(|n| n.to_str())
-            .is_some_and(|n| n.ends_with(".watches.json"))
-            && read_json_file(p).ok().is_some_and(|doc| match &doc {
-                Value::Array(arr) => arr.iter().any(watch_entry_is_active),
-                Value::Object(map) => map.values().any(watch_entry_is_active),
-                _ => false,
-            })
-    });
-    if !has_active_watch && !subscribed {
-        bail!(
-            "pi_extension has neither flywheel-events.json nor active SessionState in {}",
-            state_dir.display()
-        );
-    }
-    let cursor = select_cursor("pi_extension", &cursor_rows, require_cursor)?;
-    if let Some((path, _, _)) = cursor_rows
-        .iter()
-        .find(|(_, _, c)| cursor_past_zero(Some(c)))
-    {
-        ensure_not_before_seat_start(path, &state_dir, "pi_extension", "cursor file")?;
-    }
-    Ok(DeliveryReceipt {
-        plugin: "pi_extension".to_string(),
-        path: state_dir.display().to_string(),
-        pid: Some(pid),
-        cursor,
-        detail: format!("pi SessionState active, {liveness}"),
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
     use tempfile::TempDir;
+
+    fn write_v1_marker(seat: &Path, pid: u32) {
+        let state = seat.join("state");
+        fs::create_dir_all(&state).unwrap();
+        fs::write(
+            state.join("load-marker.json"),
+            json!({
+                "v": 1, "package": "mcp-events", "version": "0.0.0", "rev": "0006069",
+                "pid": pid, "ppid": std::process::id()
+            })
+            .to_string(),
+        )
+        .unwrap();
+    }
+
+    fn write_v1_cursors(seat: &Path, cursors: serde_json::Value) {
+        let state = seat.join("state");
+        fs::create_dir_all(&state).unwrap();
+        fs::write(
+            state.join("cursors.json"),
+            json!({"v": 1, "cursors": cursors}).to_string(),
+        )
+        .unwrap();
+    }
+
+    fn write_v1_watches(seat: &Path, watches: serde_json::Value) {
+        let state = seat.join("state");
+        fs::create_dir_all(&state).unwrap();
+        fs::write(
+            state.join("watches.json"),
+            json!({"v": 1, "watches": watches}).to_string(),
+        )
+        .unwrap();
+    }
 
     #[test]
     fn manifest_lists_target_harnesses_with_exact_plugin_metadata() {
@@ -624,11 +451,16 @@ mod tests {
                 .unwrap_or_else(|| panic!("missing spec for {canonical}"))
                 .clone()
         };
-
         assert_eq!(find("opencode").plugin_kind, Some("opencode_inline"));
         assert_eq!(find("pi").plugin_kind, Some("pi_extension"));
         assert!(find("claude").plugin_rel_dir.is_some());
         assert!(find("antigravity").is_events_door_pin);
+        for name in ["opencode", "pi", "claude", "antigravity"] {
+            assert_eq!(
+                find(name).positive_record_rel_path,
+                Some("state/load-marker.json")
+            );
+        }
     }
 
     #[test]
@@ -643,631 +475,84 @@ mod tests {
         assert_eq!(
             collect_delivery_ids(&log).unwrap(),
             vec!["evt-1".to_string()],
-            "the named delivery log is the count source"
         );
     }
 
-    fn write_version_one_cursors(seat: &std::path::Path) {
-        let state = seat.join("state");
-        fs::create_dir_all(&state).unwrap();
-        fs::write(
-            state.join("session.json.cursors.json"),
-            json!({
-                "version": 1,
-                "cursors": [
-                    ["[\"mail-addressed-urgent\",\"toron\",{\"project\":\"p\",\"importance\":\"urgent\"},\"push\"]", "0"],
-                    ["[\"mail-addressed-normal\",\"toron\",{\"project\":\"p\",\"importance_not\":\"urgent\"},\"push\"]", "0"]
-                ]
-            })
-            .to_string(),
-        )
-        .unwrap();
+    #[test]
+    fn v1_verifier_reads_load_marker_and_cursors_for_all_harnesses() {
+        for plugin in [
+            "agy_bridge",
+            "claude_plugin",
+            "opencode_inline",
+            "pi_extension",
+        ] {
+            let dir = TempDir::new().unwrap();
+            let seat = dir.path().join(plugin);
+            write_v1_marker(&seat, std::process::id());
+            write_v1_cursors(&seat, json!({"wk1": "0"}));
+            write_v1_watches(&seat, json!([{"id":"w1","phase":"active"}]));
+            let connected = verify_plugin_delivery_record(plugin, &seat, false).unwrap();
+            assert_eq!(connected.plugin, plugin);
+            assert_eq!(connected.pid, Some(u64::from(std::process::id())));
+            assert!(connected.path.ends_with("load-marker.json"));
+            assert!(
+                verify_plugin_delivery_record(plugin, &seat, true).is_err(),
+                "{plugin}"
+            );
+
+            write_v1_cursors(&seat, json!({"wk1": "142"}));
+            let delivered = verify_plugin_delivery_record(plugin, &seat, true).unwrap();
+            assert_eq!(delivered.cursor.as_deref(), Some("142"));
+        }
     }
 
     #[test]
-    fn pi_verifier_reads_the_real_version_one_cursors_file() {
-        let dir = TempDir::new().unwrap();
-        let seat = dir.path().join("pi");
-        write_version_one_cursors(&seat);
-        write_pi_load_marker(&seat, std::process::id());
-        let receipt = verify_plugin_delivery_record("pi_extension", &seat, false).unwrap();
-        assert_eq!(receipt.pid, Some(u64::from(std::process::id())));
-        assert!(verify_plugin_delivery_record("pi_extension", &seat, true).is_err());
-    }
-
-    fn write_claude_cursors(seat: &std::path::Path, cursor: &str) {
-        let state = seat.join("state");
-        fs::create_dir_all(&state).unwrap();
-        fs::write(
-            state.join("340552a2558f11b972a4fd58a2537b02d8680fba2338dd68b118ea5def9c0d57.json.cursors.json"),
-            json!({
-                "version": 1,
-                "cursors": [
-                    ["[\"mail-addressed-urgent\",\"toron\",\"7dccb06b\",\"push\",\"mail.addressed\",{\"importance\":\"urgent\",\"project\":\"e2e-live-five-events\"},null]", cursor],
-                    ["[\"mail-addressed-normal\",\"toron\",\"7dccb06b\",\"push\",\"mail.addressed\",{\"importance_not\":\"urgent\",\"project\":\"e2e-live-five-events\"},null]", cursor]
-                ]
-            })
-            .to_string(),
-        )
-        .unwrap();
-    }
-
-    fn write_claude_load_marker(seat: &std::path::Path, pid: u32) {
-        let state = seat.join("state");
-        fs::create_dir_all(&state).unwrap();
-        fs::write(
-            state.join("load-marker.json"),
-            json!({
-                "package": "claude-mcp-events", "version": "0.1.0", "rev": "ce9b1549",
-                "pid": pid, "ppid": std::process::id()
-            })
-            .to_string(),
-        )
-        .unwrap();
-    }
-
-    #[test]
-    fn claude_verifier_accepts_the_real_cursors_layout() {
-        let dir = TempDir::new().unwrap();
-        let seat = dir.path().join("claude");
-        write_claude_cursors(&seat, "0");
-        write_claude_load_marker(&seat, std::process::id());
-        let connected = verify_plugin_delivery_record("claude_plugin", &seat, false).unwrap();
-        assert!(
-            connected.path.ends_with(".cursors.json"),
-            "the cursors file is the positive record: {}",
-            connected.path
-        );
-        assert_eq!(connected.pid, Some(u64::from(std::process::id())));
-        assert!(
-            verify_plugin_delivery_record("claude_plugin", &seat, true).is_err(),
-            "cursor 0 is not a delivery"
-        );
-
-        write_claude_cursors(&seat, "142");
-        let delivered = verify_plugin_delivery_record("claude_plugin", &seat, true).unwrap();
-        assert_eq!(delivered.cursor.as_deref(), Some("142"));
-
-        fs::remove_file(
-            seat.join("state/340552a2558f11b972a4fd58a2537b02d8680fba2338dd68b118ea5def9c0d57.json.cursors.json"),
-        )
-        .unwrap();
-        let err = verify_plugin_delivery_record("claude_plugin", &seat, false)
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("no active watch"), "{err}");
-    }
-
-    #[test]
-    fn claude_receipt_carries_the_live_bridge_pid_and_fails_dead() {
-        let dir = TempDir::new().unwrap();
-        let seat = dir.path().join("claude-pid");
-        write_claude_cursors(&seat, "142");
-        write_claude_load_marker(&seat, std::process::id());
-        let receipt = verify_plugin_delivery_record("claude_plugin", &seat, true).unwrap();
-        assert_eq!(receipt.pid, Some(u64::from(std::process::id())));
-        assert!(receipt.detail.contains("pid") && receipt.detail.contains("alive"));
-
-        write_claude_load_marker(&seat, 9_999_999);
-        let receipt = verify_plugin_delivery_record("claude_plugin", &seat, true).unwrap();
-        assert_eq!(receipt.pid, Some(9_999_999));
-        assert!(receipt.detail.contains("exited"), "{}", receipt.detail);
-
-        fs::remove_file(seat.join("state/load-marker.json")).unwrap();
-        let err = verify_plugin_delivery_record("claude_plugin", &seat, true)
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("load marker"), "{err}");
-    }
-
-    #[test]
-    fn claude_verifier_reads_the_npm_core_watches_file() {
-        let dir = TempDir::new().unwrap();
-        let seat = dir.path().join("claude");
-        write_version_one_cursors(&seat);
-        write_claude_load_marker(&seat, std::process::id());
-        fs::write(
-            seat.join("state/session.json.watches.json"),
-            json!({
-                "version": 1,
-                "watches": [{
-                    "id": "mail-addressed-urgent", "server": "toron", "name": "mail.addressed",
-                    "arguments": {"project": "p"}, "mode": "push", "phase": "active"
-                }],
-                "overrides": {}
-            })
-            .to_string(),
-        )
-        .unwrap();
-        assert!(
-            verify_plugin_delivery_record("claude_plugin", &seat, false).is_ok(),
-            "subscribed watches count as connected even at cursor 0"
-        );
-        assert!(verify_plugin_delivery_record("claude_plugin", &seat, true).is_err());
-    }
-
-    #[test]
-    fn agy_verifier_reads_the_real_version_one_cursors_file() {
-        let dir = TempDir::new().unwrap();
-        let seat = dir.path().join("agy");
-        write_agy_layout(&seat, std::process::id(), "0");
-        let receipt = verify_plugin_delivery_record("agy_bridge", &seat, false).unwrap();
-        assert_eq!(receipt.pid, Some(u64::from(std::process::id())));
-        assert!(verify_plugin_delivery_record("agy_bridge", &seat, true).is_err());
-    }
-
-    #[test]
-    fn agy_verifier_enforces_pid_health_watch_and_optional_cursor() {
-        let dir = TempDir::new().unwrap();
-        let seat = dir.path();
-
-        // Liveness is report-only: dead pid with delivery evidence passes.
-        write_agy_layout(seat, 9_999_999, "cursor-1");
-        let ok = verify_plugin_delivery_record("agy_bridge", seat, false).unwrap();
-        assert_eq!(ok.pid, Some(9_999_999));
-        assert!(ok.detail.contains("exited"), "{}", ok.detail);
-
-        write_agy_layout(seat, std::process::id(), "cursor-1");
-        let ok = verify_plugin_delivery_record("agy_bridge", seat, true).unwrap();
-        assert_eq!(ok.pid, Some(u64::from(std::process::id())));
-        assert_eq!(ok.cursor.as_deref(), Some("cursor-1"));
-    }
-
-    #[test]
-    fn claude_opencode_and_pi_verifiers_reject_inactive_and_accept_positive() {
-        let dir = TempDir::new().unwrap();
-
-        // claude
-        let claude = dir.path().join("claude");
-        write_claude_load_marker(&claude, std::process::id());
-        fs::write(
-            claude.join("state/s1.watches.json"),
-            json!([{ "id": "w1", "status": "stopped" }]).to_string(),
-        )
-        .unwrap();
-        assert!(verify_plugin_delivery_record("claude_plugin", &claude, false).is_err());
-        fs::write(
-            claude.join("state/s1.watches.json"),
-            json!([{ "id": "w1", "phase": "active" }]).to_string(),
-        )
-        .unwrap();
-        assert!(verify_plugin_delivery_record("claude_plugin", &claude, true).is_err());
-        fs::write(
-            claude.join("state/s1.cursors.json"),
-            json!({ "toron:mail": "42" }).to_string(),
-        )
-        .unwrap();
-        assert!(verify_plugin_delivery_record("claude_plugin", &claude, true).is_ok());
-
-        // opencode
-        let oc = dir.path().join("oc");
-        write_load_marker(&oc, std::process::id());
-        fs::write(
-            oc.join("state/w1.json"),
-            json!({
-                "definition": { "name": "mail.addressed" },
-                "stopped": false,
-                "status": "active",
-                "lastError": "boom",
-                "cursor": "8"
-            })
-            .to_string(),
-        )
-        .unwrap();
-        assert!(verify_plugin_delivery_record("opencode_inline", &oc, false).is_err());
-        fs::write(
-            oc.join("state/w1.json"),
-            json!({
-                "definition": { "name": "mail.addressed" },
-                "stopped": false,
-                "status": "active",
-                "cursor": "8",
-                "seen": ["e1"]
-            })
-            .to_string(),
-        )
-        .unwrap();
-        let oc_ok = verify_plugin_delivery_record("opencode_inline", &oc, true).unwrap();
-        assert_eq!(oc_ok.cursor.as_deref(), Some("8"));
-
-        // pi
-        let pi = dir.path().join("pi");
-        fs::create_dir_all(pi.join("state")).unwrap();
-        write_pi_load_marker(&pi, std::process::id());
-        fs::write(
-            pi.join("state/flywheel-events.json"),
-            json!({ "subscriptionId": "", "cursor": "1" }).to_string(),
-        )
-        .unwrap();
-        assert!(verify_plugin_delivery_record("pi_extension", &pi, false).is_err());
-        fs::write(
-            pi.join("state/flywheel-events.json"),
-            json!({ "subscriptionId": "sub-9", "cursor": "" }).to_string(),
-        )
-        .unwrap();
-        assert!(verify_plugin_delivery_record("pi_extension", &pi, true).is_err());
-        fs::write(
-            pi.join("state/flywheel-events.json"),
-            json!({ "subscriptionId": "sub-9", "cursor": "9" }).to_string(),
-        )
-        .unwrap();
-        assert!(verify_plugin_delivery_record("pi_extension", &pi, true).is_ok());
-        assert!(verify_plugin_delivery_record("nonexistent", &pi, false).is_err());
-    }
-
-    #[test]
-    fn opencode_verifier_accepts_the_plugin_state_dir_snapshot() {
+    fn v1_verifier_liveness_report_only_and_marker_required() {
         let dir = TempDir::new().unwrap();
         let seat = dir.path().join("seat");
-        write_load_marker(&seat, std::process::id());
-        fs::write(
-            seat.join("state/7c1b.json"),
-            json!({
-                "version": 1,
-                "directory": "/tmp/seat",
-                "definition": {
-                    "id": "mail-addressed-urgent",
-                    "server": "toron",
-                    "name": "mail.addressed",
-                    "arguments": { "project": "e2e" },
-                    "mode": "push",
-                    "autoMode": false,
-                    "configured": true,
-                    "modeConfigured": true,
-                    "sessionDelivery": "steer",
-                    "payload": "full",
-                    "maxEvents": 50
-                },
-                "cursor": null,
-                "pending": [],
-                "seen": [],
-                "stopped": false,
-                "status": "active"
-            })
-            .to_string(),
-        )
-        .unwrap();
-        let receipt = verify_plugin_delivery_record("opencode_inline", &seat, false).unwrap();
-        assert_eq!(receipt.plugin, "opencode_inline");
-        assert!(receipt.detail.contains("watch=mail.addressed"));
-        assert!(verify_plugin_delivery_record("opencode_inline", &seat, true).is_err());
-    }
-
-    fn write_load_marker(seat: &Path, pid: u32) {
-        let state = seat.join("state");
-        fs::create_dir_all(&state).unwrap();
-        fs::write(
-            state.join("load-marker.json"),
-            json!({
-                "package": "opencode-mcp-events", "version": "0.1.0", "rev": "abc1234",
-                "pid": pid, "ppid": std::process::id()
-            })
-            .to_string(),
-        )
-        .unwrap();
-    }
-
-    fn write_oc_watch(seat: &Path, file: &str, watch_id: &str, cursor: &str) {
-        write_load_marker(seat, std::process::id());
-        let state = seat.join("state");
-        fs::create_dir_all(&state).unwrap();
-        fs::write(
-            state.join(file),
-            json!({
-                "version": 1,
-                "directory": "/tmp/seat",
-                "definition": {
-                    "id": watch_id, "server": "toron", "name": "mail.addressed",
-                    "arguments": {"project": "e2e"}, "mode": "push", "autoMode": false,
-                    "configured": true, "modeConfigured": true,
-                    "sessionDelivery": "steer", "payload": "full", "maxEvents": 50
-                },
-                "cursor": cursor, "pending": [], "seen": if cursor == "0" { json!([]) } else { json!(["e1"]) },
-                "stopped": false, "status": "active"
-            })
-            .to_string(),
-        )
-        .unwrap();
-    }
-
-    fn write_cursors(seat: &Path, file: &str, key: &str, cursor: &str) {
-        let state = seat.join("state");
-        fs::create_dir_all(&state).unwrap();
-        fs::write(
-            state.join(file),
-            json!({"version": 1, "cursors": [[key, cursor]]}).to_string(),
-        )
-        .unwrap();
-    }
-
-    #[test]
-    fn opencode_verifier_checks_every_active_watch_in_both_file_orders() {
-        let dir = TempDir::new().unwrap();
-        for (urgent_file, normal_file) in [
-            ("a-urgent.json", "z-normal.json"),
-            ("a-normal.json", "z-urgent.json"),
-        ] {
-            let seat = dir.path().join(format!("oc-{urgent_file}"));
-            write_oc_watch(&seat, urgent_file, "mail-addressed-urgent", "0");
-            write_oc_watch(&seat, normal_file, "mail-addressed-normal", "142");
-            let receipt = verify_plugin_delivery_record("opencode_inline", &seat, true).unwrap();
-            assert_eq!(receipt.cursor.as_deref(), Some("142"));
-            assert!(
-                receipt.detail.contains("id=mail-addressed-normal"),
-                "{}",
-                receipt.detail
-            );
-        }
-
-        let seat = dir.path().join("oc-both-zero");
-        write_oc_watch(&seat, "a-urgent.json", "mail-addressed-urgent", "0");
-        write_oc_watch(&seat, "z-normal.json", "mail-addressed-normal", "0");
-        let err = verify_plugin_delivery_record("opencode_inline", &seat, true)
-            .unwrap_err()
-            .to_string();
-        assert!(
-            err.contains("mail-addressed-urgent") && err.contains("mail-addressed-normal"),
-            "{err}"
-        );
-        assert!(
-            verify_plugin_delivery_record("opencode_inline", &seat, false).is_ok(),
-            "without --require-cursor an active watch at cursor 0 is still ready"
-        );
-    }
-
-    #[test]
-    fn cursor_verifiers_check_every_cursor_file_in_both_orders() {
-        let dir = TempDir::new().unwrap();
-        for plugin in ["claude_plugin", "pi_extension", "agy_bridge"] {
-            for order in [0, 1] {
-                let seat = dir.path().join(format!("{plugin}-{order}"));
-                if plugin == "claude_plugin" {
-                    write_claude_load_marker(&seat, std::process::id());
-                    fs::write(
-                        seat.join("state/session.json.watches.json"),
-                        json!({"version":1,"watches":[{"id":"w1","phase":"active"}],"overrides":{}})
-                            .to_string(),
-                    )
-                    .unwrap();
-                }
-                if plugin == "agy_bridge" {
-                    fs::create_dir_all(seat.join("data")).unwrap();
-                    fs::write(
-                        seat.join("data/status.json"),
-                        json!({"version":1,"pid":9001,"watching":2,"failing":0,"degraded":false,"conversations":{}})
-                            .to_string(),
-                    )
-                    .unwrap();
-                }
-                if plugin == "agy_bridge" {
-                    fs::create_dir_all(seat.join("state")).unwrap();
-                    fs::write(
-                        seat.join("state/load-marker.json"),
-                        json!({"package":"agy-mcp-events","pid":std::process::id(),"ppid":std::process::id()})
-                            .to_string(),
-                    )
-                    .unwrap();
-                }
-                if plugin == "pi_extension" {
-                    fs::create_dir_all(seat.join("state")).unwrap();
-                    fs::write(
-                        seat.join("state/load-marker.json"),
-                        json!({"package":"pi-mcp-events","version":"0.2.0","rev":"abc1234","pid":std::process::id(),"ppid":std::process::id()})
-                            .to_string(),
-                    )
-                    .unwrap();
-                }
-                if order == 0 {
-                    write_cursors(&seat, "a-zero.cursors.json", "urgent", "0");
-                    write_cursors(&seat, "z-delivered.cursors.json", "normal", "142");
-                } else {
-                    write_cursors(&seat, "a-delivered.cursors.json", "normal", "142");
-                    write_cursors(&seat, "z-zero.cursors.json", "urgent", "0");
-                }
-                let receipt = verify_plugin_delivery_record(plugin, &seat, true).unwrap();
-                assert_eq!(
-                    receipt.cursor.as_deref(),
-                    Some("142"),
-                    "{plugin} order {order}"
-                );
-            }
-
-            let seat = dir.path().join(format!("{plugin}-both-zero"));
-            if plugin == "agy_bridge" {
-                fs::create_dir_all(seat.join("state")).unwrap();
-                fs::write(
-                    seat.join("state/load-marker.json"),
-                    json!({"package":"agy-mcp-events","pid":std::process::id(),"ppid":std::process::id()})
-                        .to_string(),
-                )
-                .unwrap();
-            }
-            if plugin == "pi_extension" {
-                fs::create_dir_all(seat.join("state")).unwrap();
-                fs::write(
-                    seat.join("state/load-marker.json"),
-                    json!({"package":"pi-mcp-events","version":"0.2.0","rev":"abc1234","pid":std::process::id(),"ppid":std::process::id()})
-                        .to_string(),
-                )
-                .unwrap();
-            }
-            if plugin == "claude_plugin" {
-                fs::create_dir_all(seat.join("state")).unwrap();
-                fs::write(
-                    seat.join("state/session.json.watches.json"),
-                    json!({"version":1,"watches":[{"id":"w1","phase":"active"}],"overrides":{}})
-                        .to_string(),
-                )
-                .unwrap();
-            }
-            if plugin == "agy_bridge" {
-                fs::create_dir_all(seat.join("data")).unwrap();
-                fs::write(
-                    seat.join("data/status.json"),
-                    json!({"version":1,"pid":9001,"watching":2,"failing":0,"degraded":false,"conversations":{}})
-                        .to_string(),
-                )
-                .unwrap();
-            }
-            if plugin == "pi_extension" {
-                write_pi_load_marker(&seat, std::process::id());
-            }
-            write_cursors(&seat, "a-zero.cursors.json", "urgent", "0");
-            write_cursors(&seat, "z-zero.cursors.json", "normal", "0");
-            let err = verify_plugin_delivery_record(plugin, &seat, true)
-                .unwrap_err()
-                .to_string();
-            assert!(err.contains("urgent") && err.contains("normal"), "{err}");
-        }
-    }
-
-    fn write_agy_layout(seat: &Path, pid: u32, cursor: &str) {
-        let state = seat.join("state");
-        fs::create_dir_all(&state).unwrap();
-        fs::write(
-            state.join("bbf30d5d.json.cursors.json"),
-            json!({"version":1,"cursors":[["[\"watch\",\"toron\",{},\"push\"]", cursor]]})
-                .to_string(),
-        )
-        .unwrap();
-        fs::write(
-            state.join("load-marker.json"),
-            json!({"package":"agy-mcp-events","pid":pid,"ppid":std::process::id()}).to_string(),
-        )
-        .unwrap();
-    }
-
-    #[test]
-    fn agy_verifier_reads_the_real_cursor_and_pid_layout() {
-        let dir = TempDir::new().unwrap();
-        let seat = dir.path().join("agy");
-        write_agy_layout(&seat, std::process::id(), "0");
-        let receipt = verify_plugin_delivery_record("agy_bridge", &seat, false).unwrap();
-        assert_eq!(receipt.pid, Some(u64::from(std::process::id())));
-        assert!(verify_plugin_delivery_record("agy_bridge", &seat, true).is_err());
-
-        write_agy_layout(&seat, std::process::id(), "142");
-        let receipt = verify_plugin_delivery_record("agy_bridge", &seat, true).unwrap();
-        assert_eq!(receipt.cursor.as_deref(), Some("142"));
-
-        write_agy_layout(&seat, 9_999_999, "142");
-        let receipt = verify_plugin_delivery_record("agy_bridge", &seat, true).unwrap();
-        assert_eq!(receipt.pid, Some(9_999_999));
-        assert!(receipt.detail.contains("exited"), "{}", receipt.detail);
-
-        write_agy_layout(&seat, std::process::id(), "142");
-        fs::remove_file(seat.join("state/bbf30d5d.json.cursors.json")).unwrap();
-        let err = verify_plugin_delivery_record("agy_bridge", &seat, false)
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("no subscribed"), "{err}");
-
-        write_agy_layout(&seat, std::process::id(), "142");
-        fs::remove_file(seat.join("state/load-marker.json")).unwrap();
-        let err = verify_plugin_delivery_record("agy_bridge", &seat, false)
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("load marker"), "{err}");
-    }
-
-    fn write_pi_load_marker(seat: &Path, pid: u32) {
-        let state = seat.join("state");
-        fs::create_dir_all(&state).unwrap();
-        fs::write(
-            state.join("load-marker.json"),
-            json!({
-                "package": "pi-mcp-events", "version": "0.2.0", "rev": "abc1234",
-                "pid": pid, "ppid": std::process::id()
-            })
-            .to_string(),
-        )
-        .unwrap();
-    }
-
-    #[test]
-    fn pi_receipt_carries_the_live_load_marker_pid() {
-        let dir = TempDir::new().unwrap();
-        let seat = dir.path().join("pi");
-        write_pi_load_marker(&seat, std::process::id());
-        fs::write(
-            seat.join("state/flywheel-events.json"),
-            json!({ "subscriptionId": "sub-pi", "cursor": "1" }).to_string(),
-        )
-        .unwrap();
-        let receipt = verify_plugin_delivery_record("pi_extension", &seat, false).unwrap();
-        assert_eq!(receipt.pid, Some(u64::from(std::process::id())));
-
-        write_pi_load_marker(&seat, 9_999_999);
-        let receipt = verify_plugin_delivery_record("pi_extension", &seat, false).unwrap();
-        assert_eq!(receipt.pid, Some(9_999_999));
-        assert!(receipt.detail.contains("exited"), "{}", receipt.detail);
-
-        fs::write(
-            seat.join("state/load-marker.json"),
-            json!({ "package": "pi-mcp-events", "rev": "abc1234" }).to_string(),
-        )
-        .unwrap();
-        let err = verify_plugin_delivery_record("pi_extension", &seat, false)
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("no live plugin pid"), "{err}");
-    }
-
-    #[test]
-    fn opencode_receipt_carries_the_live_load_marker_pid() {
-        let dir = TempDir::new().unwrap();
-        let seat = dir.path().join("oc");
-        write_oc_watch(&seat, "a-urgent.json", "mail-addressed-urgent", "0");
-        write_oc_watch(&seat, "z-normal.json", "mail-addressed-normal", "142");
-        let receipt = verify_plugin_delivery_record("opencode_inline", &seat, true).unwrap();
-        assert_eq!(receipt.pid, Some(u64::from(std::process::id())));
-
-        write_load_marker(&seat, 9_999_999);
-        let receipt = verify_plugin_delivery_record("opencode_inline", &seat, true).unwrap();
-        assert_eq!(receipt.pid, Some(9_999_999));
-        assert!(receipt.detail.contains("exited"), "{}", receipt.detail);
-
-        fs::write(
-            seat.join("state/load-marker.json"),
-            json!({"package": "opencode-mcp-events", "rev": "abc1234"}).to_string(),
-        )
-        .unwrap();
-        let err = verify_plugin_delivery_record("opencode_inline", &seat, true)
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("no live plugin pid"), "{err}");
-    }
-
-    #[test]
-    fn restamp_on_persist_layout_marker_newest_pid_dead_passes() {
-        let dir = TempDir::new().unwrap();
-        let seat = dir.path().join("pi-restamp");
-        write_version_one_cursors(&seat);
-        let state = seat.join("state");
-        fs::write(
-            state.join("session.json.cursors.json"),
-            json!({
-                "version": 1,
-                "cursors": [["[\"mail-addressed-normal\",\"toron\",{\"project\":\"p\",\"importance_not\":\"urgent\"},\"push\"]", "42"]]
-            })
-            .to_string(),
-        )
-        .unwrap();
-        std::thread::sleep(std::time::Duration::from_millis(20));
-        // Restamp: marker rewritten after cursor write, so marker is newest; pid dead.
-        write_pi_load_marker(&seat, 9_999_999);
+        write_v1_marker(&seat, 9_999_999);
+        write_v1_cursors(&seat, json!({"wk1": "42"}));
         let receipt = verify_plugin_delivery_record("pi_extension", &seat, true).unwrap();
         assert_eq!(receipt.pid, Some(9_999_999));
         assert!(receipt.detail.contains("exited"), "{}", receipt.detail);
-        assert_eq!(receipt.cursor.as_deref(), Some("42"));
+
+        fs::remove_file(seat.join("state/load-marker.json")).unwrap();
+        let err = verify_plugin_delivery_record("pi_extension", &seat, true)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("load marker"), "{err}");
     }
 
     #[test]
-    fn marker_older_than_seat_start_fails() {
+    fn v1_verifier_rejects_missing_subscriptions() {
         let dir = TempDir::new().unwrap();
-        let seat = dir.path().join("pi-old-marker");
-        write_version_one_cursors(&seat);
-        write_pi_load_marker(&seat, std::process::id());
+        let seat = dir.path().join("seat");
+        write_v1_marker(&seat, std::process::id());
+        let err = verify_plugin_delivery_record("claude_plugin", &seat, false)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("no active watch/subscription"), "{err}");
+    }
+
+    #[test]
+    fn v1_verifier_requires_cursor_past_zero() {
+        let dir = TempDir::new().unwrap();
+        let seat = dir.path().join("seat");
+        write_v1_marker(&seat, std::process::id());
+        write_v1_cursors(&seat, json!({"urgent": "0", "normal": "0"}));
+        let err = verify_plugin_delivery_record("agy_bridge", &seat, true)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("urgent") && err.contains("normal"), "{err}");
+        assert!(verify_plugin_delivery_record("agy_bridge", &seat, false).is_ok());
+    }
+
+    #[test]
+    fn v1_marker_older_than_seat_start_fails() {
+        let dir = TempDir::new().unwrap();
+        let seat = dir.path().join("seat");
+        write_v1_marker(&seat, std::process::id());
+        write_v1_cursors(&seat, json!({"wk1": "1"}));
         let marker = seat.join("state/load-marker.json");
         let status = std::process::Command::new("touch")
             .args(["-t", "202001010000"])
@@ -1275,7 +560,6 @@ mod tests {
             .status()
             .unwrap();
         assert!(status.success());
-        // Make seat dir clearly newer than marker.
         let status = std::process::Command::new("touch")
             .arg(&seat)
             .status()
@@ -1288,32 +572,25 @@ mod tests {
     }
 
     #[test]
-    fn readiness_all_cursors_zero_passes_without_require_cursor() {
-        let dir = TempDir::new().unwrap();
-        let pi = dir.path().join("pi-ready");
-        write_version_one_cursors(&pi);
-        write_pi_load_marker(&pi, std::process::id());
-        let receipt = verify_plugin_delivery_record("pi_extension", &pi, false).unwrap();
-        assert_eq!(receipt.pid, Some(u64::from(std::process::id())));
-
-        let claude = dir.path().join("claude-ready");
-        write_claude_cursors(&claude, "0");
-        write_claude_load_marker(&claude, std::process::id());
-        let receipt = verify_plugin_delivery_record("claude_plugin", &claude, false).unwrap();
-        assert_eq!(receipt.pid, Some(u64::from(std::process::id())));
-    }
-
-    #[test]
-    fn readiness_all_cursors_zero_fails_with_require_cursor() {
-        let dir = TempDir::new().unwrap();
-        let pi = dir.path().join("pi-req");
-        write_version_one_cursors(&pi);
-        write_pi_load_marker(&pi, std::process::id());
-        assert!(verify_plugin_delivery_record("pi_extension", &pi, true).is_err());
-
-        let claude = dir.path().join("claude-req");
-        write_claude_cursors(&claude, "0");
-        write_claude_load_marker(&claude, std::process::id());
-        assert!(verify_plugin_delivery_record("claude_plugin", &claude, true).is_err());
+    fn delivery_replay_rules_hold() {
+        let pre = vec!["a".to_string(), "b".to_string()];
+        let expected = vec!["a".to_string(), "b".to_string(), "c".to_string()];
+        let delivered = vec![
+            "a".to_string(),
+            "b".to_string(),
+            "b".to_string(),
+            "c".to_string(),
+        ];
+        assert_eq!(
+            check_delivery_replay(&pre, &expected, &delivered).unwrap(),
+            1
+        );
+        let bad = vec![
+            "a".to_string(),
+            "a".to_string(),
+            "b".to_string(),
+            "c".to_string(),
+        ];
+        assert!(check_delivery_replay(&pre, &expected, &bad).is_err());
     }
 }
