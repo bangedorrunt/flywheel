@@ -133,6 +133,13 @@ fn load_marker_info(
     }
     let marker = read_json_file(&marker_path)
         .with_context(|| format!("{plugin} load marker: {}", marker_path.display()))?;
+    if marker.get("v").and_then(Value::as_u64) != Some(1) {
+        bail!(
+            "{plugin} found legacy load marker at {}; expected v1 marker at {} (run plugin-pins build/install for the unified mcp-events pin)",
+            marker_path.display(),
+            marker_path.display()
+        );
+    }
     let pid = marker
         .get("pid")
         .and_then(Value::as_u64)
@@ -569,6 +576,25 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("older than the seat start"), "{err}");
+    }
+
+    #[test]
+    fn legacy_load_marker_fails_with_clear_v1_path() {
+        let dir = TempDir::new().unwrap();
+        let seat = dir.path().join("seat");
+        let state = seat.join("state");
+        fs::create_dir_all(&state).unwrap();
+        // Old per-plugin marker shape (no v:1).
+        fs::write(
+            state.join("load-marker.json"),
+            json!({"package":"opencode-mcp-events","version":"0.1.0","rev":"abc1234","pid":std::process::id(),"ppid":std::process::id()}).to_string(),
+        ).unwrap();
+        let err = verify_plugin_delivery_record("opencode_inline", &seat, false)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("legacy load marker"), "{err}");
+        assert!(err.contains("expected v1 marker at"), "{err}");
+        assert!(err.contains("state/load-marker.json"), "{err}");
     }
 
     #[test]
