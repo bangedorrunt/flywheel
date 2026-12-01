@@ -27,6 +27,7 @@
 #   --mutate     run ONLY the live leg with FLYWHEEL_ALLOW_EXEC=0 and REQUIRE it
 #                to fail: the seat must not move when the dry arm suppresses it.
 #   --contention run ONLY the contention legs
+# Requires a git checkout (rev lookup and git archive fail in an export).
 # Exit: 0 all legs green, 1 a leg failed, 2 a tool or dir was missing.
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -50,6 +51,9 @@ done
 
 REAL_HOME="$HOME"
 die() { printf 'e2e-live: %s\n' "$*" >&2; exit 2; }
+if [ "$CONTENTION_ONLY" -eq 0 ]; then
+  : "${AGENT_NAME:?set AGENT_NAME to your pin — spawn refuses without a sender}"
+fi
 
 resolve_tool() { # name -> absolute real binary, searched without trusting shims
   local name="$1" found
@@ -110,7 +114,7 @@ while IFS=$'\t' read -r rel pin; do
   sib_name="$(basename "$rel")"
   proof_archive "$sib_repo" "$pin" "$EXPORT_ROOT/$sib_name" || die "cannot archive sibling $rel at $pin"
   echo "e2e-live: sibling $rel @ $pin" | tee -a "$LOG"
-done < <(proof_siblings "$ROOT")
+done < <(proof_siblings "$ROOT" "$PROVEN_SHA")
 
 FW_SRC="$EXPORT_ROOT/flywheel"
 TORON_SRC="$EXPORT_ROOT/toron"
@@ -486,7 +490,6 @@ live_fail() { echo "  FAIL  live: $*" | tee -a "$LOG"; }
 
 live_leg() { # mutant (1 = suppress the seat arm after spawn)
   local mutant="$1"
-  : "${AGENT_NAME:?set AGENT_NAME to your pin — spawn refuses without a sender}"
   local project="e2e-live-seat"
   local session="flywheel-$project"
   LIVE_PROJECT="$project"
@@ -567,7 +570,6 @@ print(json.load(sys.stdin)["seats"][0]["pin"])')"
 # every poll. The transition half is the pure fold (unit + mutation proof);
 # a sandbox has no authenticated harness to make a pane genuinely work.
 idle_leg() {
-  : "${AGENT_NAME:?set AGENT_NAME to your pin — the send refuses without a sender}"
   local project="e2e-idle-page"
   local session="flywheel-$project"
   LIVE_PROJECT="$project"
@@ -776,8 +778,12 @@ print(json.load(sys.stdin)["seats"][0]["pin"])')"
   # L3: a held path asked for while the holder is NOT at a prompt.
   # `request-release` is a sealed plane-P ask; against a pin that cannot take a
   # prompt it is DEFERRED into the one handoff, never dropped. That is the busy
-  # arm of the matrix, live through the real CLI.
+  # arm of the matrix, live through the real CLI. If the seat is idle (e.g. model
+  # limited), the doorbell may type the ask instead — delivery is also a correct
+  # non-drop outcome; deferral is mutation-proven
+  # (scripts/mutations/doorbell-deferral.spec.sh).
   local deferred="$XDG_STATE_HOME/flywheel/doorbell-deferred-$project.jsonl"
+  local journals="$XDG_STATE_HOME/flywheel/journals"
   rm -f "$deferred"
   "$TORON_BIN" agent bootstrap --project "$project" --as CobaltRidge >>"$LOG" 2>&1 ||
     { live_fail "registering the requester failed (log $LOG)"; rc=1; }
@@ -786,11 +792,27 @@ print(json.load(sys.stdin)["seats"][0]["pin"])')"
   "$FLYWHEEL_BIN" peer request-release --project "$project" --path src/asked.rs \
     --bead e2e-l3 --as CobaltRidge "$seat" >>"$LOG" 2>&1 || true
   # bd-5b8ak: assert the STRUCTURED verb, never the agent-facing wake wording.
-  if [ -f "$deferred" ] && jq -e --arg pin "$seat" \
-    'select(.pin == $pin and .verb == "request-release")' "$deferred" >/dev/null 2>&1; then
+  local l3_deferred=0 l3_delivered=0 l3_wait=0
+  while [ "$l3_wait" -lt 30 ]; do
+    if [ -f "$deferred" ] && jq -e --arg pin "$seat" \
+      'select(.pin == $pin and .verb == "request-release")' "$deferred" >/dev/null 2>&1; then
+      l3_deferred=1
+      break
+    fi
+    if grep -h '"Prompt"' "$journals"/doorbell-journal-*.jsonl 2>/dev/null \
+      | grep -v '"PromptRefused"' | grep -q "\"pin\":\"$seat\""; then
+      l3_delivered=1
+      break
+    fi
+    l3_wait="$((l3_wait + 1))"
+    sleep 1
+  done
+  if [ "$l3_deferred" -eq 1 ]; then
     echo "  PASS  L3 busy holder (request-release to $seat deferred into the handoff, not dropped)" | tee -a "$LOG"
+  elif [ "$l3_delivered" -eq 1 ]; then
+    echo "  PASS  L3 holder (request-release to $seat delivered as typed Prompt, not dropped; seat idle)" | tee -a "$LOG"
   else
-    live_fail "L3 the ask to $seat was neither delivered nor deferred (row: $(cat "$deferred" 2>/dev/null | head -2))"
+    live_fail "L3 the ask to $seat was neither delivered nor deferred (deferred=$(cat "$deferred" 2>/dev/null | head -2); journal prompt=$(grep -h '"Prompt"' "$journals"/doorbell-journal-*.jsonl 2>/dev/null | tail -1))"
     rc=1
   fi
 
@@ -799,27 +821,30 @@ print(json.load(sys.stdin)["seats"][0]["pin"])')"
   # Unknown presence never prompts) and a sandbox pane reports `unknown`, so
   # this leg stops at the handoff outcome. The at-prompt ring is the pure fold,
   # mutation-proven (`scripts/mutations/doorbell-deferral.spec.sh`).
-  local journals="$XDG_STATE_HOME/flywheel/journals"
-  local waited=0 taken=0 journaled=0
-  while [ "$waited" -lt 60 ]; do
-    if [ -s "$deferred" ]; then
+  if [ "$l3_deferred" -ne 1 ]; then
+    echo "  PASS  L4 N/A (L3 delivered, not deferred; no deferral to take/journal)" | tee -a "$LOG"
+  else
+    local waited=0 taken=0 journaled=0
+    while [ "$waited" -lt 60 ]; do
+      if [ -s "$deferred" ]; then
+        waited="$((waited + 1))"
+        sleep 1
+        continue
+      fi
+      taken=1
+      if grep -qs "PromptRefused" "$journals"/doorbell-journal-*.jsonl 2>/dev/null; then
+        journaled=1
+        break
+      fi
       waited="$((waited + 1))"
       sleep 1
-      continue
+    done
+    if [ "$taken" -eq 1 ] && [ "$journaled" -eq 1 ]; then
+      echo "  PASS  L4 deferred wake (taken by the host and journaled as PromptRefused for $seat)" | tee -a "$LOG"
+    else
+      live_fail "L4 the deferral was not taken and journaled within 60s (taken=$taken journaled=$journaled)"
+      rc=1
     fi
-    taken=1
-    if grep -qs "PromptRefused" "$journals"/doorbell-journal-*.jsonl 2>/dev/null; then
-      journaled=1
-      break
-    fi
-    waited="$((waited + 1))"
-    sleep 1
-  done
-  if [ "$taken" -eq 1 ] && [ "$journaled" -eq 1 ]; then
-    echo "  PASS  L4 deferred wake (taken by the host and journaled as PromptRefused for $seat)" | tee -a "$LOG"
-  else
-    live_fail "L4 the deferral was not taken and journaled within 60s (taken=$taken journaled=$journaled)"
-    rc=1
   fi
   return "$rc"
 }
