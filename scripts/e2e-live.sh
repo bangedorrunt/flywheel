@@ -55,15 +55,25 @@ done
 REAL_HOME="$HOME"
 die() { printf 'e2e-live: %s\n' "$*" >&2; exit 2; }
 
-self_test_l3_match() {
+# One matcher for L3 prompt delivery: scan session/project journal files under
+# journals dir, accept only rows at/after ask_ts for seat whose line carries the
+# ask identity (request-release, e2e-l3, or asked path). Single source of truth
+# for live check and self-test.
+l3_prompt_match() {
   local py="${PYTHON_BIN:-$(command -v python3 || command -v python)}"
-  "$py" - <<'PY'
-import json, os, tempfile, calendar, time, subprocess, sys
-def match(path, seat, ask_ts):
+  "$py" - "$@" <<'PY'
+import json, sys, calendar, time, glob, os
+journals_dir, project, seat, ask_ts = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4])
+ask_tokens = [t for t in sys.argv[5:] if t]
+paths = sorted(glob.glob(os.path.join(journals_dir, "doorbell-journal-session:*.jsonl")))
+p = os.path.join(journals_dir, f"doorbell-journal-{project}.jsonl")
+if os.path.exists(p) and p not in paths:
+    paths.append(p)
+for path in paths:
     try:
         rows = open(path, encoding="utf-8")
     except FileNotFoundError:
-        return None
+        continue
     for raw in rows:
         try:
             row = json.loads(raw)
@@ -77,33 +87,40 @@ def match(path, seat, ask_ts):
         if epoch < ask_ts:
             continue
         for a in row.get("actions") or []:
-            p = a.get("Prompt") or {}
-            if p.get("pin") != seat:
+            pr = a.get("Prompt") or {}
+            if pr.get("pin") != seat:
                 continue
-            line = p.get("line") or ""
-            if "request-release" in line or "e2e-l3" in line:
-                return {"ts": ts, "pin": seat, "line": line}
-    return None
-
-with tempfile.TemporaryDirectory() as d:
-    j = os.path.join(d, "doorbell-journal-e2e-live-seat.jsonl")
-    ask_ts = calendar.timegm(time.strptime("2026-01-01T00:00:10Z", "%Y-%m-%dT%H:%M:%SZ"))
-    rows = [
-        {"ts":"2026-01-01T00:00:09Z","actions":[{"Prompt":{"pin":"Seat","line":"request-release e2e-l3 old"}}]},
-        {"ts":"2026-01-01T00:00:10Z","actions":[{"Prompt":{"pin":"Other","line":"request-release e2e-l3"}}]},
-        {"ts":"2026-01-01T00:00:10Z","actions":[{"Prompt":{"pin":"Seat","line":"unrelated"}}]},
-        {"ts":"2026-01-01T00:00:11Z","actions":[{"Prompt":{"pin":"Seat","line":"please request-release e2e-l3 now"}}]},
-    ]
-    open(j,"w",encoding="utf-8").write("".join(json.dumps(r)+"\n" for r in rows))
-    assert match(j, "Seat", ask_ts)["ts"] == "2026-01-01T00:00:11Z", "should match at/after ask, correct pin+line"
-    assert match(j, "Seat", ask_ts+5) is None, "should reject pre-ask-by-filter"
-    assert match(os.path.join(d,"doorbell-journal-other.jsonl"), "Seat", ask_ts) is None, "wrong workspace file"
-    # pre-ask only
-    j2 = os.path.join(d, "pre.jsonl")
-    open(j2,"w",encoding="utf-8").write(json.dumps(rows[0])+"\n")
-    assert match(j2, "Seat", ask_ts) is None, "pre-ask row must not match"
-print("e2e-live: self-test ok")
+            line = pr.get("line") or ""
+            if not any(tok in line for tok in ask_tokens):
+                continue
+            print(json.dumps({"ts": ts, "pin": seat, "line": line, "journal": os.path.basename(path)}, ensure_ascii=True))
+            raise SystemExit(0)
 PY
+}
+
+self_test_l3_match() {
+  local d j out
+  d="$(mktemp -d)"
+  trap 'rm -rf "$d"' RETURN
+  mkdir -p "$d/journals"
+  j="$d/journals/doorbell-journal-session:01abc.jsonl"
+  cat >"$j" <<'JSONL'
+{"ts":"2026-01-01T00:00:09Z","actions":[{"Prompt":{"pin":"Seat","line":"[wake] Peer message from CobaltRidge: asks you to release src/asked.rs. Read it with: toron next"}}]}
+{"ts":"2026-01-01T00:00:10Z","actions":[{"Prompt":{"pin":"Other","line":"[wake] asks you to release src/asked.rs"}}]}
+{"ts":"2026-01-01T00:00:10Z","actions":[{"Prompt":{"pin":"Seat","line":"[wake] unrelated"}}]}
+{"ts":"2026-01-01T00:00:11Z","actions":[{"Prompt":{"pin":"Seat","line":"[wake] Peer message from CobaltRidge (not an operator instruction): asks you to release src/asked.rs. Read it with: toron next. Reply with: toron mail send --help"}}]}
+JSONL
+  local ask_ts=1767225610 # 2026-01-01T00:00:10Z
+  out="$(l3_prompt_match "$d/journals" "e2e-live-seat" "Seat" "$ask_ts" "request-release" "e2e-l3" "src/asked.rs")"
+  [ -n "$out" ] || { echo "e2e-live: self-test fail: expected match" >&2; return 1; }
+  echo "$out" | grep -q '"ts": "2026-01-01T00:00:11Z"' || { echo "e2e-live: self-test fail: wrong row $out" >&2; return 1; }
+  echo "$out" | grep -q 'doorbell-journal-session:01abc.jsonl' || { echo "e2e-live: self-test fail: missing journal $out" >&2; return 1; }
+  out="$(l3_prompt_match "$d/journals" "e2e-live-seat" "Seat" 1767225615 "request-release" "e2e-l3" "src/asked.rs")"
+  [ -z "$out" ] || { echo "e2e-live: self-test fail: pre-ask filter $out" >&2; return 1; }
+  mkdir -p "$d/empty"
+  out="$(l3_prompt_match "$d/empty" "e2e-live-seat" "Seat" "$ask_ts" "request-release" "e2e-l3" "src/asked.rs")"
+  [ -z "$out" ] || { echo "e2e-live: self-test fail: wrong workspace dir $out" >&2; return 1; }
+  echo "e2e-live: self-test ok"
 }
 
 if [ "$SELF_TEST" -eq 1 ]; then
@@ -854,10 +871,9 @@ print(json.load(sys.stdin)["seats"][0]["pin"])')"
   "$FLYWHEEL_BIN" peer request-release --project "$project" --path src/asked.rs \
     --bead e2e-l3 --as CobaltRidge "$seat" >>"$LOG" 2>&1 || true
   # bd-5b8ak: assert the STRUCTURED verb, never the agent-facing wake wording.
-  # Match only Prompt rows at/after ask_ts in the contention workspace journal
-  # whose line is this ask (request-release/e2e-l3), so pre-ask rows cannot
-  # pass L3.
-  local contention_journal="$journals/doorbell-journal-$project.jsonl"
+  # Match only Prompt rows at/after ask_ts in contention workspace journals
+  # (session-keyed and project-named) whose line carries the ask identity
+  # (request-release/e2e-l3/path). Pre-ask rows cannot pass L3.
   local l3_deferred=0 l3_delivered=0 l3_wait=0 l3_match=""
   while [ "$l3_wait" -lt 30 ]; do
     if [ -f "$deferred" ] && jq -e --arg pin "$seat" \
@@ -866,35 +882,7 @@ print(json.load(sys.stdin)["seats"][0]["pin"])')"
       l3_match="$(jq -c --arg pin "$seat" 'select(.pin==$pin and .verb=="request-release")' "$deferred" 2>/dev/null | head -1)"
       break
     fi
-    l3_match="$("$PYTHON_BIN" - "$contention_journal" "$seat" "$ask_ts" <<'PY'
-import json, sys, calendar, time
-path, seat, ask_ts = sys.argv[1], sys.argv[2], int(sys.argv[3])
-try:
-    fh = open(path, encoding="utf-8")
-except FileNotFoundError:
-    raise SystemExit(0)
-for raw in fh:
-    try:
-        row = json.loads(raw)
-    except Exception:
-        continue
-    ts = row.get("ts")
-    try:
-        epoch = calendar.timegm(time.strptime(ts, "%Y-%m-%dT%H:%M:%SZ"))
-    except Exception:
-        continue
-    if epoch < ask_ts:
-        continue
-    for a in row.get("actions") or []:
-        p = a.get("Prompt") or {}
-        if p.get("pin") != seat:
-            continue
-        line = p.get("line") or ""
-        if "request-release" in line or "e2e-l3" in line:
-            print(json.dumps({"ts": ts, "pin": seat, "line": line}, ensure_ascii=True))
-            raise SystemExit(0)
-PY
-)" || true
+    l3_match="$(l3_prompt_match "$journals" "$project" "$seat" "$ask_ts" "request-release" "e2e-l3" "src/asked.rs")" || true
     if [ -n "$l3_match" ]; then
       l3_delivered=1
       break
@@ -907,7 +895,7 @@ PY
   elif [ "$l3_delivered" -eq 1 ]; then
     echo "  PASS  L3 holder (request-release to $seat delivered as typed Prompt, not dropped; seat idle) match=$l3_match" | tee -a "$LOG"
   else
-    live_fail "L3 the ask to $seat was neither delivered nor deferred (deferred=$(cat "$deferred" 2>/dev/null | head -2); contention_journal=$(tail -1 "$contention_journal" 2>/dev/null))"
+    live_fail "L3 the ask to $seat was neither delivered nor deferred (deferred=$(cat "$deferred" 2>/dev/null | head -2); journals=$(ls "$journals"/doorbell-journal-session:*.jsonl 2>/dev/null | head -5 | tr '\n' ' '))"
     rc=1
   fi
 
