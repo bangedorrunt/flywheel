@@ -13,7 +13,7 @@ TEST_FILTER=(
     claude_verifier_reads_the_npm_core_watches_file
     agy_verifier_reads_the_real_version_one_cursors_file
     events_proof::tests::agy_verifier_reads_the_real_cursor_and_pid_layout
-    no_delivery_evidence_fails
+    readiness_all_cursors_zero_passes_without_require_cursor
 )
 
 PROOF=src/events_proof.rs
@@ -36,11 +36,11 @@ mutation "P3  agy verifier accepts a seat with no subscriptions" \
     find='    if !has_cursor_subscriptions(&state_dir)? {' \
     replace='    if false {'
 
-mutation "P4  select_cursor accepts missing delivery evidence" \
+mutation "P4  readiness requires cursor past 0 again" \
     file=$PROOF \
-    expect=no_delivery_evidence_fails \
-    find=$'    if rows.is_empty() {\n        bail!("{plugin}: no delivery evidence");\n    }' \
-    replace=$'    if false {\n        bail!("{plugin}: no delivery evidence");\n    }' 
+    expect=readiness_all_cursors_zero_passes_without_require_cursor \
+    find=$'    if !require_cursor {\n        return Ok(rows.first().map(|(_, _, cursor)| cursor.clone()));\n    }' \
+    replace=$'    if false {\n        return Ok(rows.first().map(|(_, _, cursor)| cursor.clone()));\n    }'  
 
 mutation "P5  watch_entry_is_active treats stopped or failed watches as active" \
     file=$PROOF \

@@ -239,7 +239,7 @@ fn all_cursors_in_dir(state_dir: &Path) -> Result<Vec<(PathBuf, String, String)>
 fn select_cursor(
     plugin: &str,
     rows: &[(PathBuf, String, String)],
-    _require_cursor: bool,
+    require_cursor: bool,
 ) -> Result<Option<String>> {
     if let Some((_, _, cursor)) = rows
         .iter()
@@ -249,6 +249,9 @@ fn select_cursor(
     }
     if rows.is_empty() {
         bail!("{plugin}: no delivery evidence");
+    }
+    if !require_cursor {
+        return Ok(rows.first().map(|(_, _, cursor)| cursor.clone()));
     }
     let named = rows
         .iter()
@@ -504,6 +507,13 @@ fn verify_opencode_inline(seat_dir: &Path, _require_cursor: bool) -> Result<Deli
         .find(|(_, _, _, cursor, seen_count)| {
             cursor_past_zero(cursor.as_deref()) || *seen_count > 0
         })
+        .or_else(|| {
+            if _require_cursor {
+                None
+            } else {
+                active.first()
+            }
+        })
         .ok_or_else(|| {
             let named = active
                 .iter()
@@ -547,7 +557,7 @@ fn verify_pi_extension(seat_dir: &Path, require_cursor: bool) -> Result<Delivery
             )
         })?;
         let cursor = non_empty_str(doc.get("cursor"));
-        if !cursor_past_zero(cursor.as_deref()) {
+        if require_cursor && !cursor_past_zero(cursor.as_deref()) {
             bail!(
                 "pi_extension: no delivery evidence in {}",
                 legacy_file.display()
@@ -660,10 +670,8 @@ mod tests {
         let seat = dir.path().join("pi");
         write_version_one_cursors(&seat);
         write_pi_load_marker(&seat, std::process::id());
-        assert!(
-            verify_plugin_delivery_record("pi_extension", &seat, false).is_err(),
-            "cursor 0 is no delivery evidence"
-        );
+        let receipt = verify_plugin_delivery_record("pi_extension", &seat, false).unwrap();
+        assert_eq!(receipt.pid, Some(u64::from(std::process::id())));
         assert!(verify_plugin_delivery_record("pi_extension", &seat, true).is_err());
     }
 
@@ -704,10 +712,13 @@ mod tests {
         let seat = dir.path().join("claude");
         write_claude_cursors(&seat, "0");
         write_claude_load_marker(&seat, std::process::id());
+        let connected = verify_plugin_delivery_record("claude_plugin", &seat, false).unwrap();
         assert!(
-            verify_plugin_delivery_record("claude_plugin", &seat, false).is_err(),
-            "cursor 0 is no delivery evidence"
+            connected.path.ends_with(".cursors.json"),
+            "the cursors file is the positive record: {}",
+            connected.path
         );
+        assert_eq!(connected.pid, Some(u64::from(std::process::id())));
         assert!(
             verify_plugin_delivery_record("claude_plugin", &seat, true).is_err(),
             "cursor 0 is not a delivery"
@@ -769,8 +780,8 @@ mod tests {
         )
         .unwrap();
         assert!(
-            verify_plugin_delivery_record("claude_plugin", &seat, false).is_err(),
-            "cursor 0 is no delivery evidence"
+            verify_plugin_delivery_record("claude_plugin", &seat, false).is_ok(),
+            "subscribed watches count as connected even at cursor 0"
         );
         assert!(verify_plugin_delivery_record("claude_plugin", &seat, true).is_err());
     }
@@ -780,10 +791,8 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let seat = dir.path().join("agy");
         write_agy_layout(&seat, std::process::id(), "0");
-        assert!(
-            verify_plugin_delivery_record("agy_bridge", &seat, false).is_err(),
-            "cursor 0 is no delivery evidence"
-        );
+        let receipt = verify_plugin_delivery_record("agy_bridge", &seat, false).unwrap();
+        assert_eq!(receipt.pid, Some(u64::from(std::process::id())));
         assert!(verify_plugin_delivery_record("agy_bridge", &seat, true).is_err());
     }
 
@@ -918,10 +927,9 @@ mod tests {
             .to_string(),
         )
         .unwrap();
-        let err = verify_plugin_delivery_record("opencode_inline", &seat, false)
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("no delivery evidence"), "{err}");
+        let receipt = verify_plugin_delivery_record("opencode_inline", &seat, false).unwrap();
+        assert_eq!(receipt.plugin, "opencode_inline");
+        assert!(receipt.detail.contains("watch=mail.addressed"));
         assert!(verify_plugin_delivery_record("opencode_inline", &seat, true).is_err());
     }
 
@@ -1002,8 +1010,8 @@ mod tests {
             "{err}"
         );
         assert!(
-            verify_plugin_delivery_record("opencode_inline", &seat, false).is_err(),
-            "cursor 0 with no seen is no delivery evidence"
+            verify_plugin_delivery_record("opencode_inline", &seat, false).is_ok(),
+            "without --require-cursor an active watch at cursor 0 is still ready"
         );
     }
 
@@ -1134,7 +1142,8 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let seat = dir.path().join("agy");
         write_agy_layout(&seat, std::process::id(), "0");
-        assert!(verify_plugin_delivery_record("agy_bridge", &seat, false).is_err());
+        let receipt = verify_plugin_delivery_record("agy_bridge", &seat, false).unwrap();
+        assert_eq!(receipt.pid, Some(u64::from(std::process::id())));
         assert!(verify_plugin_delivery_record("agy_bridge", &seat, true).is_err());
 
         write_agy_layout(&seat, std::process::id(), "142");
@@ -1279,25 +1288,32 @@ mod tests {
     }
 
     #[test]
-    fn no_delivery_evidence_fails() {
+    fn readiness_all_cursors_zero_passes_without_require_cursor() {
         let dir = TempDir::new().unwrap();
-        let seat = dir.path().join("oc-no-evidence");
-        write_load_marker(&seat, std::process::id());
-        fs::write(
-            seat.join("state/w1.json"),
-            json!({
-                "definition": { "name": "mail.addressed", "id": "w1" },
-                "stopped": false,
-                "status": "active",
-                "cursor": "0",
-                "seen": []
-            })
-            .to_string(),
-        )
-        .unwrap();
-        let err = verify_plugin_delivery_record("opencode_inline", &seat, false)
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("no delivery evidence"), "{err}");
+        let pi = dir.path().join("pi-ready");
+        write_version_one_cursors(&pi);
+        write_pi_load_marker(&pi, std::process::id());
+        let receipt = verify_plugin_delivery_record("pi_extension", &pi, false).unwrap();
+        assert_eq!(receipt.pid, Some(u64::from(std::process::id())));
+
+        let claude = dir.path().join("claude-ready");
+        write_claude_cursors(&claude, "0");
+        write_claude_load_marker(&claude, std::process::id());
+        let receipt = verify_plugin_delivery_record("claude_plugin", &claude, false).unwrap();
+        assert_eq!(receipt.pid, Some(u64::from(std::process::id())));
+    }
+
+    #[test]
+    fn readiness_all_cursors_zero_fails_with_require_cursor() {
+        let dir = TempDir::new().unwrap();
+        let pi = dir.path().join("pi-req");
+        write_version_one_cursors(&pi);
+        write_pi_load_marker(&pi, std::process::id());
+        assert!(verify_plugin_delivery_record("pi_extension", &pi, true).is_err());
+
+        let claude = dir.path().join("claude-req");
+        write_claude_cursors(&claude, "0");
+        write_claude_load_marker(&claude, std::process::id());
+        assert!(verify_plugin_delivery_record("claude_plugin", &claude, true).is_err());
     }
 }
