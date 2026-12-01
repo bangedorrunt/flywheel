@@ -211,4 +211,13 @@ NoRepeat == repeat = FALSE
 \* Every event covered by its watch's durable cursor was delivered or is durably pending.
 NoLoss == \A e \in Events : e <= dCursor[WOf[e]] => e \in delivered \/ e \in dPending
 
+\* Witness (should be reachable): A event stored, crashed before CursorWrite, delivered
+\* from pending, then evicted by B traffic while A cursor still 0; A reconnect refetches.
+WitnessTwoWatchEviction ==
+    ~(\E e \in W1Events :
+        /\ e \in delivered
+        /\ e \notin Range(dSeenQ)
+        /\ dCursor[W1Watch] < e
+        /\ e \notin dPending)
+
 ====
