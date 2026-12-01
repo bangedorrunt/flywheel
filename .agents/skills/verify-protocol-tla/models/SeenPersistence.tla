@@ -17,35 +17,52 @@ EXTENDS Naturals, FiniteSets, Sequences, TLC
 
 CONSTANTS Bridges, Events, Watches, W1Events, W2Events, W1Watch, W2Watch, MaxSeen, Bug
 \* W1Events/W2Events partition Events; W1Watch/W2Watch are watch values in Watches.
-\* Bug \in {"none","ack-before-store","no-lock","no-cursor-check","no-rollforward"}.
-\* "none"             = Store then CursorWrite; roll-forward pending cursor on Restart/Ack.
+\* Bug \in {"none","ack-before-store","no-lock","no-cursor-check","no-rollforward","newest-wins"}.
+\* "none"             = Store then CursorWrite; CAS roll-forward on Restart/AckPending.
 \* "ack-before-store" = CursorWrite may happen before Store (cursor advances before durable store).
 \* "no-lock"          = bridges may enter critical section concurrently.
 \* "no-cursor-check"  = reconnect/scan ignores durable cursor (starts at 0).
-\* "no-rollforward"   = gate-free: deliver+ack pending without cursor roll-forward (bug).
+\* "no-rollforward"   = gate-free: no cursor roll-forward (bug).
+\* "newest-wins"      = broken roll-forward: set cursor to item.cursor ignoring prevCursor.
 
-VARIABLES dSeenQ, dPending, pCur, dCursor, pc, ev, bw, delivered, repeat, lock, sp
+VARIABLES dSeenQ, dPending, crashPending, pCur, pPrev, dCursor, pc, ev, bw, delivered, repeat, hostAckWindow, cursorRegressed, lock, sp
 
-vars == <<dSeenQ, dPending, pCur, dCursor, pc, ev, bw, delivered, repeat, lock, sp>>
+vars == <<dSeenQ, dPending, crashPending, pCur, pPrev, dCursor, pc, ev, bw, delivered, repeat, hostAckWindow, cursorRegressed, lock, sp>>
 
 Range(seq) == {seq[i] : i \in DOMAIN seq}
 InSeen(e) == e \in Range(dSeenQ)
 MaxEvent == CHOOSE m \in Events : \A e \in Events : e <= m
 WOf == [e \in Events |-> IF e \in W1Events THEN W1Watch ELSE W2Watch]
 MaxSet(S) == IF S = {} THEN 0 ELSE CHOOSE m \in S : \A x \in S : x <= m
-RollForward(cur, pend, pcurs) ==
-    [w \in Watches |-> MaxSet({cur[w]} \cup {pcurs[e] : e \in {x \in pend : WOf[x] = w}})]
+CASStep(cur, e) == IF cur >= pPrev[e] /\ cur < pCur[e] THEN pCur[e] ELSE cur
+\* Apply compare-and-set roll-forward in ascending event order (deterministic).
+RECURSIVE CASRollForwardWatch(_, _)
+CASRollForwardWatch(curW, pendW) ==
+    LET es == {e \in pendW : TRUE}
+    IN IF es = {} THEN curW
+       ELSE LET e1 == CHOOSE e \in es : \A x \in es : e <= x
+                rest == es \ {e1}
+            IN CASRollForwardWatch(CASStep(curW, e1), rest)
+RollForward(cur, pend) ==
+    [w \in Watches |->
+        IF Bug = "no-rollforward" THEN cur[w]
+        ELSE IF Bug = "newest-wins" THEN MaxSet({cur[w]} \cup {pCur[e] : e \in {x \in pend : WOf[x] = w}})
+        ELSE CASRollForwardWatch(cur[w], {e \in pend : WOf[e] = w})]
 
 Init ==
     /\ dSeenQ = << >>
     /\ dPending = {}
+    /\ crashPending = {}
     /\ pCur = [e \in Events |-> 0]
+    /\ pPrev = [e \in Events |-> 0]
     /\ dCursor = [w \in Watches |-> 0]
     /\ pc = [b \in Bridges |-> "idle"]
     /\ ev = [b \in Bridges |-> 0]
     /\ bw = [b \in Bridges |-> CHOOSE w \in Watches : TRUE]
     /\ delivered = {}
     /\ repeat = FALSE
+    /\ hostAckWindow = 0
+    /\ cursorRegressed = FALSE
     /\ lock = "none"
     /\ sp = [b \in Bridges |-> 0]
 
@@ -64,9 +81,9 @@ Acquire(b, w) ==
     /\ bw' = [bw EXCEPT ![b] = w]
     /\ sp' = [sp EXCEPT ![b] = IF Bug = "no-cursor-check" THEN 0 ELSE dCursor[w]]
     /\ pc' = [pc EXCEPT ![b] = "fetch"]
-    /\ UNCHANGED <<dSeenQ, dPending, pCur, dCursor, ev, delivered, repeat>>
+    /\ UNCHANGED <<dSeenQ, dPending, pCur, pPrev, dCursor, ev, delivered, repeat, hostAckWindow, cursorRegressed, crashPending>>
 
-\* Fetch next in-order event for bridge's watch, not durably seen.
+\* Fetch next in-order event for bridge's watch, not durably seen or pending.
 Fetch(b, e) ==
     /\ pc[b] = "fetch"
     /\ CanEnter(b)
@@ -75,10 +92,11 @@ Fetch(b, e) ==
     /\ e \in Events
     /\ WOf[e] = bw[b]
     /\ ~InSeen(e)
+    /\ e \notin dPending
     /\ ev' = [ev EXCEPT ![b] = e]
     /\ sp' = [sp EXCEPT ![b] = e]
     /\ pc' = [pc EXCEPT ![b] = "fetched"]
-    /\ UNCHANGED <<dSeenQ, dPending, pCur, dCursor, bw, delivered, repeat, lock>>
+    /\ UNCHANGED <<dSeenQ, dPending, pCur, pPrev, dCursor, bw, delivered, repeat, hostAckWindow, lock, cursorRegressed, crashPending>>
 
 \* Skip an event not belonging to this watch.
 FetchSkip(b, e) ==
@@ -94,9 +112,9 @@ FetchSkip(b, e) ==
                /\ lock' = IF Bug = "no-lock" \/ lock /= b THEN lock ELSE "none"
           ELSE /\ pc' = [pc EXCEPT ![b] = "fetch"]
                /\ lock' = lock
-    /\ UNCHANGED <<dSeenQ, dPending, pCur, dCursor, ev, bw, delivered, repeat>>
+    /\ UNCHANGED <<dSeenQ, dPending, pCur, dCursor, ev, bw, delivered, repeat, cursorRegressed, pPrev, hostAckWindow, crashPending>>
 
-\* Already-seen in-order event: advance stream past it.
+\* Already-seen or already-pending in-order event: advance stream past it.
 FetchDropSeen(b, e) ==
     /\ pc[b] = "fetch"
     /\ CanEnter(b)
@@ -104,14 +122,14 @@ FetchDropSeen(b, e) ==
     /\ e = sp[b] + 1
     /\ e \in Events
     /\ WOf[e] = bw[b]
-    /\ InSeen(e)
+    /\ InSeen(e) \/ e \in dPending
     /\ sp' = [sp EXCEPT ![b] = e]
     /\ IF e >= MaxEvent
           THEN /\ pc' = [pc EXCEPT ![b] = "idle"]
                /\ lock' = IF Bug = "no-lock" \/ lock /= b THEN lock ELSE "none"
           ELSE /\ pc' = [pc EXCEPT ![b] = "fetch"]
                /\ lock' = lock
-    /\ UNCHANGED <<dSeenQ, dPending, pCur, dCursor, ev, bw, delivered, repeat>>
+    /\ UNCHANGED <<dSeenQ, dPending, pCur, dCursor, ev, bw, delivered, repeat, cursorRegressed, pPrev, hostAckWindow, crashPending>>
 
 \* End of stream.
 FetchEnd(b) ==
@@ -121,7 +139,7 @@ FetchEnd(b) ==
     /\ sp[b] >= MaxEvent
     /\ pc' = [pc EXCEPT ![b] = "idle"]
     /\ lock' = IF Bug = "no-lock" \/ lock /= b THEN lock ELSE "none"
-    /\ UNCHANGED <<dSeenQ, dPending, pCur, dCursor, ev, bw, delivered, repeat, sp>>
+    /\ UNCHANGED <<dSeenQ, dPending, pCur, dCursor, ev, bw, delivered, repeat, sp, cursorRegressed, pPrev, hostAckWindow, crashPending>>
 
 \* Store: persist seen+pending under lock (before cursor write).
 Store(b) ==
@@ -131,8 +149,9 @@ Store(b) ==
     /\ dSeenQ' = AppendBounded(dSeenQ, ev[b])
     /\ dPending' = dPending \cup {ev[b]}
     /\ pCur' = [pCur EXCEPT ![ev[b]] = ev[b]]
+    /\ pPrev' = [pPrev EXCEPT ![ev[b]] = dCursor[bw[b]]]
     /\ pc' = [pc EXCEPT ![b] = "stored"]
-    /\ UNCHANGED <<dCursor, ev, bw, delivered, repeat, lock, sp>>
+    /\ UNCHANGED <<dCursor, ev, bw, delivered, repeat, hostAckWindow, lock, sp, cursorRegressed, crashPending>>
 
 \* CursorWrite: durable cursor advances in same lock hold. Crash allowed between Store and this.
 CursorWrite(b) ==
@@ -143,7 +162,7 @@ CursorWrite(b) ==
           ELSE pc[b] = "stored"
     /\ dCursor' = [dCursor EXCEPT ![bw[b]] = IF ev[b] > @ THEN ev[b] ELSE @]
     /\ pc' = [pc EXCEPT ![b] = "cursorWritten"]
-    /\ UNCHANGED <<dSeenQ, dPending, pCur, ev, bw, delivered, repeat, lock, sp>>
+    /\ UNCHANGED <<dSeenQ, dPending, pCur, pPrev, ev, bw, delivered, repeat, hostAckWindow, lock, sp, cursorRegressed, crashPending>>
 
 \* Broken path: store after cursor write.
 StoreAfterCursorWrite(b) ==
@@ -154,65 +173,91 @@ StoreAfterCursorWrite(b) ==
     /\ dSeenQ' = AppendBounded(dSeenQ, ev[b])
     /\ dPending' = dPending \cup {ev[b]}
     /\ pCur' = [pCur EXCEPT ![ev[b]] = ev[b]]
+    /\ pPrev' = [pPrev EXCEPT ![ev[b]] = dCursor[bw[b]]]
     /\ pc' = [pc EXCEPT ![b] = "stored-after-cw"]
-    /\ UNCHANGED <<dCursor, ev, bw, delivered, repeat, lock, sp>>
+    /\ UNCHANGED <<dCursor, ev, bw, delivered, repeat, hostAckWindow, lock, sp, cursorRegressed, crashPending>>
 
-\* Deliver to consumer. Delivering same event twice is a repeat. Drops pending (ack).
+\* Deliver to consumer. Redelivery of durable-pending item is HostAckWindow, not repeat.
 Deliver(b) ==
     /\ pc[b] \in {"stored", "cursorWritten", "stored-after-cw"}
+    /\ ev[b] /= 0
+    /\ LET e == ev[b]
+           isRedelivery == e \in delivered
+           isHostAckWindow == isRedelivery /\ e \in crashPending
+       IN /\ repeat' = (repeat \/ (isRedelivery /\ ~isHostAckWindow))
+          /\ hostAckWindow' = hostAckWindow + (IF isHostAckWindow THEN 1 ELSE 0)
+          /\ delivered' = delivered \cup {e}
+          /\ pc' = [pc EXCEPT ![b] = "delivered"]
+    /\ UNCHANGED <<dSeenQ, dPending, pCur, pPrev, dCursor, ev, bw, lock, sp, cursorRegressed, crashPending>>
+
+\* AckPending: remove from durable pending and apply CAS roll-forward.
+AckPending(b) ==
+    /\ pc[b] = "delivered"
     /\ CanEnter(b)
     /\ ev[b] /= 0
-    /\ LET np == dPending \ {ev[b]}
-           w == WOf[ev[b]]
-           nc == IF Bug = "no-rollforward"
-                 THEN dCursor
-                 ELSE [dCursor EXCEPT ![w] = MaxSet({@, pCur[ev[b]]} \cup {pCur[e] : e \in {x \in np : WOf[x] = w}})]
-       IN /\ repeat' = (repeat \/ ev[b] \in delivered)
-          /\ delivered' = delivered \cup {ev[b]}
+    /\ LET e == ev[b]
+           np == dPending \ {e}
+           w == WOf[e]
+           nc == IF Bug = "no-rollforward" THEN dCursor
+                 ELSE IF Bug = "newest-wins" THEN [dCursor EXCEPT ![w] = pCur[e]]
+                 ELSE LET cur1 == CASStep(dCursor[w], e)
+                      IN [dCursor EXCEPT ![w] = CASRollForwardWatch(cur1, {x \in np : WOf[x] = w})]
+       IN /\ lock' = IF Bug = "no-lock" THEN lock ELSE b
           /\ dPending' = np
+          /\ crashPending' = crashPending \ {e}
           /\ dCursor' = nc
+          /\ cursorRegressed' = (cursorRegressed \/ \E w2 \in Watches : nc[w2] < dCursor[w2])
           /\ pc' = [pc EXCEPT ![b] = "done"]
-    /\ UNCHANGED <<dSeenQ, pCur, ev, bw, lock, sp>>
+    /\ UNCHANGED <<dSeenQ, pCur, pPrev, ev, bw, delivered, repeat, hostAckWindow, sp>>
 
-\* Restart drain: deliver+ack pending item without cursor write (gate-free core behavior).
-DrainPending(b, e) ==
+\* Drain deliver: deliver durable-pending item (restart drain / gate-free path).
+\* Only redeliver crash-window items (HostAckWindow); non-window redelivery is a repeat.
+DrainDeliver(b, e) ==
     /\ pc[b] = "idle"
     /\ e \in dPending
     /\ CanEnter(b)
-    /\ LET np == dPending \ {e}
-           w == WOf[e]
-           nc == IF Bug = "no-rollforward"
-                 THEN dCursor
-                 ELSE [dCursor EXCEPT ![w] = MaxSet({@, pCur[e]} \cup {pCur[x] : x \in {y \in np : WOf[y] = w}})]
+    /\ \A x \in Bridges : ev[x] /= e
+    /\ ~(e \in delivered) \/ e \in crashPending
+    /\ LET isRedelivery == e \in delivered
+           isHostAckWindow == isRedelivery /\ e \in crashPending
        IN /\ lock' = IF Bug = "no-lock" THEN lock ELSE b
-          /\ bw' = [bw EXCEPT ![b] = w]
-          /\ repeat' = (repeat \/ e \in delivered)
+          /\ bw' = [bw EXCEPT ![b] = WOf[e]]
+          /\ ev' = [ev EXCEPT ![b] = e]
+          /\ repeat' = (repeat \/ (isRedelivery /\ ~isHostAckWindow))
+          /\ hostAckWindow' = hostAckWindow + (IF isHostAckWindow THEN 1 ELSE 0)
           /\ delivered' = delivered \cup {e}
-          /\ dPending' = np
-          /\ dCursor' = nc
-          /\ pc' = [pc EXCEPT ![b] = "done"]
-    /\ UNCHANGED <<dSeenQ, pCur, ev, sp>>
+          /\ pc' = [pc EXCEPT ![b] = "delivered"]
+    /\ UNCHANGED <<dSeenQ, dPending, pCur, pPrev, dCursor, sp, cursorRegressed, crashPending>>
+
+ReleaseLock(b) ==
+    /\ pc[b] \in {"stored", "cursorWritten", "stored-after-cw"}
+    /\ lock = b
+    /\ lock' = "none"
+    /\ UNCHANGED <<dSeenQ, dPending, crashPending, pCur, pPrev, dCursor, pc, ev, bw, delivered, repeat, hostAckWindow, sp, cursorRegressed>>
 
 Release(b) ==
     /\ pc[b] = "done"
     /\ pc' = [pc EXCEPT ![b] = "idle"]
     /\ ev' = [ev EXCEPT ![b] = 0]
     /\ lock' = IF Bug = "no-lock" \/ lock /= b THEN lock ELSE "none"
-    /\ UNCHANGED <<dSeenQ, dPending, pCur, dCursor, bw, delivered, repeat, sp>>
+    /\ UNCHANGED <<dSeenQ, dPending, pCur, pPrev, dCursor, bw, delivered, repeat, hostAckWindow, sp, cursorRegressed, crashPending>>
 
-\* Crash/restart: volatile state lost; durable seen/cursors survive. Delivered lost unless
-\* protected by its watch's durable cursor. Seen events at/after watch cursor become pending.
+\* Crash/restart: volatile state lost; durable seen/cursors/pending survive.
+\* Pending is exactly durable dPending (no rebuild from seen). Delivered lost unless
+\* protected by its watch's durable cursor. Roll-forward from durable pending on restart.
 Crash ==
-    /\ LET delivered2 == {e \in delivered : e <= dCursor[WOf[e]]}
-           np == dPending \cup {e \in Range(dSeenQ) : e >= dCursor[WOf[e]] /\ e \notin delivered2}
+    /\ LET np == dPending
+           nc == RollForward(dCursor, np)
        IN /\ pc' = [b \in Bridges |-> "idle"]
           /\ ev' = [b \in Bridges |-> 0]
           /\ lock' = "none"
           /\ sp' = [b \in Bridges |-> 0]
-          /\ delivered' = delivered2
+          /\ delivered' = delivered
           /\ dPending' = np
-          /\ dCursor' = IF Bug = "no-rollforward" THEN dCursor ELSE RollForward(dCursor, np, pCur)
-    /\ UNCHANGED <<dSeenQ, pCur, bw, repeat>>
+          /\ crashPending' = np
+          /\ dCursor' = nc
+          /\ cursorRegressed' = (cursorRegressed \/ \E w \in Watches : nc[w] < dCursor[w])
+    /\ UNCHANGED <<dSeenQ, pCur, pPrev, bw, repeat, hostAckWindow, crashPending>>
 
 Next ==
     \/ \E b \in Bridges, w \in Watches : Acquire(b, w)
@@ -224,7 +269,9 @@ Next ==
     \/ \E b \in Bridges : CursorWrite(b)
     \/ \E b \in Bridges : StoreAfterCursorWrite(b)
     \/ \E b \in Bridges : Deliver(b)
-    \/ \E b \in Bridges, e \in Events : DrainPending(b, e)
+    \/ \E b \in Bridges : AckPending(b)
+    \/ \E b \in Bridges, e \in Events : DrainDeliver(b, e)
+    \/ \E b \in Bridges : ReleaseLock(b)
     \/ \E b \in Bridges : Release(b)
     \/ Crash
 
@@ -234,21 +281,28 @@ TypeOK ==
     /\ dSeenQ \in Seq(Events)
     /\ Len(dSeenQ) <= MaxSeen
     /\ dPending \subseteq Events
+    /\ crashPending \subseteq Events
     /\ pCur \in [Events -> 0..MaxEvent]
+    /\ pPrev \in [Events -> 0..MaxEvent]
     /\ dCursor \in [Watches -> 0..MaxEvent]
-    /\ pc \in [Bridges -> {"idle","fetch","fetched","stored","cursorWritten","stored-after-cw","done"}]
+    /\ pc \in [Bridges -> {"idle","fetch","fetched","stored","cursorWritten","stored-after-cw","delivered","done"}]
     /\ ev \in [Bridges -> Events \cup {0}]
     /\ bw \in [Bridges -> Watches]
     /\ delivered \subseteq Events
     /\ repeat \in BOOLEAN
+    /\ hostAckWindow \in Nat
+    /\ cursorRegressed \in BOOLEAN
     /\ lock \in Bridges \cup {"none"}
     /\ sp \in [Bridges -> 0..MaxEvent]
 
-\* No event is delivered to the consumer twice.
+\* No event delivered twice, except HostAckWindow redelivery (item still in durable pending at crash).
 NoRepeat == repeat = FALSE
 
 \* Every event covered by its watch's durable cursor was delivered or is durably pending.
 NoLoss == \A e \in Events : e <= dCursor[WOf[e]] => e \in delivered \/ e \in dPending
+
+\* Watch cursor never moves backwards.
+CursorMonotonic == cursorRegressed = FALSE
 
 \* Witness (should be reachable): A event stored, crashed before CursorWrite, delivered
 \* from pending, then evicted by B traffic while A cursor still 0; A reconnect refetches.
