@@ -58,6 +58,37 @@ where
     }
 }
 
+/// bd-keokq: mirror core's `encodeHeaderValue` — a params.name that is not a
+/// clean printable token travels as the `=?base64?<utf8>?=` sentinel, which
+/// toron's Mcp-Name middleware decodes before comparing.
+fn encode_mcp_name(name: &str) -> String {
+    let plain = !name.is_empty()
+        && name.trim() == name
+        && name
+            .bytes()
+            .all(|b| b == b'\t' || (0x20..=0x7e).contains(&b))
+        && !(name.starts_with("=?base64?") && name.ends_with("?="));
+    if plain {
+        return name.to_string();
+    }
+    use base64::Engine as _;
+    format!(
+        "=?base64?{}?=",
+        base64::engine::general_purpose::STANDARD.encode(name)
+    )
+}
+
+/// Mcp-Name for an `events/*` request body: the params.name when the method
+/// carries one, encoded like core's wire. `None` leaves the header unset.
+fn mcp_name_for_body(method: &str, body: &str) -> Option<String> {
+    if !method.starts_with("events/") {
+        return None;
+    }
+    let value: serde_json::Value = serde_json::from_str(body).ok()?;
+    let name = value.get("params")?.get("name")?.as_str()?;
+    Some(encode_mcp_name(name))
+}
+
 impl UreqRpc {
     pub fn new(url: &str, token_path: &str) -> Self {
         let endpoint = if url.ends_with("/mcp") {
@@ -89,6 +120,11 @@ impl UreqRpc {
             .set("MCP-Protocol-Version", "2026-07-28")
             .set("mcp-method", method)
             .set("Authorization", &format!("Bearer {token}"));
+        // bd-keokq: named events/* requests carry Mcp-Name mirroring
+        // params.name, or toron's middleware refuses them with -32020.
+        if let Some(name) = mcp_name_for_body(method, body) {
+            req = req.set("Mcp-Name", &name);
+        }
         if let Some(id) = last_event_id {
             req = req.set("Last-Event-ID", id);
         }
@@ -762,14 +798,44 @@ mod tests {
                     req["params"]["_meta"]["io.modelcontextprotocol/protocolVersion"]
                         .as_str()
                         .map(str::to_string);
+                let param_name = req["params"]["name"].as_str().map(str::to_string);
                 log.lock().expect("log").push(format!(
-                    "{method}:mcp-method={:?}:version={meta_version:?}",
-                    header("mcp-method")
+                    "{method}:mcp-method={:?}:mcp-name={:?}:version={meta_version:?}",
+                    header("mcp-method"),
+                    header("mcp-name"),
                 ));
                 let method_header = header("mcp-method");
                 let version_header = header("mcp-protocol-version");
+                // bd-keokq: mirror toron's Mcp-Name middleware — a named
+                // events/* request without a matching Mcp-Name is refused.
+                fn name_matches(header: Option<&str>, expected: &str) -> bool {
+                    let Some(h) = header else { return false };
+                    if h == expected {
+                        return true;
+                    }
+                    let inner = h
+                        .strip_prefix("=?base64?")
+                        .and_then(|v| v.strip_suffix("?="));
+                    let Some(b64) = inner else { return false };
+                    use base64::Engine as _;
+                    let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(b64) else {
+                        return false;
+                    };
+                    String::from_utf8(bytes).as_deref() == Ok(expected)
+                }
+                let named = matches!(
+                    method.as_str(),
+                    "events/poll" | "events/stream" | "events/subscribe" | "events/unsubscribe"
+                ) && param_name.is_some();
                 let error = if method_header.as_deref() != Some(method.as_str()) {
                     Some((-32020, "missing or mismatched Mcp-Method header"))
+                } else if named
+                    && !name_matches(
+                        header("mcp-name").as_deref(),
+                        param_name.as_deref().unwrap_or_default(),
+                    )
+                {
+                    Some((-32020, "Mcp-Name header must match params.name"))
                 } else if version_header.is_none() {
                     Some((-32020, "Missing MCP-Protocol-Version header"))
                 } else if meta_version.is_none() {
@@ -842,5 +908,61 @@ mod tests {
             "the real server saw the meta version: {seen}"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// bd-keokq: UreqRpc sends Mcp-Name mirroring params.name on named
+    /// events/* requests. The strict server enforces it like toron's
+    /// middleware, so this is RED until the client sends the header.
+    #[test]
+    fn subscribe_sends_mcp_name_matching_params_name() {
+        let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let url = strict_events_server(log.clone());
+        let dir = std::env::temp_dir().join(format!("fw-mcp-name-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let token_path = dir.join("token");
+        std::fs::write(&token_path, "test-token").expect("token file");
+        let rpc = UreqRpc::new(&url, token_path.to_str().expect("path"));
+        let mut client = ToronEventsClient::new(rpc, "mail.addressed", 3600);
+        client
+            .subscribe()
+            .expect("the strict server accepts subscribe with Mcp-Name");
+        let seen = log.lock().expect("log").join("\n");
+        assert!(
+            seen.contains("mcp-name=Some(\"mail.addressed\")"),
+            "the real server saw Mcp-Name mirroring params.name: {seen}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// bd-keokq: the Mcp-Name encoding mirrors core's `encodeHeaderValue` —
+    /// clean printable names go plain, anything else travels as the
+    /// `=?base64?<utf8>?=` sentinel toron's middleware decodes.
+    #[test]
+    fn mcp_name_encoding_mirrors_core_wire() {
+        assert_eq!(super::encode_mcp_name("mail.addressed"), "mail.addressed");
+        assert_eq!(
+            super::encode_mcp_name("a b"),
+            "a b",
+            "spaces are valid field bytes, sent plain like core"
+        );
+        assert_eq!(
+            super::encode_mcp_name("caf\u{e9}"),
+            "=?base64?Y2Fmw6k=?=",
+            "non-ASCII travels as the sentinel",
+        );
+        assert_eq!(
+            super::mcp_name_for_body("events/subscribe", r#"{"params":{"name":"x.y"}}"#),
+            Some("x.y".to_string())
+        );
+        assert_eq!(
+            super::mcp_name_for_body("events/poll", r#"{"params":{"cursor":"7"}}"#),
+            None,
+            "unnamed requests leave the header unset"
+        );
+        assert_eq!(
+            super::mcp_name_for_body("tools/call", r#"{"params":{"name":"x.y"}}"#),
+            None,
+            "non-events methods are untouched"
+        );
     }
 }
