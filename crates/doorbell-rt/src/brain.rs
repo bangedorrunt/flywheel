@@ -1152,21 +1152,42 @@ impl<H: Host> Brain<H> {
             self.deliver(effects, "presence").await;
             self.hear.note_heard_pin(&pin);
         }
+        // bd-nh0hz: the sweep tick journals its own timing on every decision
+        // row, so a post-mortem can tell a stalled decision loop (large
+        // sweep_lag_s) from a fast-but-undecided one, and price the fetch.
+        let sweep_lag_s = self
+            .sweep_last
+            .map(|last| now.saturating_sub(last))
+            .unwrap_or(0);
         self.sweep_last = Some(now);
         let effects = self.host.tick(&BrainMsg::Sweep { now });
         self.host.sweep_wake_rungs(now);
-        if effects.iter().any(|e| matches!(e, Effect::FetchInbox)) {
-            let targets = self.fetch_targets(now);
-            let inline = self.host.fetch_inbox_detached(targets);
-            for (pin, rows) in inline {
-                self.on_inbox_fetched(pin, rows).await;
-            }
-        }
+        let (fetch_targets, fetch_latency_ms) =
+            if effects.iter().any(|e| matches!(e, Effect::FetchInbox)) {
+                let targets = self.fetch_targets(now);
+                let count = targets.len();
+                let started = tokio::time::Instant::now();
+                let inline = self.host.fetch_inbox_detached(targets);
+                for (pin, rows) in inline {
+                    self.on_inbox_fetched(pin, rows).await;
+                }
+                (
+                    count,
+                    u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                )
+            } else {
+                (0, 0)
+            };
         if is_decision(&effects) {
             self.journal(
                 &serde_json::json!({"rt_kind": "Sweep"}),
                 &effects,
-                serde_json::json!({"stage": "sweep"}),
+                serde_json::json!({
+                    "stage": "sweep",
+                    "sweep_lag_s": sweep_lag_s,
+                    "fetch_latency_ms": fetch_latency_ms,
+                    "fetch_targets": fetch_targets,
+                }),
                 &[],
             );
         }
@@ -2233,6 +2254,75 @@ mod tests {
                 .await;
         }
         assert_eq!(count(), before, "eight idle sweeps appended journal rows");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// bd-nh0hz: every journaled sweep row carries its timing, so a gate
+    /// post-mortem can tell a stalled decision loop from a fast-but-undecided
+    /// one. RED until the sweep arm journals sweep_lag_s + fetch_latency_ms.
+    #[tokio::test]
+    async fn sweep_journal_row_carries_sweep_timing() {
+        let dir = std::env::temp_dir().join(format!("dbrt-sweep-timing-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (tx, _rx) = tokio::sync::mpsc::channel(16);
+        let (sink, _sent) = MockSink::new();
+        let mut sinks = crate::sinks::SinkManager::new(tx);
+        sinks.add_sink("hc", Box::new(sink));
+        let mut host = MockHost::new(1_700_000_000);
+        let decision = || {
+            vec![
+                Effect::FetchInbox,
+                Effect::Audit {
+                    kind: "probe".into(),
+                    pin: "p".into(),
+                    detail: serde_json::json!({}),
+                },
+            ]
+        };
+        host.script.push_back(decision());
+        host.script.push_back(decision());
+        let mut brain = Brain::new(
+            BrainConfig::new("w"),
+            host,
+            crate::store::FileStore::new(&dir),
+            sinks,
+        );
+        brain.dispatch(BrainMsg::Sweep { now: 1_700_000_001 }).await;
+        brain.dispatch(BrainMsg::Sweep { now: 1_700_000_010 }).await;
+        let path = crate::store::FileStore::new(&dir).journal_file("w");
+        let rows: Vec<serde_json::Value> = std::fs::read_to_string(&path)
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| serde_json::from_str(line).ok())
+            .collect();
+        let sweeps: Vec<&serde_json::Value> = rows
+            .iter()
+            .filter(|doc| {
+                doc.get("executed")
+                    .and_then(|e| e.get("stage"))
+                    .and_then(serde_json::Value::as_str)
+                    == Some("sweep")
+            })
+            .collect();
+        assert_eq!(sweeps.len(), 2, "both decision sweeps journal a row");
+        for row in &sweeps {
+            let executed = row.get("executed").expect("sweep row has executed");
+            assert!(
+                executed
+                    .get("fetch_latency_ms")
+                    .and_then(serde_json::Value::as_u64)
+                    .is_some(),
+                "sweep row carries fetch_latency_ms: {row}"
+            );
+        }
+        assert_eq!(
+            sweeps[1]
+                .get("executed")
+                .and_then(|e| e.get("sweep_lag_s"))
+                .and_then(serde_json::Value::as_u64),
+            Some(9),
+            "second sweep row carries the 9s gap since the previous sweep"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
