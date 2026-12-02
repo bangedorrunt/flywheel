@@ -418,6 +418,9 @@ do_plugins() {
   else
     build_plugin_pins "$root"
   fi
+  # The data-home build never touches HOME (isolation); the live ~/.gemini
+  # copy is synced here, on the install path only.
+  sync_agy_to_home "$root"
   notice_shared_opencode_server
 }
 
