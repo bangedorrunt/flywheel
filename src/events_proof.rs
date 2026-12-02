@@ -169,6 +169,17 @@ fn cursor_past_zero(cursor: Option<&str>) -> bool {
     cursor.is_some_and(|value| !value.is_empty() && value != "0")
 }
 
+fn cursor_value(value: &Value) -> Option<String> {
+    if let Some(c) = value.as_str() {
+        return Some(c.to_string());
+    }
+    // v1 cursor shape: {"cursor": "4873", "seq": 13}.
+    value
+        .get("cursor")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+}
+
 fn collect_json_files(dir: &Path) -> Result<Vec<PathBuf>> {
     if !dir.is_dir() {
         bail!("missing plugin state directory: {}", dir.display());
@@ -187,7 +198,7 @@ fn cursor_pairs(doc: &Value) -> Vec<(String, String)> {
     if let Some(obj) = doc.get("cursors").and_then(Value::as_object) {
         return obj
             .iter()
-            .filter_map(|(k, v)| v.as_str().map(|c| (k.clone(), c.to_string())))
+            .filter_map(|(k, v)| cursor_value(v).map(|c| (k.clone(), c)))
             .collect();
     }
     if let Some(rows) = doc.get("cursors").and_then(Value::as_array) {
@@ -204,28 +215,37 @@ fn cursor_pairs(doc: &Value) -> Vec<(String, String)> {
     doc.as_object()
         .map(|map| {
             map.iter()
-                .filter_map(|(key, val)| val.as_str().map(|c| (key.clone(), c.to_string())))
+                .filter_map(|(key, val)| cursor_value(val).map(|c| (key.clone(), c)))
                 .collect()
         })
         .unwrap_or_default()
 }
 
 fn all_v1_cursors(state_dir: &Path) -> Result<Vec<(PathBuf, String, String)>> {
-    let path = state_dir.join("cursors.json");
+    if !state_dir.is_dir() {
+        bail!("missing plugin state directory: {}", state_dir.display());
+    }
+    let mut rows = Vec::new();
+    for dir in store_dirs(state_dir) {
+        rows.extend(cursors_in(&dir)?);
+    }
+    Ok(rows)
+}
+
+fn cursors_in(dir: &Path) -> Result<Vec<(PathBuf, String, String)>> {
+    let path = dir.join("cursors.json");
     if !path.is_file() {
         // fallback: any *.cursors.json for compat
         let mut rows = Vec::new();
-        if state_dir.is_dir() {
-            for p in collect_json_files(state_dir)? {
-                let is_cursors = p
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(|n| n.ends_with(".cursors.json"));
-                if is_cursors {
-                    let doc = read_json_file(&p)?;
-                    for (k, c) in cursor_pairs(&doc) {
-                        rows.push((p.clone(), k, c));
-                    }
+        for p in collect_json_files(dir)? {
+            let is_cursors = p
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.ends_with(".cursors.json"));
+            if is_cursors {
+                let doc = read_json_file(&p)?;
+                for (k, c) in cursor_pairs(&doc) {
+                    rows.push((p.clone(), k, c));
                 }
             }
         }
@@ -238,8 +258,74 @@ fn all_v1_cursors(state_dir: &Path) -> Result<Vec<(PathBuf, String, String)>> {
         .collect())
 }
 
+/// A dir is a v1 store dir when it holds v1 store files. The seat state dir
+/// itself qualifies (unified layout); anything else must carry the files.
+fn is_store_dir(dir: &Path) -> bool {
+    dir.join("layout.json").is_file()
+        || dir.join("cursors.json").is_file()
+        || dir.join("watches.json").is_file()
+}
+
+/// The true store dir a v1 layout.json names, when that dir exists; else the
+/// dir holding the layout. The layout file is read, never a hard-coded
+/// subpath like state/<hash> or state/<hash>.seat.
+fn store_dir_from_layout(dir: &Path) -> Option<PathBuf> {
+    let doc = read_json_file(&dir.join("layout.json")).ok()?;
+    if doc.get("v").and_then(Value::as_u64) != Some(1) {
+        return None;
+    }
+    let named = doc
+        .get("stateDir")
+        .and_then(Value::as_str)
+        .map(PathBuf::from)?;
+    if named.is_dir() {
+        Some(named)
+    } else {
+        Some(dir.to_path_buf())
+    }
+}
+
+/// Every dir under the seat state that actually holds v1 store files: the
+/// state dir itself plus adapter store subdirs discovered through layout.json.
+/// pi/claude keep the store in state/<hash>/, agy in state/<hash>.seat/ — all
+/// resolve here without naming any of those patterns.
+fn store_dirs(state_dir: &Path) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if is_store_dir(state_dir) {
+        dirs.push(state_dir.to_path_buf());
+    }
+    if let Ok(entries) = fs::read_dir(state_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            if path.join("layout.json").is_file() {
+                dirs.push(store_dir_from_layout(&path).unwrap_or(path));
+            } else if is_store_dir(&path) {
+                dirs.push(path);
+            }
+        }
+    }
+    dirs.sort();
+    dirs.dedup();
+    dirs
+}
+
 fn has_v1_watches(state_dir: &Path) -> Result<bool> {
-    let path = state_dir.join("watches.json");
+    if !state_dir.is_dir() {
+        bail!("missing plugin state directory: {}", state_dir.display());
+    }
+    for dir in store_dirs(state_dir) {
+        if watches_in(&dir)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn watches_in(dir: &Path) -> Result<bool> {
+    let path = dir.join("watches.json");
     if path.is_file() {
         let doc = read_json_file(&path)?;
         let watches = doc
@@ -251,8 +337,8 @@ fn has_v1_watches(state_dir: &Path) -> Result<bool> {
         return Ok(watches.iter().any(watch_entry_is_active));
     }
     // compat: *.watches.json
-    if state_dir.is_dir() {
-        for p in collect_json_files(state_dir)? {
+    if dir.is_dir() {
+        for p in collect_json_files(dir)? {
             let is_watches = p
                 .file_name()
                 .and_then(|n| n.to_str())

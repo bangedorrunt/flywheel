@@ -16,6 +16,28 @@ fn flywheel_bin() -> &'static str {
     env!("CARGO_BIN_EXE_flywheel")
 }
 
+/// The pinned ../mcp-events rev: opencode_inline verification compares the
+/// seat marker rev against it, so fixtures must carry the pin, never a
+/// hard-coded rev that rots at the next pin bump.
+fn mcp_events_pin() -> String {
+    let toml = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("proof.toml"),
+    )
+    .expect("proof.toml");
+    let mut lines = toml.lines();
+    while let Some(line) = lines.next() {
+        if line.trim() == "path = \"../mcp-events\"" {
+            let rev = lines
+                .find_map(|line| line.trim().strip_prefix("rev = \""))
+                .expect("mcp-events rev")
+                .trim_end_matches('"')
+                .to_string();
+            return rev;
+        }
+    }
+    panic!("no ../mcp-events pin in proof.toml");
+}
+
 #[test]
 fn harness_spec_manifest_covers_target_harnesses_from_registry() {
     let sandbox = TestSandbox::new();
@@ -121,11 +143,12 @@ fn plugin_delivery_verifier_accepts_positive_records_and_rejects_missing_or_fail
     let sandbox = TestSandbox::new();
     let base = sandbox.root().join("home/seats");
 
+    let pin = mcp_events_pin();
     let write_marker = |seat: &std::path::Path, pid: u32| {
         std::fs::create_dir_all(seat.join("state")).unwrap();
         std::fs::write(
             seat.join("state/load-marker.json"),
-            serde_json::json!({"v":1,"package":"mcp-events","version":"0.0.0","rev":"0006069","pid":pid,"ppid":std::process::id()}).to_string(),
+            serde_json::json!({"v":1,"package":"mcp-events","version":"0.0.0","rev":pin,"pid":pid,"ppid":std::process::id()}).to_string(),
         ).unwrap();
     };
     let write_cursors = |seat: &std::path::Path, cursor: &str| {
@@ -207,6 +230,76 @@ fn plugin_delivery_verifier_accepts_positive_records_and_rejects_missing_or_fail
 }
 
 #[test]
+fn plugin_delivery_verifier_reads_adapter_store_sublayouts_and_v1_cursor_objects() {
+    // Shapes IvoryHeron reported from the live gate (no live data): pi and
+    // claude keep the store in state/<hash>/, agy in state/<hash>.seat/,
+    // opencode flat in state/; cursors use the v1 object shape
+    // {"cursor": "4873", "seq": 13}. On the old code the sublayouts fail with
+    // "no active watch" (no state/cursors.json) and the flat v1 shape fails
+    // with "no delivery cursor past 0".
+    let sandbox = TestSandbox::new();
+    let base = sandbox.root().join("home/seats");
+    let pin = mcp_events_pin();
+    let pid = std::process::id();
+
+    let write_marker = |seat: &std::path::Path| {
+        std::fs::create_dir_all(seat.join("state")).unwrap();
+        std::fs::write(
+            seat.join("state/load-marker.json"),
+            serde_json::json!({"v":1,"package":"mcp-events","version":"0.0.1","rev":pin,"pid":pid,"ppid":pid}).to_string(),
+        )
+        .unwrap();
+    };
+    let write_store = |store: &std::path::Path, adapter: &str| {
+        std::fs::create_dir_all(store).unwrap();
+        std::fs::write(
+            store.join("layout.json"),
+            serde_json::json!({"v":1,"adapter":adapter,"stateDir":store.to_str().unwrap(),"createdAt":"2026-01-01T00:00:00.000Z"}).to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            store.join("cursors.json"),
+            serde_json::json!({"v":1,"cursors":{"wk1":{"cursor":"4873","seq":13}}}).to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            store.join("watches.json"),
+            serde_json::json!({"v":1,"watches":[{"id":"w1","phase":"active"}]}).to_string(),
+        )
+        .unwrap();
+    };
+
+    for (plugin, name, adapter, store) in [
+        ("pi_extension", "pi", "pi", "state/abc123"),
+        ("claude_plugin", "claude", "claude", "state/def456"),
+        ("agy_bridge", "agy", "agy", "state/abc123.seat"),
+        ("opencode_inline", "opencode", "opencode", "state"),
+    ] {
+        let seat = base.join(name);
+        write_marker(&seat);
+        write_store(&seat.join(store), adapter);
+        let out = sandbox
+            .command(flywheel_bin())
+            .args(["__events-verify-delivery", "--plugin", plugin, "--seat-dir"])
+            .arg(&seat)
+            .args(["--require-cursor"])
+            .output()
+            .expect("verify");
+        assert!(
+            out.status.success(),
+            "{plugin} store sublayout must verify: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let receipt: serde_json::Value = serde_json::from_slice(&out.stdout).expect("receipt JSON");
+        assert_eq!(
+            receipt.get("cursor").and_then(serde_json::Value::as_str),
+            Some("4873"),
+            "{plugin} must surface the v1 object cursor"
+        );
+    }
+}
+
+#[test]
 fn delivery_replay_counting_uses_the_kill_point_and_a_delivery_log() {
     let sandbox = TestSandbox::new();
     let seat = sandbox.root().join("mcp-events-seats/replay");
@@ -214,7 +307,7 @@ fn delivery_replay_counting_uses_the_kill_point_and_a_delivery_log() {
     std::fs::create_dir_all(&state).unwrap();
     std::fs::write(
         state.join("load-marker.json"),
-        serde_json::json!({"v":1,"package":"mcp-events","version":"0.0.0","rev":"0006069","pid":std::process::id(),"ppid":std::process::id()}).to_string(),
+        serde_json::json!({"v":1,"package":"mcp-events","version":"0.0.0","rev":mcp_events_pin(),"pid":std::process::id(),"ppid":std::process::id()}).to_string(),
     ).unwrap();
     std::fs::write(
         state.join("cursors.json"),
