@@ -280,7 +280,14 @@ check_plugin_state_layout() { # root — every built adapter must store directly
   # layout regression at install instead of in live delivery.
   local root="$1"
   command -v node >/dev/null 2>&1 || { echo "plugin-pins: node required for state-layout check" >&2; return 1; }
-  node "$PINS_ROOT/scripts/check-plugin-state-layout.mjs" "$root" || return 1
+  # The unbundled pi dist imports @mcp-events/core by package name; the
+  # harness resolves it from the sibling checkout (same rev family as the
+  # pin) through a symlink farm, so node needs --preserve-symlinks.
+  local sibling_core="$PINS_ROOT/../mcp-events/packages/core"
+  if [ -f "$sibling_core/package.json" ]; then
+    export MCP_EVENTS_CORE_PKG="$sibling_core"
+  fi
+  node --preserve-symlinks "$PINS_ROOT/scripts/check-plugin-state-layout.mjs" "$root" || return 1
 }
 
 check_plugin_pins() { # root — data-home copies plus the synced live agy copy

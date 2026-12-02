@@ -14,9 +14,9 @@
 // Canonical install paths mirror plugin-pins.sh plugin_install_path.
 
 import {spawn} from 'node:child_process';
-import {existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync} from 'node:fs';
+import {existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, symlinkSync, writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
-import {join, resolve} from 'node:path';
+import {dirname, join, resolve} from 'node:path';
 import {pathToFileURL} from 'node:url';
 
 const root = process.argv[2];
@@ -36,6 +36,15 @@ const fail = (name, detail) => {
   failures.push(name);
 };
 
+/** Symlink path -> target, ignoring an identical existing link. */
+function linkIfMissing(target, path) {
+  try {
+    symlinkSync(target, path);
+  } catch (error) {
+    if (error?.code !== 'EEXIST') throw error;
+  }
+}
+
 /** The verifier's lookup: <stateDir>/load-marker.json, v == 1, stateDir names the store. */
 function assertMarkerContract(name, configuredDir) {
   const markerPath = join(configuredDir, 'load-marker.json');
@@ -54,8 +63,20 @@ function assertMarkerContract(name, configuredDir) {
     fail(name, `marker at ${markerPath} is not v1`);
     return false;
   }
-  const named = typeof marker.stateDir === 'string' ? resolve(marker.stateDir) : null;
-  if (named !== resolve(configuredDir)) {
+  const named = typeof marker.stateDir === 'string' ? marker.stateDir : null;
+  let namedReal = null;
+  let configuredReal = null;
+  try {
+    configuredReal = realpathSync(configuredDir);
+  } catch {
+    configuredReal = resolve(configuredDir);
+  }
+  try {
+    namedReal = named === null ? null : realpathSync(named);
+  } catch {
+    namedReal = named === null ? null : resolve(named);
+  }
+  if (namedReal !== configuredReal) {
     fail(name, `marker stateDir ${JSON.stringify(marker.stateDir)} != configured ${configuredDir}`);
     return false;
   }
@@ -70,11 +91,40 @@ async function checkPi(dest) {
   mkdirSync(configDir, {recursive: true});
   const configured = join(configDir, 'state');
   writeFileSync(join(configDir, 'mcp-events.json'), JSON.stringify({stateDir: 'state'}));
+  // The pi dist is unbundled and imports @mcp-events/core by package name.
+  // ESM ignores NODE_PATH, so boot it through a symlink farm under the work
+  // dir with --preserve-symlinks (same code, same rev): the farm mirrors the
+  // install dir and resolves core from the sibling checkout (same rev family
+  // as the pin; bundled adapters carry their own core and ignore this).
+  const corePkg = process.env.MCP_EVENTS_CORE_PKG;
+  if (!corePkg || !existsSync(join(corePkg, 'package.json'))) {
+    fail(name, 'no @mcp-events/core package available to boot the unbundled pi dist (set MCP_EVENTS_CORE_PKG)');
+    return;
+  }
+  const farm = join(work, 'links', 'pi');
+  mkdirSync(join(farm, 'node_modules', '@mcp-events'), {recursive: true});
+  linkIfMissing(join(dest, 'dist'), join(farm, 'dist'));
+  linkIfMissing(corePkg, join(farm, 'node_modules', '@mcp-events', 'core'));
+  // Core's dist has third-party runtime deps (zod, ajv, SDK, ...), which have
+  // their own nested deps. Mirror the sibling checkout's node_modules
+  // wholesale (same rev family as the pin) so the farm stays self-resolving
+  // no matter how deep the graph goes.
+  try {
+    const rootModules = join(corePkg, '..', '..', 'node_modules');
+    for (const entry of readdirSync(rootModules)) {
+      if (entry.startsWith('.')) continue;
+      linkIfMissing(join(rootModules, entry), join(farm, 'node_modules', entry));
+    }
+  } catch (error) {
+    fail(name, `cannot mirror sibling node_modules for the pi boot: ${String(error).slice(0, 160)}`);
+    return;
+  }
+  if (failures.length > 0) return;
   let mod;
   try {
-    mod = await import(pathToFileURL(join(dest, 'dist', 'state-dir.js')).href);
-  } catch {
-    fail(name, 'built adapter has no state-dir probe (rebuild from a rev that exports it)');
+    mod = await import(pathToFileURL(join(farm, 'dist', 'state-dir.js')).href);
+  } catch (error) {
+    fail(name, `built adapter has no state-dir probe (rebuild from a rev that exports it): ${String(error).slice(0, 160)}`);
     return;
   }
   if (typeof mod.resolveSessionStateDir !== 'function') {
@@ -88,7 +138,7 @@ async function checkPi(dest) {
   }
   let session;
   try {
-    const sess = await import(pathToFileURL(join(dest, 'dist', 'session-state.js')).href);
+    const sess = await import(pathToFileURL(join(farm, 'dist', 'session-state.js')).href);
     session = new sess.SessionState(resolved);
     await session.initialize();
     await session.setCursor('wk-check', '1');
