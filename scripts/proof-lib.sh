@@ -38,6 +38,20 @@ proof_siblings() {
   '
 }
 
+# plugin_pins_guard <repo-root>
+# Decide the plugin-pins step for a checkout; print exactly one word.
+#   run       ../mcp-events is present; build the pinned adapters from it.
+#   missing   proof.toml pins ../mcp-events but the directory is absent: fail loudly.
+#   unpinned  neither present nor pinned; the step has nothing to prove.
+# bd-events-plugins-uniform-05zl7: the unified monorepo replaced the four
+# per-adapter sibling checkouts; gating on those always skips the step now.
+plugin_pins_guard() {
+  local root="$1"
+  if [ -d "$root/../mcp-events" ]; then printf 'run\n'; return 0; fi
+  if proof_siblings "$root" | cut -f1 | grep -qxF '../mcp-events'; then printf 'missing\n'; return 0; fi
+  printf 'unpinned\n'
+}
+
 # proof_mutation_base <repo-root> [<rev>]
 # Print the `[mutations] base` revision from the proof.toml of <rev> (bd-gmrxv;
 # working tree when no rev is given), or nothing. It is the last revision a

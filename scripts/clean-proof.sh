@@ -485,17 +485,26 @@ fi
 # bd-events-plugin-pins-5h110: prove the reviewed plugin builds in a temp HOME
 # and data home. The check reads only these copies, never this machine's
 # installed plugins or its real ~/.gemini.
+# bd-events-plugins-uniform-05zl7: gate on the unified ../mcp-events checkout,
+# not the four retired per-adapter sibling dirs (which would skip the step always).
 if [ -n "$FAILED_STEP" ]; then
   :
-elif [ -d "$ROOT/../claude-mcp-events" ] && [ -d "$ROOT/../pi-mcp-events" ] &&
-     [ -d "$ROOT/../opencode-mcp-events" ] && [ -d "$ROOT/../agy-mcp-events" ]; then
-  PLUGIN_HOME="$TMP/plugin-home"
-  PLUGIN_DATA="$TMP/plugin-data"
-  mkdir -p "$PLUGIN_HOME" "$PLUGIN_DATA"
-  run_step plugin-pins env HOME="$PLUGIN_HOME" XDG_DATA_HOME="$PLUGIN_DATA" \
-    bash scripts/plugin-pins.sh build "$PLUGIN_DATA" || true
 else
-  echo "clean-proof: plugin sibling repos absent; plugin-pins step skipped" >&2
+  case "$(plugin_pins_guard "$ROOT")" in
+    run)
+      PLUGIN_HOME="$TMP/plugin-home"
+      PLUGIN_DATA="$TMP/plugin-data"
+      mkdir -p "$PLUGIN_HOME" "$PLUGIN_DATA"
+      run_step plugin-pins env HOME="$PLUGIN_HOME" XDG_DATA_HOME="$PLUGIN_DATA" \
+        bash scripts/plugin-pins.sh build "$PLUGIN_DATA" || true
+      ;;
+    missing)
+      die "clean-proof: proof.toml pins ../mcp-events but the directory is missing ($ROOT/../mcp-events)"
+      ;;
+    *)
+      echo "clean-proof: no ../mcp-events checkout and no pin; plugin-pins step skipped" >&2
+      ;;
+  esac
 fi
 # bd-p7oim: fail on a changed file's test before the long suite starts.
 [ -n "$FAILED_STEP" ] || run_changed_file_tests || true

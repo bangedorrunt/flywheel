@@ -4600,9 +4600,15 @@ fn main() {
         }) => {
             if plugin == "opencode_inline" {
                 let root = std::env::current_dir().unwrap_or_default();
-                if let Some(pin) = crate::events_load_marker::pinned_rev(&root, "opencode-mcp-events")
-                    && let Err(error) =
-                        crate::events_load_marker::verify_opencode_load_marker(seat_dir, &pin)
+                let pin = match crate::events_load_marker::opencode_inline_pin(&root) {
+                    Ok(pin) => pin,
+                    Err(error) => {
+                        eprintln!("flywheel: {error}");
+                        std::process::exit(1);
+                    }
+                };
+                if let Err(error) =
+                    crate::events_load_marker::verify_opencode_load_marker(seat_dir, &pin)
                 {
                     eprintln!("flywheel: {error}");
                     std::process::exit(1);

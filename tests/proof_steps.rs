@@ -764,6 +764,50 @@ fn plugin_pins_stamp_the_pinned_revision_in_both_install_paths() {
     }
 }
 
+/// bd-events-plugins-uniform-05zl7: the plugin-pins gate keys on the unified
+/// ../mcp-events checkout. A present checkout runs the step; a pinned-but-absent
+/// checkout must fail loudly instead of silently skipping it (the retired
+/// four-dir gate skipped always).
+#[test]
+fn plugin_pins_guard_runs_for_unified_checkout_and_fails_loudly_without_it() {
+    let sandbox = TestSandbox::new();
+    let lib = std::env::current_dir()
+        .expect("cwd")
+        .join("scripts/proof-lib.sh");
+    let guard = |root: &std::path::Path| {
+        let out = Command::new("bash")
+            .arg("-c")
+            .arg(format!(". '{}'; plugin_pins_guard \"$1\"", lib.display()))
+            .arg("plugin_pins_guard")
+            .arg(root)
+            .output()
+            .expect("run plugin_pins_guard");
+        assert!(
+            out.status.success(),
+            "guard must exit 0: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout)
+            .expect("utf8")
+            .trim()
+            .to_string()
+    };
+    let fleet = sandbox.root().join("fleet");
+    let root = fleet.join("root");
+    std::fs::create_dir_all(&root).expect("root");
+    let pin = "[[sibling]]\npath = \"../mcp-events\"\nrev = \"abc123\"\n";
+    // Pinned and present: run the step.
+    std::fs::write(root.join("proof.toml"), pin).expect("pin");
+    std::fs::create_dir_all(fleet.join("mcp-events")).expect("checkout");
+    assert_eq!(guard(&root), "run");
+    // Pinned but absent: fail loudly, never silently skip.
+    std::fs::remove_dir(fleet.join("mcp-events")).expect("remove checkout");
+    assert_eq!(guard(&root), "missing");
+    // Neither pinned nor present: nothing to prove.
+    std::fs::write(root.join("proof.toml"), "[mutations]\n").expect("unpin");
+    assert_eq!(guard(&root), "unpinned");
+}
+
 #[test]
 fn proof_plugin_installs_fail_fast_on_a_missing_bundle() {
     let sandbox = TestSandbox::new();
