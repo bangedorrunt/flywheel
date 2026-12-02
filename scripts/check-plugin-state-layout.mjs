@@ -14,9 +14,9 @@
 // Canonical install paths mirror plugin-pins.sh plugin_install_path.
 
 import {spawn} from 'node:child_process';
-import {existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, symlinkSync, writeFileSync} from 'node:fs';
+import {existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
-import {dirname, join, resolve} from 'node:path';
+import {join, resolve} from 'node:path';
 import {pathToFileURL} from 'node:url';
 
 const root = process.argv[2];
@@ -35,15 +35,6 @@ const fail = (name, detail) => {
   console.error(`layout-check: ${name} MISMATCH: ${detail}`);
   failures.push(name);
 };
-
-/** Symlink path -> target, ignoring an identical existing link. */
-function linkIfMissing(target, path) {
-  try {
-    symlinkSync(target, path);
-  } catch (error) {
-    if (error?.code !== 'EEXIST') throw error;
-  }
-}
 
 /** The verifier's lookup: <stateDir>/load-marker.json, v == 1, stateDir names the store. */
 function assertMarkerContract(name, configuredDir) {
@@ -90,64 +81,59 @@ async function checkPi(dest) {
   const configDir = join(projDir, '.pi');
   mkdirSync(configDir, {recursive: true});
   const configured = join(configDir, 'state');
-  writeFileSync(join(configDir, 'mcp-events.json'), JSON.stringify({stateDir: 'state'}));
-  // The pi dist is unbundled and imports @mcp-events/core by package name.
-  // ESM ignores NODE_PATH, so boot it through a symlink farm under the work
-  // dir with --preserve-symlinks (same code, same rev): the farm mirrors the
-  // install dir and resolves core from the sibling checkout (same rev family
-  // as the pin; bundled adapters carry their own core and ignore this).
-  const corePkg = process.env.MCP_EVENTS_CORE_PKG;
-  if (!corePkg || !existsSync(join(corePkg, 'package.json'))) {
-    fail(name, 'no @mcp-events/core package available to boot the unbundled pi dist (set MCP_EVENTS_CORE_PKG)');
+  const configPath = join(configDir, 'mcp-events.json');
+  writeFileSync(configPath, JSON.stringify({stateDir: 'state', servers: {}}));
+  // Boot the install the way pi loads it at runtime: the bundled extension
+  // entry carries its own core, so nothing outside the install is read.
+  // (The loose dist/*.js files are build inputs for tooling, not the load
+  // path; resolving their bare @mcp-events/core specifier from a sibling
+  // checkout is exactly what broke the live retry.)
+  let ext;
+  try {
+    ext = await import(pathToFileURL(join(dest, 'dist', 'extension.js')).href);
+  } catch {
+    fail(name, 'built adapter has no bundled extension (rebuild from a rev that bundles it)');
     return;
   }
-  const farm = join(work, 'links', 'pi');
-  mkdirSync(join(farm, 'node_modules', '@mcp-events'), {recursive: true});
-  linkIfMissing(join(dest, 'dist'), join(farm, 'dist'));
-  linkIfMissing(corePkg, join(farm, 'node_modules', '@mcp-events', 'core'));
-  // Core's dist has third-party runtime deps (zod, ajv, SDK, ...), which have
-  // their own nested deps. Mirror the sibling checkout's node_modules
-  // wholesale (same rev family as the pin) so the farm stays self-resolving
-  // no matter how deep the graph goes.
+  if (typeof ext.default !== 'function') {
+    fail(name, 'built adapter extension has no default export');
+    return;
+  }
+  const handlers = {};
+  const fakePi = {
+    registerMessageRenderer() {},
+    registerTool() {},
+    registerCommand() {},
+    sendMessage() {},
+    events: {emit() {}},
+    on(event, fn) { handlers[event] = fn; },
+  };
+  const fakeCtx = {
+    cwd: projDir,
+    sessionManager: {getSessionFile: () => 'layout-check-session', getSessionId: () => 'ses-1'},
+    ui: {notify() {}},
+  };
+  const prevConfig = process.env.PI_MCP_EVENTS_CONFIG;
+  process.env.PI_MCP_EVENTS_CONFIG = configPath;
   try {
-    const rootModules = join(corePkg, '..', '..', 'node_modules');
-    for (const entry of readdirSync(rootModules)) {
-      if (entry.startsWith('.')) continue;
-      linkIfMissing(join(rootModules, entry), join(farm, 'node_modules', entry));
+    ext.default(fakePi);
+    if (typeof handlers.session_start !== 'function') {
+      fail(name, 'extension did not subscribe session_start');
+      return;
     }
+    await handlers.session_start({}, fakeCtx);
   } catch (error) {
-    fail(name, `cannot mirror sibling node_modules for the pi boot: ${String(error).slice(0, 160)}`);
+    fail(name, `boot failed: ${String(error?.stack ?? error).slice(0, 400)}`);
     return;
+  } finally {
+    if (prevConfig === undefined) delete process.env.PI_MCP_EVENTS_CONFIG;
+    else process.env.PI_MCP_EVENTS_CONFIG = prevConfig;
+    try {
+      await handlers.session_shutdown?.();
+    } catch {}
   }
-  if (failures.length > 0) return;
-  let mod;
-  try {
-    mod = await import(pathToFileURL(join(farm, 'dist', 'state-dir.js')).href);
-  } catch (error) {
-    fail(name, `built adapter has no state-dir probe (rebuild from a rev that exports it): ${String(error).slice(0, 160)}`);
-    return;
-  }
-  if (typeof mod.resolveSessionStateDir !== 'function') {
-    fail(name, 'built adapter state-dir probe exports no resolveSessionStateDir');
-    return;
-  }
-  const resolved = mod.resolveSessionStateDir('state', join(configDir, 'mcp-events.json'), join(dir, 'default'));
-  if (resolve(resolved) !== resolve(configured)) {
-    fail(name, `resolved ${resolved} != configured ${configured}`);
-    return;
-  }
-  let session;
-  try {
-    const sess = await import(pathToFileURL(join(farm, 'dist', 'session-state.js')).href);
-    session = new sess.SessionState(resolved);
-    await session.initialize();
-    await session.setCursor('wk-check', '1');
-  } catch (error) {
-    fail(name, `boot failed: ${String(error?.stack ?? error).slice(0, 300)}`);
-    return;
-  }
-  if (!existsSync(join(configured, 'cursors.json'))) {
-    fail(name, `no cursors.json directly in ${configured} (store files not co-located)`);
+  if (!existsSync(join(configured, 'layout.json'))) {
+    fail(name, `no layout.json directly in ${configured} (store files not co-located)`);
     return;
   }
   if (assertMarkerContract(name, configured)) pass(name, `store at ${configured}`);

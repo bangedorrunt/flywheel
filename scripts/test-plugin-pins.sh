@@ -164,28 +164,23 @@ make_layout_probes() { # dest mode — good|bad
   local dest="$1" mode="$2" sub
   sub="$([ "$mode" = good ] && printf '' || printf '/state')"
   mkdir -p "$dest/flywheel/extensions/pi-mcp-events/dist"
-  cat >"$dest/flywheel/extensions/pi-mcp-events/dist/state-dir.js" <<STUB
-import {dirname, resolve} from 'node:path';
-export function resolveSessionStateDir(configStateDir, configPath, defaultDir) {
-  if (configStateDir !== undefined && configStateDir !== '') return resolve(dirname(configPath), configStateDir);
-  return defaultDir;
-}
-STUB
-  cat >"$dest/flywheel/extensions/pi-mcp-events/dist/session-state.js" <<STUB
+  # Stub of the bundled extension entry: default export wires session_start,
+  # which boots the store the way the real extension does.
+  cat >"$dest/flywheel/extensions/pi-mcp-events/dist/extension.js" <<STUB
 import {mkdirSync, writeFileSync} from 'node:fs';
-import {join} from 'node:path';
-export class SessionState {
-  constructor(dir) { this.dir = dir; }
-  async initialize() {
-    const root = join(this.dir, '$sub'.replace(/^\//, ''));
+import {dirname, join, resolve} from 'node:path';
+export default function stubPiExtension(pi) {
+  pi.on('session_start', async (event, ctx) => {
+    const configPath = process.env.PI_MCP_EVENTS_CONFIG ?? join(ctx.cwd, '.pi', 'mcp-events.json');
+    const {readFileSync} = await import('node:fs');
+    const config = JSON.parse(readFileSync(configPath, 'utf8'));
+    const dir = resolve(dirname(configPath), config.stateDir ?? 'state');
+    const root = join(dir, '$sub'.replace(/^\//, ''));
     mkdirSync(root, {recursive: true});
-    writeFileSync(join(root, 'load-marker.json'), JSON.stringify({v: 1, stateDir: this.dir, pid: 1, ppid: 1, startedAt: new Date().toISOString()}));
+    writeFileSync(join(root, 'load-marker.json'), JSON.stringify({v: 1, stateDir: dir, pid: 1, ppid: 1, startedAt: new Date().toISOString()}));
     writeFileSync(join(root, 'layout.json'), JSON.stringify({v: 1}));
-  }
-  async setCursor(k, c) {
-    const root = join(this.dir, '$sub'.replace(/^\//, ''));
-    writeFileSync(join(root, 'cursors.json'), JSON.stringify({cursors: {[k]: {cursor: c, seq: 1}}}));
-  }
+  });
+  pi.on('session_shutdown', async () => {});
 }
 STUB
   mkdir -p "$dest/flywheel/plugins/claude-mcp-events/dist"
@@ -408,5 +403,32 @@ case "$T10_OUT" in
   *MISMATCH*) pass "T10: layout gate fails loud on the nested shape" ;;
   *) fail "T10: no mismatch named: $T10_OUT" ;;
 esac
+
+# --- T11: the check runs from an export with no ../mcp-events beside it ----
+# T10 proves a nested layout fails; T11 proves the harness itself never
+# reads the sibling working tree: it runs from a git-archive export placed
+# where no ../mcp-events exists (as stack.sh install does) and still
+# verifies a good install green.
+T11_DIR="$TMP/t11-exp"; T11_PARENT="$T11_DIR/parent"; T11_DATA="$TMP/t11-data"
+mkdir -p "$T11_PARENT" "$T11_DATA"
+git archive HEAD | tar -x -C "$T11_PARENT"
+[ ! -e "$T11_DIR/mcp-events" ] || fail "T11: sibling leaked beside the export"
+make_good_prebuilt "$T11_DATA"
+stamp_pin "$T11_DATA"
+set +e
+T11_OUT="$(env HOME="$TMP/t11-home" XDG_DATA_HOME="$T11_DATA" XDG_STATE_HOME="$TMP/t11-state" \
+  PATH="$SHIM_PATH" bash "$T11_PARENT/scripts/plugin-pins.sh" check "$T11_DATA" 2>&1)"
+T11_RC=$?
+set -e
+[ "$T11_RC" = "0" ] || fail "T11: export check red on the unified shape: $T11_OUT"
+case "$T11_OUT" in
+  *"all four adapters store directly"*) pass "T11: export check green with no sibling beside it" ;;
+  *) fail "T11: no layout verdict: $T11_OUT" ;;
+esac
+# Static guard: the harness must not reach outside the install it checks.
+if grep -E "MCP_EVENTS_CORE_PKG|\.\./mcp-events|node_modules|preserve-symlinks" "$T11_PARENT/scripts/check-plugin-state-layout.mjs" | grep -v '^ *#' | grep -q .; then
+  fail "T11: harness reads outside the install: $(grep -E 'MCP_EVENTS_CORE_PKG|\.\./mcp-events|node_modules|preserve-symlinks' "$T11_PARENT/scripts/check-plugin-state-layout.mjs" | head -3)"
+fi
+pass "T11: harness has no sibling-tree reads"
 
 echo "ok: test-plugin-pins (live-gate install witness)"
