@@ -51,8 +51,8 @@ deliver-then-advance written three times (poll ~line 408, catch-up/push
 descriptors; rendering stays adapter-side keyed by id.
 
 ```ts
-type ClaimId = string & {readonly brand: unique brand};
-type ItemId = string & {readonly brand: unique brand};
+type ClaimId = string & {readonly brand: unique symbol};
+type ItemId = string & {readonly brand: unique symbol};
 
 type ItemDescriptor = {
   id: ItemId;
@@ -68,13 +68,17 @@ type BatchView = {
   claims: ReadonlyArray<{claimId: ClaimId; itemIds: ReadonlyArray<ItemId>}>;
 };
 
-/** Sum type, no flag soup. `offered` is exclusive (the relay protocol offers
- * one batch at a time); `handedOff` is the set of claimed batches awaiting
- * host ack — the two coexist today, so they are variants, not booleans. */
+/** One record whose parts are each exact: at most one offered batch (the
+ * relay protocol offers one at a time), any number handed off, both parts
+ * coexisting as they do today. No boolean soup, no impossible states. */
 type DeliveryModel =
-  | {kind: 'idle'; held: HeldItem[]; parkedWaiters: number}
-  | {kind: 'offered'; batch: BatchView; held: HeldItem[]; parkedWaiters: number}
-  | {kind: 'handedOff'; batches: BatchView[]; held: HeldItem[]; parkedWaiters: number}
+  | {
+      kind: 'open';
+      held: HeldItem[];
+      parkedWaiters: number;
+      offer: {kind: 'none'} | {kind: 'offered'; batch: BatchView};
+      handedOff: BatchView[];
+    }
   | {kind: 'closed'};
 
 type DeliveryMsg =
@@ -179,21 +183,27 @@ unrepresentable. Expiry arming and catch-up move out of the four managers.
 
 ## 4. Fold 3 — ClientProtocolFold (pure, no I/O)
 
-Takes over the `client.ts` poll/push/webhook loop: cursor, status, seen
-(bounded), gaps, healthy, pages, and rediscovered become model data;
+Takes over the `client.ts` poll/push/webhook loop: cursor, status (a sum),
+seen (bounded), gaps, pages, and rediscovered become model data;
 deliver-then-advance is written once.
 
 ```ts
+type ClientStatus =
+  | {state: 'starting'}
+  | {state: 'active'; sinceMs: number; healthy: boolean}
+  | {state: 'retrying'; retries: number; retryAtMs: number}
+  | {state: 'stopped'}
+  | {state: 'failed'; reason: string};
+
 type ClientModel = {
   cursor: string | null;
-  status: 'starting' | 'active' | 'retrying' | 'stopped' | 'failed';
+  status: ClientStatus;
   seenIds: BoundedSet<string>;
   pendingGaps: string[];
-  healthy: boolean;
   pages: number;
   rediscovered: boolean;
-  retries: number;
-  grant: {refreshAtMs: number} | undefined;
+  /** Webhook-only: grant refresh timing. Absent for poll/push transports. */
+  webhook: {grantRefreshAtMs: number} | undefined;
 };
 
 type ClientMsg =
@@ -215,9 +225,9 @@ type ClientCmd =
 ```
 
 Reconnect delay (floor + backoff + injected randomness, per C12) is fold
-math over `retries` and the message's `jitter01` — the interpreter supplies
-randomness, never the fold. Deliver-then-advance ordering is a fold rule,
-stated once, tested by replay.
+math over the `retrying` variant's count and the message's `jitter01` — the
+interpreter supplies randomness, never the fold. Deliver-then-advance
+ordering is a fold rule, stated once, tested by replay.
 
 ## 5. The one store interpreter (edge, in core)
 
@@ -297,8 +307,9 @@ not a TLA obligation.
 ## 9. Tests
 
 - **Replay**: fixed message logs (drain/ack/release/expiry interleavings,
-  crash-before-ack, successor-takeover, reseed-after-degrade, client
-  reconnect with injected jitter) assert the exact command list. Same log,
+  offer-while-two-handed-off-then-ack-one, crash-before-ack,
+  successor-takeover, reseed-after-degrade, client reconnect with injected
+  jitter) assert the exact command list. Same log,
   same commands — no clock, no RNG, no I/O in the fold tests; time and
   randomness arrive only in messages.
 - **Interpreter**: substituted `StateStore` (fake dir) + fake clock + fake
