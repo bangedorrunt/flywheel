@@ -246,12 +246,19 @@ fn plugin_delivery_verifier_reads_adapter_store_sublayouts_and_v1_cursor_objects
         std::fs::create_dir_all(seat.join("state")).unwrap();
         std::fs::write(
             seat.join("state/load-marker.json"),
-            serde_json::json!({"v":1,"package":"mcp-events","version":"0.0.1","rev":pin,"pid":pid,"ppid":pid}).to_string(),
+            serde_json::json!({"v":1,"package":"mcp-events","version":"0.0.1","rev":pin,"pid":pid,"ppid":pid,"stateDir":seat.join("state").to_str().unwrap()}).to_string(),
         )
         .unwrap();
     };
+    // A store dir holds the v1 files plus its own load marker naming it
+    // through stateDir, exactly like a live stamped store.
     let write_store = |store: &std::path::Path, adapter: &str| {
         std::fs::create_dir_all(store).unwrap();
+        std::fs::write(
+            store.join("load-marker.json"),
+            serde_json::json!({"v":1,"package":"mcp-events","version":"0.0.1","rev":pin,"pid":pid,"ppid":pid,"stateDir":store.to_str().unwrap()}).to_string(),
+        )
+        .unwrap();
         std::fs::write(
             store.join("layout.json"),
             serde_json::json!({"v":1,"adapter":adapter,"stateDir":store.to_str().unwrap(),"createdAt":"2026-01-01T00:00:00.000Z"}).to_string(),
@@ -278,6 +285,21 @@ fn plugin_delivery_verifier_reads_adapter_store_sublayouts_and_v1_cursor_objects
         let seat = base.join(name);
         write_marker(&seat);
         write_store(&seat.join(store), adapter);
+        // A markerless legacy subdir still counts when it holds store files.
+        if plugin == "pi_extension" {
+            let legacy = seat.join("state/legacy");
+            std::fs::create_dir_all(&legacy).unwrap();
+            std::fs::write(
+                legacy.join("cursors.json"),
+                serde_json::json!({"v":1,"cursors":{"wk9":{"cursor":"42","seq":1}}}).to_string(),
+            )
+            .unwrap();
+            std::fs::write(
+                legacy.join("watches.json"),
+                serde_json::json!({"v":1,"watches":[{"id":"w9","phase":"active"}]}).to_string(),
+            )
+            .unwrap();
+        }
         let out = sandbox
             .command(flywheel_bin())
             .args(["__events-verify-delivery", "--plugin", plugin, "--seat-dir"])
@@ -297,6 +319,117 @@ fn plugin_delivery_verifier_reads_adapter_store_sublayouts_and_v1_cursor_objects
             "{plugin} must surface the v1 object cursor"
         );
     }
+}
+
+#[test]
+fn plugin_delivery_verifier_reads_nested_store_layout() {
+    // The new core placement: per-session seat dir holding state/ with the
+    // full v1 store, the marker naming it through stateDir.
+    let sandbox = TestSandbox::new();
+    let pin = mcp_events_pin();
+    let pid = std::process::id();
+    let seat = sandbox.root().join("home/seats/nested");
+    std::fs::create_dir_all(seat.join("state")).unwrap();
+    std::fs::write(
+        seat.join("state/load-marker.json"),
+        serde_json::json!({"v":1,"package":"mcp-events","version":"0.0.1","rev":pin,"pid":pid,"ppid":pid,"stateDir":seat.join("state").to_str().unwrap()}).to_string(),
+    )
+    .unwrap();
+    let store = seat.join("state/xyz789/state");
+    std::fs::create_dir_all(&store).unwrap();
+    std::fs::write(
+        store.join("load-marker.json"),
+        serde_json::json!({"v":1,"package":"mcp-events","version":"0.0.1","rev":pin,"pid":pid,"ppid":pid,"stateDir":store.to_str().unwrap()}).to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        store.join("cursors.json"),
+        serde_json::json!({"v":1,"cursors":{"wk1":{"cursor":"4873","seq":13}}}).to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        store.join("watches.json"),
+        serde_json::json!({"v":1,"watches":[{"id":"w1","phase":"active"}]}).to_string(),
+    )
+    .unwrap();
+    let out = sandbox
+        .command(flywheel_bin())
+        .args([
+            "__events-verify-delivery",
+            "--plugin",
+            "pi_extension",
+            "--seat-dir",
+        ])
+        .arg(&seat)
+        .args(["--require-cursor"])
+        .output()
+        .expect("verify");
+    assert!(
+        out.status.success(),
+        "nested store layout must verify: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let receipt: serde_json::Value = serde_json::from_slice(&out.stdout).expect("receipt JSON");
+    assert_eq!(
+        receipt.get("cursor").and_then(serde_json::Value::as_str),
+        Some("4873")
+    );
+}
+
+#[test]
+fn plugin_delivery_verifier_rejects_store_marker_pointing_outside_the_seat() {
+    // A store marker naming a dir outside the seat is corrupt or hostile:
+    // loud error, never silently followed.
+    let sandbox = TestSandbox::new();
+    let pin = mcp_events_pin();
+    let pid = std::process::id();
+    let outside = sandbox.root().join("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+    let seat = sandbox.root().join("home/seats/rogue");
+    std::fs::create_dir_all(seat.join("state")).unwrap();
+    std::fs::write(
+        seat.join("state/load-marker.json"),
+        serde_json::json!({"v":1,"package":"mcp-events","version":"0.0.1","rev":pin,"pid":pid,"ppid":pid,"stateDir":seat.join("state").to_str().unwrap()}).to_string(),
+    )
+    .unwrap();
+    let evil = seat.join("state/evil");
+    std::fs::create_dir_all(&evil).unwrap();
+    std::fs::write(
+        evil.join("load-marker.json"),
+        serde_json::json!({"v":1,"package":"mcp-events","version":"0.0.1","rev":pin,"pid":pid,"ppid":pid,"stateDir":outside.to_str().unwrap()}).to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        evil.join("cursors.json"),
+        serde_json::json!({"v":1,"cursors":{"wk1":{"cursor":"4873","seq":13}}}).to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        evil.join("watches.json"),
+        serde_json::json!({"v":1,"watches":[{"id":"w1","phase":"active"}]}).to_string(),
+    )
+    .unwrap();
+    let out = sandbox
+        .command(flywheel_bin())
+        .args([
+            "__events-verify-delivery",
+            "--plugin",
+            "pi_extension",
+            "--seat-dir",
+        ])
+        .arg(&seat)
+        .args(["--require-cursor"])
+        .output()
+        .expect("verify");
+    assert!(
+        !out.status.success(),
+        "outside-seat store marker must fail loudly"
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("outside the seat"),
+        "the failure names the escape: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
 }
 
 #[test]

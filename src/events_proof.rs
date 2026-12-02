@@ -225,8 +225,11 @@ fn all_v1_cursors(state_dir: &Path) -> Result<Vec<(PathBuf, String, String)>> {
     if !state_dir.is_dir() {
         bail!("missing plugin state directory: {}", state_dir.display());
     }
+    // The seat is state_dir's parent by construction (verify_v1_plugin joins
+    // "state" onto it); containment is checked against that, never a guess.
+    let seat_dir = state_dir.parent().unwrap_or(state_dir);
     let mut rows = Vec::new();
-    for dir in store_dirs(state_dir) {
+    for dir in store_dirs(seat_dir, state_dir)? {
         rows.extend(cursors_in(&dir)?);
     }
     Ok(rows)
@@ -266,57 +269,94 @@ fn is_store_dir(dir: &Path) -> bool {
         || dir.join("watches.json").is_file()
 }
 
-/// The true store dir a v1 layout.json names, when that dir exists; else the
-/// dir holding the layout. The layout file is read, never a hard-coded
-/// subpath like state/<hash> or state/<hash>.seat.
-fn store_dir_from_layout(dir: &Path) -> Option<PathBuf> {
-    let doc = read_json_file(&dir.join("layout.json")).ok()?;
+/// The store dir a v1 load marker names through stateDir. None when the
+/// marker is missing or unreadable — the seat marker check stays loud on its
+/// own, and a markerless store dir still counts by the files it holds.
+fn marker_state_dir(marker: &Path) -> Option<PathBuf> {
+    let doc = read_json_file(marker).ok()?;
     if doc.get("v").and_then(Value::as_u64) != Some(1) {
         return None;
     }
-    let named = doc
-        .get("stateDir")
+    doc.get("stateDir")
         .and_then(Value::as_str)
-        .map(PathBuf::from)?;
-    if named.is_dir() {
-        Some(named)
+        .map(PathBuf::from)
+}
+
+/// The store a marker names must live at or under the seat. A stateDir that
+/// resolves outside the seat is corrupt or hostile: loud error, never
+/// silently followed and never silently ignored.
+fn contained_store_dir(seat_dir: &Path, marker: &Path, named: &Path) -> Result<PathBuf> {
+    let seat = fs::canonicalize(seat_dir)
+        .with_context(|| format!("unreadable seat dir: {}", seat_dir.display()))?;
+    let target = fs::canonicalize(named).with_context(|| {
+        format!(
+            "store dir {} from {} does not exist",
+            named.display(),
+            marker.display()
+        )
+    })?;
+    if target == seat || target.starts_with(&seat) {
+        Ok(target)
     } else {
-        Some(dir.to_path_buf())
+        bail!(
+            "store marker {} points outside the seat ({}): {}",
+            marker.display(),
+            seat_dir.display(),
+            named.display()
+        );
     }
 }
 
-/// Every dir under the seat state that actually holds v1 store files: the
-/// state dir itself plus adapter store subdirs discovered through layout.json.
-/// pi/claude keep the store in state/<hash>/, agy in state/<hash>.seat/ — all
-/// resolve here without naming any of those patterns.
-fn store_dirs(state_dir: &Path) -> Vec<PathBuf> {
-    let mut dirs = Vec::new();
-    if is_store_dir(state_dir) {
-        dirs.push(state_dir.to_path_buf());
-    }
-    if let Ok(entries) = fs::read_dir(state_dir) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if !path.is_dir() {
-                continue;
+/// Every dir under the seat state that actually holds a v1 store, found
+/// through load markers, never through hard-coded subpaths. Markers are
+/// collected at the state dir itself and up to two levels down (flat stores,
+/// state/<hash>/, state/<hash>/state/ alike); each marker's stateDir is
+/// followed when it names an existing dir inside the seat, and a marker that
+/// points outside is a loud error. Markerless dirs still count when they hold
+/// store files, so transitioning seats keep verifying.
+fn store_dirs(seat_dir: &Path, state_dir: &Path) -> Result<Vec<PathBuf>> {
+    fn walk(seat_dir: &Path, dir: &Path, depth: u8, out: &mut Vec<PathBuf>) -> Result<()> {
+        let marker = dir.join("load-marker.json");
+        // A marker naming an existing dir wins; anything else falls back to
+        // file presence so markerless stores still count.
+        if marker.is_file()
+            && let Some(named) = marker_state_dir(&marker)
+            && named.is_dir()
+        {
+            let store = contained_store_dir(seat_dir, &marker, &named)?;
+            if !out.contains(&store) {
+                out.push(store);
             }
-            if path.join("layout.json").is_file() {
-                dirs.push(store_dir_from_layout(&path).unwrap_or(path));
-            } else if is_store_dir(&path) {
-                dirs.push(path);
+        } else if is_store_dir(dir) && !out.contains(&dir.to_path_buf()) {
+            out.push(dir.to_path_buf());
+        }
+        if depth < 2
+            && let Ok(entries) = fs::read_dir(dir)
+        {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    walk(seat_dir, &path, depth + 1, out)?;
+                }
             }
         }
+        Ok(())
+    }
+
+    let mut dirs = Vec::new();
+    if state_dir.is_dir() {
+        walk(seat_dir, state_dir, 0, &mut dirs)?;
     }
     dirs.sort();
-    dirs.dedup();
-    dirs
+    Ok(dirs)
 }
 
 fn has_v1_watches(state_dir: &Path) -> Result<bool> {
     if !state_dir.is_dir() {
         bail!("missing plugin state directory: {}", state_dir.display());
     }
-    for dir in store_dirs(state_dir) {
+    let seat_dir = state_dir.parent().unwrap_or(state_dir);
+    for dir in store_dirs(seat_dir, state_dir)? {
         if watches_in(&dir)? {
             return Ok(true);
         }
@@ -382,6 +422,17 @@ fn verify_v1_plugin(
 ) -> Result<DeliveryReceipt> {
     let state_dir = seat_dir.join("state");
     let (pid, liveness, _marker_mtime) = load_marker_info(&state_dir, plugin)?;
+
+    // The seat marker must not name a store outside the seat either.
+    let seat_marker = read_json_file(&state_dir.join("load-marker.json"))?;
+    if let Some(named) = seat_marker
+        .get("stateDir")
+        .and_then(Value::as_str)
+        .map(PathBuf::from)
+        && named.is_dir()
+    {
+        contained_store_dir(seat_dir, &state_dir.join("load-marker.json"), &named)?;
+    }
 
     let cursor_rows = all_v1_cursors(&state_dir)?;
     let has_watches = has_v1_watches(&state_dir)?;
