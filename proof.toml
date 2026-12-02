@@ -21,7 +21,7 @@ rev = "3387c446ee5a0a2729274415272587d98d085fb8"
 # bd-events-plugins-uniform-05zl7: unified mcp-events monorepo (all four harness adapters).
 [[sibling]]
 path = "../mcp-events"
-rev = "0006069761f5b18b2adf0c362d0ca270b898e940"
+rev = "66edcd878665a77cb2e698272754a78a8db8b500"
 
 # bd-b2yg7: the mutation base is derived automatically from the newest GREEN
 # receipt that is an ancestor of the proven sha (archived under
