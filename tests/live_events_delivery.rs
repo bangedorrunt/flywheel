@@ -371,6 +371,79 @@ fn read_event_ids(path: &Path) -> Vec<String> {
         .collect()
 }
 
+/// bd-hasnh: the kill-fallback leg races a live agent in the pane. The agent
+/// may pull the kill mail itself (`toron next` + `mail read`) inside the ack
+/// window; the doorbell then correctly reports already-pulled and stays
+/// silent. That is delivery, not a missed fallback: the recipient consumed
+/// the mail. The pull cursor records exactly that (ids consumed at the
+/// cursor's second), so the leg also accepts the marker id in the
+/// recipient's cursor rows as delivered.
+fn cursor_ids_contain(cursor_doc: &serde_json::Value, event_id: &str) -> bool {
+    cursor_doc
+        .get("cursor_ids")
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(|ids| {
+            ids.iter()
+                .any(|id| id.as_str().is_some_and(|s| s == event_id))
+        })
+}
+
+/// The event id of the pin's mail with this subject marker, if present.
+fn mail_event_id(env: &LiveEnv, pin: &str, marker: &str) -> Option<String> {
+    let out = Command::new(&env.flywheel_bin)
+        .args([
+            "mail",
+            "inbox",
+            "--project",
+            env.project.as_str(),
+            "--as",
+            pin,
+            "--json",
+        ])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let rows: Vec<serde_json::Value> = serde_json::from_str(&text).ok()?;
+    rows.into_iter().find_map(|row| {
+        let subject_match = row
+            .get("subject")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|s| s.contains(marker));
+        if !subject_match {
+            return None;
+        }
+        row.get("id")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string)
+    })
+}
+
+/// True when the recipient's pull cursor already consumed this mail —
+/// the agent self-served inside the window, which counts as delivered.
+fn recipient_pulled_marker(env: &LiveEnv, pin: &str, event_id: &str) -> bool {
+    let out = Command::new(&env.toron_bin)
+        .args([
+            "inbox",
+            "cursor",
+            "--project",
+            env.project.as_str(),
+            "--as",
+            pin,
+            "--json",
+        ])
+        .output();
+    let Ok(out) = out else { return false };
+    if !out.status.success() {
+        return false;
+    }
+    serde_json::from_str::<serde_json::Value>(&String::from_utf8_lossy(&out.stdout))
+        .ok()
+        .is_some_and(|doc| cursor_ids_contain(&doc, event_id))
+}
+
 /// A ring is a `Prompt` action addressed to the pin, on ANY journal row —
 /// including the sweep row that also carries `deferred_ack_expired`. Parsing
 /// the row is required: a substring filter drops the real fallback ring
@@ -727,6 +800,20 @@ fn verify_one_harness(env: &LiveEnv, row: &HarnessProofRow) {
     let marker2 = format!("pos-{}-{}-2", profile.spawn_kind, std::process::id());
     send_addressed_mail(env, &pin, &marker2, "mail send marker2");
 
+    // bd-hasnh: resolve marker2's id once, so a recipient self-pull inside
+    // the window also counts as delivered (the race, not a missed fallback).
+    let mut marker2_id = None;
+    for _ in 0..10 {
+        if let Some(id) = mail_event_id(env, &pin, &marker2) {
+            marker2_id = Some(id);
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    let marker2_id = marker2_id.unwrap_or_else(|| {
+        panic!("{plugin_kind}: marker2 mail {marker2} never landed in {pin} inbox")
+    });
+
     let deadline = Instant::now() + ack_window + SWEEP_MARGIN;
     let mut fell_back = false;
     while Instant::now() < deadline {
@@ -738,6 +825,10 @@ fn verify_one_harness(env: &LiveEnv, row: &HarnessProofRow) {
         )
         .is_empty()
         {
+            fell_back = true;
+            break;
+        }
+        if recipient_pulled_marker(env, &pin, &marker2_id) {
             fell_back = true;
             break;
         }
@@ -760,7 +851,7 @@ fn verify_one_harness(env: &LiveEnv, row: &HarnessProofRow) {
     }
     assert!(
         fell_back,
-        "{plugin_kind}: doorbell failed to type fallback within ack bound + sweep after client kill ({marker2})"
+        "{plugin_kind}: doorbell failed to type fallback within ack bound + sweep after client kill ({marker2}), and the recipient never pulled it either"
     );
 
     // 4. After the client restarts, count the plugin's own delivery log: only
@@ -829,8 +920,8 @@ fn live_events_positive_delivery_and_kill_fallback_per_plugin_harness() {
 #[cfg(test)]
 mod ring_slice_tests {
     use super::{
-        journal_lines_checked, seat_journal_path, slice_rings_for_pin, wait_for_seat_journal,
-        workspace_for_pane,
+        cursor_ids_contain, journal_lines_checked, seat_journal_path, slice_rings_for_pin,
+        wait_for_seat_journal, workspace_for_pane,
     };
 
     /// Real journal row 13 of session 01a22121-c771-72bb-9f10-4e010192d702:
@@ -886,6 +977,30 @@ mod ring_slice_tests {
         {"kind":"com.superlogical.terminal","name":"shell","pane_id":"block:01a1bf8a-77ea-7a7b-9d11-08b5141514c2","status":"idle","workspace_id":"session:01a1bd43-0cab-7f07-97a1-f98facc60cfe"}
       ]
     }"#;
+
+    /// bd-hasnh: the recipient-pull fallback. A cursor answer whose ids
+    /// contain the marker counts as delivered (the agent self-served);
+    /// anything else does not.
+    #[test]
+    fn a_recipient_pull_of_the_marker_counts_as_delivered() {
+        let doc = serde_json::json!({
+            "cursor_us": 1796222756423849u64,
+            "cursor_ids": ["f1ee3db6ced68296055c7c225477ac0396d330d062ba03e8ac6035b79aa5dfb6"],
+        });
+        assert!(cursor_ids_contain(
+            &doc,
+            "f1ee3db6ced68296055c7c225477ac0396d330d062ba03e8ac6035b79aa5dfb6"
+        ));
+        assert!(!cursor_ids_contain(&doc, "other-event"));
+        assert!(!cursor_ids_contain(
+            &serde_json::json!({"cursor_us": 1}),
+            "f1ee3db6"
+        ));
+        assert!(!cursor_ids_contain(
+            &serde_json::json!({"cursor_ids": []}),
+            "f1ee3db6"
+        ));
+    }
 
     #[test]
     fn a_robot_status_row_names_the_seat_workspace() {
