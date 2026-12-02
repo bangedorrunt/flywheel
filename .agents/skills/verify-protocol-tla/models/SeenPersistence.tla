@@ -47,6 +47,7 @@ InSeen(e) == e \in Range(dSeenQ)
 MaxEvent == CHOOSE m \in Events : \A e \in Events : e <= m
 MaxSeq == 2 * Cardinality(Events) + 2
 WOf == [e \in Events |-> IF e \in W1Events THEN W1Watch ELSE W2Watch]
+\* W1Events and W2Events must stay disjoint: core keys seen/pending by (watch, event) (bd-k6cfk item 1), so a bare model event must belong to exactly one watch.
 MaxSet(S) == IF S = {} THEN 0 ELSE CHOOSE m \in S : \A x \in S : x <= m
 
 SeqStep(w, curCur, curSeq, e) ==
