@@ -23,7 +23,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 PINS="${PLUGIN_PINS_SH:-$ROOT/scripts/plugin-pins.sh}"
-STACK="$ROOT/scripts/stack.sh"
+STACK="${PLUGIN_STACK_SH:-$ROOT/scripts/stack.sh}"
 
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/test-plugin-pins.XXXXXX")"
 trap 'rm -rf "$TMP"' EXIT
@@ -103,7 +103,7 @@ set -e
   || fail "T2: build reached the sentinel HOME: $(find "$T2_HOME" -mindepth 1)"
 [ "$(cat "$T2_HOME/canary.txt")" = "live canary" ] || fail "T2: canary disturbed"
 for rel in flywheel/plugins/claude-mcp-events flywheel/extensions/pi-mcp-events \
-           flywheel/plugins/opencode-mcp-events .gemini/config/plugins/mcp-events; do
+           flywheel/plugins/opencode-mcp-events flywheel/plugins/agy-mcp-events; do
   [ "$(cat "$T2_DATA/$rel/dist/REVISION")" = "$PIN" ] \
     || fail "T2: $rel not stamped @ $PIN"
 done
@@ -126,10 +126,10 @@ printf '// tokenFile MCP_EVENTS_DELIVERY_LOG hooks old\n' \
 printf 'stale-rev\n' >"$T4_HOME/.gemini/config/plugins/mcp-events/dist/REVISION"
 mkdir -p "$T4_HOME/.gemini/config/plugins/mcp-events.backup.20200101000000/dist"
 printf 'junk\n' >"$T4_HOME/.gemini/config/plugins/mcp-events.backup.20200101000000/dist/junk.js"
-mkdir -p "$T4_DATA/.gemini/config/plugins/mcp-events/dist"
+mkdir -p "$T4_DATA/flywheel/plugins/agy-mcp-events/dist"
 printf '// tokenFile MCP_EVENTS_DELIVERY_LOG hooks new\n' \
-  >"$T4_DATA/.gemini/config/plugins/mcp-events/dist/bundle.js"
-printf '%s\n' "$PIN" >"$T4_DATA/.gemini/config/plugins/mcp-events/dist/REVISION"
+  >"$T4_DATA/flywheel/plugins/agy-mcp-events/dist/bundle.js"
+printf '%s\n' "$PIN" >"$T4_DATA/flywheel/plugins/agy-mcp-events/dist/REVISION"
 SYNC_OUT="$(env HOME="$T4_HOME" XDG_STATE_HOME="$T4_STATE" PATH="$SHIM_PATH" \
   bash "$PINS" sync-home "$T4_DATA" 2>&1)" \
   || fail "T4: sync-home failed: $SYNC_OUT"
@@ -147,7 +147,7 @@ pass "T4: sync-home replaces the live copy and keeps the old one"
 T5_HOME="$TMP/t5-home"; T5_DATA="$TMP/t5-data"; T5_STATE="$TMP/t5-state"
 mkdir -p "$T5_HOME" "$T5_DATA" "$T5_STATE" "$TMP/t5-prebuilt"
 for rel in flywheel/plugins/claude-mcp-events flywheel/extensions/pi-mcp-events \
-           flywheel/plugins/opencode-mcp-events .gemini/config/plugins/mcp-events; do
+           flywheel/plugins/opencode-mcp-events flywheel/plugins/agy-mcp-events; do
   mkdir -p "$TMP/t5-prebuilt/$rel/dist"
   printf '// tokenFile MCP_EVENTS_DELIVERY_LOG hooks\n' >"$TMP/t5-prebuilt/$rel/dist/index.js"
 done
@@ -165,8 +165,101 @@ case "$T5_OUT" in
 esac
 [ -f "$T5_HOME/.gemini/config/plugins/mcp-events/dist/index.js" ] \
   || fail "T5: live agy copy not synced"
-[ "$(cat "$T5_DATA/.gemini/config/plugins/mcp-events/dist/REVISION")" = "$PIN" ] \
+[ "$(cat "$T5_DATA/flywheel/plugins/agy-mcp-events/dist/REVISION")" = "$PIN" ] \
   || fail "T5: data-home agy not stamped"
 pass "T5: sandboxed install syncs the live copy and stays in the sandbox"
+
+# --- T6/T7/T8: full stack.sh install in a sandbox ------------------------------
+# T6 older live agy, T7 no live agy: rc 0, live copy at the pin, replaced
+# copy kept under the backup root, full check green afterwards.
+# T8 broken plugins: rc != 0 AND no binary replaced (plugins run first).
+make_good_prebuilt() { # dest — canonical layout with both hooks
+  local dest="$1" rel
+  for rel in flywheel/plugins/claude-mcp-events flywheel/extensions/pi-mcp-events \
+             flywheel/plugins/opencode-mcp-events flywheel/plugins/agy-mcp-events; do
+    mkdir -p "$dest/$rel/dist"
+    printf '// tokenFile MCP_EVENTS_DELIVERY_LOG hooks\n' >"$dest/$rel/dist/index.js"
+  done
+}
+
+make_install_env() { # home data state tag — fake cargo + deny-shims + stub source
+  local home="$1" data="$2" state="$3" tag="$4"
+  mkdir -p "$home" "$data" "$state" "$TMP/$tag-fakeshim" "$TMP/$tag-src"
+  printf '[package]\nname = "stub"\nversion = "0.0.0"\n' >"$TMP/$tag-src/Cargo.toml"
+  cat >"$TMP/$tag-fakeshim/cargo" <<STUB
+#!/bin/sh
+printf 'cargo %s\n' "\$*" >>"$TMP/$tag-cargo.log"
+exit 0
+STUB
+  chmod +x "$TMP/$tag-fakeshim/cargo"
+  : >"$TMP/$tag-cargo.log"
+  for tool in launchctl systemctl; do
+    printf '#!/bin/sh\nprintf "%s %%s\\n" "$*" >>"%s"\nexit 1\n' \
+      "$tool" "$TMP/$tag-shim.log" >"$TMP/$tag-fakeshim/$tool"
+    chmod +x "$TMP/$tag-fakeshim/$tool"
+  done
+  : >"$TMP/$tag-shim.log"
+}
+
+run_install() { # home data state tag prebuilt — full install, prints rc + output
+  local home="$1" data="$2" state="$3" tag="$4" prebuilt="$5" out rc
+  set +e
+  out="$(env -i HOME="$home" XDG_DATA_HOME="$data" XDG_STATE_HOME="$state" \
+    XDG_CONFIG_HOME="$TMP/$tag-config" CARGO_INSTALL_ROOT="$TMP/$tag-cargo-root" \
+    CARGO_CMD=cargo FLYWHEEL_SOURCE="$TMP/$tag-src" \
+    FLYWHEEL_PLUGIN_PREBUILT="$prebuilt" \
+    PATH="$TMP/$tag-fakeshim:/usr/bin:/bin" \
+    bash "$STACK" install --operator --no-restart --no-codesign --skip-toron 2>&1)"
+  rc=$?
+  set -e
+  printf 'rc=%s\n%s\n' "$rc" "$out"
+  return 0
+}
+
+T6_HOME="$TMP/t6-home"; T6_DATA="$TMP/t6-data"; T6_STATE="$TMP/t6-state"
+make_install_env "$T6_HOME" "$T6_DATA" "$T6_STATE" t6
+make_good_prebuilt "$TMP/t6-prebuilt"
+mkdir -p "$T6_HOME/.gemini/config/plugins/mcp-events/dist"
+printf '// tokenFile MCP_EVENTS_DELIVERY_LOG hooks old\n' \
+  >"$T6_HOME/.gemini/config/plugins/mcp-events/dist/bundle.js"
+printf 'ee912149\n' >"$T6_HOME/.gemini/config/plugins/mcp-events/dist/REVISION"
+T6_OUT="$(run_install "$T6_HOME" "$T6_DATA" "$T6_STATE" t6 "$TMP/t6-prebuilt")"
+T6_RC="$(printf '%s\n' "$T6_OUT" | sed -n 's/^rc=//p')"
+[ "$T6_RC" = "0" ] || fail "T6: install with older live agy failed: $T6_OUT"
+[ "$(cat "$T6_HOME/.gemini/config/plugins/mcp-events/dist/REVISION")" = "$PIN" ] \
+  || fail "T6: live agy not at pin"
+grep -q . "$TMP/t6-cargo.log" || fail "T6: binaries never installed"
+[ -z "$(cat "$TMP/t6-shim.log")" ] || fail "T6: supervisor called: $(cat "$TMP/t6-shim.log")"
+OLD_KEPT="$(grep -rl 'ee912149' "$T6_STATE/flywheel/plugin-backups/agy" 2>/dev/null | head -1)"
+[ -n "$OLD_KEPT" ] || fail "T6: older live copy not kept under the backup root"
+env HOME="$T6_HOME" XDG_DATA_HOME="$T6_DATA" XDG_STATE_HOME="$T6_STATE" \
+  PATH="$SHIM_PATH" bash "$PINS" check "$T6_DATA" >/dev/null 2>&1 \
+  || fail "T6: full check red after install"
+pass "T6: install heals an older live agy and verifies afterwards"
+
+T7_HOME="$TMP/t7-home"; T7_DATA="$TMP/t7-data"; T7_STATE="$TMP/t7-state"
+make_install_env "$T7_HOME" "$T7_DATA" "$T7_STATE" t7
+make_good_prebuilt "$TMP/t7-prebuilt"
+T7_OUT="$(run_install "$T7_HOME" "$T7_DATA" "$T7_STATE" t7 "$TMP/t7-prebuilt")"
+T7_RC="$(printf '%s\n' "$T7_OUT" | sed -n 's/^rc=//p')"
+[ "$T7_RC" = "0" ] || fail "T7: install with no live agy failed: $T7_OUT"
+[ "$(cat "$T7_HOME/.gemini/config/plugins/mcp-events/dist/REVISION")" = "$PIN" ] \
+  || fail "T7: live agy not created at pin"
+env HOME="$T7_HOME" XDG_DATA_HOME="$T7_DATA" XDG_STATE_HOME="$T7_STATE" \
+  PATH="$SHIM_PATH" bash "$PINS" check "$T7_DATA" >/dev/null 2>&1 \
+  || fail "T7: full check red after install"
+pass "T7: install creates a missing live agy and verifies afterwards"
+
+T8_HOME="$TMP/t8-home"; T8_DATA="$TMP/t8-data"; T8_STATE="$TMP/t8-state"
+make_install_env "$T8_HOME" "$T8_DATA" "$T8_STATE" t8
+make_good_prebuilt "$TMP/t8-prebuilt"
+printf '// tokenFile only, no delivery hook\n' \
+  >"$TMP/t8-prebuilt/flywheel/plugins/opencode-mcp-events/dist/index.js"
+T8_OUT="$(run_install "$T8_HOME" "$T8_DATA" "$T8_STATE" t8 "$TMP/t8-prebuilt")"
+T8_RC="$(printf '%s\n' "$T8_OUT" | sed -n 's/^rc=//p')"
+[ "$T8_RC" != "0" ] || fail "T8: broken plugins installed rc 0"
+[ ! -s "$TMP/t8-cargo.log" ] || fail "T8: binaries replaced before plugins failed: $(cat "$TMP/t8-cargo.log")"
+[ ! -e "$T8_HOME/.gemini" ] || fail "T8: live HOME touched by a failed install"
+pass "T8: broken plugins fail the install with the live stack untouched"
 
 echo "ok: test-plugin-pins (live-gate install witness)"

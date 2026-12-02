@@ -58,10 +58,10 @@ plugin_install_path() { # root name -> absolute-ish path
     claude-mcp-events) printf '%s/flywheel/plugins/claude-mcp-events\n' "$root" ;;
     pi-mcp-events) printf '%s/flywheel/extensions/pi-mcp-events\n' "$root" ;;
     opencode-mcp-events) printf '%s/flywheel/plugins/opencode-mcp-events\n' "$root" ;;
-    # Root-relative on purpose: the data home owns every install destination,
-    # so a sandboxed build can never reach the operator's live ~/.gemini.
-    # stack.sh install syncs this copy to HOME afterwards (sync_agy_to_home).
-    agy-mcp-events) printf '%s/.gemini/config/plugins/mcp-events\n' "$root" ;;
+    # A plain data-home path like the other three adapters (never a dotdir,
+    # never HOME): a sandboxed build stays inside the data home. stack.sh
+    # install syncs this copy to the live ~/.gemini load path (sync_agy_to_home).
+    agy-mcp-events) printf '%s/flywheel/plugins/agy-mcp-events\n' "$root" ;;
     *) echo "plugin-pins: unknown plugin $name" >&2; return 2 ;;
   esac
 }
@@ -72,15 +72,15 @@ backup_root() { # one place for agy backups and retired legacy installs
 
 relocate_agy_backups() { # root — move stale copies OUT of the data-home plugins dir; never delete
   local root="$1" plugins backup dest stamp
-  plugins="$root/.gemini/config/plugins"
+  plugins="$root/flywheel/plugins"
   [ -d "$plugins" ] || return 0
-  for backup in "$plugins"/mcp-events.backup.*; do
+  for backup in "$plugins"/agy-mcp-events.backup.*; do
     [ -e "$backup" ] || continue
     stamp="$(date +%Y%m%d%H%M%S)-$$"
     dest="$(backup_root)/agy/$stamp/$(basename "$backup")"
     mkdir -p "${dest%/*}"
     mv "$backup" "$dest"
-    echo "plugin-pins: moved agy backup to $dest"
+    echo "plugin-pins: moved stale $backup to $dest"
   done
 }
 
@@ -103,7 +103,7 @@ move_agy_plugin_aside() { # one backup path for BOTH install paths
   backup="$(backup_root)/agy/$(date +%Y%m%d%H%M%S)-$$/mcp-events"
   mkdir -p "${backup%/*}"
   mv "$dest" "$backup"
-  echo "plugin-pins: previous agy plugin moved to $backup"
+  echo "plugin-pins: moved aside $dest to $backup"
 }
 
 stamp_plugin_revision() { # dest rev — the installer owns the rev stamp for all paths
@@ -142,7 +142,7 @@ sync_agy_to_home() { # root — copy the data-home agy build to the live load pa
 }
 
 install_prebuilt_plugins() { # src-root -> install-root (no git, no npm)
-  local src="$1" root="$2"
+  local src="$1" root="$2" dest
   [ -d "$src" ] || {
     echo "plugin-pins: prebuilt root missing: $src" >&2
     return 1
@@ -153,9 +153,18 @@ install_prebuilt_plugins() { # src-root -> install-root (no git, no npm)
   if [ "$src" != "$root" ]; then
     move_agy_plugin_aside "$(plugin_install_path "$root" agy-mcp-events)"
     cp -R "$src/." "$root/"
+    # Old prebuilt layout carried agy under .gemini; fold it into the
+    # canonical data-home path and drop the orphan.
+    if [ -d "$src/.gemini/config/plugins/mcp-events" ]; then
+      dest="$(plugin_install_path "$root" agy-mcp-events)"
+      rm -rf "$dest"
+      cp -R "$src/.gemini/config/plugins/mcp-events" "$dest"
+      rm -rf "$root/.gemini/config/plugins/mcp-events"
+      rmdir -p "$root/.gemini/config/plugins" 2>/dev/null || true
+    fi
   fi
   stamp_installed_revisions "$root"
-  check_plugin_pins "$root"
+  check_plugin_pins_data "$root"
 }
 
 build_plugin_pins() { # root
@@ -200,11 +209,14 @@ build_plugin_pins() { # root
     cp -R "$src" "$dest"
   done
   stamp_installed_revisions "$root"
-  check_plugin_pins "$root"
+  # Data-home only: the live ~/.gemini comparison runs after sync-home in
+  # do_plugins, never inside build, so a stale live copy cannot fail the
+  # build that would replace it.
+  check_plugin_pins_data "$root"
 }
 
-check_plugin_pins() { # root — every copy must have both hooks in its bundle
-  local root="$1" name dest plugins backup legacy rev pin loaded home_agy home_loaded
+check_plugin_pins_data() { # root — every data-home copy must have both hooks in its bundle
+  local root="$1" name dest plugins backup legacy rev pin loaded
   rev="$(mcp_events_pin)"
   for name in $ADAPTER_NAMES; do
     pin="$rev"
@@ -225,8 +237,8 @@ check_plugin_pins() { # root — every copy must have both hooks in its bundle
     fi
     echo "plugin-pins: $name loads from $dest @ $pin"
   done
-  plugins="$root/.gemini/config/plugins"
-  for backup in "$plugins"/mcp-events.backup.*; do
+  plugins="$root/flywheel/plugins"
+  for backup in "$plugins"/agy-mcp-events.backup.*; do
     [ -e "$backup" ] || continue
     echo "plugin-pins: agy backup still in plugins dir: $backup" >&2
     return 1
@@ -237,8 +249,15 @@ check_plugin_pins() { # root — every copy must have both hooks in its bundle
     echo "plugin-pins: stale legacy install still loadable: $legacy" >&2
     return 1
   done
-  # The live ~/.gemini copy (written only by sync-home) must not go stale
-  # silently. Absent in sandboxes, where this check is skipped.
+  echo "plugin-pins: backups and retired installs live outside the load paths"
+}
+
+check_live_agy_copy() { # root — the synced ~/.gemini copy must be at the pin
+  # Runs only in the full check (and install after sync-home), never inside
+  # build: on a machine whose live agy predates the pin, build must still pass
+  # so sync-home — the step that fixes exactly this — can run.
+  local root="$1" rev home_agy home_loaded
+  rev="$(mcp_events_pin)"
   home_agy="${HOME:-}/.gemini/config/plugins/mcp-events"
   if [ -n "${HOME:-}" ] && [ "$home_agy" != "$(plugin_install_path "$root" agy-mcp-events)" ] \
       && [ -d "$home_agy/dist" ]; then
@@ -252,7 +271,12 @@ check_plugin_pins() { # root — every copy must have both hooks in its bundle
       return 1
     fi
   fi
-  echo "plugin-pins: backups and retired installs live outside the load paths"
+}
+
+check_plugin_pins() { # root — data-home copies plus the synced live agy copy
+  local root="$1"
+  check_plugin_pins_data "$root" || return 1
+  check_live_agy_copy "$root"
 }
 
 if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then

@@ -38,7 +38,7 @@ fn plugin_check_fails_on_a_stale_installed_revision() {
         )
         .unwrap();
     }
-    let agy = data.join(".gemini/config/plugins/mcp-events/dist/bridge.mjs");
+    let agy = data.join("flywheel/plugins/agy-mcp-events/dist/bridge.mjs");
     std::fs::create_dir_all(agy.parent().unwrap()).unwrap();
     std::fs::write(&agy, "// tokenFile MCP_EVENTS_DELIVERY_LOG\n").unwrap();
     std::fs::write(
@@ -581,9 +581,9 @@ fn plugin_installs_report_and_relocate_same_name_copies() {
     ] {
         write_bundle(&data.join(rel), name);
     }
-    let agy = data.join(".gemini/config/plugins/mcp-events");
+    let agy = data.join("flywheel/plugins/agy-mcp-events");
     write_bundle(&agy, "agy-mcp-events");
-    let backup = data.join(".gemini/config/plugins/mcp-events.backup.20261127120000");
+    let backup = data.join("flywheel/plugins/agy-mcp-events.backup.20261127120000");
     write_bundle(&backup, "agy-mcp-events");
     let legacy_claude = data.join("flywheel/plugins/claude-flywheel");
     write_bundle(&legacy_claude, "claude-mcp-events");
@@ -706,7 +706,7 @@ fn plugin_pins_stamp_the_pinned_revision_in_both_install_paths() {
         );
     }
     let agy_revision =
-        std::fs::read_to_string(data.join(".gemini/config/plugins/mcp-events/dist/REVISION"))
+        std::fs::read_to_string(data.join("flywheel/plugins/agy-mcp-events/dist/REVISION"))
             .expect("agy REVISION");
     assert_eq!(agy_revision.trim(), pinned_rev("agy-mcp-events"));
 
@@ -762,6 +762,20 @@ fn plugin_pins_stamp_the_pinned_revision_in_both_install_paths() {
             .expect("prebuilt-path REVISION");
         assert_eq!(stamped.trim(), pinned_rev(name), "{name} prebuilt stamp");
     }
+    // The old prebuilt layout carries agy under .gemini; the installer folds
+    // it into the canonical data-home path and stamps it there.
+    let agy_prebuilt =
+        std::fs::read_to_string(pre_data.join("flywheel/plugins/agy-mcp-events/dist/REVISION"))
+            .expect("prebuilt-path agy REVISION");
+    assert_eq!(
+        agy_prebuilt.trim(),
+        pinned_rev("agy-mcp-events"),
+        "agy prebuilt stamp"
+    );
+    assert!(
+        !pre_data.join(".gemini").exists(),
+        "no orphan .gemini tree left in the data home"
+    );
 }
 
 /// bd-events-plugins-uniform-05zl7: the live-gate install witness. The RETURN
@@ -784,6 +798,9 @@ fn plugin_pins_live_gate_install_witness() {
         "T3: archive build hands FLYWHEEL_PLUGIN_REV",
         "T4: sync-home replaces the live copy",
         "T5: do_plugins returns to its caller",
+        "T6: install heals an older live agy",
+        "T7: install creates a missing live agy",
+        "T8: broken plugins fail the install with the live stack untouched",
     ] {
         assert!(
             text.contains(marker),
@@ -885,7 +902,7 @@ fn proof_plugin_installs_fail_fast_on_a_missing_bundle() {
         )
         .unwrap();
     }
-    let agy = data.join(".gemini/config/plugins/mcp-events/dist/bridge.mjs");
+    let agy = data.join("flywheel/plugins/agy-mcp-events/dist/bridge.mjs");
     assert!(
         !check().status.success(),
         "no agy bundle under the data home still fails"

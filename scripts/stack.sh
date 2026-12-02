@@ -419,8 +419,10 @@ do_plugins() {
     build_plugin_pins "$root"
   fi
   # The data-home build never touches HOME (isolation); the live ~/.gemini
-  # copy is synced here, on the install path only.
+  # copy is synced here, on the install path only, then the full check —
+  # including the live copy — verifies everything before install proceeds.
   sync_agy_to_home "$root"
+  check_plugin_pins "$root"
   notice_shared_opencode_server
 }
 
@@ -446,6 +448,13 @@ do_install() {
   fi
 
   cargo_command
+  # Plugins first: build and verify them BEFORE any binary is replaced, so a
+  # plugin failure leaves the live stack untouched (no half-installed state
+  # with new binaries but no codesign and no daemon restart).
+  # bd-events-plugin-pins-5h110: build and install the four reviewed events
+  # plugin revs beside the other data-home plugins.
+  do_plugins
+
   echo "installing flywheel from $FLYWHEEL_SOURCE"
   run "${CARGO_CMD_ARR[@]}" install --path "$FLYWHEEL_SOURCE" --force
   if [ "${INSTALL_LEGACY_DOORBELL:-0}" -eq 1 ] && [ -f "$FLYWHEEL_SOURCE/crates/doorbell-cli/Cargo.toml" ]; then
@@ -456,10 +465,6 @@ do_install() {
     echo "installing toron from $TORON_SOURCE_RESOLVED/crates/toron-cli"
     run "${CARGO_CMD_ARR[@]}" install --path "$TORON_SOURCE_RESOLVED/crates/toron-cli" --force
   fi
-
-  # bd-events-plugin-pins-5h110: build and install the four reviewed events
-  # plugin revs beside the other data-home plugins.
-  do_plugins
 
   rewrite_logrotate_plist
 

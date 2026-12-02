@@ -25,7 +25,7 @@ for rel in \
   flywheel/plugins/claude-mcp-events/dist/bridge.mjs \
   flywheel/extensions/pi-mcp-events/dist/index.js \
   flywheel/plugins/opencode-mcp-events/dist/index.js \
-  .gemini/config/plugins/mcp-events/dist/bridge.mjs
+  flywheel/plugins/agy-mcp-events/dist/bridge.mjs
 do
   mkdir -p "$PREBUILT/${rel%/*}"
   printf '// tokenFile MCP_EVENTS_DELIVERY_LOG\n' >"$PREBUILT/$rel"
