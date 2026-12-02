@@ -273,9 +273,20 @@ check_live_agy_copy() { # root — the synced ~/.gemini copy must be at the pin
   fi
 }
 
+check_plugin_state_layout() { # root — every built adapter must store directly in its configured stateDir
+  # Boots each installed adapter against a temp mcp-events.json and runs the
+  # verifier's marker lookup plus the unified-layout contract (marker at
+  # <stateDir>/load-marker.json, v1, stateDir field == configured). Catches a
+  # layout regression at install instead of in live delivery.
+  local root="$1"
+  command -v node >/dev/null 2>&1 || { echo "plugin-pins: node required for state-layout check" >&2; return 1; }
+  node "$PINS_ROOT/scripts/check-plugin-state-layout.mjs" "$root" || return 1
+}
+
 check_plugin_pins() { # root — data-home copies plus the synced live agy copy
   local root="$1"
   check_plugin_pins_data "$root" || return 1
+  check_plugin_state_layout "$root" || return 1
   check_live_agy_copy "$root"
 }
 
