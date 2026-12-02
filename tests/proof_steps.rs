@@ -117,10 +117,14 @@ fn opencode_install_notice_fires_only_for_a_live_shared_server() {
     );
 }
 
+/// bd-events-plugins-uniform-05zl7: one monorepo pin for all four adapters.
+/// `name` is only the query context for the panic; the rev always comes from
+/// the single `path = "../mcp-events"` sibling (the four old per-adapter pins
+/// were removed in 215a395b).
 fn pinned_rev(name: &str) -> String {
     let toml = std::fs::read_to_string(std::path::Path::new(root()).join("proof.toml"))
         .expect("proof.toml");
-    let needle = format!("path = \"../{name}\"");
+    let needle = "path = \"../mcp-events\"";
     let mut lines = toml.lines();
     while let Some(line) = lines.next() {
         if line.trim() == needle {
@@ -132,7 +136,7 @@ fn pinned_rev(name: &str) -> String {
             return rev;
         }
     }
-    panic!("no pin for {name}")
+    panic!("no ../mcp-events pin (queried for {name})")
 }
 
 /// bd-b3j7x: every script witness runs under TestSandbox. A fake `toron`
@@ -854,7 +858,7 @@ fn proof_plugin_installs_fail_fast_on_a_missing_bundle() {
 fn proof_plugin_build_uses_the_real_repo_root_and_names_a_missing_rev() {
     let sandbox = TestSandbox::new();
     let real_root = sandbox.root().join("workspace/flywheel");
-    let sibling = sandbox.root().join("workspace/claude-mcp-events");
+    let sibling = sandbox.root().join("workspace/mcp-events");
     std::fs::create_dir_all(&real_root).unwrap();
     std::fs::create_dir_all(&sibling).unwrap();
     std::process::Command::new("git")
@@ -903,8 +907,7 @@ fn proof_plugin_build_uses_the_real_repo_root_and_names_a_missing_rev() {
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(!out.status.success(), "a missing pinned rev must fail fast");
     assert!(
-        stderr.contains("ce9b15495b9a284b81870e3f5e60d8cd9eaef546")
-            && stderr.contains("claude-mcp-events"),
+        stderr.contains(&pinned_rev("mcp-events")) && stderr.contains("mcp-events"),
         "the failure names the repo and rev: {stderr}"
     );
 }
