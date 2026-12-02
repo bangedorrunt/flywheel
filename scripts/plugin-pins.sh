@@ -282,7 +282,7 @@ check_plugin_state_layout() { # root — every built adapter must store directly
   # sibling checkout, no working tree.
   local root="$1"
   command -v node >/dev/null 2>&1 || { echo "plugin-pins: node required for state-layout check" >&2; return 1; }
-  node "$PINS_ROOT/scripts/check-plugin-state-layout.mjs" "$root" || return 1
+  node --no-deprecation "$PINS_ROOT/scripts/check-plugin-state-layout.mjs" "$root" || return 1
 }
 
 check_plugin_pins() { # root — data-home copies plus the synced live agy copy

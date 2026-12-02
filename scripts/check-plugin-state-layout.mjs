@@ -88,8 +88,23 @@ async function checkPi(dest) {
   // (The loose dist/*.js files are build inputs for tooling, not the load
   // path; resolving their bare @mcp-events/core specifier from a sibling
   // checkout is exactly what broke the live retry.)
+  //
+  // The bundle's only runtime-external imports are pi-host UI/agent-dir
+  // helpers (@earendil-works/*); the harness stands those in with local
+  // stubs via a resolve hook, the way a test harness stands in any host.
+  // The extension's own code (resolver, SessionState, store) is untouched.
   let ext;
   try {
+    const hostDir = join(work, 'pi-host');
+    mkdirSync(hostDir, {recursive: true});
+    // getAgentDir is only consulted when mcp-events.json sets no stateDir;
+    // the check always sets it, so the stub just needs to not throw.
+    // (The fallback itself is pinned by the adapter's own unit tests.)
+    writeFileSync(join(hostDir, 'agent.mjs'), `export function getAgentDir() { return '/tmp/pi-agent-stub-dir'; }\nexport function keyText(s) { return String(s ?? ''); }\n`);
+    writeFileSync(join(hostDir, 'tui.mjs'), `export function Box() { return ''; }\nexport function Text() { return ''; }\nexport function stripTerminalSequences(s) { return String(s ?? ''); }\nexport function truncateToWidth(s) { return String(s ?? ''); }\n`);
+    writeFileSync(join(hostDir, 'resolve-hook.mjs'), `export async function resolve(specifier, context, next) {\n  if (specifier === '@earendil-works/pi-coding-agent') return {url: new URL('./agent.mjs', import.meta.url).href, shortCircuit: true};\n  if (specifier === '@earendil-works/pi-tui') return {url: new URL('./tui.mjs', import.meta.url).href, shortCircuit: true};\n  return next(specifier, context);\n}\n`);
+    const {register} = await import('node:module');
+    register(pathToFileURL(join(hostDir, 'resolve-hook.mjs')).href);
     ext = await import(pathToFileURL(join(dest, 'dist', 'extension.js')).href);
   } catch {
     fail(name, 'built adapter has no bundled extension (rebuild from a rev that bundles it)');
