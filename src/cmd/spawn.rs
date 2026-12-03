@@ -304,6 +304,11 @@ pub(crate) fn cmd_add_rex(
             let (add_args_raw, env_model_pin) = add_model_launch(&kind, model)?;
             let add_args = harness_launch_args(&kind, add_args_raw, false);
             let mut pane_env = crate::hc::plane_launch_env(cfg, mail_identity.as_deref());
+            if let Some(pin) = mail_identity.as_deref() {
+                // brief AmberGorge-1796307940412012: the seat's pin rides in
+                // its env so MCP Events channel hints name the exact --as.
+                pane_env.insert("FLYWHEEL_MCP_PIN".to_string(), pin.to_string());
+            }
             if let Some(m) = &env_model_pin {
                 crate::hc::apply_opencode_model_pin(&mut pane_env, m)?;
             }
@@ -617,6 +622,11 @@ pub(crate) fn cmd_add(cfg: &Config, project: &str, opts: AddOpts) -> Result<()> 
             }
             let (launch_args, env_model_pin) = add_model_launch(&kind, model.as_deref())?;
             let mut pane_env = crate::hc::plane_launch_env(cfg, mail_identity.as_deref());
+            if let Some(pin) = mail_identity.as_deref() {
+                // brief AmberGorge-1796307940412012: the seat's pin rides in
+                // its env so MCP Events channel hints name the exact --as.
+                pane_env.insert("FLYWHEEL_MCP_PIN".to_string(), pin.to_string());
+            }
             if let Some(m) = &env_model_pin {
                 crate::hc::apply_opencode_model_pin(&mut pane_env, m)?;
             }
@@ -1682,7 +1692,7 @@ pub(crate) fn plan_seat_events(spec: &SeatEventsSpec) -> Vec<SeatEventsEffect> {
     let seat_data_dir = seat_root.join("data");
     let seat_config_path = seat_root.join("mcp-events.json");
 
-    match spec.client {
+    let mut effects = match spec.client {
         EventsClient::None => Vec::new(),
         EventsClient::DaemonPump => vec![SeatEventsEffect::EnsureToken { token_path }],
         EventsClient::Plugin(plugin) => {
@@ -1813,7 +1823,16 @@ pub(crate) fn plan_seat_events(spec: &SeatEventsSpec) -> Vec<SeatEventsEffect> {
             }
             effects
         }
+    };
+    // brief AmberGorge-1796307940412012: every seat with an events door
+    // carries its pin, so MCP Events channel hints name the exact --as.
+    if !matches!(spec.client, EventsClient::None) {
+        effects.push(SeatEventsEffect::SetEnv {
+            key: "FLYWHEEL_MCP_PIN",
+            value: spec.pin.clone(),
+        });
     }
+    effects
 }
 
 fn normalize_toron_mcp_url(raw: &str) -> String {
@@ -10532,6 +10551,37 @@ mod prepare_seat_events_tests {
         assert!(has_flag(&live), "the live proof seat opts in");
     }
 
+    /// brief AmberGorge-1796307940412012: every seat with an events door
+    /// carries its pin in the environment, so MCP Events channel hints name
+    /// the exact --as instead of guessing the project.
+    #[test]
+    fn seat_events_plan_exports_the_seat_pin_for_every_door() {
+        use crate::harness_registry::EventsPlugin;
+        let state = PathBuf::from("/state");
+        for client in [
+            EventsClient::DaemonPump,
+            EventsClient::Plugin(EventsPlugin::OpencodeInline),
+            EventsClient::Plugin(EventsPlugin::AgyBridge),
+            EventsClient::Plugin(EventsPlugin::ClaudePlugin {
+                plugin_rel_dir: "p",
+            }),
+            EventsClient::Plugin(EventsPlugin::PiExtension),
+        ] {
+            let fx = plan_seat_events(&test_spec(&state, "SeatOne", client));
+            assert!(
+                fx.contains(&SeatEventsEffect::SetEnv {
+                    key: "FLYWHEEL_MCP_PIN",
+                    value: "SeatOne".to_string(),
+                }),
+                "a seated door names its pin: {fx:?}"
+            );
+        }
+        assert!(
+            plan_seat_events(&test_spec(&state, "SeatOne", EventsClient::None)).is_empty(),
+            "no door means no env"
+        );
+    }
+
     #[test]
     fn claude_seat_refuses_a_global_mcp_events_plugin() {
         let _g = crate::config::lock_env();
@@ -10579,7 +10629,7 @@ mod prepare_seat_events_tests {
             "SeatOne",
             EventsClient::Plugin(EventsPlugin::OpencodeInline),
         ));
-        assert_eq!(oc.len(), 3);
+        assert_eq!(oc.len(), 4);
         assert_eq!(
             oc[0],
             SeatEventsEffect::EnsureToken {
@@ -10595,6 +10645,14 @@ mod prepare_seat_events_tests {
         let SeatEventsEffect::MergeOpencodePlugin { package, options } = &oc[2] else {
             panic!("expected MergeOpencodePlugin: {oc:?}");
         };
+        assert_eq!(
+            oc[3],
+            SeatEventsEffect::SetEnv {
+                key: "FLYWHEEL_MCP_PIN",
+                value: "SeatOne".to_string(),
+            },
+            "the seat pin rides along for channel hints: {oc:?}"
+        );
         assert_eq!(package, "/data/flywheel/plugins/opencode-mcp-events");
         assert_eq!(options["payload"], "full");
         assert_eq!(options["servers"]["toron"]["transport"], "http");
@@ -10769,9 +10827,15 @@ mod prepare_seat_events_tests {
         // DaemonPump and doorbell-only None are the only non-plugin rows.
         assert_eq!(
             plan_seat_events(&test_spec(&state, "SeatOne", EventsClient::DaemonPump)),
-            vec![SeatEventsEffect::EnsureToken {
-                token_path: expected_token
-            }]
+            vec![
+                SeatEventsEffect::EnsureToken {
+                    token_path: expected_token
+                },
+                SeatEventsEffect::SetEnv {
+                    key: "FLYWHEEL_MCP_PIN",
+                    value: "SeatOne".to_string(),
+                },
+            ]
         );
         assert!(plan_seat_events(&test_spec(&state, "SeatOne", EventsClient::None)).is_empty());
     }
