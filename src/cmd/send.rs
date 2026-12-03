@@ -137,15 +137,17 @@ pub(crate) fn cmd_send_rex(
     let workspaces = crate::find_workspaces_dyn(&*backend, project)?;
     let ws_ids: Vec<&str> = workspaces.iter().map(|w| w.workspace_id.as_str()).collect();
     let agents = backend.agent_list()?;
-    let in_ws: Vec<AgentInfo> = agents
-        .into_iter()
+    let mut in_ws: Vec<AgentInfo> = agents
+        .iter()
         .filter(|a| ws_ids.contains(&a.workspace_id.as_str()))
+        .cloned()
         .collect();
     if in_ws.is_empty() {
         let labels: Vec<&str> = workspaces.iter().map(|w| w.label.as_str()).collect();
         bail!("no agents in {labels:?} — is the swarm spawned?");
     }
     let mut registry = state::load_spawn_registry(project);
+    crate::with_registered_foreign_panes(&agents, &mut in_ws, &registry, to);
     let targets = crate::resolve_send_targets_dyn(&in_ws, &registry, project, to)?;
     if !force {
         let names: Vec<String> = targets

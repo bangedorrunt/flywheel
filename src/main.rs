@@ -3018,6 +3018,32 @@ fn swarm_targets(
         .collect()
 }
 
+/// Append registry-pinned panes that live outside the project workspaces
+/// (bd-js04e): an arrive-bound pin (captain in another session) is registered
+/// with a mail identity but sits in none of the project's workspaces, so the
+/// workspace pre-scope drops it before resolution. Same rule as
+/// swarm_targets: mail-pinned registry panes join for a named target, never
+/// for `all`.
+pub(crate) fn with_registered_foreign_panes(
+    all: &[AgentInfo],
+    in_ws: &mut Vec<AgentInfo>,
+    registry: &[state::SpawnEntry],
+    to: &str,
+) {
+    if to == "all" {
+        return;
+    }
+    for a in all {
+        if !in_ws.iter().any(|o| o.pane_id == a.pane_id)
+            && registry
+                .iter()
+                .any(|e| e.mail_identity.is_some() && e.pane_id == a.pane_id)
+        {
+            in_ws.push(a.clone());
+        }
+    }
+}
+
 pub(crate) fn resolve_agents_dyn(
     backend: &dyn backend::MultiplexerBackend,
     ws_id: &str,
@@ -14279,15 +14305,17 @@ fn cmd_interrupt(
         let workspaces = find_workspaces_dyn(&*backend, project)?;
         let ws_ids: Vec<&str> = workspaces.iter().map(|w| w.workspace_id.as_str()).collect();
         let agents = backend.agent_list()?;
-        let in_ws: Vec<AgentInfo> = agents
-            .into_iter()
+        let mut in_ws: Vec<AgentInfo> = agents
+            .iter()
             .filter(|a| ws_ids.contains(&a.workspace_id.as_str()))
+            .cloned()
             .collect();
         if in_ws.is_empty() {
             let labels: Vec<&str> = workspaces.iter().map(|w| w.label.as_str()).collect();
             bail!("no agents in {labels:?} — is the swarm spawned?");
         }
         let registry = state::load_spawn_registry(project);
+        crate::with_registered_foreign_panes(&agents, &mut in_ws, &registry, to);
         let targets = resolve_send_targets_dyn(&in_ws, &registry, project, to)?;
         for a in &targets {
             let prior =
@@ -14378,15 +14406,17 @@ fn cmd_view(cfg: &Config, project: &str, to: &str, lines: Option<u32>, source: &
         let workspaces = find_workspaces_dyn(&*backend, project)?;
         let ws_ids: Vec<&str> = workspaces.iter().map(|w| w.workspace_id.as_str()).collect();
         let agents = backend.agent_list()?;
-        let in_ws: Vec<AgentInfo> = agents
-            .into_iter()
+        let mut in_ws: Vec<AgentInfo> = agents
+            .iter()
             .filter(|a| ws_ids.contains(&a.workspace_id.as_str()))
+            .cloned()
             .collect();
         if in_ws.is_empty() {
             let labels: Vec<&str> = workspaces.iter().map(|w| w.label.as_str()).collect();
             bail!("no agents in {labels:?} — is the swarm spawned?");
         }
         let registry = state::load_spawn_registry(project);
+        crate::with_registered_foreign_panes(&agents, &mut in_ws, &registry, to);
         let targets = resolve_send_targets_dyn(&in_ws, &registry, project, to)?;
         for a in &targets {
             let target_id = agent_target(a);
@@ -16955,6 +16985,103 @@ mod wake_identity_tests {
         let targets = resolve_send_targets_dyn(&live, &[], "proj", "all")
             .expect("live fleet resolves without registry rows");
         assert_eq!(targets.len(), 1);
+    }
+
+    /// bd-js04e: a send to an arrive-bound captain in another session must
+    /// resolve. The call sites pre-scope agents to the project workspaces,
+    /// which drops the foreign pane — the registry row has to pull it back
+    /// before resolution.
+    #[test]
+    fn send_resolves_arrive_bound_captain_outside_the_workspace() {
+        fn agent(pane: &str, ws: &str, name: &str) -> AgentInfo {
+            AgentInfo {
+                agent: None,
+                agent_status: AgentStatus::Working,
+                cwd: None,
+                display_agent: None,
+                focused: false,
+                foreground_cwd: None,
+                interactive_ready: true,
+                launch_pending: false,
+                name: Some(name.into()),
+                pane_id: pane.into(),
+                revision: 0,
+                state_change_seq: 0,
+                completion_seq: None,
+                state_labels: serde_json::Map::new(),
+                tab_id: "t".into(),
+                terminal_id: "term".into(),
+                terminal_title: None,
+                workspace_id: ws.into(),
+            }
+        }
+        let all = vec![
+            agent("block:crew", "ws-swarm", "flywheel-proj-oc"),
+            agent("block:captain", "session:other", "shell"),
+        ];
+        let mut in_ws: Vec<AgentInfo> = all
+            .iter()
+            .filter(|a| a.workspace_id == "ws-swarm")
+            .cloned()
+            .collect();
+        let registry = vec![state::SpawnEntry::with_mail_identity(
+            "block:captain",
+            "AmberGorge",
+            "AmberGorge",
+        )];
+        crate::with_registered_foreign_panes(&all, &mut in_ws, &registry, "AmberGorge");
+        let targets = resolve_send_targets_dyn(&in_ws, &registry, "proj", "AmberGorge")
+            .expect("arrive-bound captain resolves");
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0].pane_id, "block:captain");
+    }
+
+    /// bd-js04e: the foreign-pane pullback never fires for `all`, never dupes
+    /// a pane that is already scoped, and ignores unregistered foreigners.
+    #[test]
+    fn foreign_pane_pullback_skips_all_dupes_and_strangers() {
+        fn agent(pane: &str, ws: &str) -> AgentInfo {
+            AgentInfo {
+                agent: None,
+                agent_status: AgentStatus::Working,
+                cwd: None,
+                display_agent: None,
+                focused: false,
+                foreground_cwd: None,
+                interactive_ready: true,
+                launch_pending: false,
+                name: Some("n".into()),
+                pane_id: pane.into(),
+                revision: 0,
+                state_change_seq: 0,
+                completion_seq: None,
+                state_labels: serde_json::Map::new(),
+                tab_id: "t".into(),
+                terminal_id: "term".into(),
+                terminal_title: None,
+                workspace_id: ws.into(),
+            }
+        }
+        let all = vec![
+            agent("block:crew", "ws-swarm"),
+            agent("block:captain", "session:other"),
+            agent("block:stranger", "session:other"),
+        ];
+        let registry = vec![state::SpawnEntry::with_mail_identity(
+            "block:captain",
+            "AmberGorge",
+            "AmberGorge",
+        )];
+        let mut scoped: Vec<AgentInfo> = all
+            .iter()
+            .filter(|a| a.workspace_id == "ws-swarm")
+            .cloned()
+            .collect();
+        crate::with_registered_foreign_panes(&all, &mut scoped, &registry, "all");
+        assert_eq!(scoped.len(), 1, "`all` stays in the swarm");
+        crate::with_registered_foreign_panes(&all, &mut scoped, &registry, "AmberGorge");
+        crate::with_registered_foreign_panes(&all, &mut scoped, &registry, "AmberGorge");
+        assert_eq!(scoped.len(), 2, "one pullback, no dupes, stranger ignored");
     }
 
     /// bd-gpj0: arrive with HC_TERMINAL_ID records the open-mode pane so
