@@ -19381,8 +19381,14 @@ fn upsert_opencode_toron(path: &std::path::Path, url: &str, dry: bool) -> Result
     Ok(format!("opencode {action}"))
 }
 
-/// pi: `mcpServers.toron` in JSON.
+/// pi: `mcpServers.toron` in JSON. pi 1.8 reads `protocol` (not
+/// `protocolVersion`) and `exposure`/`toolExposure` (not `directTools`);
+/// unknown fields are kept silently. The toron entry carries its url plus
+/// the negotiated protocol with the stale adapter keys removed; anything
+/// else on the entry (auth headers) and every other server stay untouched.
+/// The file gains the pi MCP schema ref when it has none.
 fn upsert_pi_toron(path: &std::path::Path, url: &str, dry: bool) -> Result<String> {
+    const SCHEMA: &str = "https://pi.dev/schemas/mcp.schema.json";
     let mut v: serde_json::Value = load_json_or_default(path)?;
     let obj = v
         .as_object_mut()
@@ -19390,23 +19396,34 @@ fn upsert_pi_toron(path: &std::path::Path, url: &str, dry: bool) -> Result<Strin
     if !obj.contains_key("mcpServers") || !obj["mcpServers"].is_object() {
         obj.insert("mcpServers".into(), serde_json::json!({}));
     }
+    let schema_missing = !obj.contains_key("$schema");
     let servers = obj["mcpServers"]
         .as_object_mut()
         .expect("mcpServers object ensured just above");
     let prev = servers.get("toron").cloned();
-    // bd-958by: pi 1.6's built-in MCP client owns this file; `protocolVersion`
-    // and `directTools` belong to pi-mcp-adapter and are ignored here. pi
-    // negotiates down via bd-9te8e, so the entry stays plain and adapter-free.
-    let want = serde_json::json!({"url":url});
-    let action = if prev.is_some() {
-        if prev.as_ref() == Some(&want) {
-            return Ok("pi unchanged".to_string());
-        }
-        "updated"
-    } else {
+    let had_entry = prev.as_ref().is_some_and(|v| v.is_object());
+    let mut entry = prev.clone().filter(|v| v.is_object()).unwrap_or_else(|| {
+        // A non-object toron entry cannot carry the protocol: replace it.
+        serde_json::json!({})
+    });
+    if let Some(o) = entry.as_object_mut() {
+        o.remove("protocolVersion");
+        o.remove("directTools");
+        o.insert("url".into(), serde_json::json!(url));
+        o.insert("protocol".into(), serde_json::json!("2026-07-28"));
+    }
+    let same_entry = prev.as_ref() == Some(&entry);
+    servers.insert("toron".into(), entry);
+    if schema_missing {
+        obj.insert("$schema".into(), serde_json::json!(SCHEMA));
+    }
+    let action = if !had_entry {
         "added"
+    } else if same_entry && !schema_missing {
+        return Ok("pi unchanged".to_string());
+    } else {
+        "updated"
     };
-    servers.insert("toron".into(), want);
     if dry {
         return Ok(format!("pi {action} ({})", pretty_path(path)));
     }
@@ -19623,8 +19640,10 @@ mod setup_mcp_tests {
             .expect("dry run never fails");
     }
 
-    /// bd-958by: pi 1.6's built-in client ignores adapter-only keys, so the
-    /// entry stays a plain url and other servers are untouched.
+    /// pi 1.8 reads `protocol` (not `protocolVersion`) and keeps unknown
+    /// fields silently, so the toron entry is exactly url + protocol, the
+    /// stale adapter keys go, other servers are untouched, and the file
+    /// carries the pi MCP schema ref.
     #[test]
     fn setup_mcp_pi_entry_is_adapter_free() {
         let path = std::env::temp_dir().join(format!("fw-setup-mcp-pi-{}", std::process::id()));
@@ -19634,26 +19653,45 @@ mod setup_mcp_tests {
             serde_json::from_str(&std::fs::read_to_string(&path).expect("written")).unwrap();
         assert_eq!(
             v["mcpServers"]["toron"],
-            serde_json::json!({"url": "http://127.0.0.1:18080/mcp"})
+            serde_json::json!({"url": "http://127.0.0.1:18080/mcp", "protocol": "2026-07-28"})
+        );
+        assert_eq!(
+            v["$schema"],
+            serde_json::json!("https://pi.dev/schemas/mcp.schema.json")
         );
 
+        // Second run changes nothing: entry and schema already current.
+        let before = std::fs::read_to_string(&path).expect("written");
+        let again =
+            upsert_pi_toron(&path, "http://127.0.0.1:18080/mcp", false).expect("idempotent");
+        assert_eq!(again, "pi unchanged");
+        assert_eq!(std::fs::read_to_string(&path).expect("written"), before);
+
         let existing = serde_json::json!({
+            "$schema": "https://custom.example/schema.json",
             "mcpServers": {
-                "toron": {"url": "http://old/mcp", "directTools": true, "protocolVersion": "2026-07-28"},
-                "other": {"url": "http://other/mcp"}
+                "toron": {"url": "http://old/mcp", "directTools": true, "protocolVersion": "2026-07-28", "headers": {"Authorization": "Bearer x"}},
+                "other": {"url": "http://other/mcp", "protocolVersion": "2026-07-28"}
             }
         });
         std::fs::write(&path, existing.to_string()).unwrap();
         upsert_pi_toron(&path, "http://127.0.0.1:18080/mcp", false).expect("upgrade pi entry");
         let v: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&path).expect("written")).unwrap();
+        // Stale adapter keys drop from the toron entry only; its headers stay.
         assert_eq!(
             v["mcpServers"]["toron"],
-            serde_json::json!({"url": "http://127.0.0.1:18080/mcp"})
+            serde_json::json!({"url": "http://127.0.0.1:18080/mcp", "protocol": "2026-07-28", "headers": {"Authorization": "Bearer x"}})
         );
+        // Other servers are untouched, stale keys and all.
         assert_eq!(
             v["mcpServers"]["other"],
-            serde_json::json!({"url": "http://other/mcp"})
+            serde_json::json!({"url": "http://other/mcp", "protocolVersion": "2026-07-28"})
+        );
+        // A present $schema is never overwritten.
+        assert_eq!(
+            v["$schema"],
+            serde_json::json!("https://custom.example/schema.json")
         );
         std::fs::remove_file(&path).ok();
     }
