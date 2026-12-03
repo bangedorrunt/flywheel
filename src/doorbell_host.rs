@@ -985,6 +985,7 @@ impl RtHost {
             let push_cfg = cfg.clone();
             let push_project = project.clone();
             let push_panes = pane_ids.clone();
+            let push_workspace = self.workspace.clone();
             let alive = push_alive.clone();
             let push_clock = Arc::clone(&self.clock);
             std::thread::spawn(move || {
@@ -1002,6 +1003,12 @@ impl RtHost {
                         seen.dedup();
                         seen
                     };
+                    let backend = crate::backend::factory::multiplexer_backend(&push_cfg)
+                        .map_err(|e| format!("rex status push unavailable ({e:#})"))?;
+                    let panes = match backend.agent_list() {
+                        Ok(agents) => panes_in_session(panes, &agents, &push_workspace),
+                        Err(_) => panes,
+                    };
                     let filters: Vec<_> = panes
                         .iter()
                         .map(|pane| {
@@ -1010,8 +1017,6 @@ impl RtHost {
                             )
                         })
                         .collect();
-                    let backend = crate::backend::factory::multiplexer_backend(&push_cfg)
-                        .map_err(|e| format!("rex status push unavailable ({e:#})"))?;
                     backend
                         .subscribe(&filters)
                         .map_err(|e| format!("rex status subscribe failed ({e:#})"))
@@ -4256,6 +4261,46 @@ mod live_pins_tests {
         SpawnEntry::with_mail_identity(pane, format!("pane-{pane}"), pin)
     }
 
+    fn agent_in(pane: &str, session: &str) -> toron_core::pane_types::AgentInfo {
+        toron_core::pane_types::AgentInfo {
+            agent: None,
+            agent_status: toron_core::pane_types::AgentStatus::Idle,
+            cwd: None,
+            display_agent: None,
+            focused: false,
+            foreground_cwd: None,
+            interactive_ready: false,
+            launch_pending: false,
+            name: None,
+            pane_id: pane.to_string(),
+            revision: 0,
+            state_change_seq: 0,
+            completion_seq: None,
+            state_labels: serde_json::Map::new(),
+            tab_id: String::new(),
+            terminal_id: String::new(),
+            terminal_title: None,
+            workspace_id: session.to_string(),
+        }
+    }
+
+    #[test]
+    fn push_subscribes_only_to_panes_in_the_host_session() {
+        let agents = [
+            agent_in("block:crew", "session:swarm"),
+            agent_in("block:cap", "session:other"),
+        ];
+        let panes = vec![
+            "block:cap".to_string(),
+            "block:crew".to_string(),
+            "block:gone".to_string(),
+        ];
+        assert_eq!(
+            super::panes_in_session(panes, &agents, "session:swarm"),
+            vec!["block:crew".to_string(), "block:gone".to_string()]
+        );
+    }
+
     #[test]
     fn a_gone_pins_pane_is_not_a_wake_target() {
         let registry = vec![
@@ -5232,6 +5277,24 @@ impl ServiceTag for PromptEdgeTag {
 /// The embedded host's terminal writer: types through the ONE selected plane
 /// (rex today), resolving the pin to its pane through the spawn registry.
 /// A pin with no pane is `UndeliveredPin` (loud shed), never a silent drop.
+/// A rex status subscribe rejects a set that spans sessions, so push covers
+/// only this host's session; a captain pane elsewhere (FW-23) rides the poll.
+fn panes_in_session(
+    panes: Vec<String>,
+    agents: &[toron_core::pane_types::AgentInfo],
+    workspace: &str,
+) -> Vec<String> {
+    panes
+        .into_iter()
+        .filter(|p| {
+            agents
+                .iter()
+                .find(|a| &a.pane_id == p)
+                .is_none_or(|a| a.workspace_id == workspace)
+        })
+        .collect()
+}
+
 pub struct PlanePromptSink {
     cfg: Config,
     project: String,

@@ -2794,14 +2794,11 @@ fn registry_panes(project: &str) -> Vec<String> {
 /// kinds that merely share a prefix (`ocr`).
 fn resolve_agents(c: &mut Client, ws_id: &str, project: &str, to: &str) -> Result<Vec<AgentInfo>> {
     let agents = c.agent_list()?;
-    let mut in_ws: Vec<AgentInfo> = agents
-        .into_iter()
-        .filter(|a| a.workspace_id == ws_id)
-        .collect();
-    if in_ws.is_empty() {
+    if !agents.iter().any(|a| a.workspace_id == ws_id) {
         bail!("no agents in workspace {ws_id} — is the swarm spawned?");
     }
     let registry = state::load_spawn_registry(project);
+    let mut in_ws = swarm_targets(agents, ws_id, &registry, to);
     overlay_registry_names(&mut in_ws, &registry);
     let avail: Vec<String> = in_ws
         .iter()
@@ -2966,6 +2963,27 @@ pub(crate) fn find_workspaces_dyn(
     Ok(matches)
 }
 
+/// The panes a send may reach: the swarm's own, plus any pane registered for
+/// this project under a mail pin from another session (a captain that ran
+/// `flywheel arrive --as`, FW-23). A broadcast to `all` stays in the swarm.
+fn swarm_targets(
+    agents: Vec<AgentInfo>,
+    ws_id: &str,
+    registry: &[state::SpawnEntry],
+    to: &str,
+) -> Vec<AgentInfo> {
+    agents
+        .into_iter()
+        .filter(|a| {
+            a.workspace_id == ws_id
+                || (to != "all"
+                    && registry
+                        .iter()
+                        .any(|e| e.mail_identity.is_some() && e.pane_id == a.pane_id))
+        })
+        .collect()
+}
+
 pub(crate) fn resolve_agents_dyn(
     backend: &dyn backend::MultiplexerBackend,
     ws_id: &str,
@@ -2973,14 +2991,11 @@ pub(crate) fn resolve_agents_dyn(
     to: &str,
 ) -> Result<Vec<AgentInfo>> {
     let agents = backend.agent_list()?;
-    let mut in_ws: Vec<AgentInfo> = agents
-        .into_iter()
-        .filter(|a| a.workspace_id == ws_id)
-        .collect();
-    if in_ws.is_empty() {
+    if !agents.iter().any(|a| a.workspace_id == ws_id) {
         bail!("no agents in workspace {ws_id} — is the swarm spawned?");
     }
     let registry = state::load_spawn_registry(project);
+    let mut in_ws = swarm_targets(agents, ws_id, &registry, to);
     overlay_registry_names(&mut in_ws, &registry);
     let avail: Vec<String> = in_ws
         .iter()
@@ -9212,6 +9227,33 @@ mod envpin_reroute_tests {
             terminal_title_stripped: None,
             tokens: serde_json::Map::new(),
         }
+    }
+
+    #[test]
+    fn swarm_targets_reach_a_registered_captain_in_another_session() {
+        let mut crew = site_agent("flywheel-toron-oc", "block:crew");
+        crew.workspace_id = "session:swarm".into();
+        let mut captain = site_agent("captain", "block:cap");
+        captain.workspace_id = "session:other".into();
+        let mut stranger = site_agent("stranger", "block:x");
+        stranger.workspace_id = "session:other".into();
+        let registry = vec![state::SpawnEntry::with_mail_identity(
+            "block:cap",
+            "captain".to_string(),
+            "SteadyHarbor",
+        )];
+        let agents = vec![crew, captain, stranger];
+        let named: Vec<String> =
+            super::swarm_targets(agents.clone(), "session:swarm", &registry, "SteadyHarbor")
+                .into_iter()
+                .map(|a| a.pane_id)
+                .collect();
+        assert_eq!(named, vec!["block:crew", "block:cap"]);
+        let all: Vec<String> = super::swarm_targets(agents, "session:swarm", &registry, "all")
+            .into_iter()
+            .map(|a| a.pane_id)
+            .collect();
+        assert_eq!(all, vec!["block:crew"]);
     }
 
     fn site_agent(name: &str, pane_id: &str) -> toron_core::pane_types::AgentInfo {
