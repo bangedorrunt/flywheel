@@ -2042,6 +2042,9 @@ impl Host for RtHost {
             }
         }
         let mut boot_drain_effects: Vec<Effect> = Vec::new();
+        // bd-cy1b0: this sweep's refold drain (filled below, joined with the
+        // boot drain at the end of tick).
+        let mut refold_drain_effects: Vec<Effect> = Vec::new();
         let (wmsg, drain_waits) = match msg {
             BrainMsg::Watch(line) => (workspace::Msg::WatchNdjson { line: line.clone() }, true),
             BrainMsg::PlaneStatus {
@@ -2229,12 +2232,20 @@ impl Host for RtHost {
                 }
             }
             let mut journaled = true;
+            // bd-cy1b0: pins taken this sweep whose last observed plane state
+            // is already injectable (idle/done both read as Idle) get the
+            // boot-drain treatment below. The refold above marks them working,
+            // and with push filtered to this session (`panes_in_session`) plus
+            // a transitions-only poll, a steady pin may never emit the second
+            // edge the drain needs — the queue would wait forever.
+            let mut refold_taken: Vec<String> = Vec::new();
             for (pin, line, event_id, mail, _verb) in crate::doorbell::take_deferred_wakes_after(
                 &state_dir,
                 &self.project,
                 &hosted,
                 &|pin| pull_cursors.get(pin).cloned().unwrap_or_default(),
             ) {
+                refold_taken.push(pin.clone());
                 let (next, cmds) = workspace::tick(
                     &self.model,
                     &workspace::Msg::PromptRefused {
@@ -2259,6 +2270,30 @@ impl Host for RtHost {
             }
             if journaled {
                 crate::doorbell::commit_deferred_wakes(&state_dir, &self.project);
+            }
+            // bd-cy1b0: finish the boot-drain trick for this sweep's taken
+            // pins. A pin the plane already reports idle/done gets one
+            // synthesized idle edge so the just-queued wake drains through
+            // the normal budget and guard instead of waiting on an edge that
+            // only a transition would produce. Pins the plane reports
+            // working keep waiting — their edge arrives with the transition.
+            for pin in refold_taken {
+                if !matches!(
+                    self.model.presence.get(&pin),
+                    Some(workspace::Presence::Idle { .. })
+                ) {
+                    continue;
+                }
+                let (next, drain_cmds) = workspace::tick(
+                    &self.model,
+                    &crate::workspace::Msg::PlaneStatus {
+                        pin: pin.clone(),
+                        status: "idle".into(),
+                        now_us: self.clock.now_micros() as u64,
+                    },
+                );
+                self.model = next;
+                refold_drain_effects.extend(cmds_to_effects(drain_cmds));
             }
             sweep_fresh.extend(
                 self.model
@@ -2322,6 +2357,8 @@ impl Host for RtHost {
         // bd-tdpix: the boot drain carries no event id and joins the list as
         // it did before; claims now happen in the rt delivery path.
         effects.extend(boot_drain_effects);
+        // bd-cy1b0: same join for this sweep's refold drain.
+        effects.extend(refold_drain_effects);
         if matches!(msg, BrainMsg::Sweep { .. }) {
             // A conflict Prompt can carry a bus event id, so it must join the
             // list before the rt claim step or it would bypass the gate.
@@ -4774,6 +4811,50 @@ mod off_runtime_tests {
                 .iter()
                 .any(|e| matches!(e, Effect::Prompt { pin: p, .. } if p == pin)),
             "an unpulled deferral must still ring: {effects:?}"
+        );
+    }
+
+    /// bd-cy1b0: a deferral taken while its pin is already idle must ring
+    /// on that sweep, not wait for a transition that never comes. A
+    /// registered captain pane in another Rex session gets no push
+    /// subscription (`panes_in_session` keeps push to the host's session),
+    /// and the poll only forwards transitions — a pin idle throughout
+    /// produces no second idle edge, so the queue the refold marked working
+    /// never drains.
+    #[test]
+    fn deferred_captain_wake_rings_when_idle() {
+        let _home = crate::config::test_state_home();
+        let project = format!("defer-idle-{}", std::process::id());
+        let workspace = format!("session:defer-idle-{}", std::process::id());
+        crate::doorbell::append_deferred_wake_with_mail(
+            &crate::config::state_dir(),
+            &project,
+            "BlueRidge",
+            &crate::doorbell::deferred_wake_line(),
+            &crate::doorbell::DeferredMailRef {
+                created_us: None,
+                id: String::new(),
+            },
+            None,
+        )
+        .expect("record the deferral");
+        let (tx, _rx) = mpsc::channel(8);
+        let mut host = RtHost::new(Config::default(), &project, &workspace, tx)
+            .expect("host")
+            .with_pull_cursor(|_pin| None);
+        // The pin is idle throughout: seed/poll observed idle, and the
+        // transitions-only poll stays silent while nothing changes.
+        host.tick(&BrainMsg::PlaneStatus {
+            pin: "BlueRidge".into(),
+            status: "idle".into(),
+            now_us: 1_700_000_000_000_000,
+        });
+        let effects = host.tick(&BrainMsg::Sweep { now: 1 });
+        assert!(
+            effects
+                .iter()
+                .any(|e| matches!(e, Effect::Prompt { pin, .. } if pin == "BlueRidge")),
+            "a deferral taken while its pin is idle rings on that sweep: {effects:?}"
         );
     }
 
