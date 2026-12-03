@@ -7299,6 +7299,16 @@ mod spawn_boot_reliability_tests {
     }
 
     #[test]
+    fn kill_reaps_the_project_supervisor_unit() {
+        let src = include_str!("main.rs");
+        let kbody = crate::tripwire::fn_body(src, "cmd_kill");
+        assert!(
+            kbody.contains("retire_project_supervisor"),
+            "cmd_kill must boot out the project's supervisor unit on full close"
+        );
+    }
+
+    #[test]
     fn spawn_registers_wake_subscriptions() {
         let src = include_str!("cmd/spawn.rs");
         let spawn = crate::tripwire::find_fn(src, "cmd_spawn");
@@ -14731,6 +14741,11 @@ fn cmd_kill(
             println!("{project}: stopped {retired} retired dispatcher(s)");
         }
     }
+    // bd-sv1ti: every spawn installs a per-project supervisor unit and kill
+    // is the only verb that ends the project — reap it on full close, not in
+    // a script. (Captain-death Continue/Adopt returns above with crews alive,
+    // so their supervisor stays.)
+    println!("{}", daemon::retire_project_supervisor(project));
     {
         use doorbell_rt::subscribe::{Actor, SubscriptionStore};
         let prefix = format!("spawn-{ws_label}-");

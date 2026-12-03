@@ -696,6 +696,37 @@ fn retire_stale_supervisor_units(project: &str, canonical: &str, state: &Path) -
     retired
 }
 
+/// Kill-path teardown: boot out and remove this project's own supervisor
+/// unit (bd-sv1ti). Every spawn installs one and kill is the only lifecycle
+/// verb that ends the project, so a full close must reap it or launchd keeps
+/// supervising a dead project. Returns a one-line outcome for the kill
+/// transcript. Never fails the kill: a failed bootout keeps the unit file
+/// (proven-gone rule) and reports loudly.
+pub(crate) fn retire_project_supervisor(project: &str) -> String {
+    let slug = doorbell_supervisor_key(project);
+    let label = format!("dev.flywheel.doorbell.{slug}");
+    #[cfg(target_os = "macos")]
+    let plist = match home_launch_agents() {
+        Ok(dir) => dir.join(format!("{label}.plist")),
+        Err(e) => return format!("{label}: supervisor retire skipped ({e:#})"),
+    };
+    #[cfg(target_os = "linux")]
+    let plist = match home_systemd_user() {
+        Ok(dir) => dir.join(format!("{label}.service")),
+        Err(e) => return format!("{label}: supervisor retire skipped ({e:#})"),
+    };
+    if !plist.exists() && !unit_active(&label) {
+        return format!("{label}: no supervisor installed");
+    }
+    match retire_stale_unit(&*supervisor_port(), &label, &plist) {
+        RetireOutcome::Retired => format!("{label}: supervisor retired, unit file removed"),
+        RetireOutcome::NotLoaded => format!("{label}: supervisor not loaded, unit file removed"),
+        RetireOutcome::BootoutFailed(stderr) => format!(
+            "{label}: STALE SUPERVISOR SURVIVED bootout: {stderr} — unit file kept so the next install can retry"
+        ),
+    }
+}
+
 /// Why a supervisor install must not reach launchd/systemd, if it must not.
 /// A temp HOME means a sandbox: its plist would land in a throwaway dir yet
 /// bootstrap into the operator's real gui domain (bd-7qfcq).
