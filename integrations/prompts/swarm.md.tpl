@@ -1,16 +1,18 @@
 {{TOOL_FRONTMATTER}}
 # Orchestration: swarm-mode
 
-`/swarm-mode` is captain-led multi-crew execution. Read the `flywheel-captain` skill before acting.
+`/swarm-mode` runs one captain leading several crews. Read the `flywheel-captain` skill before acting.
 
 ## Playbook
 
-1. **Arrive & propose:** Run `flywheel arrive <project> --as <pin>` (auto-joins if a live fleet exists) then `flywheel briefing "<objective>" --project <p> --json`. One captain leads the crew; propose the crew shape (`planner`, `coder`, `reviewer`; all `harness-default` unless overridden) before spawning.
-2. **Dispatch & wake:** `flywheel workflow compose "<objective>" --parts wave-swarm --run` (or `flywheel spawn` / `flywheel crew prompt --project <p> <pin> "<task>"`). Give lanes disjoint files. Keep wake separate from supervision: MCP Events plugins deliver mail into spawned seats first (per-pin token, ADR-0039); the flywheel doorbell (a `__doorbell` loop per workspace, reading mail from the toron daemon) is the fallback that types into idle panes (`peer-aware=off` slash arg, or `flywheel spawn --no-peer-aware`, opts out). A brief ends with `Reply when done: flywheel crew done <brief> --receipt ... --project <p>`. Only `crew done` wakes the captain; a plain reply mail does not.
-3. **Coordinate:** Cite board posts by `#seq` (`@verifier check #14`), never copy-paste summaries. `@mention` only the next actor; tag captain only on `[done]`, `[fork]`, or blockers.
-4. **Watch & land (0 tokens):** Monitor via `toron dashboard --project <p>` and `flywheel swarm status <p>`; pull mail with `toron next`. Prove integration HEAD on a clean export and land via `flywheel ship land <bead> --sha <40-hex> --project <p>`.
-5. **Steer & recover:** `flywheel crew control <p> <pin> interrupt|exit|relaunch`; interrupt and relaunch are hc-only. On rex, run `flywheel recover <p>` or reset the harness (OpenCode `/new`), then re-brief. Never fan out hundreds of concurrent toron calls.
-6. **No harness-native subagent delegation** bypassing the flywheel registry (enforced by `flywheel __subagent-guard`).
+1. **Arrive & propose:** Run `flywheel arrive <project> --as <pin>` from this pane. It binds the pane to your pin, so wakes reach you even from another Rex session. Then run `flywheel briefing "<objective>" --project <p> --json` and propose the crew shape (`planner`, `coder`, `reviewer`; each runs its harness's default model unless you name one) before you spawn.
+2. **Watch your mail:** Keep `toron-mail-watch <p> <pin>` running (in Claude Code, under the Monitor tool) and pull each mail it reports with `toron next`. Re-arm it when it expires and after compaction.
+3. **Dispatch:** `flywheel workflow compose "<objective>" --parts wave-swarm --run`, or `flywheel spawn` / `flywheel crew prompt --project <p> <pin> "<task>"`. Give each crew its own files. A brief ends with `flywheel crew done <brief> --receipt ... --project <p>`; only `crew done` wakes the captain, a plain mail does not.
+4. **Wakes:** Mail reaches a spawned seat first as an MCP Events event inside its session. The doorbell is the fallback: it types a `[wake]` line into an idle pane. Either way the seat reads with `toron next`. `peer-aware=off` (or `flywheel spawn --no-peer-aware`) turns wakes off.
+5. **Coordinate:** Cite board posts by `#seq` (`@verifier check #14`) instead of pasting summaries. `@mention` only the next actor; tag the captain only on `[done]`, `[fork]` or a blocker.
+6. **Watch & land:** Follow the crew with `toron dashboard --project <p>` and `flywheel swarm status <p>`. Prove the integration HEAD on a clean export, then land with `flywheel ship land <bead> --sha <40-hex> --project <p>`.
+7. **Steer & recover:** `flywheel crew control <p> <pin> interrupt|exit|relaunch` (interrupt and relaunch need hc). On rex, run `flywheel recover <p>` or reset the harness (OpenCode `/new`), then re-brief. Never fan out hundreds of toron calls at once.
+8. **No harness subagents:** spread work through flywheel crews, not the harness's own subagents (`flywheel __subagent-guard` blocks them).
 
 Principles: `prove-it-works`, `sequence-verifiable-units`, `guard-the-context-window`, `never-block-on-the-human`.
 

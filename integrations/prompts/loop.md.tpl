@@ -1,13 +1,13 @@
 {{TOOL_FRONTMATTER}}
 # Orchestration: loop-mode
 
-`/loop-mode` runs durable solo execution in this pane. Read the `flywheel-open` skill; do not read `flywheel-captain`.
+`/loop-mode` drives one objective to done in this pane, alone. Read the `flywheel-open` skill; do not read `flywheel-captain`.
 
 ## Playbook
 
-1. **Arrive & start:** Run `flywheel arrive <project> --as <pin>` from this pane (that binds the pane to the pin so wakes can reach it), then `flywheel loop-mode run <project> --work` (or `flywheel workflow compose "<objective>" --parts repair-until-verified --run` for solo code+review). ONE pane drives one objective (the opposite of /swarm-mode); the flywheel doorbell handles wakes. Re-runs are fresh by default; run `flywheel loop-mode doctor --fix` on a poisoned run.
-2. **Execute:** Reserve narrow paths (`toron reserve acquire --project <p> --as <pin> --paths <globs>`), write failing test first (TDD RED -> GREEN), commit only your paths (`AGENT_NAME=<pin> flywheel commit -m '<msg>' <paths>`), run the verify check, then the repo's fence on that sha if its `AGENTS.md` names one.
-3. **Stay solo:** Never flip `/loop-mode` to `/swarm-mode` unasked, and do not use harness-native subagent delegation (enforced by `flywheel __subagent-guard`).
+1. **Arrive & start:** Run `flywheel arrive <project> --as <pin>` from this pane, so wakes reach it, then `flywheel loop-mode run <project> --work` (or `flywheel workflow compose "<objective>" --parts repair-until-verified --run` for solo code and review). Each run starts fresh; `flywheel loop-mode doctor --fix` repairs a stuck run.
+2. **Execute:** Reserve narrow paths (`toron reserve acquire --project <p> --as <pin> --paths <globs>`), write the failing test first, and commit only your paths (`AGENT_NAME=<pin> flywheel commit -m '<msg>' <paths>`). Then run the bead's verify command, plus any proof the repo's `AGENTS.md` names.
+3. **Stay solo:** Never switch to `/swarm-mode` unasked, and never hand work to the harness's own subagents (`flywheel __subagent-guard` blocks them).
 
 Principles: `prove-it-works`, `fix-root-causes`, `never-block-on-the-human`, `sequence-verifiable-units`.
 
