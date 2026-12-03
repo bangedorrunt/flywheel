@@ -3216,6 +3216,10 @@ projects available: {}",
     if live.is_none() {
         eprintln!("flywheel: cannot list panes, keeping existing registry rows");
     }
+    // Fresh panes gate the GS-039 name-binding check below: stale rows with
+    // dead panes are kept (fail open) but must not fail a re-spawn that heals.
+    let fresh_panes: std::collections::HashSet<String> =
+        registry.iter().map(|e| e.pane_id.clone()).collect();
     let registry = merge_spawn_registry(
         state::load_spawn_registry(project),
         live.as_ref(),
@@ -3313,9 +3317,11 @@ the panes may still be live in hc; `--no-verify` skips this check in scripts"
             }
         }
         let agents_after = c.agent_list()?;
+        // Only fresh seats gate swarm ready: stale rows with dead panes are
+        // kept by the merge (fail open) and reported below, never fatal.
         let still_unbound: Vec<String> = registry
             .iter()
-            .filter(|e| !e.pane_id.is_empty())
+            .filter(|e| !e.pane_id.is_empty() && fresh_panes.contains(&e.pane_id))
             .filter(
                 |e| match agents_after.iter().find(|a| a.pane_id == e.pane_id) {
                     None => true,
@@ -3335,6 +3341,21 @@ the panes may still be live in hc; `--no-verify` skips this check in scripts"
                 format!("{} ({}) saw={seen}", e.name, e.pane_id)
             })
             .collect();
+        let stale: Vec<String> = registry
+            .iter()
+            .filter(|e| {
+                !e.pane_id.is_empty()
+                    && !fresh_panes.contains(&e.pane_id)
+                    && !agents_after.iter().any(|a| a.pane_id == e.pane_id)
+            })
+            .map(|e| format!("{} ({})", e.name, e.pane_id))
+            .collect();
+        if !stale.is_empty() {
+            eprintln!(
+                "flywheel: stale registry rows with no live pane (kept, not verified): {}; clean them with flywheel retire <pin> --project {project}",
+                stale.join(", ")
+            );
+        }
         if !still_unbound.is_empty() {
             bail!(
                 "spawn name-binding failed after settle (GS-039 P0-4 / GS-043 AgentRef): panes still unbound/wrong-name: {}. Refusing swarm ready — rebind manually (flywheel rebind {project}) or re-spawn.",
@@ -4099,6 +4120,10 @@ pub(crate) fn cmd_spawn_rex(
     if live.is_none() {
         eprintln!("flywheel: cannot list panes, keeping existing registry rows");
     }
+    // Fresh panes gate the GS-039 name-binding check below: stale rows with
+    // dead panes are kept (fail open) but must not fail a re-spawn that heals.
+    let fresh_panes: std::collections::HashSet<String> =
+        registry.iter().map(|e| e.pane_id.clone()).collect();
     let registry = merge_spawn_registry(
         state::load_spawn_registry(project),
         live.as_ref(),
@@ -4190,9 +4215,11 @@ pub(crate) fn cmd_spawn_rex(
             }
         }
         let agents_after = backend.agent_list()?;
+        // Only fresh seats gate swarm ready: stale rows with dead panes are
+        // kept by the merge (fail open) and reported below, never fatal.
         let still_unbound: Vec<String> = registry
             .iter()
-            .filter(|e| !e.pane_id.is_empty())
+            .filter(|e| !e.pane_id.is_empty() && fresh_panes.contains(&e.pane_id))
             .filter(|e| {
                 let routable = routable_label(e);
                 match agents_after.iter().find(|a| a.pane_id == e.pane_id) {
@@ -4209,6 +4236,21 @@ pub(crate) fn cmd_spawn_rex(
                 format!("{} ({}) saw={seen}", e.name, e.pane_id)
             })
             .collect();
+        let stale: Vec<String> = registry
+            .iter()
+            .filter(|e| {
+                !e.pane_id.is_empty()
+                    && !fresh_panes.contains(&e.pane_id)
+                    && !agents_after.iter().any(|a| a.pane_id == e.pane_id)
+            })
+            .map(|e| format!("{} ({})", e.name, e.pane_id))
+            .collect();
+        if !stale.is_empty() {
+            eprintln!(
+                "flywheel: stale registry rows with no live pane (kept, not verified): {}; clean them with flywheel retire <pin> --project {project}",
+                stale.join(", ")
+            );
+        }
         if !still_unbound.is_empty() {
             bail!(
                 "spawn name-binding failed after settle (GS-039 P0-4 / GS-043 AgentRef): panes still unbound/wrong-name: {}. Refusing swarm ready — rebind manually (flywheel rebind {project}) or re-spawn.",
