@@ -4275,7 +4275,12 @@ pub(crate) fn proxy_doorbell_verb(cfg: &Config, verb: &str, extra: &[String]) ->
         .split('/')
         .next()
         .and_then(|h| h.split(':').nth(1))
-        .unwrap_or("18080");
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "flywheel doorbell {verb}: configured doorbell url {url} names no port \
+                 and there is no default doorbell port; add one explicitly"
+            )
+        })?;
     eprintln!("flywheel doorbell: daemon host {url} — proxying `{verb}`");
     let colocated = std::env::current_exe()
         .ok()

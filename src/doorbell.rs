@@ -1969,9 +1969,6 @@ pub fn resolve_host(
     now: u64,
 ) -> DoorbellHost {
     use doorbell_rt::lease::{deference_decision, live_leases};
-    // Standalone :18980 doorbell retired per ADR-0020; the toron daemon on
-    // 127.0.0.1:18080 answers health now.
-    const DEFAULT_URL: &str = "http://127.0.0.1:18080";
     let probe = target.and_then(|(_, ws)| {
         live_leases(state_dir, now)
             .into_iter()
@@ -2027,7 +2024,22 @@ pub fn resolve_host(
     if let Some(url) = cfg_url {
         return resolve_at(&url, true);
     }
-    resolve_at(DEFAULT_URL, false)
+    // No configured daemon to probe: the standalone :18980 doorbell is
+    // retired and toron :18080 serves mail, not doorbell health, so there is
+    // no default daemon host. Decide from the live lease alone, exactly as a
+    // failed probe does.
+    match deference_decision(probe.as_ref(), false, now) {
+        // Unreachable: no daemon was probed, so nothing is healthy.
+        doorbell_rt::lease::Deference::DeferToDaemon | doorbell_rt::lease::Deference::TakeLease => {
+            DoorbellHost::Embedded
+        }
+        doorbell_rt::lease::Deference::RefuseDoubleRun => {
+            eprintln!(
+                "flywheel doorbell: live lease held by another writer — refusing second loop (see doorbell/owner-*.json)"
+            );
+            DoorbellHost::Embedded
+        }
+    }
 }
 
 /// Is the daemon at `url` hosting `project/workspace`? `hosted` is the

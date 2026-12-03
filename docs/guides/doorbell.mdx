@@ -1,16 +1,16 @@
 ---
 title: The doorbell
-description: The wake plane. Wake hosting runs in the toron daemon; room posts, mentions, jobs and events become one [wake] line, with journals that survive crashes.
+description: The wake plane. Wake hosting runs in per-workspace flywheel loops; room posts, mentions, jobs and events become one [wake] line, with journals that survive crashes.
 ---
 
-Nothing pushes into an agent's head; agents are woken. The doorbell follows the ADR-0016 effect-kernel boundary: observations become `Msg`, `doorbell-core::tick` returns commands, and `doorbell-rt` interprets them. Wake is plane D, consolidated directly into the toron daemon on `127.0.0.1:18080` (port `:18980` is retired per ADR-0020); there is no standalone doorbell daemon. `doorbell-core` is a pure tick reducer; `doorbell-rt` wires brain, sensors, and sinks within the unified Toron serve runtime. Spawning a swarm installs a per-project launch agent (`dev.flywheel.doorbell.<project>`) that runs `flywheel doorbell supervise <project>`; `flywheel stack install` keeps those agents current, and `flywheel daemon start` covers only the flywheel daemon (serve + cron), not the wake plane.
+Nothing pushes into an agent's head; agents are woken. The doorbell follows the ADR-0016 effect-kernel boundary: observations become `Msg`, `doorbell-core::tick` returns commands, and `doorbell-rt` interprets them. Plane D was never consolidated into toron (ADR-0020 is only partially implemented: the standalone `:18980` daemon is retired and nothing listens there; toron serves mail/bus/MCP on `127.0.0.1:18080` and answers no doorbell `/health`). Wake hosting is per-workspace `flywheel __doorbell` loops driven by per-project supervise agents. `doorbell-core` is a pure tick reducer; `doorbell-rt` wires brain, sensors, and sinks inside the flywheel-hosted loop. Spawning a swarm installs a per-project launch agent (`dev.flywheel.doorbell.<project>`) that runs `flywheel doorbell supervise <project>`; `flywheel stack install` keeps those agents current, and `flywheel daemon start` covers only the flywheel daemon (serve + cron), not the wake plane.
 
 Every line an agent reads in a pane is rendered by `doorbell-core::agent_text` and begins with the single `[wake]` marker — that module is the only owner of wake wording, and a build-time jargon lint keeps stack vocabulary out of it. Seats with an events door ride the ADR-0039 `events/*` path when a per-pin token exists; without a token they warn at spawn and use the doorbell as the fallback. `FLYWHEEL_NO_DOORBELL_ENSURE=1` opts out of starting a down host; only then does an embedded degraded mode run locally, with a WARNING naming the remediation. `flywheel kill` never touches the daemon.
 
 ```mermaid
 sequenceDiagram
     participant W as watched plane (room post, mention, job, event)
-    participant DB as toron daemon (18080)
+    participant DB as flywheel __doorbell host (per workspace)
     participant A as agent pane
     W->>DB: event lands
     DB->>DB: journal it (seq-stamped, at-least-once)
@@ -27,7 +27,7 @@ See [Functional effect kernel](./effect-kernel) for the reducer/interpreter laws
 
 - Wake stamps (`last_wake`) come only from real observations: plane status or delivered prompt pins. Planned injects never forge them.
 - A pane wake is a **mail** event (`kind 9/14` on the wake bus) carried by the flywheel inbox host. `doorbell inject` journals a Fact for the digest only: the core reducer answers every `Fact` with `fact_miss`, so an inject never rings a pane on either plane.
-- **Who hosts under the comms flag.** The toron daemon holds no workspace and types nothing when comms is on (`mode: standby`, `hosted: []` is healthy, not degraded). Each workspace is hosted by its own `flywheel __doorbell` loop or its per-project supervise agent, which owns the workspace lease and runs the brain + bus watch that writes the pane. A host that armed workspaces under comms took the lease as `no-text`, the local loop deferred to it as an inbox-only pane writer, and the workspace went deaf to ordinary `toron mail send` — this is why hosting refuses to take over while comms is on.
+- **Who hosts: the per-workspace flywheel loop, not a daemon.** Each workspace is hosted by its own `flywheel __doorbell` loop or its per-project supervise agent, which owns the workspace lease and runs the brain + bus watch that writes the pane. Toron holds no workspace and types nothing (`mode: standby`, `hosted: []` is healthy, not degraded, when comms is on): a host that armed workspaces under comms took the lease as `no-text`, the local loop deferred to it as an inbox-only pane writer, and the workspace went deaf to ordinary `toron mail send` — this is why hosting refuses to take over while comms is on.
 - One live workspace model per workspace; sends are doorbell-with-inbox; waiters park on `WaitCorr` until a receipt drains them (on ndjson and sweep).
 - Budgets 5/30/3 are dispatcher-enforced.
 - After `[wake]`, publish presence `working` or post a room line within 120 seconds, or the pin is `unanswered`.
@@ -63,7 +63,7 @@ sensor bus.
 ## Hosting (how a subscription becomes a wake)
 
 Subscriptions alone wake nothing — a hosted loop does. Wake hosting lives in
-the toron daemon on `:18080`; the per-project launch agent
+per-workspace `flywheel __doorbell` loops; the per-project launch agent
 (`dev.flywheel.doorbell.<project>`) runs `flywheel doorbell supervise
 <project>`, which calls `doorbell start` once a minute to keep its hosts
 armed. `doorbell start` records the requested `(project, workspace)` arms in
@@ -177,14 +177,15 @@ hosting (`/health`), can it exec its CLIs (`/health.binaries`), is the pin
 in the sweep set (`since_by_pin` in `doorbell-wake-<ws>.json`), and is it
 subscribed? The journal is the only surface that answers all four.
 
-## What hosts the brain (and where `/health` comes from)
+## What hosts the brain (and where health is observed)
 
-The wake brain runs inside the toron daemon, so there is no second daemon to
-resolve or supervise. `flywheel doorbell status` and `curl
-127.0.0.1:18080/health` read the same daemon state: `mode`, `hosted`,
-`injection`, `degraded`, and `wake`. The per-project launch agents are kept
-current by `flywheel stack install`; `flywheel daemon start` supervises only
-the flywheel daemon (serve + cron).
+The wake brain runs inside the flywheel-hosted per-workspace loop, so there
+is no toron-hosted brain and no doorbell `/health` on `127.0.0.1:18080`
+(toron serves mail/bus/MCP there and answers 404 on health paths).
+`flywheel doorbell status` reads the local host state; `flywheel serve`
+exposes an aggregate `/health` view on its own port (see below). The
+per-project launch agents are kept current by `flywheel stack install`;
+`flywheel daemon start` supervises only the flywheel daemon (serve + cron).
 
 A local dispatcher still needs the plane tools on its `PATH` (`hc` for pane
 status and writes, `toron` for mail and jobs). Under launchd/systemd the
@@ -216,9 +217,8 @@ plane's own files rather than tracked in RAM, so it survives a restart:
 
 ### Reading `/health.wake`
 
-GS-062 (PR #16) puts wake-pipe liveness on both the unified toron daemon
-`/health` (`:18080`) and flywheel `serve` `/health`. The object is the same
-shape on both surfaces:
+GS-062 (PR #16) puts wake-pipe liveness on flywheel `serve` `/health` (default
+`:8787`). The object below is the serve `wake` view:
 
 ```json
 "wake": {
@@ -323,8 +323,9 @@ WARNING hosting flywheel/flywheel-flywheel — 3 pin(s) but the plane knows none
 
 The operator surface is `flywheel doorbell …`:
 status/start/stop/re-inject/afk/digest/why/inject/subscribe/subscriptions/
-unsubscribe/gc. Wake hosting itself is the toron daemon; there is no
-separate doorbell daemon binary to install or boot.
+unsubscribe/gc. Wake hosting itself is per-workspace `flywheel __doorbell`
+loops driven by the per-project supervise agents; there is no standalone
+doorbell daemon binary to install or boot, and toron does not host wakes.
 
 | Need | Command |
 |---|---|
@@ -335,8 +336,6 @@ separate doorbell daemon binary to install or boot.
 | Subscriptions | `flywheel doorbell subscribe\|subscriptions\|unsubscribe` (`--project` names the auto-host pair and is required: a project-less row is refused loud, bd-zawk — it would never ring) |
 | Cross-workspace | `flywheel doorbell subscribe --workspace wA --pin P --extra wB --project <slug>` (scope printed, never implicit; `--project` required) |
 | Human wake (no pane) | `flywheel doorbell subscribe --sink webhook --url http://host:port/path` + `DOORBELL_WEBHOOK_ALLOWLIST=host` on the daemon (see above) |
-| Always-on | `flywheel stack install` writes the per-project doorbell launch agents (launchd/systemd, idempotent); `flywheel daemon start` covers only the flywheel daemon (serve + cron), not the wake plane. `/health` answers from the in-memory snapshot and never shells; a cold start answers typed `starting`. `curl 127.0.0.1:18080/health` shows `mode`, `hosted`, `binaries`, `injection`, `degraded`, and `wake` (see Reading `/health.wake` above) |
+| Always-on | `flywheel stack install` writes the per-project doorbell launch agents (launchd/systemd, idempotent); `flywheel daemon start` covers only the flywheel daemon (serve + cron), not the wake plane. Observe hosting with `flywheel doorbell status` (local state); `curl 127.0.0.1:8787/health` shows the flywheel serve aggregate (`status` plus the `wake` object documented above) |
 
 Cross-project wake is a captain hold: `br hold --kind captain --corr external:<proj>:<bead> <your-bead>` rings once when the foreign bead closes; you still resolve the hold.
-
-A foreign owner on port 18080 fails `flywheel doorbell start` loud ("answered by foreign owner, not child <pid>"). That is a port conflict, not corruption: stop the foreign holder or relocate the daemon.
