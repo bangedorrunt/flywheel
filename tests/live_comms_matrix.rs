@@ -64,10 +64,19 @@ const SWEEP_MARGIN: Duration = Duration::from_secs(12);
 const SEAT_SETTLE: Duration = Duration::from_secs(240);
 const RING_MARGIN: Duration = Duration::from_secs(30);
 
-/// Shell captain pin (novel CamelCase combo of attested words).
-const CAPT_PIN: &str = "AmberHarbor";
-/// Shell busy-seat pin for S8.
-const BUSY_PIN: &str = "GrayRidge";
+/// Per-run shell pins: toron pins hold one key (ADR-0037), so a hardcoded
+/// pin goes unresolvable after its first throwaway project. Minted fresh
+/// from attested words (valid CamelCase Adjective+Noun), pid-indexed.
+fn fresh_pin(salt: usize) -> String {
+    const ADJS: &[&str] = &["Amber", "Gray", "Ivory", "Coral", "Topaz", "Blue"];
+    const NOUNS: &[&str] = &["Harbor", "Bluff", "Ridge", "Gorge", "Dune", "Knoll"];
+    let pid = std::process::id() as usize + salt;
+    format!(
+        "{}{}",
+        ADJS[pid % ADJS.len()],
+        NOUNS[(pid / ADJS.len()) % NOUNS.len()]
+    )
+}
 
 // ---------------------------------------------------------------------------
 // Small pure helpers (same shape as tests/live_events_delivery.rs).
@@ -384,6 +393,8 @@ struct MatrixWorld {
     env: MatrixEnv,
     crew_a_pin: String,
     crew_b_pin: String,
+    capt_pin: String,
+    busy_pin: String,
     crew_a_journal: PathBuf,
     crew_b_journal: PathBuf,
     capt_journal: PathBuf,
@@ -524,6 +535,8 @@ fn provision(env: MatrixEnv) -> MatrixWorld {
     let tag = format!("matrix-{}", std::process::id());
     let capt_session_label = format!("flywheel-{tag}-capt");
     let busy_session_label = format!("flywheel-{tag}-busy");
+    let capt_pin = fresh_pin(0);
+    let busy_pin = fresh_pin(2);
     let delivery_dir = env.state_dir.join("delivery-logs");
     std::fs::create_dir_all(&delivery_dir).expect("delivery log dir");
 
@@ -548,19 +561,19 @@ fn provision(env: MatrixEnv) -> MatrixWorld {
                 "arrive",
                 &env.project,
                 "--captain",
-                CAPT_PIN,
+                capt_pin.as_str(),
                 "--as",
-                CAPT_PIN,
+                capt_pin.as_str(),
                 "--skip-preflight",
             ])
             .env("REX_BLOCK", &capt_block)
-            .env("AGENT_NAME", CAPT_PIN),
+            .env("AGENT_NAME", capt_pin.as_str()),
         "flywheel arrive binds the captain shell pane",
         15,
     );
     // Verify immediately: arrive exits 0 even when its register/claim steps
     // warn-and-continue, which leaves the alias vacant for the first seat.
-    enforce_captain_alias(&env);
+    enforce_captain_alias(&env, &capt_pin);
 
     let spawn_out = run_ok(
         Command::new(&env.flywheel_bin)
@@ -591,7 +604,7 @@ fn provision(env: MatrixEnv) -> MatrixWorld {
     // The alias must survive provisioning: swarm status filters the captain
     // pin, so a clobbered alias hides a crew seat and the wait below can
     // never pass. Enforce (reset via the same fold arrive uses) and re-read.
-    enforce_captain_alias(&env);
+    enforce_captain_alias(&env, &capt_pin);
 
     let mut pins: Vec<String> = Vec::new();
     let deadline = Instant::now() + SEAT_SETTLE;
@@ -631,9 +644,15 @@ fn provision(env: MatrixEnv) -> MatrixWorld {
     let (_busy_session, busy_block) = rex_session(&busy_session_label);
     run_ok(
         Command::new(&env.flywheel_bin)
-            .args(["arrive", &env.project, "--as", BUSY_PIN, "--skip-preflight"])
+            .args([
+                "arrive",
+                &env.project,
+                "--as",
+                busy_pin.as_str(),
+                "--skip-preflight",
+            ])
             .env("REX_BLOCK", &busy_block)
-            .env("AGENT_NAME", BUSY_PIN),
+            .env("AGENT_NAME", busy_pin.as_str()),
         "flywheel arrive binds the busy shell pane",
     );
 
@@ -655,15 +674,15 @@ fn provision(env: MatrixEnv) -> MatrixWorld {
     for (journal, pin) in [
         (&crew_a_journal, crew_a_pin.as_str()),
         (&crew_b_journal, crew_b_pin.as_str()),
-        (&capt_journal, CAPT_PIN),
-        (&busy_journal, BUSY_PIN),
+        (&capt_journal, capt_pin.as_str()),
+        (&busy_journal, busy_pin.as_str()),
     ] {
         wait_for_seat_journal(journal, pin, Duration::from_secs(60));
     }
     wait_pane_status(&env, &capt_block, Duration::from_secs(120));
     wait_pane_status(&env, &busy_block, Duration::from_secs(120));
 
-    pins.extend([CAPT_PIN.to_string(), BUSY_PIN.to_string()]);
+    pins.extend([capt_pin.clone(), busy_pin.clone()]);
     let sessions = vec![capt_session_label.clone(), busy_session_label.clone()];
     let teardown = MatrixTeardown {
         flywheel_bin: env.flywheel_bin.clone(),
@@ -679,6 +698,8 @@ fn provision(env: MatrixEnv) -> MatrixWorld {
         crew_b_journal,
         capt_journal,
         busy_journal,
+        capt_pin,
+        busy_pin,
         capt_session_label,
         capt_block,
         busy_session_label,
@@ -784,31 +805,28 @@ fn assert_still(count: usize, journal: &Path, pin: &str, start_idx: usize, label
 
 fn s2_crew_done_wakes_captain_once(world: &MatrixWorld) {
     let env = &world.env;
+    let capt = world.capt_pin.as_str();
     assert_eq!(
         captain_alias(env),
-        CAPT_PIN,
+        capt,
         "S2: crew done must wake the shell captain, not whoever holds the alias"
     );
     let marker = format!("matrix-s2-{}", std::process::id());
-    let brief = crew_prompt(env, CAPT_PIN, &world.crew_a_pin, &marker);
-    let start = journal_lines_checked(&world.capt_journal, CAPT_PIN).len();
+    let brief = crew_prompt(env, capt, &world.crew_a_pin, &marker);
+    let start = journal_lines_checked(&world.capt_journal, capt).len();
     crew_done(env, &brief, &world.crew_a_pin, &format!("{marker} proof"));
-    let rings = wait_new_rings(
-        &world.capt_journal,
-        CAPT_PIN,
-        start,
-        Duration::from_secs(120),
-    );
+    let rings = wait_new_rings(&world.capt_journal, capt, start, Duration::from_secs(120));
     assert_eq!(
         rings.len(),
         1,
         "S2: crew done must ring the captain exactly once: {rings:?}"
     );
-    assert_still(1, &world.capt_journal, CAPT_PIN, start, "S2");
+    assert_still(1, &world.capt_journal, capt, start, "S2");
 }
 
 fn s2_background_job_still_rings_once(world: &MatrixWorld) {
     let env = &world.env;
+    let capt = world.capt_pin.as_str();
     // The bd-sw4qe shape: idle session record plus a working background-job
     // record. The detector must read idle (proving the fix live); the wake
     // must still land exactly once.
@@ -819,21 +837,16 @@ fn s2_background_job_still_rings_once(world: &MatrixWorld) {
         "S2b: captain with a background job must read idle|done, got {status}"
     );
     let marker = format!("matrix-s2b-{}", std::process::id());
-    let brief = crew_prompt(env, CAPT_PIN, &world.crew_a_pin, &marker);
-    let start = journal_lines_checked(&world.capt_journal, CAPT_PIN).len();
+    let brief = crew_prompt(env, capt, &world.crew_a_pin, &marker);
+    let start = journal_lines_checked(&world.capt_journal, capt).len();
     crew_done(env, &brief, &world.crew_a_pin, &format!("{marker} proof"));
-    let rings = wait_new_rings(
-        &world.capt_journal,
-        CAPT_PIN,
-        start,
-        Duration::from_secs(120),
-    );
+    let rings = wait_new_rings(&world.capt_journal, capt, start, Duration::from_secs(120));
     assert_eq!(
         rings.len(),
         1,
         "S2b: crew done must ring the captain exactly once despite the background job: {rings:?}"
     );
-    assert_still(1, &world.capt_journal, CAPT_PIN, start, "S2b");
+    assert_still(1, &world.capt_journal, capt, start, "S2b");
 }
 
 // ---------------------------------------------------------------------------
@@ -865,6 +878,7 @@ fn toron_jobs_for(env: &MatrixEnv, pin: &str) -> Vec<serde_json::Value> {
 
 fn s4_mention_wakes_only_named(world: &MatrixWorld) {
     let env = &world.env;
+    let capt = world.capt_pin.as_str();
     let channel = format!("steer-matrix-s4-{}", std::process::id());
     run_ok(
         Command::new(&env.toron_bin).args([
@@ -880,7 +894,7 @@ fn s4_mention_wakes_only_named(world: &MatrixWorld) {
         ]),
         "toron channel create",
     );
-    for pin in [&world.crew_a_pin, CAPT_PIN] {
+    for pin in [&world.crew_a_pin, capt] {
         run_ok(
             Command::new(&env.toron_bin).args([
                 "channel",
@@ -896,7 +910,7 @@ fn s4_mention_wakes_only_named(world: &MatrixWorld) {
         );
     }
     let marker = format!("matrix-s4-{}", std::process::id());
-    let capt_start = journal_lines_checked(&world.capt_journal, CAPT_PIN).len();
+    let capt_start = journal_lines_checked(&world.capt_journal, capt).len();
     let a_start = journal_lines_checked(&world.crew_a_journal, &world.crew_a_pin).len();
     run_ok(
         Command::new(&env.toron_bin).args([
@@ -908,25 +922,25 @@ fn s4_mention_wakes_only_named(world: &MatrixWorld) {
             "--as",
             &world.crew_a_pin,
             "--body",
-            &format!("@{CAPT_PIN} {marker}"),
+            &format!("@{capt} {marker}"),
             "--mention",
-            CAPT_PIN,
+            capt,
         ]),
         "toron channel post --mention",
     );
     let deadline = Instant::now() + Duration::from_secs(60);
     loop {
-        if !toron_jobs_for(env, CAPT_PIN).is_empty() {
+        if !toron_jobs_for(env, capt).is_empty() {
             break;
         }
         if Instant::now() >= deadline {
-            panic!("S4: no job for {CAPT_PIN} within 60s of the mention");
+            panic!("S4: no job for {capt} within 60s of the mention");
         }
         std::thread::sleep(Duration::from_secs(2));
     }
     let rings = wait_new_rings(
         &world.capt_journal,
-        CAPT_PIN,
+        capt,
         capt_start,
         Duration::from_secs(120),
     );
@@ -945,7 +959,7 @@ fn s4_mention_wakes_only_named(world: &MatrixWorld) {
         a_rings.is_empty(),
         "S4: the poster must not ring for its own mention: {a_rings:?}"
     );
-    assert_still(1, &world.capt_journal, CAPT_PIN, capt_start, "S4");
+    assert_still(1, &world.capt_journal, capt, capt_start, "S4");
 }
 
 // ---------------------------------------------------------------------------
@@ -954,6 +968,7 @@ fn s4_mention_wakes_only_named(world: &MatrixWorld) {
 
 fn s8_busy_held_idle_rings_once(world: &MatrixWorld) {
     let env = &world.env;
+    let busy = world.busy_pin.as_str();
     inject_status(
         &world.busy_session_label,
         &world.busy_block,
@@ -975,7 +990,7 @@ fn s8_busy_held_idle_rings_once(world: &MatrixWorld) {
             "--as",
             &world.crew_a_pin,
             "--to",
-            BUSY_PIN,
+            busy,
             "--subject",
             &marker,
             "--body",
@@ -983,12 +998,12 @@ fn s8_busy_held_idle_rings_once(world: &MatrixWorld) {
         ]),
         "flywheel mail send to busy seat",
     );
-    let start = journal_lines_checked(&world.busy_journal, BUSY_PIN).len();
+    let start = journal_lines_checked(&world.busy_journal, busy).len();
     std::thread::sleep(RING_MARGIN);
     let held = slice_rings_for_pin(
-        &journal_lines_checked(&world.busy_journal, BUSY_PIN),
+        &journal_lines_checked(&world.busy_journal, busy),
         start,
-        BUSY_PIN,
+        busy,
         None,
     );
     assert!(
@@ -1001,18 +1016,13 @@ fn s8_busy_held_idle_rings_once(world: &MatrixWorld) {
         "idle",
         "S8: the busy seat must read idle after release"
     );
-    let rings = wait_new_rings(
-        &world.busy_journal,
-        BUSY_PIN,
-        start,
-        Duration::from_secs(120),
-    );
+    let rings = wait_new_rings(&world.busy_journal, busy, start, Duration::from_secs(120));
     assert_eq!(
         rings.len(),
         1,
         "S8: the held wake must ring exactly once on idle: {rings:?}"
     );
-    assert_still(1, &world.busy_journal, BUSY_PIN, start, "S8");
+    assert_still(1, &world.busy_journal, busy, start, "S8");
 }
 
 // ---------------------------------------------------------------------------
@@ -1062,8 +1072,8 @@ fn captain_alias(env: &MatrixEnv) -> String {
 /// explicitly when arrive's silent registration did not stick (bd-dhx1s gate:
 /// the first spawned seat held it). Bootstrap first: contact --pin refuses
 /// unregistered pins, and arrive's own register step fails silent.
-fn enforce_captain_alias(env: &MatrixEnv) {
-    if captain_alias(env).as_str() == CAPT_PIN {
+fn enforce_captain_alias(env: &MatrixEnv, pin: &str) {
+    if captain_alias(env).as_str() == pin {
         return;
     }
     run_ok(
@@ -1073,7 +1083,7 @@ fn enforce_captain_alias(env: &MatrixEnv) {
             "--project",
             &env.project,
             "--as",
-            CAPT_PIN,
+            pin,
         ]),
         "toron agent bootstrap registers the captain pin",
     );
@@ -1084,19 +1094,20 @@ fn enforce_captain_alias(env: &MatrixEnv) {
             "--project",
             &env.project,
             "--pin",
-            CAPT_PIN,
+            pin,
         ]),
         "toron contact captain resets the alias",
     );
     assert_eq!(
         captain_alias(env),
-        CAPT_PIN,
-        "the captain alias will not stick to {CAPT_PIN}"
+        pin,
+        "the captain alias will not stick to {pin}"
     );
 }
 
 fn s10_add_mints_fresh_pin_and_arrive_keeps_alias(world: &MatrixWorld) {
     let env = &world.env;
+    let capt = world.capt_pin.as_str();
     let before: std::collections::BTreeSet<String> = swarm_seats(env)
         .iter()
         .filter_map(|s| s.get("pin").and_then(serde_json::Value::as_str))
@@ -1104,7 +1115,7 @@ fn s10_add_mints_fresh_pin_and_arrive_keeps_alias(world: &MatrixWorld) {
         .collect();
     assert_eq!(
         captain_alias(env),
-        CAPT_PIN,
+        capt,
         "S10: the captain alias must name the shell captain before add"
     );
     run_ok(
@@ -1131,7 +1142,7 @@ fn s10_add_mints_fresh_pin_and_arrive_keeps_alias(world: &MatrixWorld) {
 
     let alias_before = captain_alias(env);
     assert_eq!(
-        alias_before, CAPT_PIN,
+        alias_before, capt,
         "S10: the captain alias must name the shell captain before arrive"
     );
     let crew_b_block = swarm_seats(env)
@@ -1156,7 +1167,7 @@ fn s10_add_mints_fresh_pin_and_arrive_keeps_alias(world: &MatrixWorld) {
     );
     assert_eq!(
         captain_alias(env),
-        CAPT_PIN,
+        capt,
         "S10: a crew arrive must leave the captain alias unchanged"
     );
 }
@@ -1363,13 +1374,15 @@ fn s3_crew_to_crew_mail(world: &MatrixWorld) {
 
 fn s9_rings_have_mail_and_receipts_silent(world: &MatrixWorld) {
     let env = &world.env;
+    let capt = world.capt_pin.as_str();
+    let busy = world.busy_pin.as_str();
     // The S8 mail subject is ours, so the match is exact: the held ring
     // below rode on this mail. (Done mails ride the S2 rings; their
     // subjects belong to the dispatch path, so here we pin the inbox
     // non-empty rather than guessing them.)
     let s8_marker = format!("matrix-s8-{}", std::process::id());
     assert!(
-        mail_event_id(env, BUSY_PIN, &s8_marker).is_some(),
+        mail_event_id(env, busy, &s8_marker).is_some(),
         "S9: the S8 mail is missing behind its ring"
     );
     let out = run_ok(
@@ -1379,7 +1392,7 @@ fn s9_rings_have_mail_and_receipts_silent(world: &MatrixWorld) {
             "--project",
             &env.project,
             "--as",
-            CAPT_PIN,
+            capt,
             "--json",
         ]),
         "flywheel mail inbox for the captain",
@@ -1612,6 +1625,7 @@ fn s15_self_pull_never_redelivered(world: &MatrixWorld) {
 
 fn s16_urgent_preempts_held_wake(world: &MatrixWorld) {
     let env = &world.env;
+    let busy = world.busy_pin.as_str();
     inject_status(
         &world.busy_session_label,
         &world.busy_block,
@@ -1633,7 +1647,7 @@ fn s16_urgent_preempts_held_wake(world: &MatrixWorld) {
             "--as",
             &world.crew_a_pin,
             "--to",
-            BUSY_PIN,
+            busy,
             "--subject",
             &marker,
             "--body",
@@ -1641,12 +1655,12 @@ fn s16_urgent_preempts_held_wake(world: &MatrixWorld) {
         ]),
         "flywheel mail send normal to busy seat",
     );
-    let start = journal_lines_checked(&world.busy_journal, BUSY_PIN).len();
+    let start = journal_lines_checked(&world.busy_journal, busy).len();
     std::thread::sleep(RING_MARGIN);
     let held = slice_rings_for_pin(
-        &journal_lines_checked(&world.busy_journal, BUSY_PIN),
+        &journal_lines_checked(&world.busy_journal, busy),
         start,
-        BUSY_PIN,
+        busy,
         None,
     );
     assert!(
@@ -1663,7 +1677,7 @@ fn s16_urgent_preempts_held_wake(world: &MatrixWorld) {
             "--as",
             &world.crew_a_pin,
             "--to",
-            BUSY_PIN,
+            busy,
             "--subject",
             &urgent_marker,
             "--body",
@@ -1675,7 +1689,7 @@ fn s16_urgent_preempts_held_wake(world: &MatrixWorld) {
     );
     let rings = wait_new_rings(
         &world.busy_journal,
-        BUSY_PIN,
+        busy,
         start,
         Duration::from_micros(EVENTS_ACK_BOUND_US) + SWEEP_MARGIN,
     );
@@ -1693,9 +1707,9 @@ fn s16_urgent_preempts_held_wake(world: &MatrixWorld) {
     let deadline = Instant::now() + Duration::from_secs(120);
     loop {
         let rings = slice_rings_for_pin(
-            &journal_lines_checked(&world.busy_journal, BUSY_PIN),
+            &journal_lines_checked(&world.busy_journal, busy),
             start,
-            BUSY_PIN,
+            busy,
             None,
         );
         if rings.len() >= 2 {
@@ -1706,7 +1720,7 @@ fn s16_urgent_preempts_held_wake(world: &MatrixWorld) {
         }
         std::thread::sleep(Duration::from_secs(2));
     }
-    assert_still(2, &world.busy_journal, BUSY_PIN, start, "S16");
+    assert_still(2, &world.busy_journal, busy, start, "S16");
 }
 
 // ---------------------------------------------------------------------------
