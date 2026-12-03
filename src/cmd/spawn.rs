@@ -1422,6 +1422,32 @@ pub(crate) fn with_recorded_harness(mut entry: state::SpawnEntry, kind: &str) ->
     entry
 }
 
+/// Merge freshly spawned rows into the persisted registry (bd-8hyom): spawn
+/// saved only its new rows, wiping arrive-bound rows (a captain in another
+/// session) so crew done lost its pane route. Reap-then-append with
+/// replace-by-pane: dead rows go, live rows stay, fresh rows win.
+/// `live` is None when the plane is unreadable — then every row stays.
+pub(crate) fn merge_spawn_registry(
+    existing: Vec<state::SpawnEntry>,
+    live: Option<&std::collections::HashSet<String>>,
+    backend: &str,
+    fresh: Vec<state::SpawnEntry>,
+) -> Vec<state::SpawnEntry> {
+    let kept: Vec<state::SpawnEntry> = match live {
+        Some(live) => crate::pane::reap_closed_rows(existing, live, backend).0,
+        // The plane is unreadable: keep every row (fail open, never wipe).
+        None => existing,
+    };
+    let fresh_panes: std::collections::HashSet<&str> =
+        fresh.iter().map(|e| e.pane_id.as_str()).collect();
+    let mut merged: Vec<state::SpawnEntry> = kept
+        .into_iter()
+        .filter(|e| !fresh_panes.contains(e.pane_id.as_str()))
+        .collect();
+    merged.extend(fresh);
+    merged
+}
+
 /// bd-rrlo2: outcome of the spawn-time token ensure, for logs and tests.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SeatTokenOutcome {
@@ -3179,6 +3205,24 @@ projects available: {}",
         }),
     );
 
+    // bd-8hyom: merge, never wipe — an arrive-bound row (a captain in another
+    // session) must survive spawn or crew done loses its pane route.
+    let live = c.pane_list().ok().map(|panes| {
+        panes
+            .into_iter()
+            .map(|p| p.pane_id)
+            .collect::<std::collections::HashSet<_>>()
+    });
+    if live.is_none() {
+        eprintln!("flywheel: cannot list panes, keeping existing registry rows");
+    }
+    let registry = merge_spawn_registry(
+        state::load_spawn_registry(project),
+        live.as_ref(),
+        "hc",
+        registry,
+    );
+
     if let Err(e) = state::save_spawn_registry(project, &registry) {
         eprintln!("flywheel: cannot save spawn registry: {e:#}");
     }
@@ -4042,6 +4086,24 @@ pub(crate) fn cmd_spawn_rex(
             "workspace_id": ws.workspace_id, "label": label, "agents": spawned,
             "plan_id": plan_record.id
         }),
+    );
+
+    // bd-8hyom: merge, never wipe — an arrive-bound row (a captain in another
+    // session) must survive spawn or crew done loses its pane route.
+    let live = backend.pane_list(None).ok().map(|panes| {
+        panes
+            .into_iter()
+            .map(|p| p.pane_id)
+            .collect::<std::collections::HashSet<_>>()
+    });
+    if live.is_none() {
+        eprintln!("flywheel: cannot list panes, keeping existing registry rows");
+    }
+    let registry = merge_spawn_registry(
+        state::load_spawn_registry(project),
+        live.as_ref(),
+        backend.name(),
+        registry,
     );
 
     if let Err(e) = state::save_spawn_registry(project, &registry) {
@@ -11498,5 +11560,79 @@ mod add_taken_names_tests {
             !taken.contains("flywheel-toron-oc4"),
             "a dead seat's name stays reusable"
         );
+    }
+}
+
+/// bd-8hyom: spawn must not wipe arrive-bound rows. Spawn saved only its new
+/// rows, so an arrive-bound captain (another session) lost its registry row
+/// and crew done fell back to mail ("no live pane route").
+#[cfg(test)]
+mod spawn_registry_merge_tests {
+    use super::merge_spawn_registry;
+    use crate::state::SpawnEntry;
+
+    fn live(ids: &[&str]) -> std::collections::HashSet<String> {
+        ids.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    fn panes(rows: &[SpawnEntry]) -> Vec<String> {
+        rows.iter().map(|e| e.pane_id.clone()).collect()
+    }
+
+    #[test]
+    fn merge_keeps_a_live_arrive_row_and_appends_fresh_seats() {
+        let existing = vec![SpawnEntry::with_mail_identity(
+            "block:captain",
+            "PeachCreek",
+            "PeachCreek",
+        )];
+        let fresh = vec![
+            SpawnEntry::with_mail_identity("block:crew-a", "flywheel-p-oc", "GrayBluff"),
+            SpawnEntry::with_mail_identity("block:crew-b", "flywheel-p-oc2", "SilverBrook"),
+        ];
+        let live_set = live(&["block:captain", "block:crew-a", "block:crew-b"]);
+        let merged = merge_spawn_registry(existing, Some(&live_set), "rex", fresh);
+        assert_eq!(
+            panes(&merged),
+            vec!["block:captain", "block:crew-a", "block:crew-b"],
+            "the arrive-bound captain row must survive spawn"
+        );
+    }
+
+    #[test]
+    fn merge_reaps_dead_rows_and_fresh_rows_win_by_pane() {
+        let existing = vec![
+            SpawnEntry::with_mail_identity("block:gone", "flywheel-p-oc4", "OldPin"),
+            SpawnEntry::with_mail_identity("block:stale", "flywheel-p-oc", "GrayBluff"),
+        ];
+        let fresh = vec![SpawnEntry::with_mail_identity(
+            "block:stale",
+            "flywheel-p-oc-new",
+            "GrayBluff",
+        )];
+        let live_set = live(&["block:stale"]);
+        let merged = merge_spawn_registry(existing, Some(&live_set), "rex", fresh);
+        assert_eq!(
+            panes(&merged),
+            vec!["block:stale"],
+            "dead rows go, and the fresh row replaces the stale same-pane row"
+        );
+        assert_eq!(merged[0].name, "flywheel-p-oc-new");
+    }
+
+    #[test]
+    fn merge_keeps_every_row_when_the_plane_is_unreadable() {
+        let existing = vec![SpawnEntry::with_mail_identity(
+            "block:captain",
+            "PeachCreek",
+            "PeachCreek",
+        )];
+        let fresh = vec![SpawnEntry::with_mail_identity(
+            "block:crew-a",
+            "flywheel-p-oc",
+            "GrayBluff",
+        )];
+        let merged = merge_spawn_registry(existing, None, "rex", fresh);
+        assert_eq!(panes(&merged), vec!["block:captain", "block:crew-a"]);
     }
 }

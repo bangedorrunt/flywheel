@@ -1286,6 +1286,14 @@ fn cmd_crew_done(
             || {
                 let delivered = deliver_prompt_wake(cfg, project, &captain, false, wm)
                     .map_err(|e| format!("{e:#}"));
+                // bd-8hyom: the pane error is otherwise swallowed by the mail
+                // fallback — print it so the next "no live pane route" names
+                // its cause (no match, no workspace, refused ring).
+                if let Err(e) = &delivered {
+                    eprintln!(
+                        "flywheel: crew done pane wake for {captain} failed ({e}); trying defer, then mail"
+                    );
+                }
                 defer_crew_done_wake(
                     cfg, project, &captain, brief, &receipt, &reporter, delivered,
                 )
