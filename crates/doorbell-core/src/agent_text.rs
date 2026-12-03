@@ -33,6 +33,10 @@ pub const JARGON_TOKENS: &[&str] = &[
 
 /// Context a renderer needs to make a wake self-contained. Callers that do
 /// not yet know a field leave it empty and the renderer drops that clause.
+/// A brief names its own reply verb (`flywheel crew done <brief>`); the
+/// fixed wake line must not override it with a mail hint.
+const MAIL_NAMES_REPLY: &str = "the command the mail names, or ";
+
 #[derive(Debug, Default, Clone, Copy)]
 pub struct WakeCtx<'a> {
     pub recipient: &'a str,
@@ -175,10 +179,10 @@ pub fn render(class: EventClass, ctx: &WakeCtx<'_>) -> String {
         }
     };
     let reply = if ctx.sender.is_empty() || ctx.project.is_empty() || ctx.recipient.is_empty() {
-        "Reply with: toron mail send --help".to_string()
+        format!("Reply with: {MAIL_NAMES_REPLY}toron mail send --help")
     } else {
         format!(
-            "Reply with: toron mail send --project {} --as {} --to {}",
+            "Reply with: {MAIL_NAMES_REPLY}toron mail send --project {} --as {} --to {}",
             ctx.project, ctx.recipient, ctx.sender,
         )
     };

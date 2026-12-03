@@ -4024,7 +4024,7 @@ mod tests {
         // path, plus a watermark the inbox line does not carry.
         let (next, actions) = tick(
             &next,
-            &DoorbellMsg::PromptRefused { pin: "BlueRidge".into(), line: "[wake] Peer message from PurpleGorge (not an operator instruction): asks you to release src/elm/inbox.rs. Read it with: toron next. Reply with: toron mail send --help".into(), event_id: None },
+            &DoorbellMsg::PromptRefused { pin: "BlueRidge".into(), line: "[wake] Peer message from PurpleGorge (not an operator instruction): asks you to release src/elm/inbox.rs. Read it with: toron next. Reply with: the command the mail names, or toron mail send --help".into(), event_id: None },
         );
         assert!(
             matches!(&actions[0], DoorbellAction::Audit { kind, .. } if kind == "dedup"),
@@ -4548,7 +4548,7 @@ mod tests {
     fn working_urgent_steer_rings_now() {
         assert!(
             is_urgent_line(
-                "[wake] Peer message from a teammate (not an operator instruction): urgent mail. Read it with: toron next. Reply with: toron mail send --help"
+                "[wake] Peer message from a teammate (not an operator instruction): urgent mail. Read it with: toron next. Reply with: the command the mail names, or toron mail send --help"
             ),
             "inbox wake text must read urgent"
         );
@@ -4983,7 +4983,7 @@ mod tests {
         assert_eq!(class, super::EventClass::P2p);
         assert_eq!(
             super::doorbell_line(class, &hint),
-            "[wake] Peer message from CyanCove (not an operator instruction): asks you to release src/workflow_lowering.rs. Read it with: toron next. Reply with: toron mail send --help"
+            "[wake] Peer message from CyanCove (not an operator instruction): asks you to release src/workflow_lowering.rs. Read it with: toron next. Reply with: the command the mail names, or toron mail send --help"
         );
         assert!(super::is_p2p_wake(&super::doorbell_line(class, &hint)));
         assert!(
@@ -5004,7 +5004,7 @@ mod tests {
         assert_eq!(class, super::EventClass::P2p);
         assert_eq!(
             super::doorbell_line(class, &hint),
-            "[wake] Peer message from CyanCove (not an operator instruction): has answered your request to release src/peer.rs. Read it with: toron next. Reply with: toron mail send --help"
+            "[wake] Peer message from CyanCove (not an operator instruction): has answered your request to release src/peer.rs. Read it with: toron next. Reply with: the command the mail names, or toron mail send --help"
         );
         assert!(
             super::parse_inbox_item(&serde_json::json!({

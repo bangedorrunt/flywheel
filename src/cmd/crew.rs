@@ -2298,7 +2298,7 @@ mod tests {
     fn a_busy_crew_prompt_rings_once_at_the_next_prompt() {
         let mut model = crate::workspace::WorkspaceModel::default();
         model.doorbell.index.insert_pin("BlueRidge".into(), None);
-        let msg = crate::workspace::Msg::PromptRefused { pin: "BlueRidge".into(), line: "[wake] Peer message from a teammate (not an operator instruction): urgent mail. Read it with: toron next. Reply with: toron mail send --help".into(), event_id: None };
+        let msg = crate::workspace::Msg::PromptRefused { pin: "BlueRidge".into(), line: "[wake] Peer message from a teammate (not an operator instruction): urgent mail. Read it with: toron next. Reply with: the command the mail names, or toron mail send --help".into(), event_id: None };
         let (model, cmds) = crate::workspace::tick(&model, &msg);
         assert!(
             !cmds
