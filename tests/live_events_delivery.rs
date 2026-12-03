@@ -854,8 +854,12 @@ fn verify_one_harness(env: &LiveEnv, row: &HarnessProofRow) {
         "{plugin_kind}: doorbell failed to type fallback within ack bound + sweep after client kill ({marker2}), and the recipient never pulled it either"
     );
 
-    // 4. After the client restarts, count the plugin's own delivery log: only
-    // the last batch accepted before the kill may repeat once.
+    // 4. After the client restarts, count the plugin's own delivery log:
+    // zero repeats (bd-mzap5). All four adapters persist seen ids per watch,
+    // so a batch accepted before the kill is suppressed after restart instead
+    // of redelivered; SeenIds.tla proves NoRepeat. (The verifier still
+    // tolerates one in-flight repeat for the sandbox proof; the live gate
+    // requires none.)
     let _restarted =
         wait_for_positive_delivery(env, plugin_kind, &seat_dir, Duration::from_secs(90));
     let delivered = read_event_ids(&delivery_log_path);
@@ -889,8 +893,8 @@ fn verify_one_harness(env: &LiveEnv, row: &HarnessProofRow) {
         serde_json::from_slice(&replay_raw).expect("replay receipt JSON");
     let repeats = replay["repeats"].as_u64().expect("repeats in receipt");
     assert!(
-        repeats <= 1,
-        "{plugin_kind}: more than one repeat after client restart ({repeats}): {replay}"
+        repeats == 0,
+        "{plugin_kind}: repeat after client restart ({repeats}): {replay}"
     );
 }
 
