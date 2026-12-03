@@ -34,7 +34,7 @@ mutation "D4  a wake without a stamp is silently skipped" \
     file=src/doorbell_host.rs \
     expect=a_wake_without_a_stamp_ages_from_first_seen \
     find='                    None => {
-                        let first = *self.deferred_seen.entry(key).or_insert(now_us);
+                        let first = *self.deferred_seen.entry(key.clone()).or_insert(now_us);
                         (now_us.saturating_sub(first), "first_seen")
                     }' \
     replace='                    None => { continue; }'

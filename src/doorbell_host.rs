@@ -1696,6 +1696,19 @@ impl RtHost {
     /// timeout may ring them. A cached read from an earlier beat cannot make a
     /// mail the seat pulled with `toron next` look unread.
     fn expire_ack_deferrals(&mut self, live: Option<Vec<String>>) -> Vec<Effect> {
+        self.expire_ack_deferrals_except(live, &std::collections::BTreeSet::new())
+    }
+
+    /// bd-i80dj: `fresh` holds expiry keys this sweep just folded from
+    /// unpulled handoffs. They keep their first idle chance: the sweep's
+    /// pull gate already proved them unpulled, and parking them would steal
+    /// the synchronous ring the next idle edge owes them. Still queued on
+    /// later sweeps, they park normally if unringable.
+    fn expire_ack_deferrals_except(
+        &mut self,
+        live: Option<Vec<String>>,
+        fresh: &std::collections::BTreeSet<String>,
+    ) -> Vec<Effect> {
         let now_us = self.clock.now_micros();
         let mut out = Vec::new();
 
@@ -1746,11 +1759,15 @@ impl RtHost {
                 let (age_us, clock_source) = match wake.created_us.filter(|v| *v > 0) {
                     Some(created) => (now_us.saturating_sub(created), "created_us"),
                     None => {
-                        let first = *self.deferred_seen.entry(key).or_insert(now_us);
+                        let first = *self.deferred_seen.entry(key.clone()).or_insert(now_us);
                         (now_us.saturating_sub(first), "first_seen")
                     }
                 };
                 if age_us < EVENTS_ACK_BOUND_US as i64 {
+                    keep.push(wake);
+                    continue;
+                }
+                if fresh.contains(&key) {
                     keep.push(wake);
                     continue;
                 }
@@ -2118,9 +2135,22 @@ impl Host for RtHost {
             | BrainMsg::Ask { .. }
             | BrainMsg::Shutdown => return Vec::new(),
         };
+        // bd-i80dj: wakes this sweep folds from unpulled handoffs keep
+        // their first idle chance (see expire_ack_deferrals_except).
+        let mut sweep_fresh: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
         if matches!(msg, BrainMsg::Sweep { .. }) {
             let hosted: std::collections::BTreeSet<String> =
                 self.model.presence.keys().cloned().collect();
+            // bd-i80dj: keys queued before this sweep's handoff folds, so a
+            // wake the pull gate just proved unpulled keeps its first idle
+            // chance instead of being parked by this sweep's expiry.
+            let queued_before: std::collections::BTreeSet<String> = self
+                .model
+                .doorbell
+                .queues
+                .iter()
+                .flat_map(|(pin, wakes)| wakes.iter().map(move |w| expiry_key(pin, w)))
+                .collect();
             let pull_cursors: std::collections::HashMap<
                 String,
                 Option<crate::doorbell::PullCursor>,
@@ -2216,6 +2246,14 @@ impl Host for RtHost {
             if journaled {
                 crate::doorbell::commit_deferred_wakes(&state_dir, &self.project);
             }
+            sweep_fresh.extend(
+                self.model
+                    .doorbell
+                    .queues
+                    .iter()
+                    .flat_map(|(pin, wakes)| wakes.iter().map(move |w| expiry_key(pin, w)))
+                    .filter(|key| !queued_before.contains(key)),
+            );
         }
         let (next, cmds) = workspace::tick(&self.model, &wmsg);
         self.model = next;
@@ -2282,7 +2320,7 @@ impl Host for RtHost {
                         line,
                     }),
             );
-            effects.extend(self.expire_ack_deferrals(self.live_pins()));
+            effects.extend(self.expire_ack_deferrals_except(self.live_pins(), &sweep_fresh));
         }
         // bd-2l90d: the expiry ask is answered here, on the fresh cursor row.
         // Nothing that expired may have rung before this answer arrived.
@@ -4425,6 +4463,11 @@ mod off_runtime_tests {
 
     /// bd-doorbell-deferred-highwater-1yzgl: a foreign id in the cursor's own
     /// second is not a pull of this mail, so the idle edge still rings.
+    /// bd-ba4nl: the idle edge parks mail wakes and asks for a drain-time
+    /// read instead of ringing blindly, so the ring lands on the fresh
+    /// answer. bd-i80dj: the sweep must not park a handoff it just folded —
+    /// the sweep's pull gate already proved it unpulled, and parking would
+    /// steal this first idle chance.
     #[test]
     fn a_same_second_foreign_cursor_id_still_rings() {
         let _home = crate::config::test_state_home();
@@ -4459,17 +4502,44 @@ mod off_runtime_tests {
             status: "working".into(),
             now_us: created as u64,
         });
-        host.tick(&BrainMsg::Sweep { now: 1 });
+        let sweep_effects = host.tick(&BrainMsg::Sweep { now: 1 });
+        assert!(
+            !sweep_effects.iter().any(|e| matches!(
+                e,
+                Effect::ReadToronCursor { pin: p } if p == pin
+            )),
+            "a handoff the sweep just folded keeps its first idle chance: {sweep_effects:?}"
+        );
         let effects = host.tick(&BrainMsg::PlaneStatus {
             pin: pin.to_string(),
             status: "idle".into(),
             now_us: created as u64 + 1,
         });
         assert!(
-            effects
+            effects.iter().any(|e| matches!(
+                e,
+                Effect::ReadToronCursor { pin: p } if p == pin
+            )),
+            "the idle edge asks for a drain-time read: {effects:?}"
+        );
+        assert!(
+            !effects
                 .iter()
                 .any(|e| matches!(e, Effect::Prompt { pin: p, .. } if p == pin)),
-            "a different mail in the cursor's own second must ring: {effects:?}"
+            "no ring before the fresh answer: {effects:?}"
+        );
+        // The fresh answer proves the foreign id is not a pull of this mail.
+        let decided = host.tick(&BrainMsg::ToronCursor {
+            pin: pin.to_string(),
+            cursor_us: Some(created),
+            cursor_ids: vec!["rumor-b".into()],
+            read_at_secs: (created as u64 + 1) / 1_000_000,
+        });
+        assert!(
+            decided
+                .iter()
+                .any(|e| matches!(e, Effect::Prompt { pin: p, .. } if p == pin)),
+            "a different mail in the cursor's own second must ring: {decided:?}"
         );
     }
 
