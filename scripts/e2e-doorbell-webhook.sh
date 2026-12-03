@@ -1,21 +1,23 @@
 #!/usr/bin/env bash
-# e2e-doorbell-webhook.sh — bd-8ulu acceptance gate. Fail-closed.
+# e2e-doorbell-webhook.sh — bd-jxjbr acceptance gate. Fail-closed.
 #
 # Proves the whole chain live, with no swarm and no panes:
 #   subscription row (identity x scope x sink x endpoint)
-#     -> daemon registers the endpoint's adapter at host start
-#       -> a watch-line wake for a PANE-LESS subscribed pin (digest-bound,
-#          bd-bk9t) routes to that adapter
+#     -> the flywheel-hosted __doorbell registers the row's endpoint
+#       -> watch-line wakes for a PANE-LESS subscribed pin (digest-bound,
+#          bd-bk9t) route to that adapter
 #         -> the operator's endpoint receives the POST on the URL's own
 #            port and path.
 #
-# An `hc` stand-in (`true`) reports no panes, which is exactly the
-# condition the digest route exists for: a human wake with zero live swarm.
+# The standalone `doorbell` daemon binary retired with ADR-0020; this drives
+# the current host (`flywheel __doorbell`, embedded doorbell-rt Brain +
+# SinkManager) in a sandbox: temp HOME + XDG state, a stub toron on PATH, a
+# stub wake.sock server replaying watch lines, spare ports — never :18080,
+# never the live store, never another pane.
 set -u
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-BIN="$ROOT/target/debug/doorbell"
+FW="${FW:-$ROOT/target/debug/flywheel}"
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/doorbell-webhook.XXXXXX")"
-PORT="${DOORBELL_WEBHOOK_TEST_PORT:-18994}"
 HOOK_PORT="${DOORBELL_HOOK_TEST_PORT:-18995}"
 FAIL=0
 
@@ -26,29 +28,35 @@ fail() {
 }
 
 cleanup() {
-  [ -n "${DAEMON_PID:-}" ] && kill "$DAEMON_PID" >/dev/null 2>&1
+  [ -n "${HOST_PID:-}" ] && kill "$HOST_PID" >/dev/null 2>&1
   [ -n "${HOOK_PID:-}" ] && kill "$HOOK_PID" >/dev/null 2>&1
+  [ -n "${SOCK_PID:-}" ] && kill "$SOCK_PID" >/dev/null 2>&1
   sleep 0.3
   if [ "$FAIL" -eq 0 ]; then rm -rf "$TMP"; else echo "-- artifacts kept: $TMP"; fi
 }
 trap cleanup EXIT
 
-echo "== bd-8ulu webhook sink: subscription -> route -> HTTP POST =="
-[ -x "$BIN" ] || {
-  fail "doorbell binary missing (build: mbx +nightly-aarch64-apple-darwin build -p doorbell-cli)"
+echo "== bd-jxjbr webhook sink: subscription -> route -> HTTP POST =="
+[ -x "$FW" ] || {
+  fail "flywheel binary missing ($FW)"
   echo "RESULT: FAIL"
   exit 1
 }
 
-PROJ="$TMP/proj"
-FW="$TMP/fw"       # flywheel state dir (journals, subscriptions, leases)
-DS="$TMP/ds"       # doorbell state dir (pidfile, log)
-mkdir -p "$FW/doorbell" "$FW/journals" "$DS"
+export HOME="$TMP/home"
+export XDG_STATE_HOME="$TMP/state"
+export XDG_DATA_HOME="$TMP/data"
+export TORON_DATA_DIR="$TMP/toron"
+unset TORON_MCP_URL
+mkdir -p "$HOME" "$XDG_STATE_HOME" "$XDG_DATA_HOME" "$TORON_DATA_DIR"
+STATE="$XDG_STATE_HOME/flywheel"
+SOCK="$TMP/wake.sock"
 
 # 1. A subscription row: one pin, webhook sink, its OWN endpoint.
 #    Per-subscription routing is the point — the endpoint is the row's, not
 #    a daemon-wide setting.
-cat >"$FW/doorbell/subscriptions.json" <<JSON
+mkdir -p "$STATE/doorbell"
+cat >"$STATE/doorbell/subscriptions.json" <<JSON
 {
   "cli-probe-WakeProbe": {
     "id": "cli-probe-WakeProbe",
@@ -57,7 +65,7 @@ cat >"$FW/doorbell/subscriptions.json" <<JSON
     "filter": { "classes": [], "kinds": [] },
     "sink": "Webhook",
     "budget": { "window_minutes": 30, "max_prompts": 3 },
-    "project": "$PROJ",
+    "project": "e2e-webhook",
     "endpoint": "http://127.0.0.1:$HOOK_PORT/wake"
   }
 }
@@ -97,50 +105,87 @@ kill -0 "$HOOK_PID" 2>/dev/null || {
   exit 1
 }
 
-# 3. A toron stand-in: watch lines addressed to the subscribed pin, and an
-#    empty inbox (the wake is the ring, not a mail body).
-#
-#    Digest is a BATCHING route (10 lines / 300s default), so the harness
-#    emits one past the threshold instead of waiting out the interval.
-cat >"$TMP/toron" <<'EOF'
+# 3. A wake.sock stand-in: the subscribe handshake, then 12 watch lines for
+#    the subscribed pin (digest trips at 10, so no 300s wait), then quiet.
+#    Frame shape mirrors doorbell-rt wake_sock SockEvent under {"event": }.
+cat >"$TMP/wakesock.py" <<'PY'
+import json, socket, sys, time
+
+PATH = sys.argv[1]
+srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+srv.bind(PATH)
+srv.listen(8)
+# Each connection: read the subscribe handshake, deliver one digest-quantum
+# (12 watch lines trips the 10-line threshold, so no 300s wait), then close
+# so the consumer resyncs. Reconnects get a fresh quantum; the POST
+# assertions are existence checks, so repeat deliveries are harmless.
+n = 0
+while True:
+    conn, _ = srv.accept()
+    f = conn.makefile("r")
+    f.readline()  # subscribe handshake
+    now = int(time.time())
+    for i in range(1, 13):
+        n += 1
+        frame = {"event": {
+            "kind": 9, "id": "ab%d" % n, "pubkey": "00" * 32,
+            "content": "@WakeProbe hold expired",
+            "tags": [["p", "WakeProbe"], ["h", "ch-1"]],
+            "created_at": now,
+        }}
+        conn.sendall((json.dumps(frame) + "\n").encode())
+    try:
+        conn.shutdown(socket.SHUT_RDWR)
+    except OSError:
+        pass
+    conn.close()
+PY
+python3 "$TMP/wakesock.py" "$SOCK" &
+SOCK_PID=$!
+sleep 0.5
+kill -0 "$SOCK_PID" 2>/dev/null || {
+  fail "wake.sock stand-in did not start"
+  echo "RESULT: FAIL"
+  exit 1
+}
+
+# 4. A toron stand-in: every inbox/cursor read fails open (the host rings
+#    anyway and audits the miss), so the digest proof needs no live daemon.
+#    Bare-name `toron` must still resolve inside the sandbox, so the stub
+#    goes first on PATH.
+mkdir -p "$TMP/bin"
+cat >"$TMP/bin/toron" <<'EOF'
 #!/usr/bin/env bash
-case "$1" in
-  watch)
-    for i in $(seq 1 12); do
-      echo "{\"kind\":9,\"id\":\"ab$i\",\"tags\":[[\"p\",\"WakeProbe\"],[\"h\",\"ch-1\"]],\"content\":\"@WakeProbe hold expired\"}"
-    done
-    sleep 600
-    ;;
-  *) echo '[]' ;;
-esac
+echo '[]'
+exit 1
 EOF
-chmod +x "$TMP/toron"
+chmod +x "$TMP/bin/toron"
+export PATH="$TMP/bin:$PATH"
 
-# 4. Host the workspace. `hc` = true -> no panes known -> the wake is
-#    digest-bound (bd-bk9t), which is precisely the no-swarm human case.
-export DOORBELL_STATE_DIR="$DS"
-export DOORBELL_PORT="$PORT"
-export DOORBELL_FLYWHEEL_STATE_DIR="$FW"
+# 5. Host the workspace. No panes exist for WakeProbe, so its wakes are
+#    digest-bound (bd-bk9t) — precisely the no-swarm human case.
+#    Run a COPY of the binary: the live tree relinks target/debug/flywheel
+#    whenever any lane builds, and the host retires when its own binary
+#    changes (supervised-restart rule). The copy keeps a stable identity.
+HOSTBIN="$TMP/bin/flywheel"
+cp "$FW" "$HOSTBIN"
+export TORON_WAKE_SOCK="$SOCK"
 export DOORBELL_WEBHOOK_ALLOWLIST="127.0.0.1"
-export DOORBELL_TORON_BIN="$TMP/toron"
-export DOORBELL_HC_BIN=true
-
-"$BIN" serve --state-dir "$DS" --port "$PORT" --flywheel-state-dir "$FW" \
-  --host "$PROJ/w1" >"$TMP/daemon.log" 2>&1 &
-DAEMON_PID=$!
+"$HOSTBIN" __doorbell --project e2e-webhook --workspace w1 >"$TMP/host.log" 2>&1 &
+HOST_PID=$!
 
 for _ in $(seq 1 40); do
-  grep -q "registered webhook:http://127.0.0.1:$HOOK_PORT/wake" "$TMP/daemon.log" && break
+  grep -q "registered webhook:http://127.0.0.1:$HOOK_PORT/wake" "$TMP/host.log" && break
   sleep 0.5
 done
-if grep -q "registered webhook:http://127.0.0.1:$HOOK_PORT/wake" "$TMP/daemon.log"; then
-  pass "daemon registered the row's endpoint (per-subscription route)"
+if grep -q "registered webhook:http://127.0.0.1:$HOOK_PORT/wake" "$TMP/host.log"; then
+  pass "host registered the row's endpoint (per-subscription route)"
 else
-  fail "endpoint adapter never registered; daemon.log:"
-  tail -20 "$TMP/daemon.log"
+  fail "endpoint adapter never registered; host.log:"
+  tail -20 "$TMP/host.log"
 fi
 
-# 5. Wait for the digest route to ship the pane-less pin's wake.
+# 6. Wait for the digest route to ship the pane-less pin's wake.
 for _ in $(seq 1 120); do
   [ -s "$TMP/hook.log" ] && break
   sleep 0.5
@@ -150,21 +195,19 @@ if [ -s "$TMP/hook.log" ]; then
   pass "endpoint received a POST"
 else
   fail "no POST reached the endpoint (wake routed nowhere)"
-  echo "--- daemon.log ---"
-  tail -30 "$TMP/daemon.log"
-  echo "--- journal ---"
-  cat "$FW/journals/doorbell-journal-w1.jsonl" 2>/dev/null | tail -10
+  echo "--- host.log ---"
+  tail -30 "$TMP/host.log"
 fi
 
 if grep -q "^PATH /wake$" "$TMP/hook.log" 2>/dev/null; then
-  pass "the URL's PATH was honoured (regression: send path hardcoded /)"
+  pass "the URL's PATH was honoured"
 else
   fail "POST path was not /wake:"
   head -3 "$TMP/hook.log" 2>/dev/null
 fi
 
 if grep -q "^HOST 127.0.0.1:$HOOK_PORT$" "$TMP/hook.log" 2>/dev/null; then
-  pass "the URL's PORT was honoured (regression: send path hardcoded :80)"
+  pass "the URL's PORT was honoured (regression: send hardcoded :80)"
 else
   fail "POST went to the wrong port:"
   head -3 "$TMP/hook.log" 2>/dev/null
@@ -174,36 +217,40 @@ if grep -q "WakeProbe" "$TMP/hook.log" 2>/dev/null; then
   pass "the wake's pin is named in the delivered payload"
 else
   fail "payload does not name the pin:"
-  cat "$TMP/hook.log" 2>/dev/null | head -5
+  head -5 "$TMP/hook.log" 2>/dev/null
 fi
 
-# 6. Fail-closed: an off-allowlist endpoint must register NOTHING.
-cat >"$TMP/toron2" <<'EOF'
-#!/usr/bin/env bash
-echo '[]'
-EOF
-chmod +x "$TMP/toron2"
-sed -i '' "s#http://127.0.0.1:$HOOK_PORT/wake#http://evil.example/wake#" \
-  "$FW/doorbell/subscriptions.json" 2>/dev/null ||
-  sed -i "s#http://127.0.0.1:$HOOK_PORT/wake#http://evil.example/wake#" \
-    "$FW/doorbell/subscriptions.json"
+# 7. Fail-closed: an off-allowlist endpoint must register NOTHING.
+cat >"$STATE/doorbell/subscriptions.json" <<JSON
+{
+  "cli-probe-WakeProbe": {
+    "id": "cli-probe-WakeProbe",
+    "identity": { "Pin": "WakeProbe" },
+    "scope": { "One": "w1" },
+    "filter": { "classes": [], "kinds": [] },
+    "sink": "Webhook",
+    "budget": { "window_minutes": 30, "max_prompts": 3 },
+    "project": "e2e-webhook",
+    "endpoint": "http://evil.example/wake"
+  }
+}
+JSON
 
-kill "$DAEMON_PID" >/dev/null 2>&1
-wait "$DAEMON_PID" 2>/dev/null
+kill "$HOST_PID" >/dev/null 2>&1
+wait "$HOST_PID" 2>/dev/null
 rm -f "$TMP/hook.log"
-: >"$TMP/daemon2.log"
-"$BIN" serve --state-dir "$DS" --port "$PORT" --flywheel-state-dir "$FW" \
-  --host "$PROJ/w1" >"$TMP/daemon2.log" 2>&1 &
-DAEMON_PID=$!
+: >"$TMP/host2.log"
+"$HOSTBIN" __doorbell --project e2e-webhook --workspace w1 >"$TMP/host2.log" 2>&1 &
+HOST_PID=$!
 for _ in $(seq 1 40); do
-  grep -q "refused (D6 egress)" "$TMP/daemon2.log" && break
+  grep -q "refused (D6 egress)" "$TMP/host2.log" && break
   sleep 0.5
 done
-if grep -q "refused (D6 egress)" "$TMP/daemon2.log"; then
+if grep -q "refused (D6 egress)" "$TMP/host2.log"; then
   pass "off-allowlist endpoint refused loudly (fail-closed)"
 else
-  fail "off-allowlist endpoint was not refused; daemon2.log:"
-  tail -20 "$TMP/daemon2.log"
+  fail "off-allowlist endpoint was not refused; host2.log:"
+  tail -20 "$TMP/host2.log"
 fi
 sleep 3
 if [ ! -s "$TMP/hook.log" ]; then

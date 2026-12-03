@@ -18,6 +18,7 @@
 #   scripts/e2e-plane-parity.sh                  # auto (rex primary on this box)
 #   FW_BACKEND=hc scripts/e2e-plane-parity.sh # same list, hc baseline
 #   scripts/e2e-plane-parity.sh --keep           # keep the scratch project
+#   scripts/e2e-plane-parity.sh --help           # usage, exits 0 without spawning
 #
 # Env: AGENT_NAME (required for sends), FW_BACKEND (auto|hc|superlogical),
 #      E2E_BOOT_SECS (default 240), E2E_SEND_MS (default 120000)
@@ -27,8 +28,30 @@ cd "$ROOT"
 
 FW="${FW:-$ROOT/target/debug/flywheel}"
 BACKEND="${FW_BACKEND:-auto}"
+usage() {
+  cat <<'EOF'
+Usage: e2e-plane-parity.sh [--keep] [--help]
+
+The pane-plane parity gate (bd-ryst): P1 spawn, P2 status+roster, P3 send,
+P4 mail, P5 steer --direct, P6 recover, P7 kill — run against whichever
+plane FLYWHEEL_BACKEND selects.
+
+  --keep   keep the scratch project for inspection (default: the scratch
+           workspace is killed and removed on every exit path, pass or fail)
+  --help   print this usage and exit 0 without spawning anything
+
+Env: AGENT_NAME (required), FW_BACKEND (auto|hc|superlogical),
+     E2E_BOOT_SECS (default 240), E2E_SEND_MS (default 120000)
+EOF
+}
 KEEP=0
-[ "${1:-}" = "--keep" ] && KEEP=1
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --keep) KEEP=1; shift ;;
+    -h|--help) usage; exit 0 ;;
+    *) echo "unknown arg: $1" >&2; usage >&2; exit 2 ;;
+  esac
+done
 BOOT="${E2E_BOOT_SECS:-240}"
 SEND_MS="${E2E_SEND_MS:-120000}"
 MARK="REX-PARITY-OK"
@@ -58,7 +81,12 @@ PROJ="$BASE/$(date +%H%M%S)"
 # Pin the plane for every flywheel child (spawn/status/send/steer/recover).
 export FLYWHEEL_BACKEND="$BACKEND"
 cleanup() {
-  if [ "$KEEP" = 0 ] && [ -d "$BASE" ]; then rm -rf "$BASE"; fi
+  # The scratch workspace owns live panes: close it on EVERY exit path
+  # (pass or fail), or a failed step leaks agents behind (bd-jxjbr).
+  if [ "$KEEP" = 0 ] && [ -n "${PROJ:-}" ] && [ -d "${PROJ:-}" ]; then
+    "$FW" kill "$PROJ" --force --force-working --reap-crews >/dev/null 2>&1 || true
+  fi
+  if [ "$KEEP" = 0 ] && [ -n "${BASE:-}" ] && [ -d "$BASE" ]; then rm -rf "$BASE"; fi
 }
 trap cleanup EXIT
 
@@ -206,7 +234,7 @@ out=d.get("output",{})
 ok=all(
     out.get(step,{}).get("ok") is True
     and out.get(step,{}).get("send",{}).get("landed") is True
-    for step in ("build","review","ship")
+    for step in ("implement","review","ship")
 )
 print("ok" if ok else "failed")
 ')

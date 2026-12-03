@@ -677,6 +677,14 @@ impl RtHost {
         let exe_path = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("flywheel"));
         let rich_index = build_index(&cfg, project);
         merge_index(&mut model.doorbell.index, &rich_index);
+        // bd-jxjbr (bd-cak3 port): the registry only knows spawned crews.
+        // Union subscription-row pins so a subscribed-but-never-spawned pin
+        // is swept and addressable.
+        union_subscription_pins(
+            &mut model.doorbell.index,
+            &doorbell_rt::subscribe::SubscriptionStore::open(&config::state_dir()).list(),
+            workspace,
+        );
         let index_pins = state::load_spawn_registry(project)
             .iter()
             .filter_map(|e| e.mail_identity.clone())
@@ -2046,7 +2054,33 @@ impl Host for RtHost {
         // boot drain at the end of tick).
         let mut refold_drain_effects: Vec<Effect> = Vec::new();
         let (wmsg, drain_waits) = match msg {
-            BrainMsg::Watch(line) => (workspace::Msg::WatchNdjson { line: line.clone() }, true),
+            BrainMsg::Watch(line) => {
+                // bd-jxjbr: wakes addressed ONLY to webhook-subscribed pins
+                // need no pane; the hold queue would park them forever, so
+                // fold them straight to Digest effects (the Brain batches and
+                // ships them to the row's endpoint at threshold). Mixed lines
+                // still take the pane path.
+                let store = doorbell_rt::subscribe::SubscriptionStore::open(&self.state_dir);
+                let allowlist = doorbell_rt::sinks::EgressAllowlist::from_env();
+                if let Some(digests) = webhook_watch_digests_for(
+                    line,
+                    &self.model.doorbell.index,
+                    &self.project,
+                    &store.list(),
+                    &self.workspace,
+                    &allowlist,
+                ) {
+                    return digests
+                        .into_iter()
+                        .map(|(pin, line)| Effect::Digest {
+                            pin,
+                            line,
+                            why: "subscribed webhook route".to_string(),
+                        })
+                        .collect();
+                }
+                (workspace::Msg::WatchNdjson { line: line.clone() }, true)
+            }
             BrainMsg::PlaneStatus {
                 pin,
                 status,
@@ -2484,6 +2518,19 @@ impl Host for RtHost {
         }
     }
 
+    /// bd-jxjbr: the sink a wake for `pin` must go to. The first honored
+    /// webhook row whose scope names this workspace and whose identity names
+    /// the pin; `None` falls back to `main_sink` ("hc").
+    fn sink_for(&self, pin: &str) -> Option<String> {
+        let store = doorbell_rt::subscribe::SubscriptionStore::open(&self.state_dir);
+        webhook_route_for_pin(
+            &store.list(),
+            &self.workspace,
+            pin,
+            &doorbell_rt::sinks::EgressAllowlist::from_env(),
+        )
+    }
+
     fn pins(&self) -> Vec<String> {
         let registry = state::load_spawn_registry(&self.project);
         let unpinned: Vec<String> = registry
@@ -2515,6 +2562,12 @@ impl Host for RtHost {
         if pins_now != self.index_pins || now.saturating_sub(self.index_refreshed_at) >= 60 {
             let rich_index = build_index(&self.cfg, &self.project);
             merge_index(&mut self.model.doorbell.index, &rich_index);
+            // bd-jxjbr (bd-cak3 port): keep runtime-added rows addressable.
+            union_subscription_pins(
+                &mut self.model.doorbell.index,
+                &doorbell_rt::subscribe::SubscriptionStore::open(&config::state_dir()).list(),
+                &self.workspace,
+            );
             self.index_pins = pins_now;
             self.index_refreshed_at = now;
         }
@@ -2788,6 +2841,454 @@ fn arm_events_ack_deadline(
     });
 }
 
+/// One webhook adapter the embedded host must register (bd-jxjbr).
+///
+/// Ported from the retired `doorbell-cli` serve loop (`webhook_registrations`,
+/// bd-8ulu): the subscription row's endpoint is the delivery destination, so
+/// the pane-less pin's digest batch finally has a route.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct WebhookReg {
+    /// Adapter name the wake routes to (`webhook:<url>`).
+    route: String,
+    url: String,
+}
+
+/// bd-jxjbr: which webhook adapters this workspace's subscription rows
+/// justify. Pure over `(rows, workspace, allowlist)` so the decision is
+/// testable without a runtime, a socket, or a host.
+///
+/// Returns `(registrations, refusals)`. `refusals` are operator-facing lines,
+/// not errors: a row that cannot be honoured registers NOTHING and its wake
+/// stays digest-visible.
+fn webhook_registrations_for(
+    subs: &[doorbell_rt::subscribe::Subscription],
+    workspace: &str,
+    allowlist: &doorbell_rt::sinks::EgressAllowlist,
+) -> (Vec<WebhookReg>, Vec<String>) {
+    use doorbell_rt::subscribe::{Identity, SinkKind};
+    let mut regs: Vec<WebhookReg> = Vec::new();
+    let mut refused: Vec<String> = Vec::new();
+    for sub in subs {
+        if sub.sink != SinkKind::Webhook || !sub.scope.workspaces().iter().any(|w| w == workspace) {
+            continue;
+        }
+        let who = match &sub.identity {
+            Identity::Pin(p) => p.clone(),
+            other => other.tag(),
+        };
+        let Some(url) = sub
+            .endpoint
+            .as_deref()
+            .map(str::trim)
+            .filter(|u| !u.is_empty())
+        else {
+            refused.push(format!(
+                "webhook subscription {} ({who}) names no --url: nothing registered, \
+                 its wakes stay digest-visible",
+                sub.id
+            ));
+            continue;
+        };
+        if !allowlist.allows(url) {
+            refused.push(format!(
+                "webhook subscription {} ({who}) host not on {}: refused (D6 egress), \
+                 its wakes stay digest-visible",
+                sub.id,
+                doorbell_rt::sinks::EGRESS_ALLOWLIST_ENV
+            ));
+            continue;
+        }
+        let route = sub.route_name();
+        if !regs.iter().any(|r| r.route == route) {
+            regs.push(WebhookReg {
+                route,
+                url: url.to_string(),
+            });
+        }
+    }
+    (regs, refused)
+}
+
+/// bd-jxjbr: the sink a wake for `pin` must go to. First honored webhook row
+/// whose scope names this workspace and whose identity names the pin; `None`
+/// means the Brain falls back to `main_sink`.
+fn webhook_route_for_pin(
+    subs: &[doorbell_rt::subscribe::Subscription],
+    workspace: &str,
+    pin: &str,
+    allowlist: &doorbell_rt::sinks::EgressAllowlist,
+) -> Option<String> {
+    use doorbell_rt::subscribe::{Identity, SinkKind};
+    subs.iter().find_map(|sub| {
+        if sub.sink != SinkKind::Webhook || !sub.scope.workspaces().iter().any(|w| w == workspace) {
+            return None;
+        }
+        if !matches!(&sub.identity, Identity::Pin(p) if p == pin) {
+            return None;
+        }
+        let url = sub
+            .endpoint
+            .as_deref()
+            .map(str::trim)
+            .filter(|u| !u.is_empty())?;
+        if !allowlist.allows(url) {
+            return None;
+        }
+        Some(sub.route_name())
+    })
+}
+
+#[cfg(test)]
+pub mod webhook_sink_reg_tests {
+    use super::{webhook_registrations_for, webhook_route_for_pin};
+    use doorbell_rt::sinks::EgressAllowlist;
+    use doorbell_rt::subscribe::Subscription;
+
+    pub fn allow(hosts: &[&str]) -> EgressAllowlist {
+        EgressAllowlist::new(hosts.iter().map(|h| h.to_string()))
+    }
+
+    pub fn row(id: &str, pin: &str, ws: &str, sink: &str, url: Option<&str>) -> Subscription {
+        serde_json::from_value(serde_json::json!({
+            "id": id,
+            "identity": {"Pin": pin},
+            "scope": {"One": ws},
+            "filter": {"classes": [], "kinds": []},
+            "sink": sink,
+            "budget": {"window_minutes": 30, "max_prompts": 3},
+            "project": "e2e",
+            "endpoint": url,
+        }))
+        .expect("test subscription row")
+    }
+
+    #[test]
+    fn allowlisted_webhook_row_registers_its_own_route() {
+        let subs = vec![row(
+            "r1",
+            "WakeProbe",
+            "w1",
+            "Webhook",
+            Some("http://127.0.0.1:18999/wake"),
+        )];
+        let (regs, refused) = webhook_registrations_for(&subs, "w1", &allow(&["127.0.0.1"]));
+        assert!(refused.is_empty(), "nothing refused: {refused:?}");
+        assert_eq!(regs.len(), 1);
+        assert_eq!(regs[0].route, "webhook:http://127.0.0.1:18999/wake");
+        assert_eq!(regs[0].url, "http://127.0.0.1:18999/wake");
+    }
+
+    #[test]
+    fn off_allowlist_row_registers_nothing_and_is_refused_loudly() {
+        let subs = vec![row(
+            "r1",
+            "WakeProbe",
+            "w1",
+            "Webhook",
+            Some("http://evil.example/wake"),
+        )];
+        let (regs, refused) = webhook_registrations_for(&subs, "w1", &allow(&["127.0.0.1"]));
+        assert!(regs.is_empty(), "fail-closed: no adapter: {regs:?}");
+        assert_eq!(refused.len(), 1);
+        assert!(
+            refused[0].contains("refused (D6 egress)"),
+            "loud: {}",
+            refused[0]
+        );
+    }
+
+    #[test]
+    fn url_less_and_foreign_rows_are_skipped() {
+        let subs = vec![
+            row("r1", "WakeProbe", "w1", "Webhook", None),
+            row("r2", "WakeProbe", "w1", "Hc", None),
+            row(
+                "r3",
+                "WakeProbe",
+                "other",
+                "Webhook",
+                Some("http://127.0.0.1:18999/wake"),
+            ),
+        ];
+        let (regs, refused) = webhook_registrations_for(&subs, "w1", &allow(&["127.0.0.1"]));
+        assert!(regs.is_empty(), "{regs:?}");
+        assert_eq!(
+            refused.len(),
+            1,
+            "only the URL-less row is refused: {refused:?}"
+        );
+    }
+
+    #[test]
+    fn pin_route_follows_the_honored_row() {
+        let subs = vec![
+            row(
+                "r1",
+                "WakeProbe",
+                "w1",
+                "Webhook",
+                Some("http://127.0.0.1:18999/wake"),
+            ),
+            row(
+                "r2",
+                "Other",
+                "w1",
+                "Webhook",
+                Some("http://127.0.0.1:18998/wake"),
+            ),
+        ];
+        let a = allow(&["127.0.0.1"]);
+        assert_eq!(
+            webhook_route_for_pin(&subs, "w1", "WakeProbe", &a),
+            Some("webhook:http://127.0.0.1:18999/wake".to_string())
+        );
+        assert_eq!(webhook_route_for_pin(&subs, "w1", "Nobody", &a), None);
+        let tight = allow(&["elsewhere.example"]);
+        assert_eq!(
+            webhook_route_for_pin(&subs, "w1", "WakeProbe", &tight),
+            None
+        );
+    }
+}
+
+/// bd-jxjbr: pins named by this workspace's subscription rows (bd-cak3 port).
+/// The registry only knows SPAWNED crews, so a subscribed identity that was
+/// never spawned here has no index entry and its wake never materialises.
+/// Unioning these in makes it swept and addressable. Read live (not cached):
+/// rows are added and dropped while the host runs.
+fn union_subscription_pins(
+    into: &mut doorbell::SelfIndex,
+    subs: &[doorbell_rt::subscribe::Subscription],
+    workspace: &str,
+) {
+    use doorbell_rt::subscribe::Identity;
+    for sub in subs {
+        if !sub.scope.workspaces().iter().any(|w| w == workspace) {
+            continue;
+        }
+        if let Identity::Pin(p) = &sub.identity
+            && !p.is_empty()
+        {
+            into.insert_pin(p.clone(), into.npub(p).map(str::to_string));
+        }
+    }
+}
+
+#[cfg(test)]
+mod subscription_pin_tests {
+    use super::union_subscription_pins;
+    use super::webhook_sink_reg_tests::row;
+    use crate::doorbell::SelfIndex;
+
+    #[test]
+    fn subscribed_pin_becomes_addressable() {
+        let subs = vec![row(
+            "r1",
+            "WakeProbe",
+            "w1",
+            "Webhook",
+            Some("http://127.0.0.1:18999/wake"),
+        )];
+        let mut index = SelfIndex::default();
+        assert_eq!(index.resolve("WakeProbe"), None);
+        union_subscription_pins(&mut index, &subs, "w1");
+        assert_eq!(index.resolve("WakeProbe"), Some("WakeProbe".to_string()));
+    }
+
+    #[test]
+    fn foreign_rows_and_non_pin_identities_stay_out() {
+        let subs = vec![
+            row(
+                "r1",
+                "WakeProbe",
+                "other",
+                "Webhook",
+                Some("http://127.0.0.1:1/w"),
+            ),
+            row("r2", "HcPin", "w1", "Hc", None),
+        ];
+        let mut index = SelfIndex::default();
+        union_subscription_pins(&mut index, &subs, "w1");
+        assert_eq!(index.resolve("WakeProbe"), None);
+        assert_eq!(index.resolve("HcPin"), Some("HcPin".to_string()));
+    }
+}
+
+/// bd-jxjbr: register one webhook adapter per honored subscription row, so
+/// a pane-less subscribed pin's digest batch has a route: the row's own
+/// endpoint. Called from `run_embedded_async` (kept tiny there: a proximity
+/// test pins the entry sequence shape).
+fn register_webhook_sinks(sinks: &mut doorbell_rt::SinkManager, project: &str, workspace: &str) {
+    let allowlist = doorbell_rt::sinks::EgressAllowlist::from_env();
+    let (hook_regs, refused) = webhook_registrations_for(
+        &doorbell_rt::subscribe::SubscriptionStore::open(&config::state_dir()).list(),
+        workspace,
+        &allowlist,
+    );
+    for line in &refused {
+        eprintln!("flywheel __doorbell: {project}/{workspace} — {line}");
+    }
+    for reg in hook_regs {
+        match doorbell_rt::sinks::WebhookSink::new(reg.url.clone(), &allowlist, false) {
+            Ok(hook) => {
+                eprintln!(
+                    "flywheel __doorbell: hosted {project}/{workspace} — registered {} (endpoint {})",
+                    reg.route, reg.url
+                );
+                sinks.add_sink(reg.route.clone(), Box::new(hook));
+            }
+            Err(e) => eprintln!(
+                "flywheel __doorbell: {project}/{workspace} — {} NOT registered: {e}; its wakes \
+                 stay digest-visible",
+                reg.route
+            ),
+        }
+    }
+}
+
+/// bd-jxjbr: fold a watch line addressed ONLY to webhook-subscribed pins
+/// straight to digest entries. Those wakes need no pane, so the hold queue
+/// would park them forever; the Brain batches Digest effects and ships them
+/// to the row's endpoint at threshold. Pure over the parsed line + rows so
+/// the decision is testable without a host.
+///
+/// Returns `None` when the pane path owns the line: unaddressed lines,
+/// lines with any non-webhook target (mixed lines still take the pane
+/// path), or pins with no honored row.
+fn webhook_watch_digests_for(
+    line: &str,
+    index: &doorbell::SelfIndex,
+    project: &str,
+    subs: &[doorbell_rt::subscribe::Subscription],
+    workspace: &str,
+    allowlist: &doorbell_rt::sinks::EgressAllowlist,
+) -> Option<Vec<(String, String)>> {
+    let (class, hint) = doorbell_core::parse_watch_ndjson(line, index)?;
+    let targets = doorbell_core::watch_targets(line, index);
+    if targets.is_empty() {
+        return None;
+    }
+    let mut out = Vec::new();
+    for pin in &targets {
+        webhook_route_for_pin(subs, workspace, pin, allowlist)?;
+        out.push((
+            pin.clone(),
+            doorbell_core::doorbell_line_for(class, &hint, project, pin),
+        ));
+    }
+    Some(out)
+}
+
+#[cfg(test)]
+mod webhook_digest_tests {
+    use super::webhook_sink_reg_tests::{allow, row};
+    use super::webhook_watch_digests_for;
+    use crate::doorbell::SelfIndex;
+
+    fn line(id: &str) -> String {
+        serde_json::json!({
+            "kind": 9, "id": id,
+            "tags": [["p", "WakeProbe"], ["h", "ch-1"]],
+            "content": "@WakeProbe hold expired",
+        })
+        .to_string()
+    }
+
+    fn indexed() -> SelfIndex {
+        let mut index = SelfIndex::default();
+        index.insert_pin("WakeProbe".to_string(), None);
+        index
+    }
+
+    fn subs() -> Vec<doorbell_rt::subscribe::Subscription> {
+        vec![row(
+            "r1",
+            "WakeProbe",
+            "w1",
+            "Webhook",
+            Some("http://127.0.0.1:18999/wake"),
+        )]
+    }
+
+    #[test]
+    fn webhook_only_line_folds_to_digest() {
+        let got = webhook_watch_digests_for(
+            &line("ab1"),
+            &indexed(),
+            "proj",
+            &subs(),
+            "w1",
+            &allow(&["127.0.0.1"]),
+        );
+        let got = got.expect("subscribed pin's wake must digest");
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].0, "WakeProbe");
+        assert!(
+            got[0].1.contains("WakeProbe"),
+            "rendered line names the pin: {}",
+            got[0].1
+        );
+    }
+
+    #[test]
+    fn unaddressed_and_unrouted_lines_stay_on_the_pane_path() {
+        let index = indexed();
+        let a = allow(&["127.0.0.1"]);
+        // unknown pin: no targets at all
+        let strange = serde_json::json!({
+            "kind": 9, "id": "ab9",
+            "tags": [["p", "Stranger"], ["h", "ch-1"]],
+            "content": "hello",
+        })
+        .to_string();
+        assert_eq!(
+            webhook_watch_digests_for(&strange, &index, "proj", &subs(), "w1", &a),
+            None
+        );
+        // honored row in another workspace: no route here
+        assert_eq!(
+            webhook_watch_digests_for(&line("ab2"), &index, "proj", &subs(), "w2", &a),
+            None
+        );
+        // allowlist tightened after subscribing: route gone
+        assert_eq!(
+            webhook_watch_digests_for(
+                &line("ab3"),
+                &index,
+                "proj",
+                &subs(),
+                "w1",
+                &allow(&["elsewhere.example"])
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn mixed_targets_stay_on_the_pane_path() {
+        let mut index = indexed();
+        index.insert_pin("Crewed".to_string(), None);
+        let mixed = serde_json::json!({
+            "kind": 9, "id": "ab4",
+            "tags": [["p", "WakeProbe"], ["p", "Crewed"], ["h", "ch-1"]],
+            "content": "@WakeProbe @Crewed look",
+        })
+        .to_string();
+        assert_eq!(
+            webhook_watch_digests_for(
+                &mixed,
+                &index,
+                "proj",
+                &subs(),
+                "w1",
+                &allow(&["127.0.0.1"])
+            ),
+            None,
+            "a pane-owned target keeps the whole line on the pane path"
+        );
+    }
+}
+
 async fn run_embedded_async(
     cfg: Config,
     project: &str,
@@ -2845,6 +3346,12 @@ async fn run_embedded_async(
                 workspace.to_string(),
             )
         });
+    // bd-jxjbr: serve webhook subscription rows (ported from the retired
+    // doorbell-cli serve loop). A pane-less subscribed pin's digest batch
+    // finally has a route: the row's own endpoint. Sits after the inbox and
+    // mail wake arms so the entry sequence the proximity test pins
+    // (typer, then inbox) is untouched.
+    register_webhook_sinks(&mut sinks, project, workspace);
     let store = FileStore::new(config::state_dir());
     // bd-l5vb2: arm the opt-in toron events source alongside wake.sock.
     // bd-rrlo2: the pump arms from the SPAWN REGISTRY, which is keyed by
