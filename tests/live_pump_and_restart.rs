@@ -95,27 +95,20 @@ fn daemon_pump_seat_receives_mail_without_double_ring() {
     let bin = flywheel();
     let tb = toron();
 
-    // The five suites share one gate session and project: join the live fleet
-    // instead of a fresh spawn (which refuses with "pass --join").
-    let spawned = run(
+    // The five suites share one gate session and project: add one seat to the
+    // live fleet (spawn --join only attaches and adds nothing).
+    let added = run(
         &bin,
         &[
-            "spawn",
+            "add",
             &project,
             "--kind",
             &format!("{harness}=1"),
             "--model",
             "harness-default",
-            "--escape",
-            "--yes",
-            "--join",
         ],
     );
-    assert!(
-        spawned.status.success(),
-        "spawn --join {harness}: {}",
-        text(&spawned)
-    );
+    assert!(added.status.success(), "add {harness}: {}", text(&added));
 
     let status = run(&bin, &["swarm", "status", &project, "--json"]);
     assert!(status.status.success(), "status: {}", text(&status));
@@ -365,6 +358,15 @@ impl Sandbox {
     }
 }
 
+/// Last lines of a daemon log, for failure messages. The sandbox temp dir is
+/// dropped with the test, so a bare path would leave the next gate run blind.
+fn log_tail(path: &Path) -> String {
+    let body = std::fs::read_to_string(path).unwrap_or_default();
+    let lines: Vec<&str> = body.lines().collect();
+    let start = lines.len().saturating_sub(30);
+    lines[start..].join("\n")
+}
+
 fn inbox_hits(out: &std::process::Output, marker: &str) -> usize {
     let body = text(out);
     // `mail inbox --json` answers either a bare array or {"messages": [...]}.
@@ -419,8 +421,11 @@ fn sandbox_daemon_restart_keeps_one_queued_wake() {
 
     let project = format!("e2e-restart-{}", std::process::id());
     let pin = "RestartProbe";
+    // The daemon is up once it ANSWERS, even with "no local key": inbox
+    // refuses an unregistered pin, so bootstrap the seat (and the sender)
+    // only after the daemon responds.
     let up = poll_secs(20, || {
-        sb.client_cmd(
+        let probe = sb.client_cmd(
             &tb,
             &[
                 "mail",
@@ -432,11 +437,27 @@ fn sandbox_daemon_restart_keeps_one_queued_wake() {
                 "--json",
             ],
             &url,
-        )
-        .status
-        .success()
+        );
+        probe.status.success() || text(&probe).contains("no local key")
     });
-    assert!(up, "sandbox daemon never came up on {addr}");
+    assert!(
+        up,
+        "sandbox daemon never came up on {addr}:\n{}",
+        log_tail(&log1)
+    );
+    for who in [pin, "CobaltRidge"] {
+        let boot = sb.client_cmd(
+            &tb,
+            &["agent", "bootstrap", "--project", &project, "--as", who],
+            &url,
+        );
+        assert!(
+            boot.status.success(),
+            "bootstrap {who}:\n{}\n--- daemon log ---\n{}",
+            text(&boot),
+            log_tail(&log1)
+        );
+    }
 
     let marker = format!("restart-{}", std::process::id());
     let sent = sb.client_cmd(
@@ -457,7 +478,12 @@ fn sandbox_daemon_restart_keeps_one_queued_wake() {
         ],
         &url,
     );
-    assert!(sent.status.success(), "send: {}", text(&sent));
+    assert!(
+        sent.status.success(),
+        "send:\n{}\n--- daemon log ---\n{}",
+        text(&sent),
+        log_tail(&log1)
+    );
 
     // Restart the daemon with the wake queued.
     let _ = guard.0.kill();
@@ -484,7 +510,11 @@ fn sandbox_daemon_restart_keeps_one_queued_wake() {
         .status
         .success()
     });
-    assert!(back, "sandbox daemon did not restart on {addr}");
+    assert!(
+        back,
+        "sandbox daemon did not restart on {addr}:\n{}",
+        log_tail(&log2)
+    );
 
     // Exactly-once: one inbox message carries the marker.
     let inbox = sb.client_cmd(
