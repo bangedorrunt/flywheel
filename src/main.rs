@@ -2657,6 +2657,30 @@ pub(crate) fn free_spawn_ordinal(
     ordinal
 }
 
+/// bd-ckz3s: the names `add` must not hand out. A live pane holds its own
+/// agent name, and the spawn registry returns a name's pin before drawing a
+/// new one, so a registry name bound to a live pane carries that crew's pin.
+pub(crate) fn add_taken_names<'a>(
+    live: impl IntoIterator<Item = (Option<&'a str>, &'a str)>,
+    registry: &[state::SpawnEntry],
+) -> std::collections::HashSet<String> {
+    let mut live_panes = std::collections::HashSet::new();
+    let mut taken = std::collections::HashSet::new();
+    for (name, pane_id) in live {
+        live_panes.insert(pane_id.to_string());
+        if let Some(name) = name {
+            taken.insert(name.to_string());
+        }
+    }
+    taken.extend(
+        registry
+            .iter()
+            .filter(|e| live_panes.contains(&e.pane_id))
+            .map(|e| e.name.clone()),
+    );
+    taken
+}
+
 /// Resolve an hc workspace for a project by label; error if missing.
 /// Labels that resolve `project` for status/send/kill: default swarm
 /// label, spawn-meta custom label, the raw token, and its slug.

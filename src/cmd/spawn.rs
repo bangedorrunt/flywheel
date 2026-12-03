@@ -255,6 +255,12 @@ pub(crate) fn cmd_add_rex(
         );
     }
     let ws_id = crate::add_target_from_split(&split, &agents, project)?;
+    let mut taken_names = crate::add_taken_names(
+        agents
+            .iter()
+            .map(|a| (a.name.as_deref(), a.pane_id.as_str())),
+        &state::load_spawn_registry(project),
+    );
     let existing: Vec<AgentInfo> = agents
         .into_iter()
         .filter(|a| a.workspace_id == ws_id)
@@ -287,7 +293,9 @@ pub(crate) fn cmd_add_rex(
         for _ in 0..*n {
             let ordinal = ordinals.entry(short.clone()).or_insert(0);
             *ordinal += 1;
+            *ordinal = free_spawn_ordinal(project, short, *ordinal, &taken_names);
             let name = crate::agent_name_n(project, short, *ordinal);
+            taken_names.insert(name.clone());
             let mail_identity = crate::pinned_mail_identity(cfg, project, &name, &kind);
             if mail_identity.is_none() {
                 crate::refuse_unpinned_spawn(&name, None, backend::mail_backend(cfg).is_ok())?;
@@ -558,8 +566,14 @@ pub(crate) fn cmd_add(cfg: &Config, project: &str, opts: AddOpts) -> Result<()> 
     let dir = crate::project_dir(cfg, project);
     let mut c = crate::hc::Client::connect(Some(&cfg.socket_path()))?;
     let ws_id = crate::add_target_workspace(&mut c, project)?;
-    let existing: Vec<AgentInfo> = c
-        .agent_list()?
+    let agents = c.agent_list()?;
+    let mut taken_names = crate::add_taken_names(
+        agents
+            .iter()
+            .map(|a| (a.name.as_deref(), a.pane_id.as_str())),
+        &state::load_spawn_registry(project),
+    );
+    let existing: Vec<AgentInfo> = agents
         .into_iter()
         .filter(|a| a.workspace_id == ws_id)
         .collect();
@@ -594,7 +608,9 @@ pub(crate) fn cmd_add(cfg: &Config, project: &str, opts: AddOpts) -> Result<()> 
         for _ in 0..*n {
             let ordinal = ordinals.entry(short.clone()).or_insert(0);
             *ordinal += 1;
+            *ordinal = free_spawn_ordinal(project, short, *ordinal, &taken_names);
             let name = crate::agent_name_n(project, short, *ordinal);
+            taken_names.insert(name.clone());
             let mail_identity = crate::pinned_mail_identity(cfg, project, &name, &kind);
             if mail_identity.is_none() {
                 crate::refuse_unpinned_spawn(&name, None, backend::mail_backend(cfg).is_ok())?;
@@ -11372,5 +11388,33 @@ mod claude_trust_tests {
             refusal,
             ClaudeTrustRefusal::ConfigUnavailable { .. }
         ));
+    }
+}
+
+#[cfg(test)]
+mod add_taken_names_tests {
+    use crate::state::SpawnEntry;
+    use crate::{add_taken_names, agent_name_n, free_spawn_ordinal};
+
+    #[test]
+    fn add_skips_live_pins() {
+        let registry = vec![
+            SpawnEntry::with_mail_identity("block:live-a", "flywheel-toron-oc", "SnowySparrow"),
+            SpawnEntry::with_mail_identity("block:live-b", "flywheel-toron-oc2", "RedGlacier"),
+            SpawnEntry::with_mail_identity("block:gone", "flywheel-toron-oc4", "OldPin"),
+        ];
+        let live = [
+            (Some("crew-renamed"), "block:live-a"),
+            (None, "block:live-b"),
+            (Some("flywheel-toron-oc3"), "block:other-workspace"),
+        ];
+        let taken = add_taken_names(live, &registry);
+        let ordinal = free_spawn_ordinal("toron", "oc", 1, &taken);
+        assert_eq!(agent_name_n("toron", "oc", ordinal), "flywheel-toron-oc4");
+        assert!(taken.contains("crew-renamed"));
+        assert!(
+            !taken.contains("flywheel-toron-oc4"),
+            "a dead seat's name stays reusable"
+        );
     }
 }
