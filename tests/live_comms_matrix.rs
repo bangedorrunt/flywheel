@@ -5,7 +5,8 @@
 //! test); a captain shell seat lives in a second throwaway Rex session and is
 //! bound by `flywheel arrive`. A third throwaway session holds a shell seat
 //! for the busy-pane leg. Everything the test creates (sessions, seats,
-//! projects) is torn down by Drop guards; the five-suite runner only kills
+//! projects, per-project doorbell supervisor units) is torn down by Drop
+//! guards on pass and on failure; the five-suite runner only kills
 //! its own project.
 //!
 //! What each scenario proves:
@@ -458,6 +459,54 @@ struct MatrixTeardown {
     sessions: Vec<String>,
 }
 
+/// The supervisor control binary: launchd on macOS, systemd elsewhere.
+fn supervisor_ctl() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "launchctl"
+    } else {
+        "systemctl"
+    }
+}
+
+/// Boot out one per-project doorbell supervisor unit and remove its plist.
+/// Every step runs even if an earlier one failed; the returned log names
+/// each action. `ctl` is the supervisor binary (a path, so tests can pass a
+/// recording shim); `agents_dir` is `~/Library/LaunchAgents` on macOS and
+/// `None` on linux (systemd owns the unit file).
+fn remove_supervisor_unit(ctl: &str, label: &str, agents_dir: Option<&Path>) -> Vec<String> {
+    let mut actions = Vec::new();
+    if cfg!(target_os = "macos") {
+        let uid = Command::new("id")
+            .arg("-u")
+            .output()
+            .ok()
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .unwrap_or_default();
+        let target = format!("gui/{uid}/{label}");
+        let ok = Command::new(ctl)
+            .args(["bootout", &target])
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+        actions.push(format!("bootout {target}: {ok}"));
+        if let Some(dir) = agents_dir {
+            let plist = dir.join(format!("{label}.plist"));
+            // A missing plist is already the desired end state.
+            let gone = std::fs::remove_file(&plist).is_ok() || !plist.exists();
+            actions.push(format!("remove {}: {gone}", plist.display()));
+        }
+    } else {
+        let svc = format!("{label}.service");
+        let ok = Command::new(ctl)
+            .args(["--user", "disable", "--now", &svc])
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+        actions.push(format!("systemctl disable --now {svc}: {ok}"));
+    }
+    actions
+}
+
 impl Drop for MatrixTeardown {
     fn drop(&mut self) {
         for pin in &self.pins {
@@ -479,25 +528,20 @@ impl Drop for MatrixTeardown {
             .output();
         // The per-project doorbell unit outlives `kill`: boot it out and drop
         // its plist or it keeps observing (and its lockfile blocks the next
-        // run's supervisor).
+        // run's supervisor). Every installed unit goes through
+        // remove_supervisor_unit so a failure still removes the plist; a
+        // leftover plist is loud, never silent.
         let label = format!("dev.flywheel.doorbell.{}", self.project);
-        if cfg!(target_os = "macos") {
-            let uid = Command::new("id")
-                .arg("-u")
-                .output()
-                .ok()
-                .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string())
-                .unwrap_or_default();
-            let _ = Command::new("launchctl")
-                .args(["bootout", &format!("gui/{uid}/{label}")])
-                .output();
-            if let Ok(home) = std::env::var("HOME") {
-                let _ = std::fs::remove_file(format!("{home}/Library/LaunchAgents/{label}.plist"));
-            }
-        } else {
-            let _ = Command::new("systemctl")
-                .args(["--user", "disable", "--now", &format!("{label}.service")])
-                .output();
+        let agents = std::env::var("HOME")
+            .ok()
+            .filter(|_| cfg!(target_os = "macos"))
+            .map(|h| PathBuf::from(h).join("Library").join("LaunchAgents"));
+        let actions = remove_supervisor_unit(supervisor_ctl(), &label, agents.as_deref());
+        if agents
+            .as_deref()
+            .is_some_and(|d| d.join(format!("{label}.plist")).exists())
+        {
+            eprintln!("matrix teardown: supervisor plist still present: {actions:?}");
         }
     }
 }
@@ -667,12 +711,24 @@ fn provision(env: MatrixEnv) -> MatrixWorld {
         "flywheel init matrix project",
     );
 
+    // The teardown guard exists from HERE, not from the end of provision:
+    // arrive/spawn install the per-project doorbell unit immediately, so a
+    // panic anywhere below (missing seats, unsettled panes, slow journals)
+    // must still boot the unit out. Pins and sessions join as they appear.
+    let mut teardown = MatrixTeardown {
+        flywheel_bin: env.flywheel_bin.clone(),
+        project: env.project.clone(),
+        pins: Vec::new(),
+        sessions: Vec::new(),
+    };
+
     // Pin the captain alias BEFORE spawning crews: with no alias the first
     // spawned seat becomes captain and swarm status filters it out, so a
     // seat count off swarm status can never reach two (bd-dhx1s gate).
     // Arrive exits 0 while its register/claim steps warn-and-continue, so
     // log the transcript and verify the fold right away.
     let (_capt_session, capt_block) = rex_session(&capt_session_label);
+    teardown.sessions.push(capt_session_label.clone());
     eprintln!(
         "pre-arrive captain alias: {:?}",
         toron_alias_quiet(&env, &env.project)
@@ -756,7 +812,6 @@ fn provision(env: MatrixEnv) -> MatrixWorld {
         std::thread::sleep(Duration::from_secs(10));
     }
 
-    let mut pins: Vec<String> = Vec::new();
     let deadline = Instant::now() + SEAT_SETTLE;
     let (crew_a_pin, crew_b_pin) = loop {
         if let Some(raw) = swarm_status_raw(&env) {
@@ -772,7 +827,7 @@ fn provision(env: MatrixEnv) -> MatrixWorld {
                     .collect();
                 let (a_pin, _) = seat_pin_pane(&oc[0]);
                 let (b_pin, _) = seat_pin_pane(&oc[1]);
-                pins.extend([a_pin.clone(), b_pin.clone()]);
+                teardown.pins.extend([a_pin.clone(), b_pin.clone()]);
                 break (a_pin, b_pin);
             }
         }
@@ -786,6 +841,7 @@ fn provision(env: MatrixEnv) -> MatrixWorld {
     };
 
     let (_busy_session, busy_block) = rex_session(&busy_session_label);
+    teardown.sessions.push(busy_session_label.clone());
     run_ok(
         Command::new(&env.flywheel_bin)
             .args([
@@ -812,14 +868,7 @@ fn provision(env: MatrixEnv) -> MatrixWorld {
     wait_pane_status(&env, &capt_block, Duration::from_secs(120));
     wait_pane_status(&env, &busy_block, Duration::from_secs(120));
 
-    pins.extend([capt_pin.clone(), busy_pin.clone()]);
-    let sessions = vec![capt_session_label.clone(), busy_session_label.clone()];
-    let teardown = MatrixTeardown {
-        flywheel_bin: env.flywheel_bin.clone(),
-        project: env.project.clone(),
-        pins,
-        sessions,
-    };
+    teardown.pins.extend([capt_pin.clone(), busy_pin.clone()]);
     MatrixWorld {
         env,
         crew_a_pin,
@@ -2010,8 +2059,8 @@ fn live_comms_matrix_s2_through_s10() {
 #[cfg(test)]
 mod matrix_unit_tests {
     use super::{
-        find_journal_for_pin, parse_brief_id, seat_summaries, seats_all_idle, slice_rings_for_pin,
-        swarm_rows,
+        find_journal_for_pin, parse_brief_id, remove_supervisor_unit, seat_summaries,
+        seats_all_idle, slice_rings_for_pin, swarm_rows,
     };
     use std::time::Duration;
 
@@ -2133,6 +2182,75 @@ mod matrix_unit_tests {
                 Duration::from_millis(50)
             ))
             .is_err()
+        );
+    }
+
+    /// bd-sv1ti: the suite must boot out and remove every doorbell unit it
+    /// installs, on pass and on failure. The fake `launchctl` records its
+    /// args instead of touching launchd; the plist lives in a temp dir.
+    #[test]
+    fn teardown_boots_out_and_removes_the_installed_unit() {
+        let tmp = tempfile::tempdir().expect("temp dir");
+        let bin = tmp.path().join("bin");
+        let agents = tmp.path().join("agents");
+        std::fs::create_dir_all(&bin).expect("bin dir");
+        std::fs::create_dir_all(&agents).expect("agents dir");
+        let seen = tmp.path().join("ctl-args");
+        std::fs::write(
+            bin.join("launchctl"),
+            format!("#!/bin/sh\necho \"$@\" >> {}\n", seen.display()),
+        )
+        .expect("shim");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(bin.join("launchctl"))
+                .expect("shim meta")
+                .permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(bin.join("launchctl"), perms).expect("shim +x");
+        }
+        let label = "dev.flywheel.doorbell.e2e-red";
+        std::fs::write(agents.join(format!("{label}.plist")), "<plist/>").expect("plant plist");
+
+        let actions = remove_supervisor_unit(
+            bin.join("launchctl").to_str().unwrap(),
+            label,
+            Some(&agents),
+        );
+
+        assert!(
+            !agents.join(format!("{label}.plist")).exists(),
+            "the installed plist must be removed"
+        );
+        let calls = std::fs::read_to_string(&seen).unwrap_or_default();
+        assert!(
+            calls.contains(label),
+            "the supervisor must be booted out before removal: {calls:?} / {actions:?}"
+        );
+        assert!(
+            actions.iter().any(|a| a.contains(label)),
+            "the action log must name the unit: {actions:?}"
+        );
+    }
+
+    #[test]
+    fn drop_guard_runs_unit_cleanup() {
+        // Wiring proof: MatrixTeardown::drop must funnel through
+        // remove_supervisor_unit, or a future edit can silently re-leak units.
+        let src = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/live_comms_matrix.rs"
+        ))
+        .expect("own source");
+        let start = src.find("impl Drop for MatrixTeardown").expect("Drop impl");
+        let end = src[start..]
+            .find("\n}\n")
+            .map(|i| start + i)
+            .unwrap_or(src.len());
+        assert!(
+            src[start..end].contains("remove_supervisor_unit"),
+            "Drop must call remove_supervisor_unit"
         );
     }
 }
