@@ -786,6 +786,8 @@ fn wake_is_redundant(err: &str) -> bool {
 /// it, since no pull cursor can ever match it. Sending first makes the ring
 /// truthful (the mail is already delivered when the pane rings) and lets the
 /// take/drain pull gate drop it once read, instead of ringing empty forever.
+/// S9: the TYPED line says "new mail" too, so the fast path sends first as
+/// well — a ring with no mail behind it is an empty wake either way.
 fn defer_crew_done_wake(
     cfg: &Config,
     project: &str,
@@ -795,8 +797,8 @@ fn defer_crew_done_wake(
     reporter: &str,
     delivered: Result<String, String>,
 ) -> Result<(String, Option<String>)> {
+    let (sent, _line) = send_done_reply_mail(cfg, project, captain, brief, receipt, reporter)?;
     finish_prompt(delivered, || {
-        let (sent, _line) = send_done_reply_mail(cfg, project, captain, brief, receipt, reporter)?;
         defer_busy_wake(project, captain, &sent_mail_ref(&sent))
     })
 }
@@ -1700,6 +1702,43 @@ mod bd_ezlme_tests {
                 .iter()
                 .any(|m| m.get("id").and_then(|id| id.as_str()) == Some(mail_id.as_str())),
             "the handoff's mail is really in the inbox: {inbox}"
+        );
+    }
+
+    /// S9: a TYPED crew-done wake must carry its done-reply mail too. The
+    /// typed line says "new mail", so a fast path that rings without sending
+    /// leaves `toron next` empty — an empty wake no pull cursor can match.
+    #[test]
+    fn a_typed_crew_done_wake_carries_the_done_reply_mail() {
+        let _home = crate::config::test_state_home();
+        let cfg = crate::config::Config::default();
+        let mail = crate::mail::Mail::from_config(None)
+            .expect("mail facade")
+            .expect("in-process mailbox");
+        let project = format!("crew-done-typed-{}", std::process::id());
+        mail.ensure_project(&project).expect("project");
+        for name in ["BlueLake", "SlateHarbor"] {
+            mail.register_fixture(&project, name, "test", "test", "crew done typed")
+                .expect("register");
+        }
+        let (line, deferred) = defer_crew_done_wake(
+            &cfg,
+            &project,
+            "SlateHarbor",
+            "brief-typed",
+            "receipt-typed",
+            "BlueLake",
+            Ok("typed wake line".to_string()),
+        )
+        .expect("a typed wake still closes");
+        assert!(deferred.is_none(), "a typed ring is not a deferral: {line}");
+        let inbox = mail
+            .inbox(&project, "SlateHarbor", false, 10)
+            .expect("captain inbox");
+        let text = format!("{inbox}");
+        assert!(
+            text.contains("brief-typed") && text.contains("receipt-typed"),
+            "the typed ring has its mail behind it: {text}"
         );
     }
 
