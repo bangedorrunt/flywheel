@@ -4271,7 +4271,7 @@ pub(crate) fn proxy_doorbell_verb(cfg: &Config, verb: &str, extra: &[String]) ->
         .split('/')
         .next()
         .and_then(|h| h.split(':').nth(1))
-        .unwrap_or("18980");
+        .unwrap_or("18080");
     eprintln!("flywheel doorbell: daemon host {url} — proxying `{verb}`");
     let colocated = std::env::current_exe()
         .ok()

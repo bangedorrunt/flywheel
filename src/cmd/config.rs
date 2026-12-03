@@ -104,7 +104,7 @@ pub(crate) const SETTINGS: &[Setting] = &[
     Setting {
         key: "doorbell.url",
         summary: "Doorbell daemon base URL. Leave the [doorbell] section out to run the doorbell inside the process.",
-        default_hint: "unset (embedded). When set, http://127.0.0.1:18980",
+        default_hint: "unset (embedded). When set, http://127.0.0.1:18080",
     },
     Setting {
         key: "agent_mail.name",

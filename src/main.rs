@@ -1073,10 +1073,9 @@ enum Commands {
     /// so "we did not ask" never reads as "we checked and it is fine", and the
     /// deterministic reading always stands beside it.
     StuckVsBusy {
-        /// Doorbell health port. 18980 is this host's launched doorbell; 18080 is
-        /// toron's daemon. They are DIFFERENT services, and reading the wrong one
-        /// yields a plausible empty result rather than an error.
-        #[arg(long, default_value = "18980")]
+        /// Health port. The standalone :18980 doorbell is retired per ADR-0020;
+        /// health is served by toron's daemon on 18080.
+        #[arg(long, default_value = "18080")]
         port: u16,
         /// Report what WOULD be asked and exit, spending no request.
         #[arg(long)]
@@ -11757,8 +11756,8 @@ fn cmd_stuck_vs_busy(port: u16, dry_run: bool) -> anyhow::Result<()> {
         .call()
         .map_err(|e| {
             anyhow::anyhow!(
-                "GET {url}: {e}. If this is a connection refusal, check the PORT: 18980 is \
-             the doorbell and 18080 is toron's daemon."
+                "GET {url}: {e}. If this is a connection refusal, check the PORT: health is \
+             served by toron's daemon on 18080 (standalone :18980 doorbell retired per ADR-0020)."
             )
         })?
         .into_string()

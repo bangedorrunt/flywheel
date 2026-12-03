@@ -1969,7 +1969,9 @@ pub fn resolve_host(
     now: u64,
 ) -> DoorbellHost {
     use doorbell_rt::lease::{deference_decision, live_leases};
-    const DEFAULT_URL: &str = "http://127.0.0.1:18980";
+    // Standalone :18980 doorbell retired per ADR-0020; the toron daemon on
+    // 127.0.0.1:18080 answers health now.
+    const DEFAULT_URL: &str = "http://127.0.0.1:18080";
     let probe = target.and_then(|(_, ws)| {
         live_leases(state_dir, now)
             .into_iter()
