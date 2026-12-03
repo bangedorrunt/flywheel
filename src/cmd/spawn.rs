@@ -1992,9 +1992,13 @@ pub(crate) fn prepare_seat_events_before_launch<C: crate::events_tokens::TokenCl
     );
     let toron_mcp_url =
         normalize_toron_mcp_url(&std::env::var("TORON_MCP_URL").unwrap_or_default());
-    let opencode_plugin_package = crate::harness_registry::opencode_plugin_path(&data_home)
-        .display()
-        .to_string();
+    // bd-34y2b: opencode resolves a bare path as an npm spec and silently
+    // skips the plugin (no load marker), so the package must ride as a
+    // file:// URL for the seat server to load it.
+    let opencode_plugin_package = format!(
+        "file://{}",
+        crate::harness_registry::opencode_plugin_path(&data_home).display()
+    );
     // Live proof only: the gated test exports a directory; fleet seats never
     // see this flag, so no plugin writes a delivery log in normal operation.
     let delivery_log = std::env::var("FLYWHEEL_TEST_DELIVERY_LOG_DIR")
@@ -11132,6 +11136,15 @@ mod prepare_seat_events_tests {
                     .is_some_and(|s| s.ends_with("opencode-mcp-events"))
             })
             .expect("opencode-mcp-events plugin entry");
+        // bd-34y2b: opencode resolves a bare path as an npm spec and silently
+        // skips the plugin (no load marker), so the seat config must carry a
+        // file:// URL for the installed copy.
+        assert!(
+            plugin["package"]
+                .as_str()
+                .is_some_and(|s| s.starts_with("file://")),
+            "seat plugin package must be a file:// URL: {plugin}"
+        );
         let options = &plugin["options"];
         assert_eq!(
             options["servers"]["toron"]["tokenFile"],
