@@ -12403,6 +12403,9 @@ fn arrive_maybe_bind_pane(cfg: &Config, project: &str, pin: &str) {
         Some(pane) => {
             bind_pane_mail_identity(cfg, project, pin, pane, Some(pin));
             eprintln!("arrive bound pane {pane} to {pin} (doorbell can push)");
+            if let Err(e) = state::record_arrived_binding(project, pane, pin) {
+                eprintln!("flywheel: arrive could not record the pane binding for {pin}: {e:#}");
+            }
             if let Some(seat_project) = arrive_rebind_project(state::find_seat_by_pin(pin), pane) {
                 match crate::cmd::swarm::seat_adopt(&seat_project, Some(pin), pane, None) {
                     Ok(()) => eprintln!("arrive moved seat {pin} to pane {pane}"),

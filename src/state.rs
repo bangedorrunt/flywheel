@@ -1110,6 +1110,23 @@ pub fn save_spawn_registry(project: &str, entries: &[SpawnEntry]) -> Result<()> 
     Ok(())
 }
 
+/// bd-dhx1s: record an arrive-bound pane in the spawn registry so
+/// pin-addressed delivery (crew done, send) resolves it like a spawned seat.
+/// crew done/send match named targets through registry-bound panes
+/// (`swarm_targets`); the toron pane-identity bridge alone leaves an
+/// arrive-bound captain unreachable ("no live pane route") and every wake
+/// falls back to mail. Never clobbers an existing row for the pane:
+/// spawned rows carry profile/harness data the bridge does not have.
+pub fn record_arrived_binding(project: &str, pane: &str, pin: &str) -> Result<()> {
+    let current = load_spawn_registry_strict(project).map_err(|e| anyhow::anyhow!("{e}"))?;
+    if current.iter().any(|e| e.pane_id == pane) {
+        return Ok(());
+    }
+    let mut next = current;
+    next.push(SpawnEntry::with_mail_identity(pane, pin, pin));
+    save_spawn_registry(project, &next)
+}
+
 /// Typed spawn-registry failure (bd-lane-a-kernel-honesty-ub2gd): a present
 /// but corrupt registry is a loud error naming the path, never a silent
 /// empty fleet.
@@ -5162,6 +5179,79 @@ mod plan_base_tests {
             "a second ensure_plan rewrote the base under an existing id"
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod arrived_binding_tests {
+    use super::{load_spawn_registry, record_arrived_binding, spawn_registry_file};
+
+    fn unique_project(tag: &str) -> String {
+        format!("arrive-bind-{tag}-{}", std::process::id())
+    }
+
+    /// bd-dhx1s: an arrive-bound pane lands in the spawn registry so
+    /// pin-addressed delivery (crew done, send) resolves it like a spawned
+    /// seat. Without the row, `swarm_targets` filters the pane out and the
+    /// wake falls back to mail ("no live pane route").
+    #[test]
+    fn arrive_binding_adds_a_row_for_a_new_pane() {
+        let _g = crate::config::test_state_home();
+        let project = unique_project("new");
+        record_arrived_binding(&project, "block:cap", "AmberRidge").expect("record");
+        let rows = load_spawn_registry(&project);
+        assert_eq!(rows.len(), 1, "one row for the arrived pane: {rows:?}");
+        assert_eq!(rows[0].pane_id, "block:cap");
+        assert_eq!(rows[0].mail_identity.as_deref(), Some("AmberRidge"));
+        // Idempotent re-arrive: no duplicate row.
+        record_arrived_binding(&project, "block:cap", "AmberRidge").expect("re-record");
+        assert_eq!(
+            load_spawn_registry(&project).len(),
+            1,
+            "a second arrive must not duplicate the row"
+        );
+    }
+
+    /// A spawned row carries profile/harness data the bridge does not have;
+    /// re-binding the same pane must keep it intact, never overwrite it with
+    /// a bare row.
+    #[test]
+    fn arrive_binding_never_clobbers_a_spawned_row() {
+        use super::SpawnEntry;
+        let _g = crate::config::test_state_home();
+        let project = unique_project("spawned");
+        let mut spawned =
+            SpawnEntry::with_mail_identity("block:crew", "flywheel-x-oc", "GrayBluff");
+        spawned.profile = Some("coder".to_string());
+        spawned.harness = Some("opencode".to_string());
+        super::save_spawn_registry(&project, &[spawned.clone()]).expect("seed");
+        record_arrived_binding(&project, "block:crew", "GrayBluff").expect("re-bind");
+        let rows = load_spawn_registry(&project);
+        assert_eq!(rows.len(), 1, "still exactly one row: {rows:?}");
+        assert_eq!(rows[0], spawned, "the spawned row must survive intact");
+    }
+
+    /// A corrupt registry is a loud error and the file is left untouched —
+    /// arrive must never silently replace evidence with an empty fleet.
+    #[test]
+    fn arrive_binding_fails_loud_on_corrupt_registry() {
+        let _g = crate::config::test_state_home();
+        let project = unique_project("corrupt");
+        let path = spawn_registry_file(&project);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(&path, "{not json").unwrap();
+        let before = std::fs::read(&path).unwrap();
+        assert!(
+            record_arrived_binding(&project, "block:x", "GrayBluff").is_err(),
+            "a corrupt registry must fail loud"
+        );
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            before,
+            "a failed record must not touch the file"
+        );
     }
 }
 
