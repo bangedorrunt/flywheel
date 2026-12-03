@@ -1533,9 +1533,18 @@ pub fn take_deferred_wakes_after(
                     v.get("line").and_then(|l| l.as_str()),
                 ) {
                     let mail = DeferredMailRef::from_row(&v);
+                    // bd-gkuf1: the handoff row carries the mail id as `id`
+                    // (append writes no `event_id`); without this fallback every
+                    // deferral loses its identity and the expiry dedupe can
+                    // never match it. One crew done, one ring.
                     let event_id = v
                         .get("event_id")
                         .and_then(|e| e.as_str())
+                        .or_else(|| {
+                            v.get("id")
+                                .and_then(|e| e.as_str())
+                                .filter(|id| !id.is_empty())
+                        })
                         .map(str::to_string);
                     let verb = v.get("verb").and_then(|e| e.as_str()).map(str::to_string);
                     let answer = cursor(pin);
@@ -3532,6 +3541,37 @@ mod tests {
         assert_eq!(
             taken[0].3.id, "rumor-a",
             "the mail id survives the round trip"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// bd-gkuf1: the handoff row carries the mail id as `id`, but the take
+    /// only reads `event_id` — so every crew-done deferral loses its identity
+    /// and the expiry dedupe can never match it. One crew done, one ring.
+    #[test]
+    fn take_maps_the_handoff_mail_id_to_the_wake_event_id() {
+        let dir = std::env::temp_dir().join(format!("fw-take-id-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let hosted: std::collections::BTreeSet<String> =
+            ["BlueRidge".to_string()].into_iter().collect();
+        super::append_deferred_wake_with_mail(
+            &dir,
+            "flywheel",
+            "BlueRidge",
+            &deferred_wake_line(),
+            &super::DeferredMailRef {
+                created_us: Some(10),
+                id: "rumor-a".into(),
+            },
+            None,
+        )
+        .expect("record");
+        let taken = super::take_deferred_wakes_after(&dir, "flywheel", &hosted, &|_pin| None);
+        assert_eq!(taken.len(), 1, "the wake must be taken");
+        assert_eq!(
+            taken[0].2.as_deref(),
+            Some("rumor-a"),
+            "the take must carry the mail id as the wake event id: {taken:?}"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

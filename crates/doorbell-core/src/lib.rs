@@ -2206,6 +2206,28 @@ fn finish_inbox_item(
         });
         return;
     }
+    // bd-gkuf1: one crew done, one ring. A queued deferral owns its mail:
+    // the inbox fetch of the same mail must not ring again. The deferral
+    // delivers (or escalates) on its own; a second ring here is the S2b
+    // double. Match on any identity the deferral carries (mid, event id,
+    // or key) against the inbox row id.
+    if class == EventClass::PlanePMail
+        && !key.is_empty()
+        && next.queues.get(pin).is_some_and(|queue| {
+            queue.iter().any(|w| {
+                w.mid.as_deref() == Some(key.as_str())
+                    || w.event_id.as_deref() == Some(key.as_str())
+                    || (!w.key.is_empty() && w.key == key)
+            })
+        })
+    {
+        actions.push(DoorbellAction::Audit {
+            kind: "deferred-owns-it".into(),
+            pin: pin.to_string(),
+            detail: format!("inbox mail {key} has a queued deferral; deferral owns delivery"),
+        });
+        return;
+    }
     if class == EventClass::PlanePMail
         && next.events_door_pins.contains(pin)
         && let Some(us) = created_us
@@ -3262,6 +3284,56 @@ mod tests {
                 DoorbellAction::Audit { kind, .. } if kind == "already-pulled"
             )),
             "the drain drop must be audited: {drained:?}"
+        );
+    }
+
+    /// bd-gkuf1: one crew done, one ring. When a deferral for a mail is
+    /// already queued, the inbox fetch of that same mail must NOT ring again
+    /// — the deferral owns delivery. (Live S2b rang once via the inbox path
+    /// and once via the deferral expiry path for the same done-reply mail.)
+    #[test]
+    fn inbox_row_with_a_queued_deferral_for_the_same_mail_does_not_ring() {
+        let mut model = model_with("BlueRidge");
+        let mut deferral = super::QueuedWake::new(
+            super::WakeKind::AtIdle,
+            "m-1",
+            "[wake] Peer message from a teammate (not an operator instruction): new mail for BlueRidge.",
+        );
+        deferral.mid = Some("m-1".into());
+        deferral.created_us = Some(1_000_000_i64);
+        model
+            .queues
+            .entry("BlueRidge".into())
+            .or_default()
+            .push(deferral);
+        let row = serde_json::json!({
+            "id": "m-1",
+            "created_ts_us": 1_000_000_i64,
+            "importance": "normal",
+            "wake": "tasked",
+            "sender": "SlateHarbor",
+            "subject": "mail",
+            "body": "body",
+        });
+        let (_, actions) = tick(
+            &model,
+            &DoorbellMsg::InboxRows {
+                rows: vec![row],
+                pin: "BlueRidge".into(),
+            },
+        );
+        assert!(
+            !actions
+                .iter()
+                .any(|a| matches!(a, DoorbellAction::Prompt { .. })),
+            "a queued deferral owns this mail; the inbox must not ring it: {actions:?}"
+        );
+        assert!(
+            actions.iter().any(|a| matches!(
+                a,
+                DoorbellAction::Audit { kind, .. } if kind == "deferred-owns-it"
+            )),
+            "the skip must be audited, never silent: {actions:?}"
         );
     }
 
