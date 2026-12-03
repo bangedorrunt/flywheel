@@ -546,6 +546,28 @@ fn run_ok_logged(cmd: &mut Command, label: &str, tail_lines: usize) -> Vec<u8> {
     out.stdout
 }
 
+/// Run, always log the tail of COMBINED output, and return the combined text:
+/// spawn warns on stderr ("not ready within 90s", "no mail identity") while
+/// exiting 0, so a stdout-only tail hides the reason a seat never shows.
+fn run_ok_combined(cmd: &mut Command, label: &str, tail_lines: usize) -> String {
+    let out = cmd
+        .output()
+        .unwrap_or_else(|e| panic!("{label}: failed to execute: {e}"));
+    let combined = output_text(&out);
+    let tail: Vec<&str> = combined.lines().rev().take(tail_lines).collect();
+    eprintln!(
+        "--- {label} (exit {}) tail ---\n{}\n--- end ---",
+        out.status,
+        tail.into_iter().rev().collect::<Vec<_>>().join("\n")
+    );
+    assert!(
+        out.status.success(),
+        "{label}: exited {}:\n{combined}",
+        out.status
+    );
+    combined
+}
+
 /// Raw `swarm status` output without failing: the wait loop needs the JSON
 /// even when the command errors, so the timeout panic can print it.
 fn swarm_status_raw(env: &MatrixEnv) -> Option<String> {
@@ -556,6 +578,39 @@ fn swarm_status_raw(env: &MatrixEnv) -> Option<String> {
     out.status
         .success()
         .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// Compact one-line summary of EVERY swarm row (pin:harness:status), so a
+/// timeout message tells a missing seat from a wrong-harness or busy one.
+fn seat_summaries(rows: &[serde_json::Value]) -> Vec<String> {
+    rows.iter()
+        .map(|s| {
+            format!(
+                "{}:{}:{}",
+                s.get("pin")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("?"),
+                s.get("harness")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("?"),
+                s.get("status")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("?")
+            )
+        })
+        .collect()
+}
+
+/// Swarm seat rows from raw `swarm status --json` output (empty on garbage).
+fn swarm_rows(raw: &str) -> Vec<serde_json::Value> {
+    serde_json::from_str::<serde_json::Value>(raw)
+        .ok()
+        .and_then(|doc| {
+            doc.get("seats")
+                .and_then(serde_json::Value::as_array)
+                .cloned()
+        })
+        .unwrap_or_default()
 }
 
 /// Pure readiness check over swarm seat rows: at least `want` opencode
@@ -642,7 +697,7 @@ fn provision(env: MatrixEnv) -> MatrixWorld {
     // warn-and-continue, which leaves the alias vacant for the first seat.
     enforce_captain_alias(&env, &capt_pin);
 
-    let spawn_out = run_ok(
+    let spawn_combined = run_ok_combined(
         Command::new(&env.flywheel_bin)
             .env("FLYWHEEL_TEST_DELIVERY_LOG_DIR", &delivery_dir)
             .args([
@@ -656,9 +711,9 @@ fn provision(env: MatrixEnv) -> MatrixWorld {
                 "--yes",
             ]),
         "flywheel spawn two opencode crews",
+        15,
     );
-    let spawn_tail = String::from_utf8_lossy(&spawn_out);
-    let spawn_tail: String = spawn_tail
+    let spawn_tail: String = spawn_combined
         .lines()
         .rev()
         .take(15)
@@ -673,36 +728,58 @@ fn provision(env: MatrixEnv) -> MatrixWorld {
     // never pass. Enforce (reset via the same fold arrive uses) and re-read.
     enforce_captain_alias(&env, &capt_pin);
 
+    // Fail fast when a seat never made the registry: without this the idle
+    // wait below burns 240s on a spawn-structure problem while the spawn
+    // evidence scrolls away. Any status counts here; idle comes next.
+    const SEAT_EXIST: Duration = Duration::from_secs(90);
+    let mut last_raw = String::new();
+    let exist_deadline = Instant::now() + SEAT_EXIST;
+    loop {
+        if let Some(raw) = swarm_status_raw(&env) {
+            last_raw = raw.clone();
+            let listed = swarm_rows(&raw)
+                .iter()
+                .filter(|s| {
+                    s.get("harness").and_then(serde_json::Value::as_str) == Some("opencode")
+                })
+                .count();
+            if listed >= 2 {
+                break;
+            }
+        }
+        if Instant::now() >= exist_deadline {
+            panic!(
+                "spawned seats never listed: fewer than 2 opencode rows in swarm status within {SEAT_EXIST:?}; rows: {:?}\nseats JSON: {last_raw}\nspawn tail:\n{spawn_tail}",
+                seat_summaries(&swarm_rows(&last_raw)),
+            );
+        }
+        std::thread::sleep(Duration::from_secs(10));
+    }
+
     let mut pins: Vec<String> = Vec::new();
     let deadline = Instant::now() + SEAT_SETTLE;
-    let mut last_raw = String::new();
     let (crew_a_pin, crew_b_pin) = loop {
         if let Some(raw) = swarm_status_raw(&env) {
             last_raw = raw.clone();
-            if let Ok(doc) = serde_json::from_str::<serde_json::Value>(&raw) {
-                let rows: Vec<serde_json::Value> = doc
-                    .get("seats")
-                    .and_then(serde_json::Value::as_array)
-                    .cloned()
-                    .unwrap_or_default();
-                let (ready, _) = seats_all_idle(&rows, 2);
-                if ready {
-                    let oc: Vec<serde_json::Value> = rows
-                        .into_iter()
-                        .filter(|s| {
-                            s.get("harness").and_then(serde_json::Value::as_str) == Some("opencode")
-                        })
-                        .collect();
-                    let (a_pin, _) = seat_pin_pane(&oc[0]);
-                    let (b_pin, _) = seat_pin_pane(&oc[1]);
-                    pins.extend([a_pin.clone(), b_pin.clone()]);
-                    break (a_pin, b_pin);
-                }
+            let rows = swarm_rows(&raw);
+            let (ready, _) = seats_all_idle(&rows, 2);
+            if ready {
+                let oc: Vec<serde_json::Value> = rows
+                    .into_iter()
+                    .filter(|s| {
+                        s.get("harness").and_then(serde_json::Value::as_str) == Some("opencode")
+                    })
+                    .collect();
+                let (a_pin, _) = seat_pin_pane(&oc[0]);
+                let (b_pin, _) = seat_pin_pane(&oc[1]);
+                pins.extend([a_pin.clone(), b_pin.clone()]);
+                break (a_pin, b_pin);
             }
         }
         if Instant::now() >= deadline {
             panic!(
-                "two opencode seats never both read idle|done within {SEAT_SETTLE:?}; last swarm view: {last_raw}\nspawn tail:\n{spawn_tail}"
+                "two opencode seats never both read idle|done within {SEAT_SETTLE:?}; rows: {:?}\nseats JSON: {last_raw}\nspawn tail:\n{spawn_tail}",
+                seat_summaries(&swarm_rows(&last_raw)),
             );
         }
         std::thread::sleep(Duration::from_secs(10));
@@ -1932,7 +2009,10 @@ fn live_comms_matrix_s2_through_s10() {
 
 #[cfg(test)]
 mod matrix_unit_tests {
-    use super::{find_journal_for_pin, parse_brief_id, seats_all_idle, slice_rings_for_pin};
+    use super::{
+        find_journal_for_pin, parse_brief_id, seat_summaries, seats_all_idle, slice_rings_for_pin,
+        swarm_rows,
+    };
     use std::time::Duration;
 
     const RING_ROW: &str = r#"{"actions":[{"Audit":{"detail":{"id":"evt-1"},"kind":"deferred_ack_expired"}},{"Prompt":{"line":"[wake] hello","pin":"GrayBluff"}}],"executed":{"stage":"sweep"},"msg":{"rt_kind":"Sweep"}}"#;
@@ -1972,6 +2052,27 @@ mod matrix_unit_tests {
         let (ready, states) = seats_all_idle(&one_missing, 2);
         assert!(!ready, "a missing seat must not read ready");
         assert_eq!(states, vec!["A:idle".to_string()]);
+    }
+
+    #[test]
+    fn summaries_name_every_row_and_rows_parse_from_swarm_json() {
+        let rows = vec![
+            serde_json::json!({"pin": "A", "harness": "opencode", "status": "idle"}),
+            serde_json::json!({"pin": "B", "harness": "shell", "status": "working"}),
+            serde_json::json!({"pin": "C"}),
+        ];
+        assert_eq!(
+            seat_summaries(&rows),
+            vec![
+                "A:opencode:idle".to_string(),
+                "B:shell:working".to_string(),
+                "C:?:?".to_string(),
+            ]
+        );
+        let raw = r#"{"schema":"flywheel-seats.v1","seats":[{"pin":"A"}]}"#;
+        assert_eq!(swarm_rows(raw).len(), 1);
+        assert!(swarm_rows("not json").is_empty());
+        assert!(swarm_rows(r#"{"seats":null}"#).is_empty());
     }
 
     #[test]
