@@ -111,6 +111,152 @@ pub(crate) fn refuse_untrusted_claude_seats(dir: &Path, items: &[crate::SpawnIte
     }
     Ok(())
 }
+
+/// Grok stops at an interactive browser sign-in screen when it has no auth;
+/// the seat then sits rex-Blocked until the add wait burns out. Refuse the
+/// add up front with the fix instead.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum GrokAuthRefusal {
+    NotSignedIn { detail: String },
+    ProbeFailed { detail: String },
+}
+
+impl std::fmt::Display for GrokAuthRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotSignedIn { .. } => write!(
+                f,
+                "grok add refused: the grok CLI is not signed in, so the seat would sit \
+                 Blocked on a browser sign-in screen; run `grok login` (headless: \
+                 `grok login --device-code`) or set XAI_API_KEY, then add again"
+            ),
+            Self::ProbeFailed { detail } => write!(
+                f,
+                "grok add refused: could not probe grok auth ({detail}); sign in with \
+                 `grok login` or set XAI_API_KEY, then add again"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for GrokAuthRefusal {}
+
+/// Pure: does this `grok models` output prove a signed-in grok? The CLI
+/// prints a `not authenticated` notice and still exits 0, so the text —
+/// not the status — is the signal.
+fn grok_models_output_is_authed(output: &str) -> bool {
+    !output.to_lowercase().contains("not authenticated")
+}
+
+/// Probe grok auth without spending a model call. `XAI_API_KEY` is grok's
+/// documented headless auth; when set, the CLI needs no login screen.
+pub(crate) fn check_grok_auth(grok_bin: &str) -> std::result::Result<(), GrokAuthRefusal> {
+    if std::env::var("XAI_API_KEY")
+        .ok()
+        .is_some_and(|v| !v.trim().is_empty())
+    {
+        return Ok(());
+    }
+    let out = doorbell_rt::file_host::run_cli(grok_bin, &["models"], 30).ok_or_else(|| {
+        GrokAuthRefusal::ProbeFailed {
+            detail: format!("{grok_bin} models did not answer within 30s"),
+        }
+    })?;
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    if grok_models_output_is_authed(&text) {
+        return Ok(());
+    }
+    let detail = text
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("no output")
+        .to_string();
+    Err(GrokAuthRefusal::NotSignedIn { detail })
+}
+
+/// Pure: is a grok seat anywhere in this add plan (`--gk N` or a kind that
+/// resolves to grok)?
+fn plan_includes_grok(
+    counts: &crate::AgentCounts,
+    kinds: &[(String, u32)],
+    resolve: impl Fn(&str) -> String,
+) -> bool {
+    counts.gk.is_some_and(|n| n > 0)
+        || kinds
+            .iter()
+            .any(|(short, n)| *n > 0 && resolve(short) == "grok")
+}
+
+#[cfg(test)]
+mod grok_auth_tests {
+    use super::GrokAuthRefusal;
+    use super::{check_grok_auth, grok_models_output_is_authed, plan_includes_grok};
+
+    fn counts(gk: Option<u32>) -> crate::AgentCounts {
+        crate::AgentCounts {
+            oc: None,
+            pi: None,
+            gk,
+        }
+    }
+
+    #[test]
+    fn models_notice_means_no_auth() {
+        assert!(!grok_models_output_is_authed(
+            "You are not authenticated.\n\nAvailable models:\n  * grok-4.6 (default)\n"
+        ));
+        assert!(grok_models_output_is_authed(
+            "Available models:\n  * grok-4.6 (default)\n"
+        ));
+    }
+
+    #[test]
+    fn refusal_names_the_fix() {
+        let msg = GrokAuthRefusal::NotSignedIn { detail: "x".into() }.to_string();
+        assert!(msg.contains("grok login"), "names the fix: {msg}");
+    }
+
+    #[test]
+    fn unauthenticated_grok_bin_is_refused() {
+        let dir = std::env::temp_dir().join(format!("grok-auth-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("scratch");
+        let stub = dir.join("grok");
+        std::fs::write(&stub, "#!/bin/sh\necho 'You are not authenticated.'\n").expect("stub");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        }
+        let err = check_grok_auth(&stub.to_string_lossy()).expect_err("stub is not signed in");
+        assert_eq!(
+            err,
+            GrokAuthRefusal::NotSignedIn {
+                detail: "You are not authenticated.".into()
+            }
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn plan_scan_finds_grok_seats() {
+        let id = |s: &str| s.to_string();
+        assert!(plan_includes_grok(&counts(Some(1)), &[], id));
+        assert!(!plan_includes_grok(&counts(None), &[], id));
+        assert!(plan_includes_grok(&counts(None), &[("grok".into(), 1)], id));
+        assert!(plan_includes_grok(
+            &counts(None),
+            &[("gk".into(), 2)],
+            |s| { if s == "gk" { "grok".into() } else { s.into() } }
+        ));
+        assert!(!plan_includes_grok(&counts(None), &[("oc".into(), 1)], id));
+    }
+}
 #[cfg(test)]
 use crate::uncommitted_decision_docs;
 use crate::{
@@ -489,6 +635,11 @@ pub(crate) fn cmd_add(cfg: &Config, project: &str, opts: AddOpts) -> Result<()> 
     let _ = &assign;
     // A mutating door must not pave over a corrupt fleet: refuse first.
     state::load_spawn_registry_strict(project).map_err(|e| anyhow!("{e}"))?;
+    // Grok with no auth sits Blocked on a browser sign-in screen until the
+    // add wait burns out (bd-i4p0s). Refuse fast with the fix instead.
+    if plan_includes_grok(counts, kinds, |s| cfg.resolve_kind(s)) {
+        check_grok_auth("grok").map_err(|e| anyhow!("{e}"))?;
+    }
     // One plane resolution for the whole door, with spawn's guard: a typo'd
     // backend refuses before any side effect (the hc arm below dials the
     // socket directly, bypassing the factory), and an explicit rex pin with no
