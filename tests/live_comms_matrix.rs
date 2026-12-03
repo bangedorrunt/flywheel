@@ -447,6 +447,50 @@ fn seat_pin_pane(row: &serde_json::Value) -> (String, String) {
     (pin, pane)
 }
 
+/// Raw `swarm status` output without failing: the wait loop needs the JSON
+/// even when the command errors, so the timeout panic can print it.
+fn swarm_status_raw(env: &MatrixEnv) -> Option<String> {
+    let out = Command::new(&env.flywheel_bin)
+        .args(["swarm", "status", &env.project, "--json"])
+        .output()
+        .ok()?;
+    out.status
+        .success()
+        .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// Pure readiness check over swarm seat rows: at least `want` opencode
+/// seats, all idle|done. Returns (ready, per-seat "pin:status" lines for the
+/// timeout message, so a missing seat and a busy seat read differently).
+fn seats_all_idle(rows: &[serde_json::Value], want: usize) -> (bool, Vec<String>) {
+    let oc: Vec<&serde_json::Value> = rows
+        .iter()
+        .filter(|s| s.get("harness").and_then(serde_json::Value::as_str) == Some("opencode"))
+        .collect();
+    let states: Vec<String> = oc
+        .iter()
+        .map(|s| {
+            format!(
+                "{}:{}",
+                s.get("pin")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("?"),
+                s.get("status")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("?")
+            )
+        })
+        .collect();
+    let ready = oc.len() >= want
+        && oc.iter().all(|s| {
+            matches!(
+                s.get("status").and_then(serde_json::Value::as_str),
+                Some("idle" | "done")
+            )
+        });
+    (ready, states)
+}
+
 /// Provision: two opencode crew seats, a shell captain seat in a second
 /// session (bound by arrive + captain alias), and a shell busy seat in a
 /// third session (bound by arrive). Waits every pane to idle|done.
@@ -487,7 +531,7 @@ fn provision(env: MatrixEnv) -> MatrixWorld {
         "flywheel arrive binds the captain shell pane",
     );
 
-    run_ok(
+    let spawn_out = run_ok(
         Command::new(&env.flywheel_bin)
             .env("FLYWHEEL_TEST_DELIVERY_LOG_DIR", &delivery_dir)
             .args([
@@ -502,44 +546,52 @@ fn provision(env: MatrixEnv) -> MatrixWorld {
             ]),
         "flywheel spawn two opencode crews",
     );
+    let spawn_tail = String::from_utf8_lossy(&spawn_out);
+    let spawn_tail: String = spawn_tail
+        .lines()
+        .rev()
+        .take(15)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    // The alias must survive provisioning: swarm status filters the captain
+    // pin, so a clobbered alias hides a crew seat and the wait below can
+    // never pass. Enforce (reset via the same fold arrive uses) and re-read.
+    enforce_captain_alias(&env);
 
     let mut pins: Vec<String> = Vec::new();
     let deadline = Instant::now() + SEAT_SETTLE;
+    let mut last_raw = String::new();
     let (crew_a_pin, crew_a_pane, crew_b_pin, crew_b_pane) = loop {
-        let oc: Vec<serde_json::Value> = swarm_seats(&env)
-            .into_iter()
-            .filter(|s| s.get("harness").and_then(serde_json::Value::as_str) == Some("opencode"))
-            .collect();
-        let states: Vec<String> = oc
-            .iter()
-            .map(|s| {
-                format!(
-                    "{}:{}",
-                    s.get("pin")
-                        .and_then(serde_json::Value::as_str)
-                        .unwrap_or("?"),
-                    s.get("status")
-                        .and_then(serde_json::Value::as_str)
-                        .unwrap_or("?")
-                )
-            })
-            .collect();
-        if oc.len() >= 2
-            && oc.iter().all(|s| {
-                matches!(
-                    s.get("status").and_then(serde_json::Value::as_str),
-                    Some("idle" | "done")
-                )
-            })
-        {
-            let (a_pin, a_pane) = seat_pin_pane(&oc[0]);
-            let (b_pin, b_pane) = seat_pin_pane(&oc[1]);
-            pins.extend([a_pin.clone(), b_pin.clone()]);
-            break (a_pin, a_pane, b_pin, b_pane);
+        if let Some(raw) = swarm_status_raw(&env) {
+            last_raw = raw.clone();
+            if let Ok(doc) = serde_json::from_str::<serde_json::Value>(&raw) {
+                let rows: Vec<serde_json::Value> = doc
+                    .get("seats")
+                    .and_then(serde_json::Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                let (ready, _) = seats_all_idle(&rows, 2);
+                if ready {
+                    let oc: Vec<serde_json::Value> = rows
+                        .into_iter()
+                        .filter(|s| {
+                            s.get("harness").and_then(serde_json::Value::as_str) == Some("opencode")
+                        })
+                        .collect();
+                    let (a_pin, a_pane) = seat_pin_pane(&oc[0]);
+                    let (b_pin, b_pane) = seat_pin_pane(&oc[1]);
+                    pins.extend([a_pin.clone(), b_pin.clone()]);
+                    break (a_pin, a_pane, b_pin, b_pane);
+                }
+            }
         }
         if Instant::now() >= deadline {
             panic!(
-                "two opencode seats never both read idle|done within {SEAT_SETTLE:?}; last swarm view: {states:?}"
+                "two opencode seats never both read idle|done within {SEAT_SETTLE:?}; last swarm view: {last_raw}\nspawn tail:\n{spawn_tail}"
             );
         }
         std::thread::sleep(Duration::from_secs(10));
@@ -701,6 +753,11 @@ fn assert_still(count: usize, journal: &Path, pin: &str, start_idx: usize, label
 
 fn s2_crew_done_wakes_captain_once(world: &MatrixWorld) {
     let env = &world.env;
+    assert_eq!(
+        captain_alias(env),
+        CAPT_PIN,
+        "S2: crew done must wake the shell captain, not whoever holds the alias"
+    );
     let marker = format!("matrix-s2-{}", std::process::id());
     let brief = crew_prompt(env, CAPT_PIN, &world.crew_a_pin, &marker);
     let start = journal_lines_checked(&world.capt_journal, CAPT_PIN).len();
@@ -949,6 +1006,31 @@ fn captain_alias(env: &MatrixEnv) -> String {
         }
     }
     panic!("S10: cannot read the captain alias from: {text}");
+}
+
+/// The alias is load-bearing: swarm status filters the captain pin and crew
+/// done wakes whoever holds it. Verify it names the shell captain, resetting
+/// it through the same fold arrive uses when something else took it.
+fn enforce_captain_alias(env: &MatrixEnv) {
+    if captain_alias(env).as_str() == CAPT_PIN {
+        return;
+    }
+    run_ok(
+        Command::new(&env.toron_bin).args([
+            "contact",
+            "captain",
+            "--project",
+            &env.project,
+            "--pin",
+            CAPT_PIN,
+        ]),
+        "toron contact captain resets the alias",
+    );
+    assert_eq!(
+        captain_alias(env),
+        CAPT_PIN,
+        "the captain alias will not stick to {CAPT_PIN}"
+    );
 }
 
 fn s10_add_mints_fresh_pin_and_arrive_keeps_alias(world: &MatrixWorld) {
@@ -1647,7 +1729,7 @@ fn live_comms_matrix_s2_through_s10() {
 
 #[cfg(test)]
 mod matrix_unit_tests {
-    use super::{parse_brief_id, slice_rings_for_pin, workspace_for_pane};
+    use super::{parse_brief_id, seats_all_idle, slice_rings_for_pin, workspace_for_pane};
 
     const RING_ROW: &str = r#"{"actions":[{"Audit":{"detail":{"id":"evt-1"},"kind":"deferred_ack_expired"}},{"Prompt":{"line":"[wake] hello","pin":"GrayBluff"}}],"executed":{"stage":"sweep"},"msg":{"rt_kind":"Sweep"}}"#;
     const OTHER_ROW: &str = r#"{"actions":[{"Prompt":{"line":"[wake] hello","pin":"OtherPin"}}],"executed":{"stage":"sweep"},"msg":{"rt_kind":"Sweep"}}"#;
@@ -1660,6 +1742,32 @@ mod matrix_unit_tests {
         );
         assert_eq!(parse_brief_id("no brief here"), None);
         assert_eq!(parse_brief_id("Brief id:   \n"), None);
+    }
+
+    fn row(pin: &str, status: &str) -> serde_json::Value {
+        serde_json::json!({"pin": pin, "harness": "opencode", "status": status})
+    }
+
+    #[test]
+    fn idle_check_needs_two_idle_seats_and_names_them() {
+        let both_idle = vec![row("A", "idle"), row("B", "done")];
+        let (ready, states) = seats_all_idle(&both_idle, 2);
+        assert!(ready);
+        assert_eq!(states, vec!["A:idle".to_string(), "B:done".to_string()]);
+
+        let one_busy = vec![row("A", "idle"), row("B", "working")];
+        let (ready, states) = seats_all_idle(&one_busy, 2);
+        assert!(!ready);
+        assert_eq!(
+            states.len(),
+            2,
+            "a busy seat must still be listed: {states:?}"
+        );
+
+        let one_missing = vec![row("A", "idle")];
+        let (ready, states) = seats_all_idle(&one_missing, 2);
+        assert!(!ready, "a missing seat must not read ready");
+        assert_eq!(states, vec!["A:idle".to_string()]);
     }
 
     #[test]
