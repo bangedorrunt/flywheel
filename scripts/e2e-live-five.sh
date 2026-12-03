@@ -282,9 +282,10 @@ export FLYWHEEL_LIVE_BLOCK="$BLOCK_ID"
 export FLYWHEEL_LIVE_PIN="$PIN"
 export FLYWHEEL_LIVE_PROJECT="$PROJECT"
 export FLYWHEEL_LIVE_AS="$AS"
-# bd-znczi: the events-delivery witness reads the doorbell's per-pin events
-# journal and ring journal from the daemon state dir (toron-core's state_dir).
-export FLYWHEEL_LIVE_STATE_DIR="${FLYWHEEL_LIVE_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/toron}"
+# bd-dhx1s: the seat plugin state and the doorbell journals both live under
+# the flywheel state dir (config::state_dir). Pointing this at the toron
+# daemon dir makes every seat_dir/journal lookup miss.
+export FLYWHEEL_LIVE_STATE_DIR="${FLYWHEEL_LIVE_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/flywheel}"
 export TORON_BIN
 
 # bd-oo7zi: the operator-typing guard needs a REAL harness pane: a bare zsh box

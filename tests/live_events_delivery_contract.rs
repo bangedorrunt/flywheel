@@ -90,3 +90,27 @@ fn live_comms_matrix_is_gated_and_every_test_is_ignored() {
 fn e2e_live_five_runs_the_comms_matrix_witness() {
     assert_runner_lists("tests/live_comms_matrix.rs");
 }
+
+/// bd-dhx1s: the seat plugin state and the doorbell journals both live under
+/// the flywheel state dir. A default pointing at the toron dir makes every
+/// seat_dir/journal lookup miss (delivery opencode_inline leg).
+#[test]
+fn live_state_dir_defaults_to_the_flywheel_state_dir() {
+    let runner = std::fs::read_to_string(format!("{}/scripts/e2e-live-five.sh", root()))
+        .expect("scripts/e2e-live-five.sh");
+    let line = runner
+        .lines()
+        .find(|line| {
+            line.trim_start()
+                .starts_with("export FLYWHEEL_LIVE_STATE_DIR=")
+        })
+        .expect("the runner must default FLYWHEEL_LIVE_STATE_DIR");
+    assert!(
+        !line.contains("/toron\"") && !line.contains("/toron}"),
+        "FLYWHEEL_LIVE_STATE_DIR must not default to the toron state dir: {line}"
+    );
+    assert!(
+        line.contains("flywheel"),
+        "FLYWHEEL_LIVE_STATE_DIR must default to the flywheel state dir: {line}"
+    );
+}

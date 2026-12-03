@@ -466,6 +466,27 @@ fn provision(env: MatrixEnv) -> MatrixWorld {
         Command::new(&env.flywheel_bin).args(["init", &env.project]),
         "flywheel init matrix project",
     );
+
+    // Pin the captain alias BEFORE spawning crews: with no alias the first
+    // spawned seat becomes captain and swarm status filters it out, so a
+    // seat count off swarm status can never reach two (bd-dhx1s gate).
+    let (_capt_session, capt_block) = rex_session(&capt_session_label);
+    run_ok(
+        Command::new(&env.flywheel_bin)
+            .args([
+                "arrive",
+                &env.project,
+                "--captain",
+                CAPT_PIN,
+                "--as",
+                CAPT_PIN,
+                "--skip-preflight",
+            ])
+            .env("REX_BLOCK", &capt_block)
+            .env("AGENT_NAME", CAPT_PIN),
+        "flywheel arrive binds the captain shell pane",
+    );
+
     run_ok(
         Command::new(&env.flywheel_bin)
             .env("FLYWHEEL_TEST_DELIVERY_LOG_DIR", &delivery_dir)
@@ -489,6 +510,20 @@ fn provision(env: MatrixEnv) -> MatrixWorld {
             .into_iter()
             .filter(|s| s.get("harness").and_then(serde_json::Value::as_str) == Some("opencode"))
             .collect();
+        let states: Vec<String> = oc
+            .iter()
+            .map(|s| {
+                format!(
+                    "{}:{}",
+                    s.get("pin")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("?"),
+                    s.get("status")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("?")
+                )
+            })
+            .collect();
         if oc.len() >= 2
             && oc.iter().all(|s| {
                 matches!(
@@ -503,27 +538,12 @@ fn provision(env: MatrixEnv) -> MatrixWorld {
             break (a_pin, a_pane, b_pin, b_pane);
         }
         if Instant::now() >= deadline {
-            panic!("two opencode seats never both read idle|done within {SEAT_SETTLE:?}");
+            panic!(
+                "two opencode seats never both read idle|done within {SEAT_SETTLE:?}; last swarm view: {states:?}"
+            );
         }
         std::thread::sleep(Duration::from_secs(10));
     };
-
-    let (_capt_session, capt_block) = rex_session(&capt_session_label);
-    run_ok(
-        Command::new(&env.flywheel_bin)
-            .args([
-                "arrive",
-                &env.project,
-                "--captain",
-                CAPT_PIN,
-                "--as",
-                CAPT_PIN,
-                "--skip-preflight",
-            ])
-            .env("REX_BLOCK", &capt_block)
-            .env("AGENT_NAME", CAPT_PIN),
-        "flywheel arrive binds the captain shell pane",
-    );
 
     let (_busy_session, busy_block) = rex_session(&busy_session_label);
     run_ok(
@@ -938,21 +958,13 @@ fn s10_add_mints_fresh_pin_and_arrive_keeps_alias(world: &MatrixWorld) {
         .filter_map(|s| s.get("pin").and_then(serde_json::Value::as_str))
         .map(str::to_string)
         .collect();
-    assert!(
-        before.contains(CAPT_PIN),
-        "S10: the captain alias pin must be a known pin before add"
+    assert_eq!(
+        captain_alias(env),
+        CAPT_PIN,
+        "S10: the captain alias must name the shell captain before add"
     );
     run_ok(
-        Command::new(&env.flywheel_bin).args([
-            "add",
-            &env.project,
-            "--kind",
-            "opencode=1",
-            "--model",
-            "harness-default",
-            "--escape",
-            "--yes",
-        ]),
+        Command::new(&env.flywheel_bin).args(["add", "--kind", "opencode=1", &env.project]),
         "flywheel add a third crew seat",
     );
     let deadline = Instant::now() + SEAT_SETTLE;
