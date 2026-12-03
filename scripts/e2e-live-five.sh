@@ -123,6 +123,7 @@ TESTS=(
     tests/live_opencode_api_wake.rs
     tests/live_events_delivery.rs
     tests/live_compose_join_dispatch.rs
+    tests/live_pump_and_restart.rs
 )
 
 resolve_tool() {

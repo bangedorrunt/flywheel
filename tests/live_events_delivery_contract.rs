@@ -1,9 +1,10 @@
 //! bd-znczi: static contract for the gated live events-delivery witness (P1).
+//! bd-dotnx: also pins the pump-and-restart witness wiring.
 //!
-//! The live file cannot run in a proof (no rex session, bd-rrlo2 not landed
+//! The live files cannot run in a proof (no rex session, bd-rrlo2 not landed
 //! yet). These checks run ALWAYS: they pin the gate, the ignore discipline and
-//! the e2e runner wiring so the live test cannot silently rot into an
-//! ungated test that boots live state during a normal `cargo test`.
+//! the e2e runner wiring so the live tests cannot silently rot into
+//! ungated tests that boot live state during a normal `cargo test`.
 //!
 //! The positive per-seat proof in `tests/live_events_delivery.rs` supersedes
 //! these static assertions; this file only pins the gate and runner wiring.
@@ -12,38 +13,38 @@ fn root() -> &'static str {
     env!("CARGO_MANIFEST_DIR")
 }
 
-#[test]
-fn live_events_delivery_is_gated_and_every_test_is_ignored() {
-    let src = std::fs::read_to_string(format!("{}/tests/live_events_delivery.rs", root()))
-        .expect("tests/live_events_delivery.rs");
+fn assert_gated_and_ignored(rel: &str) {
+    let src = std::fs::read_to_string(format!("{}/{rel}", root())).expect(rel);
     assert!(
         src.contains("FLYWHEEL_LIVE_E2E"),
-        "the live file must gate on FLYWHEEL_LIVE_E2E"
+        "the live file must gate on FLYWHEEL_LIVE_E2E: {rel}"
     );
     let mut tests = 0usize;
     let lines: Vec<&str> = src.lines().collect();
     for (i, line) in lines.iter().enumerate() {
-        if line.trim() == "#[test]" {
-            tests += 1;
-            let next = lines.get(i + 1).unwrap_or(&"").trim().to_string();
-            assert!(
-                next.starts_with("#[ignore"),
-                "every #[test] in a live file must be #[ignore]d; line {} is followed by {next:?}",
-                i + 1
-            );
+        // Top-level live legs start at column 0; indented #[test]s inside
+        // `mod ..._tests` are always-on unit tests and are exempt.
+        if *line != "#[test]" {
+            continue;
         }
+        tests += 1;
+        let next = lines.get(i + 1).unwrap_or(&"").trim().to_string();
+        assert!(
+            next.starts_with("#[ignore"),
+            "every #[test] in a live file must be #[ignore]d; {rel} line {} is followed by {next:?}",
+            i + 1
+        );
     }
     assert!(
         tests >= 1,
-        "the live witness must declare at least one test"
+        "the live witness must declare at least one test: {rel}"
     );
 }
 
-#[test]
-fn e2e_live_five_runs_the_events_delivery_witness() {
+fn assert_runner_lists(test: &str) {
     let runner = std::fs::read_to_string(format!("{}/scripts/e2e-live-five.sh", root()))
         .expect("scripts/e2e-live-five.sh");
-    // The runner also names this file in a per-leg env branch, so a bare
+    // The runner also names files in per-leg env branches, so a bare
     // contains() passes even when the TESTS array dropped the leg. Check the
     // array it actually iterates.
     let start = runner
@@ -55,8 +56,37 @@ fn e2e_live_five_runs_the_events_delivery_witness() {
         .unwrap_or(runner.len());
     let list = &runner[start..end];
     assert!(
-        list.lines()
-            .any(|line| line.trim() == "tests/live_events_delivery.rs"),
-        "the runner's TESTS array must include the events-delivery witness: {list}"
+        list.lines().any(|line| line.trim() == test),
+        "the runner's TESTS array must include {test}: {list}"
     );
+}
+
+#[test]
+fn live_events_delivery_is_gated_and_every_test_is_ignored() {
+    assert_gated_and_ignored("tests/live_events_delivery.rs");
+}
+
+#[test]
+fn e2e_live_five_runs_the_events_delivery_witness() {
+    assert_runner_lists("tests/live_events_delivery.rs");
+}
+
+#[test]
+fn live_pump_and_restart_is_gated_and_every_test_is_ignored() {
+    assert_gated_and_ignored("tests/live_pump_and_restart.rs");
+}
+
+#[test]
+fn e2e_live_five_runs_the_pump_and_restart_witness() {
+    assert_runner_lists("tests/live_pump_and_restart.rs");
+}
+
+#[test]
+fn live_comms_matrix_is_gated_and_every_test_is_ignored() {
+    assert_gated_and_ignored("tests/live_comms_matrix.rs");
+}
+
+#[test]
+fn e2e_live_five_runs_the_comms_matrix_witness() {
+    assert_runner_lists("tests/live_comms_matrix.rs");
 }
