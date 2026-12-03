@@ -4,11 +4,16 @@
 //! Every test is `#[ignore]`d AND gated, so a plain `cargo test` never runs it.
 //!
 //! - S12: a daemon-pump seat (codex first; grok/gemini when installed) gets
-//!   addressed mail with no doorbell double ring.
-//! - S11: a sandbox toron daemon restart keeps one queued wake (exactly-once ring).
+//!   addressed mail with no doorbell double ring. The five suites share one
+//!   gate session and project, so the extra seat joins the live fleet
+//!   (`spawn --join`) instead of a fresh spawn.
+//! - S11: a sandbox toron daemon restart keeps one queued wake (exactly-once).
+//!   The sandbox owns its HOME, XDG_* homes, data dir and operator key, and
+//!   the daemon env carries no TORON_MCP_URL / TORON_OPERATOR_KEY /
+//!   TORON_KEY_PASSPHRASE* — the real ~/.config/toron is never opened.
 
-use std::path::PathBuf;
-use std::process::Command;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 const GATE: &str = "FLYWHEEL_LIVE_E2E";
@@ -35,6 +40,7 @@ fn toron() -> String {
 fn run(bin: &str, args: &[&str]) -> std::process::Output {
     Command::new(bin)
         .args(args)
+        .stdin(Stdio::null())
         .output()
         .unwrap_or_else(|e| panic!("{bin} {}: {e}", args.join(" ")))
 }
@@ -50,6 +56,7 @@ fn text(out: &std::process::Output) -> String {
 fn have_cli(name: &str) -> bool {
     Command::new(name)
         .arg("--version")
+        .stdin(Stdio::null())
         .output()
         .map(|o| o.status.success())
         .unwrap_or(false)
@@ -88,6 +95,8 @@ fn daemon_pump_seat_receives_mail_without_double_ring() {
     let bin = flywheel();
     let tb = toron();
 
+    // The five suites share one gate session and project: join the live fleet
+    // instead of a fresh spawn (which refuses with "pass --join").
     let spawned = run(
         &bin,
         &[
@@ -99,11 +108,12 @@ fn daemon_pump_seat_receives_mail_without_double_ring() {
             "harness-default",
             "--escape",
             "--yes",
+            "--join",
         ],
     );
     assert!(
         spawned.status.success(),
-        "spawn {harness}: {}",
+        "spawn --join {harness}: {}",
         text(&spawned)
     );
 
@@ -132,6 +142,7 @@ fn daemon_pump_seat_receives_mail_without_double_ring() {
                     self.project,
                     "--force-working",
                 ])
+                .stdin(Stdio::null())
                 .output();
         }
     }
@@ -216,6 +227,166 @@ fn daemon_pump_seat_receives_mail_without_double_ring() {
     }
 }
 
+/// A fully-isolated sandbox toron home: temp HOME, XDG_* homes and data dir,
+/// plus a freshly generated sandbox operator key. The daemon env built from
+/// this carries no TORON_MCP_URL / TORON_OPERATOR_KEY / TORON_KEY_PASSPHRASE*,
+/// so the real ~/.config/toron is never opened. The operator key and every
+/// agent key are encrypted with the dev default (no passphrase vars set), and
+/// no real key material is ever read, printed or rewritten here.
+struct Sandbox {
+    _tmp: tempfile::TempDir,
+    home: PathBuf,
+    config: PathBuf,
+    data: PathBuf,
+    state: PathBuf,
+    key_path: PathBuf,
+    real_config_toron: String,
+}
+
+impl Sandbox {
+    fn setup(tb: &str) -> Self {
+        let tmp = tempfile::tempdir().expect("temp dir");
+        let home = tmp.path().join("home");
+        let config = tmp.path().join("config");
+        let data = tmp.path().join("data");
+        let state = tmp.path().join("state");
+        for d in [&home, &config, &data, &state] {
+            std::fs::create_dir_all(d).expect("sandbox dir");
+        }
+        let key_path = config.join("toron").join("operator_nsec");
+        std::fs::create_dir_all(key_path.parent().unwrap()).expect("sandbox key dir");
+
+        // The REAL config home the sandbox must never touch. Read only the
+        // directory path here — never key contents.
+        let real_home = std::env::var("HOME").unwrap_or_default();
+        let real_config_toron = format!("{real_home}/.config/toron");
+        for var in ["TORON_MCP_URL", "TORON_OPERATOR_KEY"] {
+            assert!(
+                std::env::var(var).is_err()
+                    || !std::env::var(var)
+                        .unwrap_or_default()
+                        .contains(&real_config_toron),
+                "gate env {var} must not pin the sandbox at the real config home"
+            );
+        }
+
+        let keygen = Command::new(tb)
+            .args(["key", "generate", "--role", "operator", "--out"])
+            .arg(&key_path)
+            .env("HOME", &home)
+            .env("XDG_CONFIG_HOME", &config)
+            .env("XDG_DATA_HOME", &data)
+            .env("XDG_STATE_HOME", &state)
+            .env("TORON_DATA_DIR", data.join("toron"))
+            .env_remove("TORON_MCP_URL")
+            .env_remove("TORON_OPERATOR_KEY")
+            .env_remove("TORON_KEY_PASSPHRASE")
+            .env_remove("TORON_KEY_PASSPHRASE_FILE")
+            .stdin(Stdio::null())
+            .output()
+            .expect("sandbox key generate");
+        assert!(
+            keygen.status.success(),
+            "sandbox key generate failed: {}",
+            text(&keygen)
+        );
+        assert!(key_path.is_file(), "sandbox operator key missing");
+
+        Self {
+            _tmp: tmp,
+            home,
+            config,
+            data,
+            state,
+            key_path,
+            real_config_toron,
+        }
+    }
+
+    fn data_dir(&self) -> PathBuf {
+        self.data.join("toron")
+    }
+
+    /// Base env for the sandbox daemon: isolated homes + data dir, secrets
+    /// unset. The daemon serves MCP itself; it must NOT see TORON_MCP_URL.
+    fn daemon_cmd(&self, tb: &str, addr: &str, log: &Path) -> Command {
+        let file = std::fs::File::create(log).expect("daemon log file");
+        let mut cmd = Command::new(tb);
+        cmd.args(["serve", "--mcp-http", addr])
+            .env("HOME", &self.home)
+            .env("XDG_CONFIG_HOME", &self.config)
+            .env("XDG_DATA_HOME", &self.data)
+            .env("XDG_STATE_HOME", &self.state)
+            .env("TORON_DATA_DIR", self.data_dir())
+            .env_remove("TORON_MCP_URL")
+            .env_remove("TORON_OPERATOR_KEY")
+            .env_remove("TORON_KEY_PASSPHRASE")
+            .env_remove("TORON_KEY_PASSPHRASE_FILE")
+            .stdin(Stdio::null())
+            .stdout(file.try_clone().expect("clone log handle"))
+            .stderr(file);
+        cmd
+    }
+
+    /// Env for sandbox client calls: same isolation, plus the daemon's URL.
+    fn client_cmd(&self, tb: &str, args: &[&str], url: &str) -> std::process::Output {
+        Command::new(tb)
+            .args(args)
+            .env("HOME", &self.home)
+            .env("XDG_CONFIG_HOME", &self.config)
+            .env("XDG_DATA_HOME", &self.data)
+            .env("XDG_STATE_HOME", &self.state)
+            .env("TORON_DATA_DIR", self.data_dir())
+            .env("TORON_MCP_URL", url)
+            .env_remove("TORON_OPERATOR_KEY")
+            .env_remove("TORON_KEY_PASSPHRASE")
+            .env_remove("TORON_KEY_PASSPHRASE_FILE")
+            .stdin(Stdio::null())
+            .output()
+            .unwrap_or_else(|e| panic!("sandbox client {}: {e}", args.join(" ")))
+    }
+
+    /// Fail if any daemon log touched the real config home.
+    fn assert_no_real_config_use(&self, logs: &[&Path]) {
+        for log in logs {
+            let body = std::fs::read_to_string(log).unwrap_or_default();
+            assert!(
+                !body.contains(&self.real_config_toron),
+                "sandbox leak: daemon log {} mentions the real {}",
+                log.display(),
+                self.real_config_toron
+            );
+            assert!(
+                !body.contains("nostr key failure"),
+                "sandbox daemon failed to unlock its key: {}",
+                body.lines().last().unwrap_or_default()
+            );
+        }
+    }
+}
+
+fn inbox_hits(out: &std::process::Output, marker: &str) -> usize {
+    let body = text(out);
+    // `mail inbox --json` answers either a bare array or {"messages": [...]}.
+    let rows: Vec<serde_json::Value> = match serde_json::from_str::<serde_json::Value>(body.trim())
+    {
+        Ok(serde_json::Value::Array(rows)) => rows,
+        Ok(doc) => doc
+            .get("messages")
+            .and_then(serde_json::Value::as_array)
+            .cloned()
+            .unwrap_or_else(|| panic!("unexpected inbox shape: {body}")),
+        Err(_) => panic!("inbox is not JSON: {body}"),
+    };
+    rows.iter()
+        .filter(|r| {
+            r.get("subject")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|s| s.contains(marker))
+        })
+        .count()
+}
+
 #[test]
 #[ignore = "gated live S11: FLYWHEEL_LIVE_E2E=1, run only via scripts/e2e-live-five.sh"]
 fn sandbox_daemon_restart_keeps_one_queued_wake() {
@@ -224,21 +395,18 @@ fn sandbox_daemon_restart_keeps_one_queued_wake() {
         return;
     }
     let tb = toron();
-    // Sandbox only: temp HOME/XDG + data dir, spare port, never :18080 or the live store.
-    let tmp = tempfile::tempdir().expect("temp dir");
+    let sb = Sandbox::setup(&tb);
+
+    // Spare port only: never the live daemon port or the live store.
     let port: u16 = 17300 + (std::process::id() % 500) as u16;
     assert_ne!(port, 18080, "never use the live daemon port");
     let addr = format!("127.0.0.1:{port}");
     let url = format!("http://{addr}/mcp");
-    let data = tmp.path().join("toron-data");
+    let log1 = sb.state.join("daemon1.log");
+    let log2 = sb.state.join("daemon2.log");
 
-    let daemon = Command::new(&tb)
-        .args(["serve", "--mcp-http", &addr])
-        .env("HOME", tmp.path())
-        .env("XDG_DATA_HOME", tmp.path())
-        .env("TORON_DATA_DIR", &data)
-        .env("TORON_MCP_URL", &url)
-        .env("TORON_KEY_PASSPHRASE", "test-only-passphrase")
+    let daemon = sb
+        .daemon_cmd(&tb, &addr, &log1)
         .spawn()
         .expect("sandbox toron serve");
     struct Kill(std::process::Child);
@@ -252,8 +420,9 @@ fn sandbox_daemon_restart_keeps_one_queued_wake() {
     let project = format!("e2e-restart-{}", std::process::id());
     let pin = "RestartProbe";
     let up = poll_secs(20, || {
-        Command::new(&tb)
-            .args([
+        sb.client_cmd(
+            &tb,
+            &[
                 "mail",
                 "inbox",
                 "--project",
@@ -261,18 +430,18 @@ fn sandbox_daemon_restart_keeps_one_queued_wake() {
                 "--as",
                 pin,
                 "--json",
-            ])
-            .env("TORON_DATA_DIR", &data)
-            .env("TORON_MCP_URL", &url)
-            .output()
-            .map(|o| o.status.success())
-            .unwrap_or(false)
+            ],
+            &url,
+        )
+        .status
+        .success()
     });
     assert!(up, "sandbox daemon never came up on {addr}");
 
     let marker = format!("restart-{}", std::process::id());
-    let sent = Command::new(&tb)
-        .args([
+    let sent = sb.client_cmd(
+        &tb,
+        &[
             "mail",
             "send",
             "--project",
@@ -285,30 +454,23 @@ fn sandbox_daemon_restart_keeps_one_queued_wake() {
             &marker,
             "--body",
             &marker,
-        ])
-        .env("TORON_DATA_DIR", &data)
-        .env("TORON_MCP_URL", &url)
-        .output()
-        .expect("sandbox mail send");
+        ],
+        &url,
+    );
     assert!(sent.status.success(), "send: {}", text(&sent));
 
     // Restart the daemon with the wake queued.
     let _ = guard.0.kill();
     let _ = guard.0.wait();
-    let daemon2 = Command::new(&tb)
-        .args(["serve", "--mcp-http", &addr])
-        .env("HOME", tmp.path())
-        .env("XDG_DATA_HOME", tmp.path())
-        .env("TORON_DATA_DIR", &data)
-        .env("TORON_MCP_URL", &url)
-        .env("TORON_KEY_PASSPHRASE", "test-only-passphrase")
+    guard.0 = sb
+        .daemon_cmd(&tb, &addr, &log2)
         .spawn()
         .expect("sandbox toron restart");
-    guard.0 = daemon2;
 
     let back = poll_secs(20, || {
-        Command::new(&tb)
-            .args([
+        sb.client_cmd(
+            &tb,
+            &[
                 "mail",
                 "inbox",
                 "--project",
@@ -316,18 +478,18 @@ fn sandbox_daemon_restart_keeps_one_queued_wake() {
                 "--as",
                 pin,
                 "--json",
-            ])
-            .env("TORON_DATA_DIR", &data)
-            .env("TORON_MCP_URL", &url)
-            .output()
-            .map(|o| o.status.success())
-            .unwrap_or(false)
+            ],
+            &url,
+        )
+        .status
+        .success()
     });
     assert!(back, "sandbox daemon did not restart on {addr}");
 
-    // Exactly-once: one inbox row carries the marker, and one `next` drains it.
-    let inbox = Command::new(&tb)
-        .args([
+    // Exactly-once: one inbox message carries the marker.
+    let inbox = sb.client_cmd(
+        &tb,
+        &[
             "mail",
             "inbox",
             "--project",
@@ -335,16 +497,21 @@ fn sandbox_daemon_restart_keeps_one_queued_wake() {
             "--as",
             pin,
             "--json",
-        ])
-        .env("TORON_DATA_DIR", &data)
-        .env("TORON_MCP_URL", &url)
-        .output()
-        .expect("sandbox inbox");
-    let hits = text(&inbox).matches(&marker).count();
+        ],
+        &url,
+    );
+    let hits = inbox_hits(&inbox, &marker);
     assert_eq!(
         hits,
         1,
         "queued wake must survive restart exactly once: {}",
         text(&inbox)
+    );
+
+    // The sandbox must never have opened the operator's real config home.
+    sb.assert_no_real_config_use(&[&log1, &log2]);
+    assert!(
+        sb.key_path.is_file(),
+        "sandbox key must exist (the daemon ran on it, not the real key)"
     );
 }
