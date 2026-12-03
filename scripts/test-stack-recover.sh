@@ -18,7 +18,7 @@ export RECOVER_STALE_TIMEOUT=4
 fail() { echo "FAIL: $*" >&2; exit 1; }
 pass() { echo "PASS: $*"; }
 
-# --- Case 1: legacy daemon absent (curl fails) => exit 0 with message ---
+# --- Case 1: explicit endpoint unreachable (curl fails) => exit 0 with message ---
 cat >"$TMP/bin/curl" <<'SH'
 #!/usr/bin/env bash
 exit 22
@@ -37,6 +37,21 @@ set -e
 printf '%s\n' "$out" | grep -Fq "no doorbell health at" \
   || fail "case1: missing expected message: $out"
 pass "absent doorbell health returns 0 with message"
+
+# --- Case 1b: DOORBELL_URL unset => exit 0 without probing ---
+set +e
+out="$(
+  # shellcheck disable=SC1091
+  unset DOORBELL_URL
+  . "$ROOT/scripts/stack.sh"
+  recover_stale_hosts 2>&1
+)"
+rc=$?
+set -e
+[ "$rc" -eq 0 ] || fail "case1b: expected rc 0, got $rc: $out"
+printf '%s\n' "$out" | grep -Fq "DOORBELL_URL unset; no health endpoint to check" \
+  || fail "case1b: missing expected message: $out"
+pass "unset DOORBELL_URL returns 0 without probing"
 
 # --- Case 2: reachable daemon reports stale host never replaced => exit 1 ---
 # Real-looking flywheel binary whose first 8KB hash is known.

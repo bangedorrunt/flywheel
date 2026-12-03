@@ -13,9 +13,11 @@
 #                            [--skip-toron] [--operator]
 #   scripts/stack.sh plugins [--dry-run]
 #
-# status is read-only. `--check` exits 1 when a binary is missing, the
-# doorbell health endpoint is down, a live host generation differs from the
-# installed flywheel, or toron daemon status fails.
+# status is read-only. `--check` exits 1 when a binary is missing, a live
+# host generation differs from the installed flywheel, or toron daemon
+# status fails. The doorbell section probes DOORBELL_URL when it is set,
+# and otherwise reports the loaded dev.flywheel.doorbell.* supervise units:
+# nothing probes a default port.
 #
 # install also stops live hosts whose generation is stale and restarts their
 # per-project supervisors, so the replacement executes the new bytes.
@@ -38,7 +40,9 @@ elif [ -d "$ROOT/../toron" ]; then
 else
   TORON_SOURCE_RESOLVED=""
 fi
-DOORBELL_URL="${DOORBELL_URL:-http://127.0.0.1:18980}"
+# Explicit probe target only: nothing listens by default. When unset,
+# status reports the loaded supervise units instead of probing a port.
+DOORBELL_URL="${DOORBELL_URL:-}"
 CHECK=0
 DRY_RUN=0
 NO_CODESIGN=0
@@ -219,9 +223,13 @@ host_replacement_ready() {
 recover_stale_hosts() {
   local health hash rows original_rows pid project workspace label
   local waited=0 killed=0
+  if [ -z "${DOORBELL_URL:-}" ]; then
+    echo "DOORBELL_URL unset; no health endpoint to check, nothing to replace"
+    return 0
+  fi
   # No health endpoint, no hosts to replace: the doorbell runs inside
   # flywheel, so only an explicit DOORBELL_URL names a probe target.
-  # Absence is success, not failure.
+  # An unreachable endpoint is success, not failure.
   health="$(curl -fsS --max-time 2 "$DOORBELL_URL/health" 2>/dev/null)" || {
     echo "no doorbell health at $DOORBELL_URL; nothing to replace"
     return 0
@@ -301,12 +309,27 @@ show_status() {
     path="${dir}/doorbell"
     [ -x "$path" ] || path="$(command -v doorbell 2>/dev/null)"
     version="$("$path" --version 2>&1 || echo unknown)"
-    printf '%-9s %s\n          %s\n' "doorbell" "$version" "$path"
+    printf '%-9s %s (unused standalone; remove with: rm %s)\n          %s\n' "doorbell" "$version" "$path" "$path"
   fi
 
   echo
   echo "== doorbell =="
-  if health="$(curl -fsS --max-time 2 "$DOORBELL_URL/health" 2>/dev/null)"; then
+  if [ -z "${DOORBELL_URL:-}" ]; then
+    # No probe target: report the supervise units that are actually loaded.
+    if command -v launchctl >/dev/null 2>&1; then
+      units="$(launchctl list 2>/dev/null | awk '$3 ~ /^dev\.flywheel\.doorbell\./ {print $3}')"
+      if [ -n "$units" ]; then
+        echo "supervise units:"
+        while IFS= read -r unit; do
+          [ -n "$unit" ] && echo "  $unit"
+        done <<<"$units"
+      else
+        echo "supervise units: none loaded"
+      fi
+    else
+      echo "supervise units: unknown (no launchctl on this host)"
+    fi
+  elif health="$(curl -fsS --max-time 2 "$DOORBELL_URL/health" 2>/dev/null)"; then
     if command -v jq >/dev/null 2>&1; then
       jq -r '"version \(.build.version // "?"), status \(.status // "?"), mode \(.mode // "?")"' <<<"$health"
       health_version="$(jq -r '.build.version // empty' <<<"$health")"
