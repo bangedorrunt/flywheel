@@ -366,6 +366,9 @@ pub struct RtHost {
     model: workspace::WorkspaceModel,
     generation: Option<doorbell::WatcherGen>,
     exe_path: PathBuf,
+    /// Toron CLI binary for cursor/inbox reads. `"toron"` in production;
+    /// tests point it at a stub so both parity hosts answer identically.
+    toron_bin: String,
     brain_tx: mpsc::Sender<BrainMsg>,
     /// bd-0uzrq.17: the status-only lane. When set, the plane poll sends
     /// PlaneStatus here instead of the mail lane, so a status cannot queue
@@ -525,6 +528,14 @@ impl RtHost {
     /// Inject the clock used for host decisions (tests pin it to a fixed instant).
     pub fn with_clock(mut self, clock: Arc<dyn crate::authority::Clock>) -> Self {
         self.clock = clock;
+        self
+    }
+
+    /// Override the toron CLI binary (tests stub it so both parity hosts
+    /// answer cursor reads identically).
+    #[cfg(test)]
+    pub fn with_toron_bin(mut self, bin: &str) -> Self {
+        self.toron_bin = bin.to_string();
         self
     }
 
@@ -697,6 +708,7 @@ impl RtHost {
             model,
             generation: None,
             exe_path,
+            toron_bin: "toron".to_string(),
             brain_tx,
             status_tx: None,
             covered_panes: Arc::new(Mutex::new(HashSet::new())),
@@ -753,7 +765,7 @@ impl RtHost {
         if let Some(reader) = &self.pull_cursor {
             return reader(pin);
         }
-        let output = std::process::Command::new("toron")
+        let output = std::process::Command::new(&self.toron_bin)
             .args([
                 "inbox",
                 "cursor",
@@ -2451,7 +2463,7 @@ impl Host for RtHost {
     /// the miss, so a broken read degrades to the old behavior, never to
     /// a dropped wake.
     fn read_toron_cursor(&self, pin: &str) -> (Option<i64>, Vec<String>) {
-        let output = std::process::Command::new("toron")
+        let output = std::process::Command::new(&self.toron_bin)
             .args([
                 "inbox",
                 "cursor",
@@ -2695,7 +2707,7 @@ impl RtHost {
     }
 
     fn fetch_inbox_cli(&self, pin: &str, since: &str) -> Vec<serde_json::Value> {
-        let output = std::process::Command::new("toron")
+        let output = std::process::Command::new(&self.toron_bin)
             .args(crate::cmd::internal::mail_inbox_fallback_argv(
                 pin,
                 &self.project,
@@ -4334,8 +4346,14 @@ mod parity_tests {
         let dir_a = std::env::temp_dir().join(format!("parity-a-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir_a);
         let (tx_a, rx_a) = tokio::sync::mpsc::channel(doorbell_rt::BRAIN_CAP);
+        // bd-ob3hd: parity needs the same toron stub and the same frozen
+        // clock on both hosts. The real `toron inbox cursor` answers 0 for
+        // a fresh reader while the `true` stub yields no cursor (null),
+        // and wall-clock `read_at_secs` drifts between the two runs.
         let rt_host = RtHost::new(remote_cfg(), &project, ws, tx_a.clone())
-            .expect("rthost builds in sandbox");
+            .expect("rthost builds in sandbox")
+            .with_toron_bin("true")
+            .with_clock(fixed_clock());
         {
             use doorbell_rt::Host;
             let mut rt =
@@ -4376,7 +4394,9 @@ mod parity_tests {
         let mut fcfg = FileHostConfig::new(crate::config::state_dir(), project, ws.to_string());
         fcfg.toron_bin = "true".into();
         fcfg.plane_bin = "true".into();
-        let file_host = FileHost::new(fcfg).with_tx(tx_b.clone());
+        let file_host = FileHost::new(fcfg)
+            .with_now_unix(1_700_000_000)
+            .with_tx(tx_b.clone());
         let rt = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()

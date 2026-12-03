@@ -983,6 +983,10 @@ pub struct FileHost {
     /// cannot hide `Died` behind the accepted backlog.
     died_bell: Option<std::sync::Arc<crate::msg::DiedBell>>,
     pending_audit: Option<(String, serde_json::Value)>,
+    /// Frozen wall-clock for parity/tests: when set, `now_unix` returns
+    /// this instead of system time, so two hosts tick deterministically.
+    /// `None` (production) reads the system clock as before.
+    now_unix_override: Option<u64>,
     /// The registry file whose ambiguity was last audited, so a standing
     /// ambiguity is reported once instead of once per sweep.
     registry_ambiguous_reported: Option<String>,
@@ -1059,6 +1063,7 @@ impl FileHost {
             died_bell: None,
             pending_audit: None,
             registry_ambiguous_reported: None,
+            now_unix_override: None,
             wake_task: std::sync::Arc::new(std::sync::Mutex::new(None)),
         }
     }
@@ -1074,13 +1079,19 @@ impl FileHost {
         self
     }
 
+    /// Frozen wall-clock (see `now_unix_override`).
+    pub fn with_now_unix(mut self, now_unix: u64) -> Self {
+        self.now_unix_override = Some(now_unix);
+        self
+    }
+
     /// Same bell the brain selects on. Set before `restart_wake`.
     pub fn with_died_bell(mut self, bell: std::sync::Arc<crate::msg::DiedBell>) -> Self {
         self.died_bell = Some(bell);
         self
     }
 
-    fn now_unix() -> u64 {
+    fn system_now_unix() -> u64 {
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
@@ -1297,7 +1308,7 @@ impl FileHost {
                 unroutable.push(pin);
             }
         }
-        let now = Self::now_unix();
+        let now = self.now_unix();
         if pins == self.index_pins_raw
             && unroutable == self.unroutable_pins
             && now.saturating_sub(self.index_refreshed_at) < INDEX_TTL_SECS
@@ -1588,7 +1599,7 @@ impl FileHost {
             .flat_map(|e| match e {
                 // governed-by: bd-fuql — ONE routing decide: presence ×
                 Effect::Prompt { pin, line, .. } => {
-                    let now = Self::now_unix();
+                    let now = self.now_unix();
                     let presence_stale = self
                         .presence_ts
                         .get(&pin)
@@ -1822,7 +1833,7 @@ impl Host for FileHost {
             BrainMsg::Presence { pin, state } => {
                 self.presence
                     .insert(pin.clone(), doorbell_core::parse_presence_word(state));
-                self.presence_ts.insert(pin.clone(), Self::now_unix());
+                self.presence_ts.insert(pin.clone(), self.now_unix());
                 Vec::new()
             }
             BrainMsg::InboxFetched { pin, rows } => {
@@ -1923,7 +1934,7 @@ impl Host for FileHost {
     }
 
     fn now_unix(&self) -> u64 {
-        Self::now_unix()
+        self.now_unix_override.unwrap_or_else(Self::system_now_unix)
     }
 
     fn doorbell_index(&self) -> Option<&doorbell_core::SelfIndex> {
@@ -2200,7 +2211,7 @@ impl Host for FileHost {
     /// detector every other reader uses (`block_state` via `agent_list`).
     fn sweep_maintenance(&mut self) -> Vec<(String, String)> {
         self.refresh_index();
-        let now = Self::now_unix();
+        let now = self.now_unix();
         self.presence_rows(&self.index_pins, now)
     }
 
@@ -2639,7 +2650,7 @@ mod tests {
         );
         let mut needed = crate::registry_prune::REQUIRED_CONFIRMATIONS - 1;
         while needed > 0 {
-            let birth = FileHost::now_unix();
+            let birth = FileHost::system_now_unix();
             host.index_refreshed_at = birth - INDEX_TTL_SECS - 1;
             host.refresh_index();
             needed -= 1;
