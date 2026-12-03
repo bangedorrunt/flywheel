@@ -724,12 +724,13 @@ fn provision(env: MatrixEnv) -> MatrixWorld {
 
     // Journals are discovered by content, not derived from each pane's
     // workspace: one project host observes every mapped pin and journals in
-    // its own workspace file.
-    let crew_a_journal =
-        find_journal_for_pin(&env.state_dir, &crew_a_pin, Duration::from_secs(180));
-    let crew_b_journal = find_journal_for_pin(&env.state_dir, &crew_b_pin, Duration::from_secs(60));
-    let capt_journal = find_journal_for_pin(&env.state_dir, &capt_pin, Duration::from_secs(180));
-    let busy_journal = find_journal_for_pin(&env.state_dir, &busy_pin, Duration::from_secs(180));
+    // its own workspace file. First observation of a foreign shell pane can
+    // take minutes (host boot plus full plane scan), so allow a wide bound.
+    const DISCOVER_TIMEOUT: Duration = Duration::from_secs(480);
+    let crew_a_journal = find_journal_for_pin(&env.state_dir, &crew_a_pin, DISCOVER_TIMEOUT);
+    let crew_b_journal = find_journal_for_pin(&env.state_dir, &crew_b_pin, DISCOVER_TIMEOUT);
+    let capt_journal = find_journal_for_pin(&env.state_dir, &capt_pin, DISCOVER_TIMEOUT);
+    let busy_journal = find_journal_for_pin(&env.state_dir, &busy_pin, DISCOVER_TIMEOUT);
     wait_pane_status(&env, &capt_block, Duration::from_secs(120));
     wait_pane_status(&env, &busy_block, Duration::from_secs(120));
 
