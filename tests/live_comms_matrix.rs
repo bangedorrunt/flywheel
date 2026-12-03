@@ -184,39 +184,38 @@ fn journal_lines_checked(path: &Path, pin: &str) -> Vec<String> {
     lines
 }
 
-/// Wait for the seat journal to mention the pin (boot row), bounded.
-fn wait_for_seat_journal(path: &Path, pin: &str, timeout: Duration) -> Vec<String> {
+/// Find the doorbell journal currently receiving rows for a pin by scanning
+/// the journals dir (bd-dhx1s gate): one project host observes every mapped
+/// pin, whatever session its pane lives in, and journals in ITS workspace —
+/// so a per-seat workspace path misses out-of-swarm panes entirely. Fails
+/// loud after the bound (the pin never observed, or the host never started).
+fn find_journal_for_pin(state_dir: &Path, pin: &str, timeout: Duration) -> PathBuf {
+    let dir = state_dir.join("journals");
     let deadline = Instant::now() + timeout;
     loop {
-        let lines = journal_lines(path);
-        if lines.iter().any(|line| line.contains(pin)) {
-            return lines;
+        if let Ok(entries) = std::fs::read_dir(&dir) {
+            let mut hits: Vec<PathBuf> = entries
+                .filter_map(|e| e.ok().map(|e| e.path()))
+                .filter(|p| {
+                    p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+                        n.starts_with("doorbell-journal-") && n.ends_with(".jsonl")
+                    })
+                })
+                .filter(|p| journal_lines(p).iter().any(|line| line.contains(pin)))
+                .collect();
+            hits.sort();
+            if let Some(path) = hits.pop() {
+                return path;
+            }
         }
         if Instant::now() >= deadline {
             panic!(
-                "doorbell journal {} never recorded a row for {pin} within {timeout:?}",
-                path.display()
+                "no doorbell journal under {} recorded a row for {pin} within {timeout:?}",
+                dir.display()
             );
         }
-        std::thread::sleep(Duration::from_millis(500));
+        std::thread::sleep(Duration::from_secs(2));
     }
-}
-
-/// The doorbell journal is named by the seat's WORKSPACE, not the project.
-fn seat_journal_path(state_dir: &Path, workspace: &str) -> PathBuf {
-    doorbell_rt::FileStore::new(state_dir).journal_file(workspace)
-}
-
-/// One helper for the seat's workspace: `flywheel --robot-status` reports
-/// agents with `pane_id` and `workspace_id`.
-fn workspace_for_pane(doc: &serde_json::Value, pane_id: &str) -> Option<String> {
-    doc.get("agents")
-        .and_then(serde_json::Value::as_array)?
-        .iter()
-        .find(|agent| agent.get("pane_id").and_then(serde_json::Value::as_str) == Some(pane_id))?
-        .get("workspace_id")
-        .and_then(serde_json::Value::as_str)
-        .map(str::to_string)
 }
 
 /// A ring is a `Prompt` action addressed to the pin, on ANY journal row.
@@ -477,6 +476,28 @@ impl Drop for MatrixTeardown {
                 "--reap-crews",
             ])
             .output();
+        // The per-project doorbell unit outlives `kill`: boot it out and drop
+        // its plist or it keeps observing (and its lockfile blocks the next
+        // run's supervisor).
+        let label = format!("dev.flywheel.doorbell.{}", self.project);
+        if cfg!(target_os = "macos") {
+            let uid = Command::new("id")
+                .arg("-u")
+                .output()
+                .ok()
+                .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string())
+                .unwrap_or_default();
+            let _ = Command::new("launchctl")
+                .args(["bootout", &format!("gui/{uid}/{label}")])
+                .output();
+            if let Ok(home) = std::env::var("HOME") {
+                let _ = std::fs::remove_file(format!("{home}/Library/LaunchAgents/{label}.plist"));
+            }
+        } else {
+            let _ = Command::new("systemctl")
+                .args(["--user", "disable", "--now", &format!("{label}.service")])
+                .output();
+        }
     }
 }
 
@@ -654,7 +675,7 @@ fn provision(env: MatrixEnv) -> MatrixWorld {
     let mut pins: Vec<String> = Vec::new();
     let deadline = Instant::now() + SEAT_SETTLE;
     let mut last_raw = String::new();
-    let (crew_a_pin, crew_a_pane, crew_b_pin, crew_b_pane) = loop {
+    let (crew_a_pin, crew_b_pin) = loop {
         if let Some(raw) = swarm_status_raw(&env) {
             last_raw = raw.clone();
             if let Ok(doc) = serde_json::from_str::<serde_json::Value>(&raw) {
@@ -671,10 +692,10 @@ fn provision(env: MatrixEnv) -> MatrixWorld {
                             s.get("harness").and_then(serde_json::Value::as_str) == Some("opencode")
                         })
                         .collect();
-                    let (a_pin, a_pane) = seat_pin_pane(&oc[0]);
-                    let (b_pin, b_pane) = seat_pin_pane(&oc[1]);
+                    let (a_pin, _) = seat_pin_pane(&oc[0]);
+                    let (b_pin, _) = seat_pin_pane(&oc[1]);
                     pins.extend([a_pin.clone(), b_pin.clone()]);
-                    break (a_pin, a_pane, b_pin, b_pane);
+                    break (a_pin, b_pin);
                 }
             }
         }
@@ -701,29 +722,14 @@ fn provision(env: MatrixEnv) -> MatrixWorld {
         "flywheel arrive binds the busy shell pane",
     );
 
-    let status_json = run_ok(
-        Command::new(&env.flywheel_bin).arg("--robot-status"),
-        "flywheel --robot-status",
-    );
-    let status_doc: serde_json::Value =
-        serde_json::from_slice(&status_json).expect("parse --robot-status JSON");
-    let ws = |pane: &str| {
-        workspace_for_pane(&status_doc, pane)
-            .unwrap_or_else(|| panic!("no workspace_id for pane {pane}"))
-    };
-    let crew_a_journal = seat_journal_path(&env.state_dir, &ws(&crew_a_pane));
-    let crew_b_journal = seat_journal_path(&env.state_dir, &ws(&crew_b_pane));
-    let capt_journal = seat_journal_path(&env.state_dir, &ws(&capt_block));
-    let busy_journal = seat_journal_path(&env.state_dir, &ws(&busy_block));
-
-    for (journal, pin) in [
-        (&crew_a_journal, crew_a_pin.as_str()),
-        (&crew_b_journal, crew_b_pin.as_str()),
-        (&capt_journal, capt_pin.as_str()),
-        (&busy_journal, busy_pin.as_str()),
-    ] {
-        wait_for_seat_journal(journal, pin, Duration::from_secs(60));
-    }
+    // Journals are discovered by content, not derived from each pane's
+    // workspace: one project host observes every mapped pin and journals in
+    // its own workspace file.
+    let crew_a_journal =
+        find_journal_for_pin(&env.state_dir, &crew_a_pin, Duration::from_secs(180));
+    let crew_b_journal = find_journal_for_pin(&env.state_dir, &crew_b_pin, Duration::from_secs(60));
+    let capt_journal = find_journal_for_pin(&env.state_dir, &capt_pin, Duration::from_secs(180));
+    let busy_journal = find_journal_for_pin(&env.state_dir, &busy_pin, Duration::from_secs(180));
     wait_pane_status(&env, &capt_block, Duration::from_secs(120));
     wait_pane_status(&env, &busy_block, Duration::from_secs(120));
 
@@ -1839,7 +1845,8 @@ fn live_comms_matrix_s2_through_s10() {
 
 #[cfg(test)]
 mod matrix_unit_tests {
-    use super::{parse_brief_id, seats_all_idle, slice_rings_for_pin, workspace_for_pane};
+    use super::{find_journal_for_pin, parse_brief_id, seats_all_idle, slice_rings_for_pin};
+    use std::time::Duration;
 
     const RING_ROW: &str = r#"{"actions":[{"Audit":{"detail":{"id":"evt-1"},"kind":"deferred_ack_expired"}},{"Prompt":{"line":"[wake] hello","pin":"GrayBluff"}}],"executed":{"stage":"sweep"},"msg":{"rt_kind":"Sweep"}}"#;
     const OTHER_ROW: &str = r#"{"actions":[{"Prompt":{"line":"[wake] hello","pin":"OtherPin"}}],"executed":{"stage":"sweep"},"msg":{"rt_kind":"Sweep"}}"#;
@@ -1914,15 +1921,30 @@ mod matrix_unit_tests {
     }
 
     #[test]
-    fn robot_status_names_the_seat_workspace() {
-        let doc: serde_json::Value = serde_json::from_str(
-            r#"{"agents":[{"pane_id":"block:aa","workspace_id":"session:cc","status":"idle"}]}"#,
+    fn journal_discovery_finds_the_pin_row_file() {
+        let tmp = tempfile::tempdir().expect("temp state dir");
+        let dir = tmp.path().join("journals");
+        std::fs::create_dir_all(&dir).expect("journals dir");
+        std::fs::write(
+            dir.join("doorbell-journal-session:x.jsonl"),
+            "{\"actions\":[],\"msg\":{\"pin\":\"GrayBluff\"}}\n",
         )
-        .unwrap();
+        .expect("write journal");
+        std::fs::write(dir.join("doorbell-journal-session:y.jsonl"), "{}\n")
+            .expect("write journal");
+        std::fs::write(dir.join("not-a-journal.txt"), "GrayBluff\n").expect("write other");
+        let found = find_journal_for_pin(tmp.path(), "GrayBluff", Duration::from_secs(5));
         assert_eq!(
-            workspace_for_pane(&doc, "block:aa").as_deref(),
-            Some("session:cc")
+            found.file_name().and_then(|n| n.to_str()),
+            Some("doorbell-journal-session:x.jsonl")
         );
-        assert!(workspace_for_pane(&doc, "block:missing").is_none());
+        assert!(
+            std::panic::catch_unwind(|| find_journal_for_pin(
+                tmp.path(),
+                "Nobody",
+                Duration::from_millis(50)
+            ))
+            .is_err()
+        );
     }
 }
