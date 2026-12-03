@@ -239,6 +239,49 @@ fn work_prompts(
     prompts
 }
 
+/// Test seam for [`work_prompts`]: the reservation board is fixed by the
+/// caller, so a test never shells out to the live `toron reserve list`
+/// (bd-7c34m). Production keeps calling [`work_prompts`].
+#[cfg(test)]
+fn work_prompts_with(
+    inprog: &[durable::ReadyBead],
+    ready: &[durable::ReadyBead],
+    assigned: &mut Vec<String>,
+    project: &str,
+    board: Option<&Value>,
+) -> Vec<String> {
+    let mut prompts = Vec::new();
+    let mut fresh: Vec<&durable::ReadyBead> = Vec::new();
+    for bead in inprog {
+        if !assigned.contains(&bead.id) {
+            prompts.push(durable::brief_for_with(
+                &bead.id,
+                &bead.title,
+                project,
+                true,
+                bead.assignee.as_deref().unwrap_or(""),
+                board,
+            ));
+            fresh.push(bead);
+        }
+    }
+    for bead in ready {
+        if !assigned.contains(&bead.id) {
+            prompts.push(durable::brief_for_with(
+                &bead.id,
+                &bead.title,
+                project,
+                false,
+                bead.assignee.as_deref().unwrap_or(""),
+                board,
+            ));
+            fresh.push(bead);
+        }
+    }
+    assigned.extend(fresh.into_iter().map(|b| b.id.clone()));
+    prompts
+}
+
 #[allow(clippy::too_many_arguments)]
 #[cfg(test)]
 mod verifier_dispatch_tests {
@@ -765,12 +808,18 @@ mod loop_tests {
             ..Default::default()
         }];
         let mut assigned = Vec::new();
-        let prompts = work_prompts(&[], &ready, &mut assigned, "flywheel");
+        // Fixed board (bd-7c34m): the prompt must render without shelling
+        // out to the live `toron reserve list`.
+        let board = json!({"reservations": [
+            {"holder": "teammate", "path": "flywheel/src/a.rs"},
+        ]});
+        let prompts = work_prompts_with(&[], &ready, &mut assigned, "flywheel", Some(&board));
         assert_eq!(prompts.len(), 1);
         let p = &prompts[0];
         assert!(p.contains("bd-42"));
         assert!(p.contains("GOAL Execute bd-42: fix auth."));
         assert!(p.contains("flywheel/.flywheel/standing-orders.md"));
+        assert!(p.contains("teammate holds flywheel/src/a.rs"));
         assert!(!p.contains("br update"));
     }
 

@@ -2727,7 +2727,7 @@ pub fn brief(id: &str, title: &str, project: &str, resume: bool) -> String {
 /// The target pin is explicit: the loop that dispatches the bead names its
 /// assignee, never the builder's ambient identity (bd-vx9pv F8).
 pub fn brief_for(id: &str, title: &str, project: &str, resume: bool, pin: &str) -> String {
-    build_brief_with(
+    brief_for_with(
         id,
         title,
         project,
@@ -2735,7 +2735,22 @@ pub fn brief_for(id: &str, title: &str, project: &str, resume: bool, pin: &str) 
         pin,
         live_reservation_doc(project).as_ref(),
     )
-    .expect("bead brief cannot fit the dispatch cap even as a pointer (ADR-0019 Spec 2 loop bug)")
+}
+
+/// Test seam for [`brief_for`]: the reservation board is supplied by the
+/// caller, so a test never shells out to the live `toron reserve list`
+/// (bd-7c34m). Production reaches it through [`brief_for`].
+pub fn brief_for_with(
+    id: &str,
+    title: &str,
+    project: &str,
+    resume: bool,
+    pin: &str,
+    board: Option<&Value>,
+) -> String {
+    build_brief_with(id, title, project, resume, pin, board).expect(
+        "bead brief cannot fit the dispatch cap even as a pointer (ADR-0019 Spec 2 loop bug)",
+    )
 }
 
 /// Queue a filled brief for a dispatched bead. Over-cap degrades to the
