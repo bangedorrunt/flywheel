@@ -696,10 +696,44 @@ fn retire_stale_supervisor_units(project: &str, canonical: &str, state: &Path) -
     retired
 }
 
+/// Why a supervisor install must not reach launchd/systemd, if it must not.
+/// A temp HOME means a sandbox: its plist would land in a throwaway dir yet
+/// bootstrap into the operator's real gui domain (bd-7qfcq).
+fn supervisor_install_refusal(
+    no_ensure: Option<&str>,
+    home: Option<&Path>,
+    temp_roots: &[&Path],
+) -> Option<String> {
+    if no_ensure == Some("1") {
+        return Some("FLYWHEEL_NO_DOORBELL_ENSURE=1".into());
+    }
+    let home = home?;
+    temp_roots
+        .iter()
+        .any(|root| home.starts_with(root))
+        .then(|| format!("HOME {} is a temp dir", home.display()))
+}
+
 pub fn install_doorbell_supervisor(
     cfg: &crate::config::Config,
     project: &str,
 ) -> anyhow::Result<()> {
+    let tmp = std::env::temp_dir();
+    let refusal = supervisor_install_refusal(
+        std::env::var("FLYWHEEL_NO_DOORBELL_ENSURE").ok().as_deref(),
+        std::env::var_os("HOME").as_deref().map(Path::new),
+        &[
+            &tmp,
+            Path::new("/tmp"),
+            Path::new("/private/tmp"),
+            Path::new("/private/var/folders"),
+            Path::new("/var/folders"),
+        ],
+    );
+    if let Some(reason) = refusal {
+        eprintln!("flywheel: doorbell supervisor install skipped: {reason}");
+        return Ok(());
+    }
     let project = crate::doorbell::canonical_project(project);
     let project = project.as_str();
     let slug = doorbell_supervisor_key(project);
@@ -1288,6 +1322,32 @@ mod tests {
             matches!(got, DoorbellEnsure::Degraded { .. }),
             "opt-out must degrade, got {got:?}"
         );
+    }
+
+    #[test]
+    fn supervisor_install_refuses_opt_out_and_temp_home() {
+        let tmp = Path::new("/var/folders/x");
+        let roots = [tmp, Path::new("/tmp")];
+        assert!(
+            super::supervisor_install_refusal(Some("1"), Some(Path::new("/Users/op")), &roots)
+                .is_some()
+        );
+        assert!(
+            super::supervisor_install_refusal(
+                None,
+                Some(Path::new("/var/folders/x/T/home")),
+                &roots
+            )
+            .is_some()
+        );
+        assert!(
+            super::supervisor_install_refusal(None, Some(Path::new("/tmp/h")), &roots).is_some()
+        );
+        assert!(
+            super::supervisor_install_refusal(Some("0"), Some(Path::new("/Users/op")), &roots)
+                .is_none()
+        );
+        assert!(super::supervisor_install_refusal(None, None, &roots).is_none());
     }
 
     #[test]
