@@ -920,7 +920,7 @@ pub(crate) fn cmd_workflow(cfg: &Config, cmd: &WorkflowCmd) -> Result<()> {
                 })
             };
             let rt = tokio::runtime::Runtime::new()?;
-            let run_id = format!("fw-cli-{}", state::now_iso());
+            let run_id = state::unique_run_id("fw-cli");
             let invoke_wf = crew::resolve_crew_fanouts(&wf, &crew_plan);
             let profile_resolver = profile::ProfileCatalog::catalog_profile_resolver();
             let mut spawn_receipts: Vec<Value> = vec![];
@@ -1423,7 +1423,7 @@ pub(crate) fn cmd_workflow(cfg: &Config, cmd: &WorkflowCmd) -> Result<()> {
                 {
                     format!("fw-composed-{bid}")
                 } else {
-                    format!("fw-composed-{}", state::now_iso())
+                    state::unique_run_id("fw-composed")
                 };
             if running_run_row_exists(project_name, &run_id) {
                 bail!(

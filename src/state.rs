@@ -2929,6 +2929,18 @@ pub fn now_iso() -> String {
     iso_ts(secs)
 }
 
+/// Per-process disambiguator for ids minted in the same instant.
+static RUN_ID_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Run id that never collides inside one second (bd-yikgh): two composes
+/// in the same second shared `fw-cli-<second>` and interleaved journal
+/// rows under one run id. The pid separates processes, the counter
+/// separates calls, and the clock second stays human-greppable.
+pub fn unique_run_id(prefix: &str) -> String {
+    let n = RUN_ID_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    format!("{prefix}-{}-{}-{n}", now_iso(), std::process::id())
+}
+
 /// Compact UTC timestamp with millisecond resolution — safe for filenames:
 /// two checkpoints saved in the same second no longer collide.
 fn now_compact() -> String {
@@ -3286,6 +3298,21 @@ mod loops_schema_v2_tests {
 
 #[cfg(test)]
 mod tests {
+    /// bd-yikgh: two run ids minted in the same instant must differ. The
+    /// per-second `fw-cli-<second>` shape collided across two composes in
+    /// one second and interleaved journal rows under one run id.
+    #[test]
+    fn run_ids_minted_in_one_instant_never_collide() {
+        let mut seen = std::collections::BTreeSet::new();
+        for _ in 0..1000 {
+            let id = super::unique_run_id("fw-cli");
+            assert!(
+                seen.insert(id.clone()),
+                "duplicate run id in one process: {id}"
+            );
+        }
+    }
+
     /// A row that is current for only ONE key still proves a live binding.
     /// The old AND filter erased I1 when the rows were (P1,I1), (P2,I1),
     /// (P2,I2): row 0 failed identity_current, row 1 failed pane_current.
