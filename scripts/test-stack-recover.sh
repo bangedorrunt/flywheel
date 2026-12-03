@@ -34,9 +34,9 @@ out="$(
 rc=$?
 set -e
 [ "$rc" -eq 0 ] || fail "case1: expected rc 0, got $rc: $out"
-printf '%s\n' "$out" | grep -Fq "no legacy doorbell daemon; nothing to replace" \
+printf '%s\n' "$out" | grep -Fq "no doorbell health at" \
   || fail "case1: missing expected message: $out"
-pass "absent legacy daemon returns 0 with message"
+pass "absent doorbell health returns 0 with message"
 
 # --- Case 2: reachable daemon reports stale host never replaced => exit 1 ---
 # Real-looking flywheel binary whose first 8KB hash is known.

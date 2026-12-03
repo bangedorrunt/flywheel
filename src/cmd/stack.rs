@@ -613,9 +613,15 @@ fn stack_status(cfg: &Config, json_output: bool, check: bool) -> Result<()> {
                     );
                 }
             }
-            None => println!(
-                "consolidated into toron daemon on :18080 (port :18980 retired per ADR-0020)"
-            ),
+            None => match (doorbell_url(), health_error.as_deref()) {
+                (Some(url), Some(err)) => {
+                    println!("doorbell health unreachable at {url}: {err}")
+                }
+                (Some(url), None) => println!("doorbell health unavailable at {url}"),
+                (None, _) => println!(
+                    "doorbell health not probed (DOORBELL_URL unset); the doorbell runs inside flywheel"
+                ),
+            },
         }
 
         println!("\n== toron ==");

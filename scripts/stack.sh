@@ -219,10 +219,11 @@ host_replacement_ready() {
 recover_stale_hosts() {
   local health hash rows original_rows pid project workspace label
   local waited=0 killed=0
-  # ADR-0020: the legacy :18980 doorbell daemon is retired. If it is absent,
-  # there are no stale legacy hosts to replace — that is success, not failure.
+  # No health endpoint, no hosts to replace: the doorbell runs inside
+  # flywheel, so only an explicit DOORBELL_URL names a probe target.
+  # Absence is success, not failure.
   health="$(curl -fsS --max-time 2 "$DOORBELL_URL/health" 2>/dev/null)" || {
-    echo "no legacy doorbell daemon; nothing to replace"
+    echo "no doorbell health at $DOORBELL_URL; nothing to replace"
     return 0
   }
   command -v jq >/dev/null 2>&1 || return 1
@@ -300,7 +301,7 @@ show_status() {
     path="${dir}/doorbell"
     [ -x "$path" ] || path="$(command -v doorbell 2>/dev/null)"
     version="$("$path" --version 2>&1 || echo unknown)"
-    printf '%-9s %s (legacy, sunset by ADR-0020)\n          %s\n' "doorbell" "$version" "$path"
+    printf '%-9s %s\n          %s\n' "doorbell" "$version" "$path"
   fi
 
   echo
@@ -331,7 +332,7 @@ show_status() {
       printf '%s\n' "$health"
     fi
   else
-    echo "consolidated into toron daemon on :18080 (port :18980 retired per ADR-0020)"
+    echo "doorbell health unreachable at $DOORBELL_URL; the doorbell runs inside flywheel"
   fi
 
   echo
@@ -475,7 +476,7 @@ do_install() {
   echo "installing flywheel from $FLYWHEEL_SOURCE"
   run "${CARGO_CMD_ARR[@]}" install --path "$FLYWHEEL_SOURCE" --force
   if [ "${INSTALL_LEGACY_DOORBELL:-0}" -eq 1 ] && [ -f "$FLYWHEEL_SOURCE/crates/doorbell-cli/Cargo.toml" ]; then
-    echo "installing legacy doorbell from $FLYWHEEL_SOURCE/crates/doorbell-cli"
+    echo "installing standalone doorbell from $FLYWHEEL_SOURCE/crates/doorbell-cli"
     run "${CARGO_CMD_ARR[@]}" install --path "$FLYWHEEL_SOURCE/crates/doorbell-cli" --force
   fi
   if [ "$SKIP_TORON" -eq 0 ]; then
