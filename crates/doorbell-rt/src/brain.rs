@@ -1312,6 +1312,19 @@ impl<H: Host> Brain<H> {
     }
 
     async fn on_inbox_fetched(&mut self, pin: String, rows: Vec<serde_json::Value>) {
+        // brief AmberGorge-1796301091737137: gate the fold on the same pull
+        // cursor toron next uses (peek semantics). A fetched mail the seat
+        // already pulled has read_ts null — toron next moves only the cursor
+        // — so deciding on a stale cached cursor (or the row's read flag)
+        // rings with nothing to pull. Refresh first; the answer is journaled
+        // as a toron-cursor row, so `why` can see what the fold decided on.
+        // Skipped when there is nothing to decide.
+        if !rows.is_empty() {
+            let (cursor_us, cursor_ids) = self.host.read_toron_cursor(&pin);
+            let read_at_secs = self.host.now_unix();
+            self.on_toron_cursor(pin.clone(), cursor_us, cursor_ids, read_at_secs)
+                .await;
+        }
         // bd-jhz8x.2 arm (c): an explicit fork is a mail SUBJECT of
         // `[fork] <bead>: <question>`. Parks until the next sweep so the
         // episode rule and the captain address live in one place.
@@ -3779,7 +3792,12 @@ mod tests {
                 rows: vec![serde_json::json!({"id": 1, "created_ts": "2026-10-23T00:00:00Z"})],
             })
             .await;
-        assert_eq!(journal_kinds(name), vec!["InboxFetched".to_string()]);
+        // The fold decides on a fresh pull-cursor read, so a deciding fetch
+        // journals the ToronCursor answer ahead of the InboxFetched row.
+        assert_eq!(
+            journal_kinds(name),
+            vec!["ToronCursor".to_string(), "InboxFetched".to_string()]
+        );
     }
 
     /// bd-nuf2: Brain::run exits inside the drain budget with a hung
@@ -3985,12 +4003,17 @@ mod tests {
             .await;
         assert_eq!(
             brain.host.tick_log.len(),
-            2,
+            3,
             "hit list must pipe the inbox fold, not stop at the audit: {:?}",
             brain.host.tick_log
         );
         assert!(
-            brain.host.tick_log[1].starts_with("InboxFetched"),
+            brain.host.tick_log[1].starts_with("ToronCursor"),
+            "a fresh pull-cursor read precedes the fold (peek semantics): {:?}",
+            brain.host.tick_log
+        );
+        assert!(
+            brain.host.tick_log[2].starts_with("InboxFetched"),
             "rows re-enter as InboxFetched: {:?}",
             brain.host.tick_log
         );
@@ -4242,9 +4265,10 @@ mod tests {
             .await;
     }
 
-    /// (1) The fake cursor is past the row at DRAIN time (not arrival time):
-    /// the drain asks for a fresh read, the host answers it, and the mail is
-    /// dropped with one already-pulled audit — no Prompt at all.
+    /// (1) The fake cursor is past the row at FETCH time: the fetch-time read
+    /// proves it pulled, so the mail is dropped with one already-pulled audit
+    /// and never queues — the idle edge has nothing to ask about and rings
+    /// nothing. (Pre-peek-semantics this parked until the drain asked.)
     #[tokio::test]
     async fn host_drain_read_past_the_row_drops_the_mail_wake() {
         let now = 1_700_000_000u64;
@@ -4258,7 +4282,18 @@ mod tests {
                 .iter()
                 .flatten()
                 .any(|e| matches!(e, Effect::Prompt { .. })),
-            "a wake queued while busy must not ring yet"
+            "a pulled wake must not ring, queued or not"
+        );
+        assert_eq!(
+            brain
+                .host
+                .effects
+                .iter()
+                .flatten()
+                .filter(|e| matches!(e, Effect::Audit { kind, .. } if kind == "already-pulled"))
+                .count(),
+            1,
+            "exactly one already-pulled audit, at fetch time"
         );
         let from = brain.host.effects.len();
         brain
@@ -4270,22 +4305,15 @@ mod tests {
             .await;
         let recent = brain.host.recent(from);
         assert!(
-            recent
-                .iter()
-                .any(|e| matches!(e, Effect::ReadToronCursor { pin } if pin == "BlueRidge")),
-            "the drain must ask toron for a READ NOW: {recent:?}"
+            !recent.iter().any(|e| matches!(
+                e,
+                Effect::ReadToronCursor { pin } if pin == "BlueRidge"
+            )),
+            "nothing queued, so the idle edge asks nothing: {recent:?}"
         );
         assert!(
             !recent.iter().any(|e| matches!(e, Effect::Prompt { .. })),
-            "mail past the drain-time cursor must not ring: {recent:?}"
-        );
-        assert_eq!(
-            recent
-                .iter()
-                .filter(|e| matches!(e, Effect::Audit { kind, .. } if kind == "already-pulled"))
-                .count(),
-            1,
-            "exactly one already-pulled audit: {recent:?}"
+            "mail past the fetch-time cursor must not ring: {recent:?}"
         );
     }
 
@@ -4367,6 +4395,52 @@ mod tests {
                 Effect::Audit { kind, .. } if kind == "toron-cursor-unavailable"
             )),
             "the timeout ring is loud: {recent:?}"
+        );
+    }
+
+    /// brief AmberGorge-1796301091737137: a fetched mail the seat already
+    /// pulled (pull cursor past it; read_ts stays null because toron next
+    /// never marks read) must not ring. The fold decides on a fresh
+    /// pull-cursor read taken at fetch time (peek semantics), never on a
+    /// stale cached cursor or the row's read flag.
+    #[tokio::test]
+    async fn inbox_fetch_of_pulled_mail_with_null_read_ts_does_not_ring() {
+        let now = 1_700_000_000u64;
+        let row_us = 1_699_999_900_000_000i64;
+        // cursor past the row: toron next already pulled it.
+        let mut brain = drain_brain(now, Some(row_us + 1), "pulled-null-read");
+        brain
+            .host
+            .model
+            .statuses
+            .insert("BlueRidge".into(), "idle".into());
+        let from = brain.host.effects.len();
+        brain
+            .dispatch(BrainMsg::InboxFetched {
+                pin: "BlueRidge".into(),
+                rows: vec![serde_json::json!({
+                    "id": "m-pulled",
+                    "created_ts_us": row_us,
+                    "read_ts_us": null,
+                    "importance": "normal",
+                    "sender": "SlateHarbor",
+                    "subject": "[crew] done",
+                    "body": "receipt",
+                })],
+            })
+            .await;
+        let recent = brain.host.recent(from);
+        assert!(
+            !recent
+                .iter()
+                .any(|e| matches!(e, Effect::Prompt { pin, .. } if pin == "BlueRidge")),
+            "pulled mail with null read_ts must not ring: {recent:?}"
+        );
+        assert!(
+            recent
+                .iter()
+                .any(|e| matches!(e, Effect::Audit { kind, .. } if kind == "already-pulled")),
+            "one already-pulled audit: {recent:?}"
         );
     }
 

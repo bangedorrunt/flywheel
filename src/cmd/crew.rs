@@ -902,7 +902,18 @@ fn deliver_prompt_wake_hc(
         &|pane| probe_hc(&c, pane),
         crate::pane_write::WAKE_LANDING_BOUND,
     ) {
-        Ok(crate::inbox_ports::RingDone::Typed) => Ok(prompt_wake_line(project, pin, wm, urgent)),
+        Ok(crate::inbox_ports::RingDone::Typed) => {
+            let line = prompt_wake_line(project, pin, wm, urgent);
+            // brief AmberGorge-1796301091737137: every directly typed ring is
+            // journaled in the project log, so `doorbell why` can attribute a
+            // ring no doorbell-journal row typed.
+            crate::log(
+                project,
+                EventKind::Send,
+                json!({"op": "direct-ring", "pin": pin, "line": line}),
+            );
+            Ok(line)
+        }
         Ok(crate::inbox_ports::RingDone::Deferred(why)) => {
             bail!("wake line deferred for {pin} ({target}): {why}")
         }
@@ -983,7 +994,18 @@ fn deliver_prompt_wake_rex(
         &|pane| probe_rex(&*backend, pane),
         crate::pane_write::WAKE_LANDING_BOUND,
     ) {
-        Ok(crate::inbox_ports::RingDone::Typed) => Ok(prompt_wake_line(project, pin, wm, urgent)),
+        Ok(crate::inbox_ports::RingDone::Typed) => {
+            let line = prompt_wake_line(project, pin, wm, urgent);
+            // brief AmberGorge-1796301091737137: every directly typed ring is
+            // journaled in the project log, so `doorbell why` can attribute a
+            // ring no doorbell-journal row typed.
+            crate::log(
+                project,
+                EventKind::Send,
+                json!({"op": "direct-ring", "pin": pin, "line": line}),
+            );
+            Ok(line)
+        }
         Ok(crate::inbox_ports::RingDone::Deferred(why)) => {
             bail!("wake line deferred for {pin} ({target}): {why}")
         }

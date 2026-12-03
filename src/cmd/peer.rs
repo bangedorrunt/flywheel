@@ -480,6 +480,15 @@ fn deliver_p2p_wake_hc(
         route,
     ) {
         crate::cmd::peer::defer_busy_p2p_wake(directive, pin, &line, &e)?;
+    } else {
+        // brief AmberGorge-1796301091737137: every directly typed ring is
+        // journaled in the project log, so `doorbell why` can attribute a
+        // ring no doorbell-journal row typed.
+        crate::log(
+            &directive.project,
+            EventKind::Send,
+            json!({"op": "direct-ring", "pin": pin, "line": line}),
+        );
     }
     Ok(line)
 }
@@ -526,6 +535,15 @@ fn deliver_p2p_wake_rex(
         route,
     ) {
         defer_busy_p2p_wake(directive, pin, &line, &e)?;
+    } else {
+        // brief AmberGorge-1796301091737137: every directly typed ring is
+        // journaled in the project log, so `doorbell why` can attribute a
+        // ring no doorbell-journal row typed.
+        crate::log(
+            &directive.project,
+            EventKind::Send,
+            json!({"op": "direct-ring", "pin": pin, "line": line}),
+        );
     }
     Ok(line)
 }

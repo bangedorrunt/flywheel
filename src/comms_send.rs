@@ -652,6 +652,9 @@ pub async fn ring_with_route(
     // brief AmberGorge-1796300926658012: the typed line names the reader's
     // exact pull command — the same shared formatter the doorbell drain
     // renders — never the bare canonical line.
+    // brief AmberGorge-1796301091737137: every directly typed ring is
+    // journaled in the project log, so `doorbell why` can attribute a ring
+    // no doorbell-journal row typed.
     let line = crate::pane_write::wake_line_for(wm, Urgency::Normal, project, pin, "");
     let typer_line = || {
         crate::pane_write::write(
@@ -678,6 +681,11 @@ pub async fn ring_with_route(
     } else {
         typer_line()?;
     }
+    crate::log(
+        project,
+        crate::state::EventKind::Send,
+        serde_json::json!({"op": "direct-ring", "pin": pin, "line": line}),
+    );
     Ok(wm)
 }
 
@@ -1549,6 +1557,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_stalled_wake_never_sends_a_second_envelope_and_rerings_the_same_line() {
+        let _home = crate::config::test_state_home();
         let store = mem_store().await;
         let dir = tempfile::tempdir().unwrap();
         let rcpt = vec![("Birch".to_string(), B.to_string())];
@@ -1994,6 +2003,7 @@ mod wake_only_tests {
     /// mail repeats the same watermark — a per-ring counter would advance.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn wm_is_the_recorded_head_not_a_counter() {
+        let _home = crate::config::test_state_home();
         let store = mem_store().await;
         append_one(&store, "t-1").await;
         let head = store.head(B).await.unwrap();
@@ -2019,6 +2029,7 @@ mod wake_only_tests {
     /// New mail moves the head, and the next ring follows it.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn wm_follows_the_log_when_new_mail_lands() {
+        let _home = crate::config::test_state_home();
         let store = mem_store().await;
         append_one(&store, "t-1").await;
         let panes = Rec(std::sync::Mutex::new(Vec::new()));

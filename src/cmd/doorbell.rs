@@ -1563,6 +1563,81 @@ fn why_newest(mut rows: Vec<WhyDisplayRow>, limit: usize) -> (Vec<WhyDisplayRow>
 }
 
 #[allow(clippy::too_many_arguments)]
+/// brief AmberGorge-1796301091737137: direct rings (crew-done fast path,
+/// crew prompts, peer intents, comms rings) bypass the doorbell journal, so
+/// `why` would show nothing for them. The project event log journals every
+/// directly typed ring; surface the ones naming this pin as display-only
+/// rows, clearly marked. They are NOT replayed — attribution only.
+fn direct_ring_rows_from_log(
+    path: &std::path::Path,
+    pin: Option<&str>,
+    since_us: Option<i64>,
+) -> Vec<WhyDisplayRow> {
+    let Ok(body) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for line in body.lines() {
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        let data = v.get("data").cloned().unwrap_or(serde_json::Value::Null);
+        let op = data.get("op").and_then(|o| o.as_str()).unwrap_or("");
+        let line = data
+            .get("line")
+            .or_else(|| data.get("wake"))
+            .and_then(|l| l.as_str())
+            .unwrap_or("");
+        // direct-ring rows always carry the recipient pin; crew-done names
+        // it only in the typed line (--as), and bare pre-fix lines name
+        // nobody and stay unattributed.
+        let names_pin = |p: &str| {
+            data.get("pin").and_then(|x| x.as_str()) == Some(p)
+                || data.get("to").and_then(|x| x.as_str()) == Some(p)
+                || data
+                    .get("to")
+                    .and_then(|x| x.as_array())
+                    .is_some_and(|xs| xs.iter().any(|x| x.as_str() == Some(p)))
+                || line.contains(&format!("--as {p}"))
+        };
+        let is_ring = op == "direct-ring"
+            || ((op == "crew-done" || op == "crew-prompt" || op == "peer") && !line.is_empty());
+        if !is_ring {
+            continue;
+        }
+        if let Some(p) = pin
+            && !names_pin(p)
+        {
+            continue;
+        }
+        let ts = v
+            .get("ts")
+            .and_then(|t| t.as_str())
+            .unwrap_or("?")
+            .to_string();
+        let ts_us = doorbell_core::parse_rfc3339_micros(&ts).ok();
+        if let Some(since) = since_us
+            && ts_us.is_none_or(|t| t < since)
+        {
+            continue;
+        }
+        out.push(WhyDisplayRow {
+            workspace: "(project log)".to_string(),
+            ts,
+            ts_us,
+            seq: 0,
+            kind: "direct-ring (project log, not journaled)".to_string(),
+            status: String::new(),
+            actions: op.to_string(),
+            dropped: Vec::new(),
+            folded: true,
+            console: false,
+        });
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn cmd_doorbell_why(
     cfg: &Config,
     project: &str,
@@ -1888,6 +1963,15 @@ pub(crate) fn cmd_doorbell_why(
             folded,
             console: workspace == DOORBELL_CONSOLE_SCOPE,
         });
+    }
+    // Project-log direct rings are display-only: no replay, no seq, no fold.
+    // --corr/--seq address journal rows only.
+    if corr.is_none() && seq.is_none() {
+        rows.extend(direct_ring_rows_from_log(
+            &crate::state::project_log_path(project),
+            pin,
+            since_us,
+        ));
     }
     let matched = rows.len();
     let mut workspaces: std::collections::BTreeMap<String, usize> =
@@ -3322,6 +3406,54 @@ mod s_proof_tests {
                 "why must carry a {needle} filter bound, not pin-substring grep"
             );
         }
+    }
+
+    /// brief AmberGorge-1796301091737137: project-log direct rings show
+    /// up in `why` for the pin they name, clearly marked as not-journaled.
+    /// Bare pre-fix lines naming nobody stay unattributed, never invented.
+    #[test]
+    fn why_surfaces_project_log_direct_rings_for_the_named_pin() {
+        let dir = std::env::temp_dir().join(format!("why-direct-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("tmp");
+        let path = dir.join("toron.jsonl");
+        let row = |op: &str, pin: &str, line: &str| {
+            serde_json::json!({
+                "ts": "2026-12-03T12:29:48.000000Z",
+                "kind": "Send",
+                "project": "toron",
+                "data": {"op": op, "pin": pin, "line": line},
+            })
+            .to_string()
+        };
+        std::fs::write(
+            &path,
+            [
+                // crew-done with a wake that names another pin: not ours.
+                serde_json::json!({
+                    "ts": "2026-12-03T12:29:48.000000Z",
+                    "kind": "Send",
+                    "project": "toron",
+                    "data": {"op": "crew-done", "pin": "PeachCreek", "wake": "done"},
+                })
+                .to_string(),
+                // direct ring naming the pin.
+                row(
+                    "direct-ring",
+                    "SteadyHarbor",
+                    "[wake] new mail for SteadyHarbor. Read it with: toron next --project toron --as SteadyHarbor",
+                ),
+                // bare pre-fix line naming nobody: unattributed.
+                row("direct-ring", "", "[wake] new mail. Read it with: toron next"),
+            ]
+            .join("\n"),
+        )
+        .expect("write log");
+        let rows = super::direct_ring_rows_from_log(&path, Some("SteadyHarbor"), None);
+        assert_eq!(rows.len(), 1, "only the attributed ring surfaces: {rows:?}");
+        assert_eq!(rows[0].kind, "direct-ring (project log, not journaled)");
+        assert!(rows[0].actions == "direct-ring", "{rows:?}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
