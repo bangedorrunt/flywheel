@@ -781,6 +781,26 @@ fn wake_is_redundant(err: &str) -> bool {
     err.contains("a wake line is already queued")
 }
 
+/// bd-y4swr: defer a busy crew-done pane's wake with the done reply's mail.
+/// Filing the handoff with an empty ref rings "new mail" with nothing behind
+/// it, since no pull cursor can ever match it. Sending first makes the ring
+/// truthful (the mail is already delivered when the pane rings) and lets the
+/// take/drain pull gate drop it once read, instead of ringing empty forever.
+fn defer_crew_done_wake(
+    cfg: &Config,
+    project: &str,
+    captain: &str,
+    brief: &str,
+    receipt: &str,
+    reporter: &str,
+    delivered: Result<String, String>,
+) -> Result<(String, Option<String>)> {
+    finish_prompt(delivered, || {
+        let (sent, _line) = send_done_reply_mail(cfg, project, captain, brief, receipt, reporter)?;
+        defer_busy_wake(project, captain, &sent_mail_ref(&sent))
+    })
+}
+
 /// A busy or unconsumed pane's mail is already delivered; the ring is deferred
 /// to the project's live dispatcher, which folds the deferral as a refusal
 /// (working pin queues it, the next at-prompt status rings it). The handoff is
@@ -1228,9 +1248,9 @@ fn cmd_crew_done(
             || {
                 let delivered = deliver_prompt_wake(cfg, project, &captain, false, wm)
                     .map_err(|e| format!("{e:#}"));
-                finish_prompt(delivered, || {
-                    defer_busy_wake(project, &captain, &sent_mail_ref(&SentMail::none()))
-                })
+                defer_crew_done_wake(
+                    cfg, project, &captain, brief, &receipt, &reporter, delivered,
+                )
             },
             || done_reply_via_mail(cfg, project, &captain, brief, &receipt, &reporter),
         )?;
@@ -1370,9 +1390,26 @@ fn done_reply_via_mail(
     receipt: &str,
     reporter: &str,
 ) -> Result<String> {
+    let (_sent, line) = send_done_reply_mail(cfg, project, captain, brief, receipt, reporter)?;
+    Ok(line)
+}
+
+/// Send the done reply and return its mail ref with the confirmation line.
+/// bd-y4swr: a deferral filed without this ref rings "new mail" with nothing
+/// behind it, since no pull cursor can ever match an empty ref. The defer
+/// path sends first (fail loud: the close must not pretend), then files the
+/// handoff with the sent ref so the idle drain rings once, pull-gated.
+fn send_done_reply_mail(
+    cfg: &Config,
+    project: &str,
+    captain: &str,
+    brief: &str,
+    receipt: &str,
+    reporter: &str,
+) -> Result<(SentMail, String)> {
     let mail = crate::cmd::mail::mail_or_die(cfg)?;
     let key = crate::project_dir_str(cfg, project)?;
-    let sent = mail.with_name(reporter.to_string()).send(
+    let sent_value = mail.with_name(reporter.to_string()).send(
         &key,
         &[captain.to_string()],
         &format!("[crew] {brief} done"),
@@ -1381,8 +1418,11 @@ fn done_reply_via_mail(
         false,
         None,
     )?;
-    Ok(format!(
-        "reply sent by mail: no live pane route to {captain} ({sent})"
+    let raw = serde_json::to_vec(&sent_value).map_err(|e| anyhow::anyhow!("{e:#}"))?;
+    let sent = parse_toron_send_answer(&raw);
+    Ok((
+        sent,
+        format!("reply sent by mail: no live pane route to {captain} ({sent_value})"),
     ))
 }
 
@@ -1599,7 +1639,69 @@ mod bd_bi0mv_land_tests {
 
 #[cfg(test)]
 mod bd_ezlme_tests {
+    use super::defer_crew_done_wake;
     use super::done_reply;
+
+    /// bd-y4swr: a deferred crew-done wake must carry its done-reply mail.
+    /// Filing the handoff with an empty ref rings "new mail" with nothing
+    /// behind it, since no pull cursor can ever match it. The defer path
+    /// sends first (fail loud), files the handoff with the sent ref, and the
+    /// take/drain pull gate drops it once read.
+    #[test]
+    fn a_deferred_crew_done_wake_carries_the_done_reply_mail() {
+        let _home = crate::config::test_state_home();
+        let cfg = crate::config::Config::default();
+        let mail = crate::mail::Mail::from_config(None)
+            .expect("mail facade")
+            .expect("in-process mailbox");
+        let project = format!("crew-done-ref-{}", std::process::id());
+        mail.ensure_project(&project).expect("project");
+        for name in ["BlueLake", "SlateHarbor"] {
+            mail.register_fixture(&project, name, "test", "test", "crew done ref")
+                .expect("register");
+        }
+        let (line, deferred) = defer_crew_done_wake(
+            &cfg,
+            &project,
+            "SlateHarbor",
+            "brief-y4swr",
+            "receipt-y4swr",
+            "BlueLake",
+            Err(
+                "wake line delivery to SlateHarbor (block:p1) failed: pane busy: not at a prompt"
+                    .to_string(),
+            ),
+        )
+        .expect("a busy pane defers, never fails");
+        assert!(
+            deferred.is_some(),
+            "the busy pane defers instead of ringing: {line}"
+        );
+        let hosted: std::collections::BTreeSet<String> =
+            ["SlateHarbor".to_string()].into_iter().collect();
+        let taken = crate::doorbell::take_deferred_wakes_after(
+            &crate::config::state_dir(),
+            &project,
+            &hosted,
+            &|_pin| None,
+        );
+        assert_eq!(taken.len(), 1, "the deferral is queued: {taken:?}");
+        let mail_id = taken[0].3.id.clone();
+        assert!(
+            !mail_id.is_empty(),
+            "the queued wake carries a real mail ref: {taken:?}"
+        );
+        let inbox = mail
+            .inbox(&project, "SlateHarbor", false, 10)
+            .expect("captain inbox");
+        let items = inbox.as_array().expect("inbox rows");
+        assert!(
+            items
+                .iter()
+                .any(|m| m.get("id").and_then(|id| id.as_str()) == Some(mail_id.as_str())),
+            "the handoff's mail is really in the inbox: {inbox}"
+        );
+    }
 
     /// bd-ezlme end to end on the mail side: the fallback actually lands a mail
     /// in the captain's inbox (in-process mailbox, no pane registry row needed).
