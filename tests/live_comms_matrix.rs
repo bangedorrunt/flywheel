@@ -78,6 +78,51 @@ fn fresh_pin(salt: usize) -> String {
     )
 }
 
+/// Whether toron's whois resolves the pin in this project (i.e. the pin
+/// is registered here and `contact captain --pin` will accept it).
+fn pin_resolves(env: &MatrixEnv, pin: &str) -> bool {
+    Command::new(&env.toron_bin)
+        .args(["mail", "whois", &env.project, pin])
+        .output()
+        .map(|out| out.status.success())
+        .unwrap_or(false)
+}
+
+/// Mint a registrable shell pin: toron pins hold one key (ADR-0037), so a
+/// name another run (or lane) already registered refuses a second key
+/// here. Probe whois and skip taken pins instead of assuming a fresh
+/// name is free.
+fn ensure_fresh_pin(env: &MatrixEnv, start_salt: usize, exclude: &[String]) -> String {
+    let mut skipped = Vec::new();
+    for salt in start_salt..start_salt + 64 {
+        let pin = fresh_pin(salt);
+        if exclude.iter().any(|p| p == &pin) {
+            continue;
+        }
+        if pin_resolves(env, &pin) {
+            skipped.push(pin);
+            continue;
+        }
+        run_ok(
+            Command::new(&env.toron_bin).args([
+                "agent",
+                "bootstrap",
+                "--project",
+                &env.project,
+                "--as",
+                &pin,
+            ]),
+            "toron agent bootstrap registers the shell pin",
+        );
+        assert!(
+            pin_resolves(env, &pin),
+            "freshly bootstrapped pin {pin} still does not resolve"
+        );
+        return pin;
+    }
+    panic!("no registrable shell pin after 64 tries; taken: {skipped:?}");
+}
+
 // ---------------------------------------------------------------------------
 // Small pure helpers (same shape as tests/live_events_delivery.rs).
 // ---------------------------------------------------------------------------
@@ -535,8 +580,8 @@ fn provision(env: MatrixEnv) -> MatrixWorld {
     let tag = format!("matrix-{}", std::process::id());
     let capt_session_label = format!("flywheel-{tag}-capt");
     let busy_session_label = format!("flywheel-{tag}-busy");
-    let capt_pin = fresh_pin(0);
-    let busy_pin = fresh_pin(2);
+    let capt_pin = ensure_fresh_pin(&env, 0, &[]);
+    let busy_pin = ensure_fresh_pin(&env, 1000, std::slice::from_ref(&capt_pin));
     let delivery_dir = env.state_dir.join("delivery-logs");
     std::fs::create_dir_all(&delivery_dir).expect("delivery log dir");
 
@@ -1069,24 +1114,13 @@ fn captain_alias(env: &MatrixEnv) -> String {
 
 /// The alias is load-bearing: swarm status filters the captain pin and crew
 /// done wakes whoever holds it. Verify it names the shell captain; repair
-/// explicitly when arrive's silent registration did not stick (bd-dhx1s gate:
-/// the first spawned seat held it). Bootstrap first: contact --pin refuses
-/// unregistered pins, and arrive's own register step fails silent.
+/// it through the same fold arrive uses when something else took it.
+/// Registration is guaranteed at mint time (ensure_fresh_pin), so a contact
+/// failure here is a real defect, not a missing identity.
 fn enforce_captain_alias(env: &MatrixEnv, pin: &str) {
-    if captain_alias(env).as_str() == pin {
+    if toron_alias_quiet(env, &env.project).as_deref() == Some(pin) {
         return;
     }
-    run_ok(
-        Command::new(&env.toron_bin).args([
-            "agent",
-            "bootstrap",
-            "--project",
-            &env.project,
-            "--as",
-            pin,
-        ]),
-        "toron agent bootstrap registers the captain pin",
-    );
     run_ok(
         Command::new(&env.toron_bin).args([
             "contact",
@@ -1099,8 +1133,8 @@ fn enforce_captain_alias(env: &MatrixEnv, pin: &str) {
         "toron contact captain resets the alias",
     );
     assert_eq!(
-        captain_alias(env),
-        pin,
+        toron_alias_quiet(env, &env.project).as_deref(),
+        Some(pin),
         "the captain alias will not stick to {pin}"
     );
 }
@@ -1844,6 +1878,26 @@ mod matrix_unit_tests {
         let (ready, states) = seats_all_idle(&one_missing, 2);
         assert!(!ready, "a missing seat must not read ready");
         assert_eq!(states, vec!["A:idle".to_string()]);
+    }
+
+    #[test]
+    fn fresh_pins_are_valid_two_word_camel_names() {
+        use super::fresh_pin;
+        let mut seen = std::collections::BTreeSet::new();
+        for salt in [0usize, 1, 7, 36, 37] {
+            let pin = fresh_pin(salt);
+            assert!(
+                pin.chars().all(|c| c.is_ascii_alphabetic()),
+                "pin must be alpha-only: {pin}"
+            );
+            assert_eq!(
+                pin.chars().filter(|c| c.is_ascii_uppercase()).count(),
+                2,
+                "pin must be exactly two CamelCase words: {pin}"
+            );
+            seen.insert(pin);
+        }
+        assert!(seen.len() > 1, "salts must vary the pin");
     }
 
     #[test]
