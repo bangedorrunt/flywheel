@@ -507,6 +507,52 @@ fn remove_supervisor_unit(ctl: &str, label: &str, agents_dir: Option<&Path>) -> 
     actions
 }
 
+/// The macOS agents dir holding per-project doorbell plists (systemd owns
+/// its unit files, so this is macOS-only).
+fn supervisor_agents_dir() -> Option<PathBuf> {
+    std::env::var("HOME")
+        .ok()
+        .filter(|_| cfg!(target_os = "macos"))
+        .map(|h| PathBuf::from(h).join("Library").join("LaunchAgents"))
+}
+
+/// Raw agent name for a pane from `flywheel --robot-status` (the spawn
+/// rename step binds registry rows by naming panes after their mail pins).
+fn robot_pane_name(env: &MatrixEnv, pane_id: &str) -> Option<String> {
+    let out = Command::new(&env.flywheel_bin)
+        .arg("--robot-status")
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let doc: serde_json::Value = serde_json::from_slice(&out.stdout).ok()?;
+    doc.get("agents")?
+        .as_array()?
+        .iter()
+        .find(|agent| agent.get("pane_id").and_then(serde_json::Value::as_str) == Some(pane_id))?
+        .get("name")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_string)
+}
+
+/// Whether the per-project doorbell supervisor unit is currently loaded.
+fn supervisor_unit_loaded(label: &str) -> bool {
+    if cfg!(target_os = "macos") {
+        Command::new("launchctl")
+            .args(["list", label])
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+    } else {
+        Command::new("systemctl")
+            .args(["--user", "is-active", &format!("{label}.service")])
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+    }
+}
+
 impl Drop for MatrixTeardown {
     fn drop(&mut self) {
         for pin in &self.pins {
@@ -532,10 +578,7 @@ impl Drop for MatrixTeardown {
         // remove_supervisor_unit so a failure still removes the plist; a
         // leftover plist is loud, never silent.
         let label = format!("dev.flywheel.doorbell.{}", self.project);
-        let agents = std::env::var("HOME")
-            .ok()
-            .filter(|_| cfg!(target_os = "macos"))
-            .map(|h| PathBuf::from(h).join("Library").join("LaunchAgents"));
+        let agents = supervisor_agents_dir();
         let actions = remove_supervisor_unit(supervisor_ctl(), &label, agents.as_deref());
         if agents
             .as_deref()
@@ -2030,6 +2073,180 @@ fn s17_reload_reads_bound_session(world: &MatrixWorld) {
 }
 
 // ---------------------------------------------------------------------------
+// S18: the arrive binding survives a re-spawn, and crew done still wakes
+// the captain afterwards (bd-8hyom: spawn used to wipe arrive-bound rows).
+// ---------------------------------------------------------------------------
+
+fn s18_respawn_keeps_arrive_binding_and_crew_done_still_wakes(world: &MatrixWorld) {
+    let env = &world.env;
+    let capt = world.capt_pin.as_str();
+    // One more crew seat: the merge must keep the arrive-bound captain row,
+    // and the spawn must still report ready with it present.
+    run_ok(
+        Command::new(&env.flywheel_bin).args([
+            "spawn",
+            &env.project,
+            "--kind",
+            "opencode=1",
+            "--model",
+            "harness-default",
+            "--escape",
+            "--yes",
+        ]),
+        "flywheel spawn one more crew for S18",
+    );
+    // The spawn rename step names every registry pane after its mail pin:
+    // the captain's foreign-session pane must still carry the captain pin,
+    // which proves the arrive row survived the re-spawn.
+    let rename_deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        match robot_pane_name(env, &world.capt_block) {
+            Some(name) => assert_eq!(
+                name, capt,
+                "S18: re-spawn stole the captain binding: pane {} now named {name}",
+                world.capt_block
+            ),
+            None if Instant::now() >= rename_deadline => panic!(
+                "S18: captain pane {} vanished from the plane after re-spawn",
+                world.capt_block
+            ),
+            None => std::thread::sleep(Duration::from_secs(5)),
+        }
+        if robot_pane_name(env, &world.capt_block).as_deref() == Some(capt) {
+            break;
+        }
+    }
+    // Crew done must still reach the captain: no fallen-back mail line, and
+    // the wake lands exactly once (journal ring) or types directly (screen).
+    let marker = format!("matrix-s18-{}", std::process::id());
+    let brief = crew_prompt(env, capt, &world.crew_a_pin, &marker);
+    let screen_before = pane_screen(&world.capt_session_label, &world.capt_block);
+    let start = journal_lines_checked(&world.capt_journal, capt).len();
+    let done_out = crew_done_logged(env, &brief, &world.crew_a_pin, &format!("{marker} proof"));
+    assert!(
+        !done_out.contains("no live pane route"),
+        "S18: crew done lost the captain route after re-spawn: {done_out}"
+    );
+    let deadline = Instant::now() + Duration::from_secs(90);
+    let rings = loop {
+        let rings = slice_rings_for_pin(
+            &journal_lines_checked(&world.capt_journal, capt),
+            start,
+            capt,
+            None,
+        );
+        if !rings.is_empty() || Instant::now() >= deadline {
+            break rings;
+        }
+        std::thread::sleep(Duration::from_secs(2));
+    };
+    if rings.len() == 1 {
+        assert_still(1, &world.capt_journal, capt, start, "S18");
+        return;
+    }
+    assert!(
+        rings.is_empty(),
+        "S18: at most one ring for one wake: {rings:?}"
+    );
+    let screen_after = pane_screen(&world.capt_session_label, &world.capt_block);
+    let before = screen_before.matches(&marker).count() + screen_before.matches("[wake]").count();
+    let after = screen_after.matches(&marker).count() + screen_after.matches("[wake]").count();
+    assert!(
+        after > before,
+        "S18: with no journal ring, the wake must have typed on the pane"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// S19: send to a pin bound in another Rex session lands (bd-js04e: the
+// resolver used to drop registry-registered foreign panes before matching).
+// ---------------------------------------------------------------------------
+
+fn s19_send_to_foreign_session_pin_lands(world: &MatrixWorld) {
+    let env = &world.env;
+    let capt = world.capt_pin.as_str();
+    // Pre-fix this failed with "{pin} has no pane in this workspace".
+    let marker = format!("matrix-s19-{}", std::process::id());
+    let screen_before = pane_screen(&world.capt_session_label, &world.capt_block);
+    let start = journal_lines_checked(&world.capt_journal, capt).len();
+    run_ok(
+        Command::new(&env.flywheel_bin).args([
+            "send",
+            &env.project,
+            "--to",
+            capt,
+            &format!("{marker} route probe, no action needed"),
+        ]),
+        "flywheel send to the foreign-session captain",
+    );
+    let deadline = Instant::now() + Duration::from_secs(90);
+    let rings = loop {
+        let rings = slice_rings_for_pin(
+            &journal_lines_checked(&world.capt_journal, capt),
+            start,
+            capt,
+            None,
+        );
+        if !rings.is_empty() || Instant::now() >= deadline {
+            break rings;
+        }
+        std::thread::sleep(Duration::from_secs(2));
+    };
+    if rings.len() == 1 {
+        assert_still(1, &world.capt_journal, capt, start, "S19");
+        return;
+    }
+    assert!(
+        rings.is_empty(),
+        "S19: at most one ring for one wake: {rings:?}"
+    );
+    let screen_after = pane_screen(&world.capt_session_label, &world.capt_block);
+    let before = screen_before.matches(&marker).count() + screen_before.matches("[wake]").count();
+    let after = screen_after.matches(&marker).count() + screen_after.matches("[wake]").count();
+    assert!(
+        after > before,
+        "S19: with no journal ring, the send must have typed on the pane"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// S20: after teardown and after flywheel kill, no dev.flywheel.doorbell unit
+// for the test project is loaded or on disk (bd-sv1ti). Runs last: it tears
+// the world down through the same path Drop uses (which reruns cleanly).
+// ---------------------------------------------------------------------------
+
+fn s20_teardown_removes_the_doorbell_unit(world: &MatrixWorld) {
+    // Kill the swarm, then remove the per-project unit the same way
+    // MatrixTeardown::drop does (Drop reruns the full teardown at test end;
+    // retire/rex-kill ride along there). Mirrors Drop: keep in sync.
+    run_ok(
+        Command::new(&world.env.flywheel_bin).args([
+            "kill",
+            &world.env.project,
+            "--force",
+            "--force-working",
+            "--reap-crews",
+        ]),
+        "flywheel kill for S20",
+    );
+    let label = format!("dev.flywheel.doorbell.{}", world.env.project);
+    let agents = supervisor_agents_dir();
+    let _ = remove_supervisor_unit(supervisor_ctl(), &label, agents.as_deref());
+    assert!(
+        !supervisor_unit_loaded(&label),
+        "S20: supervisor unit {label} still loaded after teardown"
+    );
+    if let Some(dir) = supervisor_agents_dir() {
+        let plist = dir.join(format!("{label}.plist"));
+        assert!(
+            !plist.exists(),
+            "S20: supervisor plist still on disk after teardown: {}",
+            plist.display()
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
 // The live leg: provision once, run S2, S4, S8, S16, S10, S15, S17, S3, then audit S9.
 // (S15 and S3 both kill the plugin client, so they run late and S3 runs
 // last before the audit: the fallback leg leaves the client dead. S9 audits
@@ -2053,7 +2270,10 @@ fn live_comms_matrix_s2_through_s10() {
     s15_self_pull_never_redelivered(&world);
     s17_reload_reads_bound_session(&world);
     s3_crew_to_crew_mail(&world);
+    s18_respawn_keeps_arrive_binding_and_crew_done_still_wakes(&world);
+    s19_send_to_foreign_session_pin_lands(&world);
     s9_rings_have_mail_and_receipts_silent(&world);
+    s20_teardown_removes_the_doorbell_unit(&world);
 }
 
 #[cfg(test)]
