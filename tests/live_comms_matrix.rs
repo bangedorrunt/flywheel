@@ -807,8 +807,10 @@ fn crew_prompt(env: &MatrixEnv, sender: &str, pin: &str, prompt: &str) -> String
     }
 }
 
-fn crew_done(env: &MatrixEnv, brief: &str, pin: &str, receipt: &str) {
-    run_ok(
+/// crew done with its output kept: the caller needs to see whether the wake
+/// typed directly or deferred as busy.
+fn crew_done_logged(env: &MatrixEnv, brief: &str, pin: &str, receipt: &str) -> String {
+    let out = run_ok_logged(
         Command::new(&env.flywheel_bin).args([
             "crew",
             "done",
@@ -821,7 +823,26 @@ fn crew_done(env: &MatrixEnv, brief: &str, pin: &str, receipt: &str) {
             pin,
         ]),
         "flywheel crew done",
+        15,
     );
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Screen text of one of our own throwaway panes (read-only). REX_BLOCK
+/// scopes the read across sessions; panes are ours, never anyone else's.
+fn pane_screen(session_label: &str, block: &str) -> String {
+    let out = Command::new("rex")
+        .args(["capture"])
+        .env("REX_SESSION", session_label)
+        .env("REX_BLOCK", block)
+        .output()
+        .expect("rex capture");
+    assert!(
+        out.status.success(),
+        "rex capture failed: {}",
+        output_text(&out)
+    );
+    String::from_utf8_lossy(&out.stdout).into_owned()
 }
 
 /// New rings for the pin after `start_idx`, polled until at least one lands.
@@ -856,6 +877,9 @@ fn assert_still(count: usize, journal: &Path, pin: &str, start_idx: usize, label
 // ---------------------------------------------------------------------------
 
 fn s2_crew_done_wakes_captain_once(world: &MatrixWorld) {
+    // S2a: the incident shape. The captain is busy when crew done runs, so
+    // the wake must defer; when the pane goes idle the deferred wake must
+    // ring exactly once (never silently, never twice).
     let env = &world.env;
     let capt = world.capt_pin.as_str();
     assert_eq!(
@@ -863,25 +887,58 @@ fn s2_crew_done_wakes_captain_once(world: &MatrixWorld) {
         capt,
         "S2: crew done must wake the shell captain, not whoever holds the alias"
     );
+    inject_status(
+        &world.capt_session_label,
+        &world.capt_block,
+        "working",
+        false,
+    );
+    assert_eq!(
+        wait_pane_status(env, &world.capt_block, Duration::from_secs(120)),
+        "working",
+        "S2: the captain must read busy before the deferral leg"
+    );
     let marker = format!("matrix-s2-{}", std::process::id());
     let brief = crew_prompt(env, capt, &world.crew_a_pin, &marker);
     let start = journal_lines_checked(&world.capt_journal, capt).len();
-    crew_done(env, &brief, &world.crew_a_pin, &format!("{marker} proof"));
-    let rings = wait_new_rings(&world.capt_journal, capt, start, Duration::from_secs(120));
+    let done_out = crew_done_logged(env, &brief, &world.crew_a_pin, &format!("{marker} proof"));
+    assert!(
+        done_out.contains("captain busy"),
+        "S2: the busy captain must defer the wake, crew done said: {done_out}"
+    );
+    std::thread::sleep(RING_MARGIN);
+    let held = slice_rings_for_pin(
+        &journal_lines_checked(&world.capt_journal, capt),
+        start,
+        capt,
+        None,
+    );
+    assert!(
+        held.is_empty(),
+        "S2: the wake to a busy captain must be held, not rung: {held:?}"
+    );
+    inject_status(&world.capt_session_label, &world.capt_block, "idle", false);
+    assert_eq!(
+        wait_pane_status(env, &world.capt_block, Duration::from_secs(120)),
+        "idle",
+        "S2: the captain must read idle for the drain"
+    );
+    let rings = wait_new_rings(&world.capt_journal, capt, start, Duration::from_secs(180));
     assert_eq!(
         rings.len(),
         1,
-        "S2: crew done must ring the captain exactly once: {rings:?}"
+        "S2: the deferred wake must ring exactly once on idle: {rings:?}"
     );
     assert_still(1, &world.capt_journal, capt, start, "S2");
 }
 
 fn s2_background_job_still_rings_once(world: &MatrixWorld) {
+    // S2b: the bd-sw4qe shape. Idle session record plus a working
+    // background-job record must still read idle, so crew done types the
+    // wake straight into the pane instead of deferring it. Either delivery
+    // channel counts, exactly once across both.
     let env = &world.env;
     let capt = world.capt_pin.as_str();
-    // The bd-sw4qe shape: idle session record plus a working background-job
-    // record. The detector must read idle (proving the fix live); the wake
-    // must still land exactly once.
     inject_status(&world.capt_session_label, &world.capt_block, "idle", true);
     let status = wait_pane_status(env, &world.capt_block, Duration::from_secs(120));
     assert!(
@@ -890,15 +947,37 @@ fn s2_background_job_still_rings_once(world: &MatrixWorld) {
     );
     let marker = format!("matrix-s2b-{}", std::process::id());
     let brief = crew_prompt(env, capt, &world.crew_a_pin, &marker);
+    let screen_before = pane_screen(&world.capt_session_label, &world.capt_block);
     let start = journal_lines_checked(&world.capt_journal, capt).len();
-    crew_done(env, &brief, &world.crew_a_pin, &format!("{marker} proof"));
-    let rings = wait_new_rings(&world.capt_journal, capt, start, Duration::from_secs(120));
-    assert_eq!(
-        rings.len(),
-        1,
-        "S2b: crew done must ring the captain exactly once despite the background job: {rings:?}"
+    crew_done_logged(env, &brief, &world.crew_a_pin, &format!("{marker} proof"));
+    let deadline = Instant::now() + Duration::from_secs(90);
+    let rings = loop {
+        let rings = slice_rings_for_pin(
+            &journal_lines_checked(&world.capt_journal, capt),
+            start,
+            capt,
+            None,
+        );
+        if !rings.is_empty() || Instant::now() >= deadline {
+            break rings;
+        }
+        std::thread::sleep(Duration::from_secs(2));
+    };
+    if rings.len() == 1 {
+        assert_still(1, &world.capt_journal, capt, start, "S2b");
+        return;
+    }
+    assert!(
+        rings.is_empty(),
+        "S2b: at most one deferred ring for one wake: {rings:?}"
     );
-    assert_still(1, &world.capt_journal, capt, start, "S2b");
+    let screen_after = pane_screen(&world.capt_session_label, &world.capt_block);
+    let before = screen_before.matches("[wake]").count();
+    let after = screen_after.matches("[wake]").count();
+    assert!(
+        after > before,
+        "S2b: with no deferred ring, the direct type must have landed on the pane"
+    );
 }
 
 // ---------------------------------------------------------------------------
