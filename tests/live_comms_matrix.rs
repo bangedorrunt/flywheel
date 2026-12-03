@@ -9,9 +9,12 @@
 //! its own project.
 //!
 //! What each scenario proves:
-//! - S2: `crew done` rings the captain exactly once, including while the
-//!   captain session runs a background job record (the bd-sw4qe shape:
-//!   idle session record + working child record must still read idle).
+//! - S2: `crew done` to a busy captain defers, then rings exactly once on
+//!   idle; with a background job running in the captain session the wake
+//!   still lands exactly once (journal ring or direct type, never both).
+//!   Shell panes cannot fabricate OSC 7501 records (rex ignores them), so
+//!   busy means a real foreground sleep (non-injectable) and background
+//!   means `sleep &` (seat stays at its prompt).
 //! - S3: crew-to-crew mail lands through the recipient plugin with no ring,
 //!   and rings through the doorbell once the plugin client is killed.
 //!   Skipped loudly when opencode is not plugin-switched (same rule as the
@@ -382,21 +385,19 @@ fn pane_type(session_label: &str, block: &str, text: &str) {
     );
 }
 
-/// Emit OSC 7501 records into a shell pane: an idle session record plus an
-/// optional working background-job record (the bd-sw4qe incident shape).
-fn inject_status(session_label: &str, block: &str, root_state: &str, bg_child: bool) {
-    pane_type(
-        session_label,
-        block,
-        &format!("printf '\\033]7501;state={root_state}\\033\\\\'"),
-    );
-    if bg_child {
-        pane_type(
-            session_label,
-            block,
-            "printf '\\033]7501;state=working:id=matrix-bg\\033\\\\'",
-        );
-    }
+/// Run a foreground sleep in a throwaway shell pane: the pane holds wakes
+/// while it is busy (not injectable) and idles when the sleep ends. Rex
+/// ignores shell-emitted OSC 7501 (verified live: program_status stays
+/// empty), so synthetic records are not a way to steer the detector —
+/// real process states are.
+fn pane_busy_sleep(session_label: &str, block: &str, secs: u64) {
+    pane_type(session_label, block, &format!("sleep {secs}"));
+}
+
+/// Run a background sleep in a throwaway shell pane: the pane stays at its
+/// prompt (idle) while the session runs a background job.
+fn pane_bg_sleep(session_label: &str, block: &str, secs: u64) {
+    pane_type(session_label, block, &format!("sleep {secs} &"));
 }
 
 /// Detector status for one pane via `flywheel --robot-status`.
@@ -887,17 +888,22 @@ fn s2_crew_done_wakes_captain_once(world: &MatrixWorld) {
         capt,
         "S2: crew done must wake the shell captain, not whoever holds the alias"
     );
-    inject_status(
-        &world.capt_session_label,
-        &world.capt_block,
-        "working",
-        false,
-    );
-    assert_eq!(
-        wait_pane_status(env, &world.capt_block, Duration::from_secs(120)),
-        "working",
-        "S2: the captain must read busy before the deferral leg"
-    );
+    // A foreground sleep is genuinely busy but never injectable, so crew
+    // done must defer instead of typing; when the sleep ends the deferred
+    // wake must ring exactly once.
+    pane_busy_sleep(&world.capt_session_label, &world.capt_block, 150);
+    let capt_busy_deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let capt_status =
+            pane_status(env, &world.capt_block).unwrap_or_else(|| "unknown".to_string());
+        if capt_status != "idle" && capt_status != "done" {
+            break;
+        }
+        if Instant::now() >= capt_busy_deadline {
+            panic!("S2: the captain never left idle|done after sleep started");
+        }
+        std::thread::sleep(Duration::from_secs(2));
+    }
     let marker = format!("matrix-s2-{}", std::process::id());
     let brief = crew_prompt(env, capt, &world.crew_a_pin, &marker);
     let start = journal_lines_checked(&world.capt_journal, capt).len();
@@ -917,13 +923,9 @@ fn s2_crew_done_wakes_captain_once(world: &MatrixWorld) {
         held.is_empty(),
         "S2: the wake to a busy captain must be held, not rung: {held:?}"
     );
-    inject_status(&world.capt_session_label, &world.capt_block, "idle", false);
-    assert_eq!(
-        wait_pane_status(env, &world.capt_block, Duration::from_secs(120)),
-        "idle",
-        "S2: the captain must read idle for the drain"
-    );
-    let rings = wait_new_rings(&world.capt_journal, capt, start, Duration::from_secs(180));
+    // The sleep ends on its own; the shell prompt returns and the deferred
+    // wake must ring exactly once.
+    let rings = wait_new_rings(&world.capt_journal, capt, start, Duration::from_secs(300));
     assert_eq!(
         rings.len(),
         1,
@@ -933,13 +935,14 @@ fn s2_crew_done_wakes_captain_once(world: &MatrixWorld) {
 }
 
 fn s2_background_job_still_rings_once(world: &MatrixWorld) {
-    // S2b: the bd-sw4qe shape. Idle session record plus a working
-    // background-job record must still read idle, so crew done types the
-    // wake straight into the pane instead of deferring it. Either delivery
-    // channel counts, exactly once across both.
+    // A background sleep runs in the captain session while the seat pane
+    // stays at its prompt: the wake must land exactly once. Either the
+    // doorbell rings a deferred wake (journal Prompt) or the direct type
+    // lands on the pane (screen shows a new [wake] line) — never both,
+    // never neither.
     let env = &world.env;
     let capt = world.capt_pin.as_str();
-    inject_status(&world.capt_session_label, &world.capt_block, "idle", true);
+    pane_bg_sleep(&world.capt_session_label, &world.capt_block, 900);
     let status = wait_pane_status(env, &world.capt_block, Duration::from_secs(120));
     assert!(
         status == "idle" || status == "done",
@@ -1100,17 +1103,21 @@ fn s4_mention_wakes_only_named(world: &MatrixWorld) {
 fn s8_busy_held_idle_rings_once(world: &MatrixWorld) {
     let env = &world.env;
     let busy = world.busy_pin.as_str();
-    inject_status(
-        &world.busy_session_label,
-        &world.busy_block,
-        "working",
-        false,
-    );
-    assert_eq!(
-        wait_pane_status(env, &world.busy_block, Duration::from_secs(120)),
-        "working",
-        "S8: the busy seat must read working before the wake"
-    );
+    // A foreground sleep is genuinely busy but never injectable; the wake
+    // must wait for the shell prompt, then ring exactly once.
+    pane_busy_sleep(&world.busy_session_label, &world.busy_block, 150);
+    let busy_deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let busy_status =
+            pane_status(env, &world.busy_block).unwrap_or_else(|| "unknown".to_string());
+        if busy_status != "idle" && busy_status != "done" {
+            break;
+        }
+        if Instant::now() >= busy_deadline {
+            panic!("S8: the busy seat never left idle|done within 60s of sleep");
+        }
+        std::thread::sleep(Duration::from_secs(2));
+    }
     let marker = format!("matrix-s8-{}", std::process::id());
     run_ok(
         Command::new(&env.flywheel_bin).args([
@@ -1141,11 +1148,10 @@ fn s8_busy_held_idle_rings_once(world: &MatrixWorld) {
         held.is_empty(),
         "S8: the wake to a busy seat must be held: {held:?}"
     );
-    inject_status(&world.busy_session_label, &world.busy_block, "idle", false);
     assert_eq!(
-        wait_pane_status(env, &world.busy_block, Duration::from_secs(120)),
+        wait_pane_status(env, &world.busy_block, Duration::from_secs(240)),
         "idle",
-        "S8: the busy seat must read idle after release"
+        "S8: the busy seat must read idle after the sleep ends"
     );
     let rings = wait_new_rings(&world.busy_journal, busy, start, Duration::from_secs(120));
     assert_eq!(
@@ -1746,17 +1752,19 @@ fn s15_self_pull_never_redelivered(world: &MatrixWorld) {
 fn s16_urgent_preempts_held_wake(world: &MatrixWorld) {
     let env = &world.env;
     let busy = world.busy_pin.as_str();
-    inject_status(
-        &world.busy_session_label,
-        &world.busy_block,
-        "working",
-        false,
-    );
-    assert_eq!(
-        wait_pane_status(env, &world.busy_block, Duration::from_secs(120)),
-        "working",
-        "S16: the busy seat must read working before the wakes"
-    );
+    pane_busy_sleep(&world.busy_session_label, &world.busy_block, 300);
+    let busy_deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let busy_status =
+            pane_status(env, &world.busy_block).unwrap_or_else(|| "unknown".to_string());
+        if busy_status != "idle" && busy_status != "done" {
+            break;
+        }
+        if Instant::now() >= busy_deadline {
+            panic!("S16: the busy seat never left idle|done after sleep started");
+        }
+        std::thread::sleep(Duration::from_secs(2));
+    }
     let marker = format!("matrix-s16-{}", std::process::id());
     run_ok(
         Command::new(&env.flywheel_bin).args([
@@ -1818,11 +1826,10 @@ fn s16_urgent_preempts_held_wake(world: &MatrixWorld) {
         1,
         "S16: the urgent wake must preempt the held normal wake: {rings:?}"
     );
-    inject_status(&world.busy_session_label, &world.busy_block, "idle", false);
     assert_eq!(
-        wait_pane_status(env, &world.busy_block, Duration::from_secs(120)),
+        wait_pane_status(env, &world.busy_block, Duration::from_secs(300)),
         "idle",
-        "S16: the busy seat must read idle after release"
+        "S16: the busy seat must read idle after the sleep ends"
     );
     let deadline = Instant::now() + Duration::from_secs(120);
     loop {
