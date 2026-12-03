@@ -54,6 +54,36 @@ pub fn next_action(ev: &CaptainEvidence, arriver: &str) -> CaptainAction {
     }
 }
 
+/// bd-r4egi: whether an arriver runs as crew. Spawned crew panes carry
+/// FLYWHEEL_CREW=1 (hc/burst spawn env); otherwise a pin named by the
+/// registry role→pin snapshot is crew. A crew arriver never takes or
+/// overwrites the captain alias — an explicit operator override
+/// (`toron contact captain --pin`) stays the only way to rebind one.
+pub fn arriver_is_crew(
+    flywheel_crew_env: Option<&str>,
+    role_binds: &std::collections::BTreeMap<String, String>,
+    arriver: &str,
+) -> bool {
+    if flywheel_crew_env.is_some_and(|v| v == "1") {
+        return true;
+    }
+    !arriver.is_empty() && role_binds.values().any(|pin| pin == arriver)
+}
+
+/// bd-r4egi: the captain-slot action for an arriver, with the crew bar.
+/// A crew-role pin keeps the holder (or the vacancy) and never claims,
+/// so a crew's `arrive` cannot steal the alias a `crew done` must wake.
+pub fn action_for_arriver(ev: &CaptainEvidence, arriver: &str, is_crew: bool) -> CaptainAction {
+    if is_crew {
+        match &ev.holder {
+            Some(h) => CaptainAction::Keep { pin: h.clone() },
+            None => CaptainAction::Vacant,
+        }
+    } else {
+        next_action(ev, arriver)
+    }
+}
+
 /// F10: the slot is KEPT, but nothing LIVE backs the holder — no pane, no
 /// dispatcher, no presence heartbeat. Only roster freshness (`whois.stale`,
 /// a generous 7-day threshold) holds it, so a prior session's pin that lost
@@ -203,6 +233,37 @@ mod tests {
             next_action(&e, "LucidFalcon"),
             CaptainAction::Override {
                 pin: "HumanPin".into()
+            }
+        );
+    }
+
+    /// bd-r4egi: a crew-role arriver never takes or overwrites the captain
+    /// alias — not on a vacant slot, not over a stale holder, not via
+    /// override. The control (non-crew arriver) still claims a vacant slot.
+    #[test]
+    fn crew_arrive_never_takes_captain_alias() {
+        use std::collections::BTreeMap;
+        let binds: BTreeMap<String, String> = [("coder".to_string(), "SnowySparrow".to_string())]
+            .into_iter()
+            .collect();
+        assert!(arriver_is_crew(Some("1"), &BTreeMap::new(), "SnowySparrow"));
+        assert!(arriver_is_crew(None, &binds, "SnowySparrow"));
+        assert!(!arriver_is_crew(None, &BTreeMap::new(), "SteadyHarbor"));
+        assert_eq!(
+            action_for_arriver(&ev(None), "SnowySparrow", true),
+            CaptainAction::Vacant
+        );
+        assert_eq!(
+            action_for_arriver(&ev(Some("DeadPin")), "SnowySparrow", true),
+            CaptainAction::Keep {
+                pin: "DeadPin".into()
+            }
+        );
+        assert_eq!(
+            action_for_arriver(&ev(None), "SteadyHarbor", false),
+            CaptainAction::Claim {
+                pin: "SteadyHarbor".into(),
+                previous_stale: false
             }
         );
     }

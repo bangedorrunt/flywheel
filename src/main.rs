@@ -12629,7 +12629,27 @@ fn cmd_arrive(
         pull_fresh: false,
         override_pin: captain_override.map(str::to_string),
     };
-    let action = captain_slot::next_action(&ev, arriver);
+    let action = {
+        // bd-r4egi: a crew-role arriver never takes or overwrites the
+        // captain alias. Spawned crew panes carry FLYWHEEL_CREW=1; the
+        // registry role→pin snapshot names the rest.
+        let crew_binds = match state::load_role_binds(project) {
+            Ok(m) => m,
+            Err(e) => {
+                eprintln!("flywheel: role binds unreadable, crew-alias bar off: {e:#}");
+                std::collections::BTreeMap::new()
+            }
+        };
+        let is_crew = captain_slot::arriver_is_crew(
+            std::env::var("FLYWHEEL_CREW").ok().as_deref(),
+            &crew_binds,
+            arriver,
+        );
+        if is_crew && !arriver.is_empty() {
+            eprintln!("flywheel: arrive as crew {arriver}: captain alias untouched");
+        }
+        captain_slot::action_for_arriver(&ev, arriver, is_crew)
+    };
     if let Some(line) = captain_slot::claim_line(&action) {
         eprintln!("{line}");
         if let captain_slot::CaptainAction::Claim { pin, .. }

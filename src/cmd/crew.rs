@@ -1213,6 +1213,16 @@ fn cmd_crew_done(
             wake = "closed; no captain is bound for this project, so nothing rang".to_string();
             continue;
         };
+        // bd-r4egi: the alias must name the captain, never a crew pin. A
+        // crew-held alias rings that crew's pane while the real captain
+        // sleeps, so warn loudly (advisory: the close still lands).
+        if let Ok(binds) = crate::state::load_role_binds(project)
+            && crate::captain_slot::arriver_is_crew(None, &binds, &captain)
+        {
+            eprintln!(
+                "flywheel: warning: captain alias for {project} names crew pin {captain} — crew done rings that pane, not the real captain; rebind with `toron contact captain --pin <pin> --project {project}`"
+            );
+        }
         let wm = recipient_wm(project, &captain);
         let (line, deferred) = done_reply(
             || {
