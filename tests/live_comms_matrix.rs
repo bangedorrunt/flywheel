@@ -530,6 +530,9 @@ fn provision(env: MatrixEnv) -> MatrixWorld {
             .env("AGENT_NAME", CAPT_PIN),
         "flywheel arrive binds the captain shell pane",
     );
+    // Verify immediately: arrive exits 0 even when its register/claim steps
+    // warn-and-continue, which leaves the alias vacant for the first seat.
+    enforce_captain_alias(&env);
 
     let spawn_out = run_ok(
         Command::new(&env.flywheel_bin)
@@ -1009,12 +1012,25 @@ fn captain_alias(env: &MatrixEnv) -> String {
 }
 
 /// The alias is load-bearing: swarm status filters the captain pin and crew
-/// done wakes whoever holds it. Verify it names the shell captain, resetting
-/// it through the same fold arrive uses when something else took it.
+/// done wakes whoever holds it. Verify it names the shell captain; repair
+/// explicitly when arrive's silent registration did not stick (bd-dhx1s gate:
+/// the first spawned seat held it). Bootstrap first: contact --pin refuses
+/// unregistered pins, and arrive's own register step fails silent.
 fn enforce_captain_alias(env: &MatrixEnv) {
     if captain_alias(env).as_str() == CAPT_PIN {
         return;
     }
+    run_ok(
+        Command::new(&env.toron_bin).args([
+            "agent",
+            "bootstrap",
+            "--project",
+            &env.project,
+            "--as",
+            CAPT_PIN,
+        ]),
+        "toron agent bootstrap registers the captain pin",
+    );
     run_ok(
         Command::new(&env.toron_bin).args([
             "contact",
