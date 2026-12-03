@@ -1591,8 +1591,7 @@ enum Commands {
     /// Auto-wire the toron MCP server into the agent MCP configs
     /// (opencode ~/.config/opencode/opencode.json, pi ~/.pi/agent/mcp.json,
     /// grok ~/.grok/config.toml). Idempotent — re-running only updates the
-    /// toron entry, never clobbers other servers. (Moved here from the retired
-    /// `flywheel toron` demo surface; same args and behavior.)
+    /// toron entry, never clobbers other servers.
     #[command(name = "setup-mcp")]
     SetupMcp {
         /// toron MCP server URL (default http://127.0.0.1:18080/mcp)

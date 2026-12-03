@@ -57,7 +57,7 @@ Commands:
   work               Work-graph surfaces (bv/br pass-through)
   assign             Assign beads to agents via mail (toron default)
   mail               toron mail coordination surfaces
-  setup-mcp          Auto-wire the toron MCP server into the agent MCP configs (opencode ~/.config/opencode/opencode.json, pi ~/.pi/agent/mcp.json, grok ~/.grok/config.toml). Idempotent — re-running only updates the toron entry, never clobbers other servers. (Moved here from the retired `flywheel toron` demo surface; same args and behavior.)
+  setup-mcp          Auto-wire the toron MCP server into the agent MCP configs (opencode ~/.config/opencode/opencode.json, pi ~/.pi/agent/mcp.json, grok ~/.grok/config.toml). Idempotent — re-running only updates the toron entry, never clobbers other servers
   collab             ask a peer a question over mail and wait for the in-thread reply (the real-time collab primitive: send urgent + block for the answer)
   xproj              cross-project fan-out (contact + product; ADR-0001 §9.5)
   worktree           git worktree swarms

@@ -77,7 +77,12 @@ print(" resolved:", r.get("configured"), "->", r.get("plane"), "|", r.get("reaso
 ' || true
 
 BASE="${TMPDIR:-/tmp}/rexparity.$$"
-PROJ="$BASE/$(date +%H%M%S)"
+# bd-mz1c6: the project name must never be a bare timestamp — spawn installs
+# a per-project supervisor unit named after the slug, and a %H%M%S basename
+# leaks dev.flywheel.doorbell.<HHMMSS> units into the real launchd. BASE is
+# already unique per run ($$), so a fixed leaf keeps every run isolated
+# without minting numeric slugs.
+PROJ="$BASE/parity"
 # Pin the plane for every flywheel child (spawn/status/send/steer/recover).
 export FLYWHEEL_BACKEND="$BACKEND"
 cleanup() {

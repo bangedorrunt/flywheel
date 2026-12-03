@@ -727,6 +727,20 @@ pub(crate) fn retire_project_supervisor(project: &str) -> String {
     }
 }
 
+/// bd-mz1c6: a bare-number slug (e2e-plane-parity's %H%M%S scratch name) is a
+/// temp-dir basename, never a registered project — refuse before launchd.
+pub(crate) fn supervisor_slug_refused(slug: &str) -> Option<String> {
+    if slug.is_empty() {
+        Some("empty supervisor slug".to_string())
+    } else if slug.bytes().all(|b| b.is_ascii_digit()) {
+        Some(format!(
+            "numeric-only supervisor slug {slug:?} (a scratch-dir basename, not a project)"
+        ))
+    } else {
+        None
+    }
+}
+
 /// Why a supervisor install must not reach launchd/systemd, if it must not.
 /// A temp HOME means a sandbox: its plist would land in a throwaway dir yet
 /// bootstrap into the operator's real gui domain (bd-7qfcq).
@@ -749,6 +763,13 @@ pub fn install_doorbell_supervisor(
     cfg: &crate::config::Config,
     project: &str,
 ) -> anyhow::Result<()> {
+    // bd-mz1c6: a test build must never touch the real launchd — unit tests
+    // exercise the fake port, and live legs install through the spawned CLI.
+    // (cfg!, not #[cfg]: the params below stay used in every configuration.)
+    if cfg!(test) {
+        eprintln!("flywheel: doorbell supervisor install skipped: test build");
+        return Ok(());
+    }
     let tmp = std::env::temp_dir();
     let refusal = supervisor_install_refusal(
         std::env::var("FLYWHEEL_NO_DOORBELL_ENSURE").ok().as_deref(),
@@ -768,6 +789,10 @@ pub fn install_doorbell_supervisor(
     let project = crate::doorbell::canonical_project(project);
     let project = project.as_str();
     let slug = doorbell_supervisor_key(project);
+    if let Some(reason) = supervisor_slug_refused(&slug) {
+        eprintln!("flywheel: doorbell supervisor install skipped: {reason}");
+        return Ok(());
+    }
     let label = format!("dev.flywheel.doorbell.{slug}");
     let _ = retire_stale_supervisor_units(project, &slug, &crate::config::state_dir());
     if unit_active(&label) {
@@ -1379,6 +1404,18 @@ mod tests {
                 .is_none()
         );
         assert!(super::supervisor_install_refusal(None, None, &roots).is_none());
+    }
+
+    /// bd-mz1c6: a bare-number slug (e2e-plane-parity's %H%M%S scratch name)
+    /// is a temp-dir basename, never a registered project — the installer
+    /// must refuse before touching launchd.
+    #[test]
+    fn supervisor_install_refuses_numeric_slug() {
+        assert!(super::supervisor_slug_refused("211827").is_some());
+        assert!(super::supervisor_slug_refused("043021").is_some());
+        assert!(super::supervisor_slug_refused("").is_some());
+        assert!(super::supervisor_slug_refused("e2e-live-five").is_none());
+        assert!(super::supervisor_slug_refused("flywheel").is_none());
     }
 
     #[test]
