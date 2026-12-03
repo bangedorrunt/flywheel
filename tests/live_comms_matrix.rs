@@ -447,6 +447,27 @@ fn seat_pin_pane(row: &serde_json::Value) -> (String, String) {
     (pin, pane)
 }
 
+/// Run and always log the tail: arrive exits 0 while its register/claim
+/// steps warn-and-continue, so a silent skip is invisible without this.
+fn run_ok_logged(cmd: &mut Command, label: &str, tail_lines: usize) -> Vec<u8> {
+    let out = cmd
+        .output()
+        .unwrap_or_else(|e| panic!("{label}: failed to execute: {e}"));
+    let combined = output_text(&out);
+    let tail: Vec<&str> = combined.lines().rev().take(tail_lines).collect();
+    eprintln!(
+        "--- {label} (exit {}) tail ---\n{}\n--- end ---",
+        out.status,
+        tail.into_iter().rev().collect::<Vec<_>>().join("\n")
+    );
+    assert!(
+        out.status.success(),
+        "{label}: exited {}:\n{combined}",
+        out.status
+    );
+    out.stdout
+}
+
 /// Raw `swarm status` output without failing: the wait loop needs the JSON
 /// even when the command errors, so the timeout panic can print it.
 fn swarm_status_raw(env: &MatrixEnv) -> Option<String> {
@@ -514,8 +535,14 @@ fn provision(env: MatrixEnv) -> MatrixWorld {
     // Pin the captain alias BEFORE spawning crews: with no alias the first
     // spawned seat becomes captain and swarm status filters it out, so a
     // seat count off swarm status can never reach two (bd-dhx1s gate).
+    // Arrive exits 0 while its register/claim steps warn-and-continue, so
+    // log the transcript and verify the fold right away.
     let (_capt_session, capt_block) = rex_session(&capt_session_label);
-    run_ok(
+    eprintln!(
+        "pre-arrive captain alias: {:?}",
+        toron_alias_quiet(&env, &env.project)
+    );
+    run_ok_logged(
         Command::new(&env.flywheel_bin)
             .args([
                 "arrive",
@@ -529,6 +556,7 @@ fn provision(env: MatrixEnv) -> MatrixWorld {
             .env("REX_BLOCK", &capt_block)
             .env("AGENT_NAME", CAPT_PIN),
         "flywheel arrive binds the captain shell pane",
+        15,
     );
     // Verify immediately: arrive exits 0 even when its register/claim steps
     // warn-and-continue, which leaves the alias vacant for the first seat.
@@ -990,6 +1018,24 @@ fn s8_busy_held_idle_rings_once(world: &MatrixWorld) {
 // ---------------------------------------------------------------------------
 // S10: a second add mints a fresh pin; a crew arrive keeps the alias.
 // ---------------------------------------------------------------------------
+
+/// Non-failing alias read for diagnostics (None when unset/unparseable).
+fn toron_alias_quiet(env: &MatrixEnv, project: &str) -> Option<String> {
+    let out = Command::new(&env.toron_bin)
+        .args(["contact", "captain", "--project", project, "--json"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let doc: serde_json::Value = serde_json::from_slice(&out.stdout).ok()?;
+    if let Some(pin) = doc.as_str() {
+        return Some(pin.to_string());
+    }
+    doc.get("captain")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_string)
+}
 
 fn captain_alias(env: &MatrixEnv) -> String {
     let out = Command::new(&env.toron_bin)
