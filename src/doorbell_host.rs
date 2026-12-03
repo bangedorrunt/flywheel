@@ -1756,6 +1756,20 @@ impl RtHost {
                     });
                     continue;
                 }
+                // bd-cy1b0: a wake with no mail identity (a crew-done
+                // busy-deferral carries an empty ref) can never be decided
+                // by a cursor read — the answer path proves neither pull
+                // nor unread. Parking it only steals the idle ring (and a
+                // mid-work answer Prompt), so it stays queued for the
+                // synchronous idle drain, however old it gets.
+                let has_mail_identity = wake.event_id.as_deref().is_some_and(|s| !s.is_empty())
+                    || wake.mid.as_deref().is_some_and(|s| !s.is_empty())
+                    || !wake.key.is_empty()
+                    || wake.created_us.is_some_and(|us| us > 0);
+                if !has_mail_identity {
+                    keep.push(wake);
+                    continue;
+                }
                 let (age_us, clock_source) = match wake.created_us.filter(|v| *v > 0) {
                     Some(created) => (now_us.saturating_sub(created), "created_us"),
                     None => {
@@ -4540,6 +4554,82 @@ mod off_runtime_tests {
                 .iter()
                 .any(|e| matches!(e, Effect::Prompt { pin: p, .. } if p == pin)),
             "a different mail in the cursor's own second must ring: {decided:?}"
+        );
+    }
+
+    /// bd-cy1b0: a handoff with no mail identity (a crew-done busy-deferral
+    /// carries an empty ref) can never be decided by a cursor read — parking
+    /// it only steals the idle ring. Even past the ack bound it stays queued
+    /// until the idle edge rings it.
+    #[test]
+    fn an_identity_less_handoff_is_never_parked_for_expiry() {
+        use std::sync::Arc;
+        struct MovingClock {
+            now_us: std::sync::atomic::AtomicI64,
+        }
+        impl crate::authority::Clock for MovingClock {
+            fn now_unix(&self) -> u64 {
+                self.now_us.load(std::sync::atomic::Ordering::SeqCst).max(0) as u64 / 1_000_000
+            }
+            fn now_micros(&self) -> i64 {
+                self.now_us.load(std::sync::atomic::Ordering::SeqCst)
+            }
+        }
+        let _home = crate::config::test_state_home();
+        let project = format!("noid-host-{}", std::process::id());
+        let workspace = format!("session:noid-{}", std::process::id());
+        let state_dir = crate::config::state_dir();
+        let pin = "BlueRidge";
+        crate::doorbell::append_deferred_wake_with_mail(
+            &state_dir,
+            &project,
+            pin,
+            &crate::doorbell::deferred_wake_line(),
+            &crate::doorbell::DeferredMailRef {
+                created_us: None,
+                id: String::new(),
+            },
+            None,
+        )
+        .expect("journal the deferral");
+        let clock = Arc::new(MovingClock {
+            now_us: std::sync::atomic::AtomicI64::new(1_700_000_000_000_000),
+        });
+        let (tx, _rx) = mpsc::channel(8);
+        let mut host = RtHost::new(Config::default(), &project, &workspace, tx)
+            .expect("host")
+            .with_clock(clock.clone())
+            .with_pull_cursor(|_pin| None);
+        host.tick(&BrainMsg::PlaneStatus {
+            pin: pin.to_string(),
+            status: "working".into(),
+            now_us: 1_700_000_000_000_000,
+        });
+        host.tick(&BrainMsg::Sweep { now: 1 });
+        // Past the ack bound with still no idle edge: the wake must NOT be
+        // parked for a cursor read that could never decide it.
+        clock.now_us.fetch_add(
+            doorbell_core::EVENTS_ACK_BOUND_US as i64 + 1,
+            std::sync::atomic::Ordering::SeqCst,
+        );
+        let sweep_effects = host.tick(&BrainMsg::Sweep { now: 2 });
+        assert!(
+            !sweep_effects.iter().any(|e| matches!(
+                e,
+                Effect::ReadToronCursor { pin: p } if p == pin
+            )),
+            "an identity-less handoff is never parked: {sweep_effects:?}"
+        );
+        let effects = host.tick(&BrainMsg::PlaneStatus {
+            pin: pin.to_string(),
+            status: "idle".into(),
+            now_us: 1_700_000_000_000_001,
+        });
+        assert!(
+            effects
+                .iter()
+                .any(|e| matches!(e, Effect::Prompt { pin: p, .. } if p == pin)),
+            "the deferred wake rings once the pane is idle: {effects:?}"
         );
     }
 
