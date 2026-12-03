@@ -19,8 +19,8 @@ CREW=src/cmd/crew.rs
 mutation "L1  a silent pane counts as a landed wake (trust the write)" \
     file=$CREW \
     expect=a_welcome_screen_that_swallows_the_paste_is_a_typed_failure \
-    find='        Ok(false) => Err(wake_not_landed(target, bound)),' \
-    replace='        Ok(false) => Ok(done),'
+    find='            Err(wake_not_landed(target, bound))' \
+    replace='            Ok(done)'
 
 mutation "L2  the landing check is skipped once the line is typed" \
     file=$CREW \

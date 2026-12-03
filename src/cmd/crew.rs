@@ -734,7 +734,29 @@ fn ring_prompt_wake(
     }
     match wait_turn(target, bound, before, probe) {
         Ok(true) => Ok(done),
-        Ok(false) => Err(wake_not_landed(target, bound)),
+        Ok(false) => {
+            // bd-gkuf1, the S2b double ring: a display-only pane (an idle
+            // shell) shows the typed line but never reports a turn, so the
+            // turn-bound check calls it a failure, the deferral files, and
+            // the doorbell rings a second time. One crew done, one ring: a
+            // typed line on screen counts as delivered. A screen without the
+            // line still fails (bd-0uzrq.16's swallowed paste keeps failing).
+            // Whitespace-flattened: terminal wrapping reflows the line.
+            let landed = probe(target)
+                .ok()
+                .map(|(screen, _)| screen)
+                .is_some_and(|screen| {
+                    screen.contains(&fold)
+                        || screen
+                            .split_whitespace()
+                            .collect::<String>()
+                            .contains(&fold.split_whitespace().collect::<String>())
+                });
+            if landed {
+                return Ok(done);
+            }
+            Err(wake_not_landed(target, bound))
+        }
         Err(e) => Err(format!("{} ({e})", wake_not_landed(target, bound))),
     }
 }
@@ -2368,6 +2390,41 @@ mod tests {
             )],
             "the line is typed either way — the failure is that nothing consumed it"
         );
+    }
+
+    /// bd-gkuf1, the S2b live failure in a unit shape: an idle shell pane shows
+    /// the typed wake line but never reports a turn, so the turn-bound check
+    /// calls it a failure, the deferral files, and the doorbell rings a
+    /// second time. One crew done must give exactly one ring: a typed line on
+    /// screen counts as delivered.
+    #[test]
+    fn crew_done_single_ring_counts_a_typed_line_as_delivered() {
+        use crate::harness_caps::WakeRoute;
+        let rec = RecTyper::default();
+        let line = prompt_wake_line("crew-probe", "BlueRidge", 42, false);
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let got = ring_prompt_wake(
+            &rec,
+            &QuietPane,
+            "crew-probe",
+            "BlueRidge",
+            "opencode",
+            "block:01a1d6a1-landed",
+            42,
+            false,
+            WakeRoute::Inject { interrupt: false },
+            &|_| {
+                let n = calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(if n == 0 {
+                    ("at the prompt: …/flywheel:adr-0021".to_string(), false)
+                } else {
+                    (format!("at the prompt: …/flywheel:adr-0021\n{line}"), false)
+                })
+            },
+            Duration::ZERO,
+        )
+        .expect("a typed line on screen is a delivered wake, turn or not");
+        assert_eq!(got, crate::inbox_ports::RingDone::Typed);
     }
 
     /// bd-8wdgn: when the box already holds our own queued wake line, the mail
