@@ -12,10 +12,16 @@
 
 use std::collections::{HashSet, VecDeque};
 
-/// The hint. Only this text crosses into the harness — never the body.
-/// bd-krzqu: agent_text wording — neutral `[wake]` prefix and the exact read
-/// command — so Claude seats get the same plain-English line other doors do.
-pub const HINT: &str = "[wake] new mail. Read it with: toron next";
+/// One shared formatter with the doorbell drain: the channel hint names the
+/// seat's exact pull command. See [`hint_for`].
+pub fn hint_for(project: &str, pin: &str) -> String {
+    doorbell_core::doorbell_line_for(
+        doorbell_core::EventClass::PlanePMail,
+        "toron next",
+        project,
+        pin,
+    )
+}
 
 /// Minimum event shape a bridge needs. `payload` is intentionally opaque: the
 /// mapper must not read or forward it.
@@ -63,12 +69,12 @@ pub fn is_wake_event(event: &BridgeEvent) -> bool {
 
 /// Pure event -> notice mapping. The hint is fixed; the payload/body is never
 /// inspected or forwarded.
-pub fn event_to_notice(event: &BridgeEvent) -> Option<ChannelNotice> {
+pub fn event_to_notice(event: &BridgeEvent, project: &str, pin: &str) -> Option<ChannelNotice> {
     if !is_wake_event(event) || event.id.is_empty() {
         return None;
     }
     Some(ChannelNotice {
-        hint: HINT.to_string(),
+        hint: hint_for(project, pin),
         event_id: event.id.clone(),
         event_name: event.kind.clone(),
         importance: event.importance.clone(),
@@ -102,9 +108,9 @@ pub fn coalesce(notices: Vec<ChannelNotice>) -> Option<ChannelNotice> {
 
 /// One synthetic gap notice: the server reset and handed back a fresh servable
 /// cursor, so the agent must re-read authoritative state via `toron next`.
-pub fn gap_notice(next_cursor: &str) -> ChannelNotice {
+pub fn gap_notice(next_cursor: &str, project: &str, pin: &str) -> ChannelNotice {
     ChannelNotice {
-        hint: HINT.to_string(),
+        hint: hint_for(project, pin),
         event_id: format!("gap:{next_cursor}"),
         event_name: "gap".to_string(),
         importance: None,
@@ -176,15 +182,21 @@ pub enum BridgeCmd {
 /// Pure fold of one page into commands + the next cursor. Dedupe is applied
 /// here, so the interpreter has no decision logic. A gap/truncated page still
 /// delivers its events AND emits one gap hint, then journals the fresh cursor.
-pub fn apply_page(deduper: &mut Deduper, cursor: &mut String, page: &Page) -> Vec<BridgeCmd> {
+pub fn apply_page(
+    deduper: &mut Deduper,
+    cursor: &mut String,
+    page: &Page,
+    project: &str,
+    pin: &str,
+) -> Vec<BridgeCmd> {
     let mut cmds = Vec::new();
     if page.needs_resync() && deduper.is_new(&format!("gap:{}", page.next_cursor)) {
-        cmds.push(BridgeCmd::Emit(gap_notice(&page.next_cursor)));
+        cmds.push(BridgeCmd::Emit(gap_notice(&page.next_cursor, project, pin)));
     }
     let mut burst: Vec<ChannelNotice> = Vec::new();
     for event in &page.events {
         if deduper.is_new(&event.id)
-            && let Some(notice) = event_to_notice(event)
+            && let Some(notice) = event_to_notice(event, project, pin)
         {
             burst.push(notice);
         }
@@ -239,9 +251,11 @@ pub fn tick<T: EventsTransport + ?Sized>(
     subscription: &str,
     deduper: &mut Deduper,
     cursor: &mut String,
+    project: &str,
+    pin: &str,
 ) -> Result<Vec<BridgeCmd>, String> {
     let page = transport.poll(subscription, cursor)?;
-    Ok(apply_page(deduper, cursor, &page))
+    Ok(apply_page(deduper, cursor, &page, project, pin))
 }
 
 /// The MCP method a bridge declares at `initialize`.
@@ -323,11 +337,13 @@ pub fn bridge_step<T: EventsTransport + ?Sized>(
     deduper: &mut Deduper,
     cursor: &mut String,
     timing: &BridgeTiming,
+    project: &str,
+    pin: &str,
 ) -> Result<BridgeStep, String> {
     let dead = heartbeat_dead(timing.last_hb_ms, timing.now_ms, timing.interval_ms);
     let reconnect_ms =
         dead.then(|| reconnect_delay_ms(timing.attempt, 500, 30_000, timing.rand_unit));
-    let cmds = tick(transport, subscription, deduper, cursor)?;
+    let cmds = tick(transport, subscription, deduper, cursor, project, pin)?;
     let notifications = notices_of(&cmds).iter().map(notice_to_rpc).collect();
     Ok(BridgeStep {
         notifications,
@@ -516,15 +532,34 @@ mod tests {
         }
     }
 
+    /// brief AmberGorge-1796300926658012: the channel hint names the seat's
+    /// exact pull command. A bare "toron next" guesses the project and
+    /// strands a seat whose repo differs from its project.
+    #[test]
+    fn channel_hint_names_the_exact_pull_command() {
+        let line = hint_for("toron", "LagunaMar");
+        assert!(
+            line.contains("toron next --project toron --as LagunaMar"),
+            "one shared formatter with the doorbell drain: {line}"
+        );
+        let n = event_to_notice(&ev("e1", "mail.addressed"), "toron", "LagunaMar")
+            .expect("wake event maps");
+        assert!(
+            n.hint.contains("toron next --project toron --as LagunaMar"),
+            "the mapped notice names the seat's exact pull command: {}",
+            n.hint
+        );
+    }
+
     #[test]
     fn notice_never_carries_the_body() {
-        let n = event_to_notice(&ev("e1", "mail.addressed")).expect("wake event maps");
-        assert_eq!(n.hint, HINT);
+        let n = event_to_notice(&ev("e1", "mail.addressed"), "", "").expect("wake event maps");
+        assert_eq!(n.hint, hint_for("", ""));
         assert_eq!(n.event_name, "mail.addressed");
         assert!(!format!("{n:?}").contains("SECRET BODY"), "{n:?}");
-        assert!(event_to_notice(&ev("e2", "heartbeat")).is_none());
+        assert!(event_to_notice(&ev("e2", "heartbeat"), "", "").is_none());
         assert!(
-            event_to_notice(&ev("e3", "mail")).is_none(),
+            event_to_notice(&ev("e3", "mail"), "", "").is_none(),
             "old kind rejected"
         );
     }
@@ -564,6 +599,8 @@ mod tests {
                 gap: false,
                 truncated: false,
             },
+            "",
+            "",
         );
         let notices = notices_of(&cmds);
         assert_eq!(notices.len(), 1, "a burst is one hint: {notices:?}");
@@ -585,7 +622,7 @@ mod tests {
             gap: true,
             truncated: false,
         };
-        let cmds = apply_page(&mut d, &mut c, &page);
+        let cmds = apply_page(&mut d, &mut c, &page, "", "");
         assert_eq!(c, "c1", "gap advances to the fresh cursor");
         let notices = notices_of(&cmds);
         assert_eq!(notices.len(), 2);
@@ -606,6 +643,8 @@ mod tests {
                 gap: false,
                 truncated: true,
             },
+            "",
+            "",
         );
         assert_eq!(c, "c2");
         assert_eq!(notices_of(&cmds).len(), 1);
@@ -624,6 +663,8 @@ mod tests {
                 gap: false,
                 truncated: false,
             },
+            "",
+            "",
         );
         assert!(matches!(cmds.first(), Some(BridgeCmd::Emit(_))), "{cmds:?}");
         assert!(matches!(cmds.last(), Some(BridgeCmd::JournalCursor(x)) if x == "c7"));
@@ -670,9 +711,15 @@ mod tests {
         };
         let mut d = Deduper::new(8);
         let mut c = "c0".into();
-        let cmds = tick(&server, "sub-1", &mut d, &mut c).expect("tick");
+        let cmds = tick(&server, "sub-1", &mut d, &mut c, "toron", "LagunaMar").expect("tick");
         assert_eq!(notices_of(&cmds).len(), 1);
         assert_eq!(c, "c9");
+        assert!(
+            notices_of(&cmds)
+                .iter()
+                .all(|n| n.hint.contains("toron next --project toron --as LagunaMar")),
+            "the tick's hint names the seat: {cmds:?}"
+        );
     }
 
     #[test]
@@ -699,6 +746,8 @@ mod tests {
                 attempt: 1,
                 rand_unit: 0.5,
             },
+            "",
+            "",
         )
         .expect("step");
         assert!(step.dead, "4 intervals without heartbeat is dead");
@@ -812,7 +861,7 @@ mod tests {
             attempt: 0,
             rand_unit: 0.0,
         };
-        let step = bridge_step(&server, &id, &mut deduper, &mut c, &timing).expect("poll");
+        let step = bridge_step(&server, &id, &mut deduper, &mut c, &timing, "", "").expect("poll");
         assert_eq!(
             step.notifications.len(),
             1,
@@ -868,9 +917,12 @@ mod tests {
 
     #[test]
     fn notice_rpc_schema_is_string_content_plus_meta() {
-        let n = event_to_notice(&ev("e1", "mail.addressed")).unwrap();
+        let n = event_to_notice(&ev("e1", "mail.addressed"), "", "").unwrap();
         let rpc = notice_to_rpc(&n);
-        assert_eq!(rpc["params"]["content"], HINT);
+        assert_eq!(
+            rpc["params"]["content"],
+            serde_json::json!(hint_for("", ""))
+        );
         assert!(
             rpc["params"]["content"].is_string(),
             "content is a string: {rpc}"
@@ -887,7 +939,8 @@ mod tests {
     /// green against a dead contract.
     #[test]
     fn proxy_notice_fixture_is_the_real_renderer_output() {
-        let n = event_to_notice(&ev("evt-proxy-1", "mail.addressed")).expect("wake event maps");
+        let n =
+            event_to_notice(&ev("evt-proxy-1", "mail.addressed"), "", "").expect("wake event maps");
         let real = notice_to_rpc(&n);
         let fixture: serde_json::Value =
             serde_json::from_str(include_str!("../tests/fixtures/proxy-notice.json"))
@@ -913,12 +966,16 @@ mod tests {
         .to_string();
         let frame = decode_stream_frame(&occurrence, "ScarletCove").expect("frame decodes");
         assert_eq!(frame.importance.as_deref(), Some("urgent"));
-        let notice = event_to_notice(&BridgeEvent {
-            id: frame.event_id,
-            kind: frame.event_name,
-            payload: String::new(),
-            importance: frame.importance,
-        })
+        let notice = event_to_notice(
+            &BridgeEvent {
+                id: frame.event_id,
+                kind: frame.event_name,
+                payload: String::new(),
+                importance: frame.importance,
+            },
+            "",
+            "",
+        )
         .expect("wake event maps");
         assert_eq!(notice.importance.as_deref(), Some("urgent"));
         let rpc = notice_to_rpc(&notice);
@@ -939,8 +996,8 @@ mod tests {
         let mut urgent = ev("e-urgent", "mail.addressed");
         urgent.importance = Some("urgent".into());
         let notices = vec![
-            event_to_notice(&ev("e1", "mail.addressed")).unwrap(),
-            event_to_notice(&urgent).unwrap(),
+            event_to_notice(&ev("e1", "mail.addressed"), "", "").unwrap(),
+            event_to_notice(&urgent, "", "").unwrap(),
         ];
         let merged = coalesce(notices).expect("coalesced");
         assert_eq!(merged.importance.as_deref(), Some("urgent"));

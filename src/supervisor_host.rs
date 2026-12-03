@@ -5055,9 +5055,12 @@ mod tests {
         assert!(pause.delta.is_none());
         let rendered = serde_json::to_string(&redirect.body).unwrap();
         assert!(rendered.contains("port the parser"));
-        let wake = crate::pane_write::wake_line(
+        let wake = crate::pane_write::wake_line_for(
             crate::pane_write::Wm(7),
             crate::pane_write::Urgency::Urgent,
+            "",
+            "",
+            "",
         );
         assert!(!wake.contains("port the parser") && !wake.contains(&delta.sha));
     }

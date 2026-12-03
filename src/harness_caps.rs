@@ -716,14 +716,19 @@ mod tests {
         );
 
         let pane = WakeRec::default();
-        let line = crate::pane_write::wake_line(
+        let line = crate::pane_write::wake_line_for(
             crate::pane_write::Wm(7),
             crate::pane_write::Urgency::Normal,
+            "",
+            "",
+            "",
         );
         let done = crate::inbox_ports::ring_wake(
             &pane,
             "w1:opencode",
             7,
+            "",
+            "",
             &line,
             toron_core::wake::Urgency::Urgent,
             route_for(Some(refusing), "opencode", false),
@@ -880,9 +885,14 @@ mod tests {
             &pane,
             "w1:fake",
             7,
-            &crate::pane_write::wake_line(
+            "",
+            "",
+            &crate::pane_write::wake_line_for(
                 crate::pane_write::Wm(7),
                 crate::pane_write::Urgency::Normal,
+                "",
+                "",
+                "",
             ),
             toron_core::wake::Urgency::Urgent,
             wake_route("fake", true),
@@ -893,9 +903,14 @@ mod tests {
             &pane,
             "w1:pi",
             7,
-            &crate::pane_write::wake_line(
+            "",
+            "",
+            &crate::pane_write::wake_line_for(
                 crate::pane_write::Wm(7),
                 crate::pane_write::Urgency::Normal,
+                "",
+                "",
+                "",
             ),
             toron_core::wake::Urgency::Urgent,
             wake_route("pi", true),

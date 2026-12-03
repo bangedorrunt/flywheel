@@ -64,7 +64,7 @@ pub fn fold_page_for(
     project: &str,
     pin: &str,
 ) -> (Vec<BrainMsg>, Option<String>) {
-    let cmds = events_bridge::apply_page(deduper, cursor, page);
+    let cmds = events_bridge::apply_page(deduper, cursor, page, project, pin);
     let msgs = cmds
         .iter()
         .filter_map(|c| cmd_to_brain_for(project, pin, c))
@@ -319,7 +319,7 @@ mod tests {
     fn a_cursor_command_is_an_effect_not_a_brain_msg() {
         assert!(cmd_to_brain("P", &BridgeCmd::JournalCursor("c9".into())).is_none());
         let mail = BridgeCmd::Emit(ChannelNotice {
-            hint: events_bridge::HINT.into(),
+            hint: events_bridge::hint_for("", ""),
             event_id: "e9".into(),
             event_name: "mail.addressed".into(),
             importance: None,

@@ -654,15 +654,21 @@ fn recipient_wm(project: &str, pin: &str) -> u64 {
     })
 }
 
-/// The line this wake puts on the pane (urgent or normal form).
-fn prompt_wake_line(wm: u64, urgent: bool) -> String {
-    crate::pane_write::wake_line(
+/// The line this wake puts on the pane (urgent or normal form). It names the
+/// reader's exact pull command: a bare "toron next" guesses the project and
+/// strands a crew whose repo differs from its project
+/// (brief AmberGorge-1796300926658012).
+fn prompt_wake_line(project: &str, pin: &str, wm: u64, urgent: bool) -> String {
+    crate::pane_write::wake_line_for(
         crate::pane_write::Wm(wm),
         if urgent {
             crate::pane_write::Urgency::Urgent
         } else {
             crate::pane_write::Urgency::Normal
         },
+        project,
+        pin,
+        "",
     )
 }
 
@@ -680,6 +686,7 @@ fn ring_prompt_wake(
     typer: &dyn crate::pane_write::PaneTyper,
     reader: &dyn crate::pane_read::PaneReader,
     project: &str,
+    pin: &str,
     harness: &str,
     target: &str,
     wm: u64,
@@ -697,9 +704,12 @@ fn ring_prompt_wake(
     } else {
         toron_core::wake::Urgency::Normal
     };
-    let fold = crate::pane_write::wake_line(
+    let fold = crate::pane_write::wake_line_for(
         crate::pane_write::Wm(wm),
         crate::pane_write::Urgency::Normal,
+        project,
+        pin,
+        "",
     );
     // Taken BEFORE the write: a pane whose status record is already stuck at
     // `working` (bd-0uzrq.10) would otherwise confirm a wake it never consumed,
@@ -712,6 +722,8 @@ fn ring_prompt_wake(
         typer,
         target,
         wm,
+        project,
+        pin,
         &fold,
         urgency,
         route,
@@ -881,6 +893,7 @@ fn deliver_prompt_wake_hc(
         &crate::pane_write::HcPanes(&c),
         &crate::pane_read::HcReader(&c),
         project,
+        pin,
         &kind,
         &target,
         wm,
@@ -889,7 +902,7 @@ fn deliver_prompt_wake_hc(
         &|pane| probe_hc(&c, pane),
         crate::pane_write::WAKE_LANDING_BOUND,
     ) {
-        Ok(crate::inbox_ports::RingDone::Typed) => Ok(prompt_wake_line(wm, urgent)),
+        Ok(crate::inbox_ports::RingDone::Typed) => Ok(prompt_wake_line(project, pin, wm, urgent)),
         Ok(crate::inbox_ports::RingDone::Deferred(why)) => {
             bail!("wake line deferred for {pin} ({target}): {why}")
         }
@@ -961,6 +974,7 @@ fn deliver_prompt_wake_rex(
         &crate::pane_write::RexPanes(&*backend),
         &crate::pane_read::PlaneReader(&*backend),
         project,
+        pin,
         &kind,
         &target,
         wm,
@@ -969,7 +983,7 @@ fn deliver_prompt_wake_rex(
         &|pane| probe_rex(&*backend, pane),
         crate::pane_write::WAKE_LANDING_BOUND,
     ) {
-        Ok(crate::inbox_ports::RingDone::Typed) => Ok(prompt_wake_line(wm, urgent)),
+        Ok(crate::inbox_ports::RingDone::Typed) => Ok(prompt_wake_line(project, pin, wm, urgent)),
         Ok(crate::inbox_ports::RingDone::Deferred(why)) => {
             bail!("wake line deferred for {pin} ({target}): {why}")
         }
@@ -2162,6 +2176,7 @@ mod tests {
             &rec,
             &QuietPane,
             "crew-probe",
+            "BlueRidge",
             "opencode",
             "block:pane-1",
             42,
@@ -2172,7 +2187,7 @@ mod tests {
         )
         .expect("an urgent crew prompt must ring");
         assert_eq!(got, crate::inbox_ports::RingDone::Typed);
-        let typed = prompt_wake_line(42, true);
+        let typed = prompt_wake_line("crew-probe", "BlueRidge", 42, true);
         assert!(
             typed.to_ascii_lowercase().contains("urgent mail"),
             "urgent form: {typed}"
@@ -2195,6 +2210,7 @@ mod tests {
             &rec,
             &QuietPane,
             "crew-probe",
+            "BlueRidge",
             "opencode",
             "block:pane-1",
             42,
@@ -2205,9 +2221,38 @@ mod tests {
         )
         .expect("a normal crew prompt must ring");
         assert_eq!(got, crate::inbox_ports::RingDone::Typed);
-        let typed = prompt_wake_line(42, false);
+        let typed = prompt_wake_line("crew-probe", "BlueRidge", 42, false);
         assert!(typed.contains("toron next"), "wake is compliant: {typed}");
         assert_eq!(writes(&rec), vec![format!("prompt block:pane-1 {typed}")]);
+    }
+
+    /// brief AmberGorge-1796300926658012: the typed ring must name the exact
+    /// pull command. A bare "toron next" guesses the project and strands a
+    /// crew whose repo differs from its project.
+    #[test]
+    fn typed_wake_names_the_exact_pull_command() {
+        use crate::harness_caps::WakeRoute;
+        let rec = RecTyper::default();
+        let got = ring_prompt_wake(
+            &rec,
+            &QuietPane,
+            "toron",
+            "AmberGorge",
+            "opencode",
+            "block:pane-1",
+            42,
+            false,
+            WakeRoute::Inject { interrupt: true },
+            &landed_probe(),
+            Duration::ZERO,
+        )
+        .expect("a normal crew prompt must ring");
+        assert_eq!(got, crate::inbox_ports::RingDone::Typed);
+        let written = writes(&rec).join("\n");
+        assert!(
+            written.contains("toron next --project toron --as AmberGorge"),
+            "the typed line names its exact pull command: {written}"
+        );
     }
 
     /// A pane whose box holds the operator's half-typed line.
@@ -2233,6 +2278,7 @@ mod tests {
             &rec,
             &TypedPane,
             "crew-probe",
+            "BlueRidge",
             "opencode",
             "block:pane-typed",
             42,
@@ -2273,6 +2319,7 @@ mod tests {
             &rec,
             &QuietPane,
             "crew-probe",
+            "BlueRidge",
             "opencode",
             "block:01a1d6a1-fresh",
             42,
@@ -2287,7 +2334,7 @@ mod tests {
             writes(&rec),
             vec![format!(
                 "prompt block:01a1d6a1-fresh {}",
-                prompt_wake_line(42, false)
+                prompt_wake_line("crew-probe", "BlueRidge", 42, false)
             )],
             "the line is typed either way — the failure is that nothing consumed it"
         );
@@ -2496,7 +2543,9 @@ mod tests {
             &rec,
             "block:pane-1",
             42,
-            &prompt_wake_line(42, true),
+            "crew-probe",
+            "BlueRidge",
+            &prompt_wake_line("crew-probe", "BlueRidge", 42, true),
             toron_core::wake::Urgency::Urgent,
             WakeRoute::Inject { interrupt: true },
             crate::pane_screen::InputLine::Empty,

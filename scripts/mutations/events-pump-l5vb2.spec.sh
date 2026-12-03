@@ -47,9 +47,9 @@ mutation "F1  the flag-off guard is removed so a seat is spawned anyway" \
 mutation "G1  the shared bus-id deduper is bypassed so a mail rings twice" \
     file=src/events_source.rs \
     expect=the_same_bus_event_id_rings_once_across_wake_sock_and_events \
-    find='    let cmds = events_bridge::apply_page(deduper, cursor, page);' \
+    find='    let cmds = events_bridge::apply_page(deduper, cursor, page, project, pin);' \
     replace='    let mut fresh = events_bridge::Deduper::new(1024);
-    let cmds = events_bridge::apply_page(&mut fresh, cursor, page);'
+    let cmds = events_bridge::apply_page(&mut fresh, cursor, page, project, pin);'
 
 mutation "D1  a gap replay is emitted as a mail hint instead of one digest" \
     file=src/events_source.rs \

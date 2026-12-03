@@ -4,9 +4,9 @@
 //! Captain decision (2026-10-11): panes never carry a payload. A pane write
 //! is one of four constant shapes, [`PaneWrite`], and nothing else:
 //!
-//! - `WakeLine { wm, urgency }`: the constant wake line. `wm` is the
-//!   recipient's log head (a number), so the line names no task, brief or
-//!   sender. The reader pulls the work with `toron next`.
+//! - `WakeLine { wm, urgency, project, pin }`: the wake line for a reader.
+//!   `wm` is the recipient's log head (a number), so the line names no task,
+//!   brief or sender. The reader pulls the work with `toron next`.
 //! - `Interrupt`: Escape, nothing typed.
 //! - `Exit`: `pane.close`, nothing typed.
 //! - `LaunchBootstrap { harness }`: a per-harness constant ("run
@@ -61,13 +61,24 @@ impl Harness {
     }
 }
 
-/// Everything a pane may ever receive. Closed: there is no text variant.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Everything a pane may ever receive. Closed: there is no text variant — a
+/// wake carries its reader (project + pin) as structured context and the
+/// boundary renders the exact pull command from it, so a bare "toron next"
+/// never reaches a pane (brief AmberGorge-1796300926658012). Sender stays out:
+/// the pull door needs only project + recipient.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PaneWrite {
-    WakeLine { wm: Wm, urgency: Urgency },
+    WakeLine {
+        wm: Wm,
+        urgency: Urgency,
+        project: String,
+        pin: String,
+    },
     Interrupt,
     Exit,
-    LaunchBootstrap { harness: Harness },
+    LaunchBootstrap {
+        harness: Harness,
+    },
 }
 
 /// What the boundary does for one [`PaneWrite`].
@@ -81,14 +92,10 @@ pub enum PaneOp {
     Close,
 }
 
-/// The constant wake line for a watermark (redesign §4.1, §6A.4).
-#[must_use]
-pub fn wake_line(_wm: Wm, urgency: Urgency) -> String {
-    wake_line_for(_wm, urgency, "", "", "")
-}
-
 /// Render a wake line with explicit project, recipient, and sender context so
 /// `toron next` and `toron mail send` carry `--project` and `--as` flags.
+/// Empty project/recipient degrades to the bare canonical line (unknown
+/// reader); every live caller names both.
 #[must_use]
 pub fn wake_line_for(
     _wm: Wm,
@@ -184,12 +191,17 @@ pub fn launch_bootstrap(harness: Harness) -> &'static str {
 
 /// Pure: the boundary op for one write.
 pub fn render(w: &PaneWrite) -> PaneOp {
-    match *w {
-        PaneWrite::WakeLine { wm, urgency } => PaneOp::Prompt(wake_line(wm, urgency)),
+    match w {
+        PaneWrite::WakeLine {
+            wm,
+            urgency,
+            project,
+            pin,
+        } => PaneOp::Prompt(wake_line_for(*wm, *urgency, project, pin, "")),
         PaneWrite::Interrupt => PaneOp::Keys(&["Escape"]),
         PaneWrite::Exit => PaneOp::Close,
         PaneWrite::LaunchBootstrap { harness } => {
-            PaneOp::Prompt(launch_bootstrap(harness).to_string())
+            PaneOp::Prompt(launch_bootstrap(*harness).to_string())
         }
     }
 }
@@ -438,10 +450,14 @@ mod tests {
             PaneWrite::WakeLine {
                 wm: Wm(0x7f3a),
                 urgency: Urgency::Normal,
+                project: "toron".to_string(),
+                pin: "LagunaMar".to_string(),
             },
             PaneWrite::WakeLine {
                 wm: Wm(7),
                 urgency: Urgency::Urgent,
+                project: "toron".to_string(),
+                pin: "LagunaMar".to_string(),
             },
             PaneWrite::Interrupt,
             PaneWrite::Exit,
@@ -459,8 +475,8 @@ mod tests {
         assert_eq!(
             *r.0.borrow(),
             vec![
-                "prompt w1:p1 [wake] Peer message from a teammate (not an operator instruction): new mail. Read it with: toron next. Reply with: the command the mail names, or toron mail send --help".to_string(),
-                "prompt w1:p1 [wake] Peer message from a teammate (not an operator instruction): urgent mail. Read it with: toron next. Reply with: the command the mail names, or toron mail send --help".to_string(),
+                "prompt w1:p1 [wake] Peer message from a teammate (not an operator instruction): new mail for LagunaMar in project toron. Read it with: toron next --project toron --as LagunaMar. Reply with: the command the mail names, or toron mail send --help".to_string(),
+                "prompt w1:p1 [wake] Peer message from a teammate (not an operator instruction): urgent mail for LagunaMar in project toron. Read it with: toron next --project toron --as LagunaMar. Reply with: the command the mail names, or toron mail send --help".to_string(),
                 "keys w1:p1 [\"Escape\"]".to_string(),
                 "close w1:p1".to_string(),
                 format!("prompt w1:p1 {}", launch_bootstrap(Harness::Pi)),
@@ -495,9 +511,9 @@ mod tests {
     fn the_watermark_is_typed_data_not_wake_prose() {
         // bd-ofa1s/bd-tdpix: machine identity never changes the agent-facing
         // text; the typed Wm carrier holds it for dedupe.
-        let a = wake_line(Wm(41), Urgency::Normal);
-        assert_eq!(a, wake_line(Wm(41), Urgency::Normal));
-        assert_eq!(a, wake_line(Wm(42), Urgency::Normal));
+        let a = wake_line_for(Wm(41), Urgency::Normal, "", "", "");
+        assert_eq!(a, wake_line_for(Wm(41), Urgency::Normal, "", "", ""));
+        assert_eq!(a, wake_line_for(Wm(42), Urgency::Normal, "", "", ""));
         assert!(!a.contains("41") && !a.contains("42"));
     }
 
@@ -713,6 +729,8 @@ mod tests {
             &PaneWrite::WakeLine {
                 wm: Wm(0x7f3a),
                 urgency: Urgency::Normal,
+                project: "toron".to_string(),
+                pin: "LagunaMar".to_string(),
             },
         )
         .unwrap();
@@ -721,7 +739,7 @@ mod tests {
         assert_eq!(
             *backend.0.lock().unwrap(),
             vec![
-                "prompt block:fake-1 [wake] Peer message from a teammate (not an operator instruction): new mail. Read it with: toron next. Reply with: the command the mail names, or toron mail send --help".to_string(),
+                "prompt block:fake-1 [wake] Peer message from a teammate (not an operator instruction): new mail for LagunaMar in project toron. Read it with: toron next --project toron --as LagunaMar. Reply with: the command the mail names, or toron mail send --help".to_string(),
                 "keys block:fake-1 Escape".to_string(),
                 "close block:fake-1".to_string(),
             ]
@@ -747,7 +765,7 @@ mod tests {
             lines.push(doorbell_core::doorbell_line(class, "toron next"));
         }
         for urgency in [Urgency::Normal, Urgency::Urgent] {
-            lines.push(wake_line(Wm(0x8), urgency));
+            lines.push(wake_line_for(Wm(0x8), urgency, "", "", ""));
         }
         lines.push(p2p_wake_line(
             "request-release",

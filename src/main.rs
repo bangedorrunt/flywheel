@@ -1567,6 +1567,16 @@ enum Commands {
         /// subscription id (pin-scoped); the transport keys its cursor on this
         #[arg(long, default_value = "default")]
         subscription: String,
+        /// project the seat reads mail in; the channel hint names
+        /// `toron next --project <project> --as <pin>` from this and `pin`
+        /// (brief AmberGorge-1796300926658012)
+        #[arg(long, default_value = "flywheel")]
+        project: String,
+        /// seat pin the hint is rendered for; empty keeps the bare pull command.
+        /// Only pass a pin the launcher knows (never guess from the opaque
+        /// subscription id).
+        #[arg(long, default_value = "")]
+        pin: String,
         /// print the initialize result and exit (protocol smoke check)
         #[arg(long)]
         probe: bool,
@@ -4150,6 +4160,8 @@ fn main() {
         },
         Some(Commands::McpEvents {
             subscription,
+            project,
+            pin,
             probe,
             client_version,
             follow,
@@ -4158,7 +4170,7 @@ fn main() {
                 print_json(&events_bridge::initialize_result(client_version.as_deref()));
                 Ok(())
             } else {
-                cmd_mcp_events(&cfg, subscription, *follow)
+                cmd_mcp_events(&cfg, subscription, project, pin, *follow)
             }
         }
         Some(Commands::SetupMcp {
@@ -15049,6 +15061,7 @@ fn cmd_events_token_rotate(
 /// One poll step: emit the fresh notifications and journal the cursor. Shared
 /// by the stdin JSON-RPC loop and `--follow` (bd-krzqu) so the two doors cannot
 /// drift on emit-first/journal-after.
+#[allow(clippy::too_many_arguments)]
 fn mcp_events_poll_once(
     transport: &dyn events_bridge::EventsTransport,
     subscription: &str,
@@ -15056,6 +15069,8 @@ fn mcp_events_poll_once(
     cursor: &mut String,
     state_path: &std::path::Path,
     out: &mut impl std::io::Write,
+    project: &str,
+    pin: &str,
 ) -> std::io::Result<()> {
     let timing = events_bridge::BridgeTiming {
         last_hb_ms: 0,
@@ -15064,7 +15079,15 @@ fn mcp_events_poll_once(
         attempt: 0,
         rand_unit: 0.0,
     };
-    match events_bridge::bridge_step(transport, subscription, deduper, cursor, &timing) {
+    match events_bridge::bridge_step(
+        transport,
+        subscription,
+        deduper,
+        cursor,
+        &timing,
+        project,
+        pin,
+    ) {
         Ok(step) => {
             for notice in step.notifications {
                 if events_bridge::should_ring(&config::state_dir(), &notice) {
@@ -15092,7 +15115,13 @@ fn mcp_events_poll_once(
     Ok(())
 }
 
-fn cmd_mcp_events(_cfg: &Config, subscription: &str, follow: bool) -> Result<()> {
+fn cmd_mcp_events(
+    _cfg: &Config,
+    subscription: &str,
+    project: &str,
+    pin: &str,
+    follow: bool,
+) -> Result<()> {
     use std::io::{BufRead, Write};
     let stdin = std::io::stdin();
     let stdout = std::io::stdout();
@@ -15157,6 +15186,8 @@ fn cmd_mcp_events(_cfg: &Config, subscription: &str, follow: bool) -> Result<()>
                 &mut cursor,
                 &state_path,
                 &mut out,
+                project,
+                pin,
             )?;
             std::thread::sleep(std::time::Duration::from_millis(1000));
         }
@@ -15228,6 +15259,8 @@ fn cmd_mcp_events(_cfg: &Config, subscription: &str, follow: bool) -> Result<()>
                     &mut cursor,
                     &state_path,
                     &mut out,
+                    project,
+                    pin,
                 )?;
                 let mut msg = serde_json::json!({ "jsonrpc": "2.0", "result": {} });
                 if let Some(rid) = id {
@@ -19083,15 +19116,31 @@ fn toron_setup_mcp(
 }
 
 /// The claude/channel MCP server entry (bd-si4b5 Phase B). The bridge runs as
-/// `flywheel mcp-events --subscription <pin>` over stdio; it emits only the D2
-/// hint, never the event body. Kept pure so a unit test pins the wire shape.
+/// `flywheel mcp-events --subscription <pin> --project <p> [--pin <pin>]` over
+/// stdio; it emits only the D2 hint, never the event body. Kept pure so a unit
+/// test pins the wire shape. The pin is passed only when the launcher knows
+/// the seat pin (never guessed from the opaque subscription id); without it
+/// the hint still names the exact project.
 pub(crate) fn claude_channel_server(
     subscription: &str,
+    project: &str,
+    pin: &str,
     token_path: Option<&str>,
 ) -> serde_json::Value {
+    let mut args = vec![
+        "mcp-events".to_string(),
+        "--subscription".to_string(),
+        subscription.to_string(),
+        "--project".to_string(),
+        project.to_string(),
+    ];
+    if !pin.is_empty() {
+        args.push("--pin".to_string());
+        args.push(pin.to_string());
+    }
     let mut server = serde_json::json!({
         "command": "flywheel",
-        "args": ["mcp-events", "--subscription", subscription],
+        "args": args,
         "type": "stdio"
     });
     // bd-5vi2x: the config carries only the PATH to the 0600 token file, never
@@ -19108,6 +19157,9 @@ fn upsert_claude_channel(path: &std::path::Path, dry: bool) -> Result<String> {
     let subscription =
         std::env::var("FLYWHEEL_MCP_SUBSCRIPTION").unwrap_or_else(|_| "default".to_string());
     let project = std::env::var("FLYWHEEL_MCP_PROJECT").unwrap_or_else(|_| "flywheel".to_string());
+    // The seat pin when the launcher knows it (spawn sets it; hand-run seats
+    // may export it). Never derived from the opaque subscription id.
+    let pin = std::env::var("FLYWHEEL_MCP_PIN").unwrap_or_default();
     let token_path = events_tokens::token_path(&config::state_dir(), &project, &subscription);
     let token_path_str = token_path.display().to_string();
 
@@ -19139,7 +19191,7 @@ fn upsert_claude_channel(path: &std::path::Path, dry: bool) -> Result<String> {
         obj.insert("mcpServers".into(), serde_json::json!({}));
     }
     let servers = obj["mcpServers"].as_object_mut().expect("ensured above");
-    let want = claude_channel_server(&subscription, Some(&token_path_str));
+    let want = claude_channel_server(&subscription, &project, &pin, Some(&token_path_str));
     let name = "flywheel-events";
     let action = match servers.get(name) {
         Some(prev) if prev == &want => return Ok("claude channel unchanged".to_string()),
@@ -19382,12 +19434,23 @@ mod setup_mcp_tests {
 
     /// bd-si4b5 Phase B: the Claude channel server is the stdio events bridge,
     /// keyed by the pin subscription, and never carries an event body.
+    /// brief AmberGorge-1796300926658012: the args name the exact pull
+    /// command's project (and pin when the launcher knows it).
     #[test]
     fn claude_channel_server_is_the_stdio_bridge() {
-        let server = super::claude_channel_server("AmberProbe", Some("/state/amber.token"));
+        let server = super::claude_channel_server(
+            "AmberProbe",
+            "toron",
+            "AmberProbe",
+            Some("/state/amber.token"),
+        );
         assert_eq!(server["command"], "flywheel");
         assert_eq!(server["args"][0], "mcp-events");
         assert_eq!(server["args"][2], "AmberProbe");
+        assert_eq!(server["args"][3], "--project");
+        assert_eq!(server["args"][4], "toron");
+        assert_eq!(server["args"][5], "--pin");
+        assert_eq!(server["args"][6], "AmberProbe");
         assert_eq!(
             server["env"]["FLYWHEEL_TORON_TOKEN_FILE"],
             "/state/amber.token"
@@ -19397,6 +19460,14 @@ mod setup_mcp_tests {
             "no plaintext token in the config: {server}"
         );
         assert!(!server.to_string().contains("body"));
+        // Unknown pin: project still named, no pin guessed.
+        let bare = super::claude_channel_server("default", "flywheel", "", None);
+        assert_eq!(bare["args"][3], "--project");
+        assert_eq!(bare["args"][4], "flywheel");
+        assert!(
+            !bare.to_string().contains("--pin"),
+            "no pin flag without a known pin: {bare}"
+        );
     }
 
     /// dry-run also covers the Claude channel server without writing.

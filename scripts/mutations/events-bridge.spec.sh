@@ -18,10 +18,10 @@ TEST_FILTER=(
 mutation "E1  the event body leaks into the mapping" \
     file=src/events_bridge.rs \
     expect=notice_never_carries_the_body \
-    find='        hint: HINT.to_string(),
+    find='        hint: hint_for(project, pin),
         event_id: event.id.clone(),
         event_name: event.kind.clone(),' \
-    replace='        hint: format!("{} {}", HINT, event.payload),
+    replace='        hint: format!("{} {}", hint_for(project, pin), event.payload),
         event_id: event.id.clone(),
         event_name: event.kind.clone(),'
 

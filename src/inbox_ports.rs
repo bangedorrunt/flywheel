@@ -630,10 +630,13 @@ pub(crate) enum RingDone {
 /// the Interrupt choice (a hook-capable pane passes `interrupt = false`: the
 /// ring stays, the next tool call is the hook's job), and a no-door route types
 /// nothing. Normal is the normal line only. One call is one wake.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn ring_wake(
     typer: &dyn crate::pane_write::PaneTyper,
     pane_id: &str,
     wm: u64,
+    project: &str,
+    pin: &str,
     line: &str,
     urgency: Urgency,
     route: crate::harness_caps::WakeRoute,
@@ -641,7 +644,11 @@ pub(crate) fn ring_wake(
 ) -> Result<RingDone, String> {
     use crate::harness_caps::WakeRoute;
     use crate::pane_write::{PaneWrite, Urgency as U, Wm};
-    let normal = crate::pane_write::wake_line(Wm(wm), U::Normal);
+    // brief AmberGorge-1796300926658012: the fold names the reader's exact
+    // pull command. The pane gets this same text, never the bare canonical
+    // line — a bare "toron next" guesses the project and strands a crew
+    // whose repo differs from its project.
+    let normal = crate::pane_write::wake_line_for(Wm(wm), U::Normal, project, pin, "");
     if normal != line {
         return Err("fold line differs from the pane sink's wake line".into());
     }
@@ -668,6 +675,8 @@ pub(crate) fn ring_wake(
                     &PaneWrite::WakeLine {
                         wm: Wm(wm),
                         urgency: U::Urgent,
+                        project: project.to_string(),
+                        pin: pin.to_string(),
                     },
                 )?;
             }
@@ -678,6 +687,8 @@ pub(crate) fn ring_wake(
                     &PaneWrite::WakeLine {
                         wm: Wm(wm),
                         urgency: U::Normal,
+                        project: project.to_string(),
+                        pin: pin.to_string(),
                     },
                 )?;
             }
@@ -871,6 +882,8 @@ impl Ports for FlywheelPorts {
                 &crate::pane_write::HcPanes(&client),
                 pane_id,
                 wm,
+                &self.project,
+                &self.pin_of_npub(npub),
                 line,
                 urgency,
                 route,
@@ -889,6 +902,8 @@ impl Ports for FlywheelPorts {
                 &crate::pane_write::RexPanes(&*backend),
                 pane_id,
                 wm,
+                &self.project,
+                &self.pin_of_npub(npub),
                 line,
                 urgency,
                 route,
@@ -1116,9 +1131,12 @@ mod tests {
     }
 
     fn fold_line(wm: u64) -> String {
-        crate::pane_write::wake_line(
+        crate::pane_write::wake_line_for(
             crate::pane_write::Wm(wm),
             crate::pane_write::Urgency::Normal,
+            "",
+            "",
+            "",
         )
     }
 
@@ -1132,6 +1150,8 @@ mod tests {
             &pane,
             "w1:a",
             9,
+            "",
+            "",
             &fold_line(9),
             Urgency::Normal,
             crate::harness_caps::WakeRoute::Inject { interrupt: false },
@@ -1145,6 +1165,35 @@ mod tests {
         assert!(
             pane.0.lock().unwrap().is_empty(),
             "a deferred wake types nothing"
+        );
+    }
+
+    /// brief AmberGorge-1796300926658012: the pane gets the qualified fold,
+    /// never the bare canonical line. A bare "toron next" guesses the project.
+    #[test]
+    fn ring_wake_types_the_qualified_fold() {
+        use crate::pane_write::{Urgency as U, Wm};
+        let pane = Rec::default();
+        let fold = crate::pane_write::wake_line_for(Wm(11), U::Normal, "toron", "LagunaMar", "");
+        let done = ring_wake(
+            &pane,
+            "w1:a",
+            11,
+            "toron",
+            "LagunaMar",
+            &fold,
+            Urgency::Normal,
+            crate::harness_caps::WakeRoute::Inject { interrupt: false },
+            crate::pane_screen::InputLine::Empty,
+        )
+        .expect("a qualified fold rings");
+        assert!(matches!(done, RingDone::Typed), "got {done:?}");
+        let writes = pane.0.lock().unwrap().clone();
+        assert!(
+            writes
+                .iter()
+                .any(|w| w.contains("toron next --project toron --as LagunaMar")),
+            "the typed text names the exact pull command: {writes:?}"
         );
     }
 
@@ -1169,6 +1218,8 @@ mod tests {
             &pane,
             "w1:a",
             7,
+            "",
+            "",
             &fold_line(7),
             urgency_of_envelope(&urgent),
             interrupt.clone(),
@@ -1179,6 +1230,8 @@ mod tests {
             &pane,
             "w1:a",
             8,
+            "",
+            "",
             &fold_line(8),
             urgency_of_envelope(&notify),
             interrupt,

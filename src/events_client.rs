@@ -601,7 +601,8 @@ mod tests {
         let client = real_surface_subscription(false);
         let page = client.fetch("0").expect("stream fetch");
         assert_eq!(page.events.len(), 1);
-        let notice = crate::events_bridge::event_to_notice(&page.events[0]).expect("notice");
+        let notice =
+            crate::events_bridge::event_to_notice(&page.events[0], "", "").expect("notice");
         let frame = crate::events_bridge::notice_to_rpc(&notice);
         assert_eq!(frame["params"]["meta"]["importance"], "urgent");
         assert!(

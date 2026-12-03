@@ -634,7 +634,7 @@ pub async fn ring(
     target: &str,
     npub: &str,
 ) -> Result<Wm> {
-    ring_with_route(store, panes, target, npub, None).await
+    ring_with_route(store, panes, target, npub, "", "", None).await
 }
 
 /// bd-f888z: ring with an optional pre-decided route. An `Api` route goes
@@ -644,10 +644,15 @@ pub async fn ring_with_route(
     panes: &dyn PaneTyper,
     target: &str,
     npub: &str,
+    project: &str,
+    pin: &str,
     route: Option<crate::harness_caps::WakeRoute>,
 ) -> Result<Wm> {
     let wm = Wm(store.head(npub).await?);
-    let line = crate::pane_write::wake_line(wm, Urgency::Normal);
+    // brief AmberGorge-1796300926658012: the typed line names the reader's
+    // exact pull command — the same shared formatter the doorbell drain
+    // renders — never the bare canonical line.
+    let line = crate::pane_write::wake_line_for(wm, Urgency::Normal, project, pin, "");
     let typer_line = || {
         crate::pane_write::write(
             panes,
@@ -655,6 +660,8 @@ pub async fn ring_with_route(
             &PaneWrite::WakeLine {
                 wm,
                 urgency: Urgency::Normal,
+                project: project.to_string(),
+                pin: pin.to_string(),
             },
         )
     };
@@ -824,7 +831,7 @@ pub fn send(cfg: &Config, req: Request<'_>) -> Result<Vec<SentRow>> {
                                     crate::harness_caps::installed_from_env(),
                                 ));
                                 match crate::mail::block_on(ring_with_route(
-                                    &store, &panes, &target, &row.npub, route,
+                                    &store, &panes, &target, &row.npub, &project, pin, route,
                                 )) {
                                     Ok(wm) => format!("rung wm {:x}", wm.0),
                                     Err(e) => format!("failed: {e:#}"),
@@ -946,7 +953,9 @@ fn wake_via_backend(
                 session.as_deref(),
                 crate::harness_caps::installed_from_env(),
             ));
-            match crate::mail::block_on(ring_with_route(store, &panes, &target, npub, route)) {
+            match crate::mail::block_on(ring_with_route(
+                store, &panes, &target, npub, project, pin, route,
+            )) {
                 Ok(wm) => format!("rung wm {:x}", wm.0),
                 Err(e) => format!("failed: {e:#}"),
             }
@@ -2000,7 +2009,7 @@ mod wake_only_tests {
         );
         let lines = panes.0.lock().unwrap();
         assert_eq!(lines.len(), 2);
-        let want = crate::pane_write::wake_line(Wm(head), Urgency::Normal);
+        let want = crate::pane_write::wake_line_for(Wm(head), Urgency::Normal, "", "", "");
         assert!(
             lines.iter().all(|l| l == &format!("pane-1 {want}")),
             "both rings type the same recorded-head line: {lines:?}"
