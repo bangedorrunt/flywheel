@@ -1,0 +1,26 @@
+#!/bin/sh
+# Hook for the swarm-mode skill (registered from its frontmatter, so only sessions that ran /swarm-mode load it).
+# Acts only when this session claimed a captain seat: captain-seats/<session_id> with "<project> <pin>" lines.
+[ -n "$FLYWHEEL_CREW" ] && exit 0
+input=$(cat)
+sid=$(printf '%s' "$input" | jq -r '.session_id // empty')
+[ -n "$sid" ] || exit 0
+seat="${XDG_STATE_HOME:-$HOME/.local/state}/flywheel/captain-seats/$sid"
+[ -f "$seat" ] || exit 0
+event=$(printf '%s' "$input" | jq -r '.hook_event_name // empty')
+active=$(printf '%s' "$input" | jq -r '.stop_hook_active // false')
+missing=""
+while read -r project pin; do
+  [ -n "$project" ] || continue
+  pgrep -f "toron-mail-watch $project $pin" >/dev/null 2>&1 && continue
+  missing="$missing toron-mail-watch $project $pin;"
+done < "$seat"
+[ -n "$missing" ] || exit 0
+msg="Captain seat with no mail watch armed; crew mail will not wake you. Arm it with the Monitor tool (timeout_ms 1800000, re-arm on expiry):$missing To leave the captain role, delete $seat."
+case "$event" in
+  Stop)
+    [ "$active" = "true" ] && exit 0
+    jq -n --arg r "$msg" '{decision:"block", reason:$r}' ;;
+  *)
+    jq -n --arg r "$msg" --arg e "${event:-SessionStart}" '{hookSpecificOutput:{hookEventName:$e, additionalContext:$r}}' ;;
+esac

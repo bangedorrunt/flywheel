@@ -18703,6 +18703,22 @@ fn yaml_double_quoted(value: &str) -> String {
 }
 
 /// Render one orchestration command (/open-mode, /swarm-mode, /loop-mode, /peer-aware-mode) for one agent kind.
+/// bd-3u2og: swarm-mode skills sessions load the captain-guard hook from
+/// frontmatter, so a captain seat with no mail watch blocks the turn instead
+/// of running unwatched. Other modes and non-skills kinds stay hook-free.
+fn with_captain_guard_hooks(kind: &str, name: &str, frontmatter: &str) -> String {
+    if name != "swarm-mode" || !is_skill_prompt_kind(kind) {
+        return frontmatter.to_string();
+    }
+    const HOOKS: &str = "hooks:\n  Stop:\n    - hooks:\n        - type: command\n          command: \"$HOME/.local/bin/flywheel-captain-guard\"\n          timeout: 10\n  SessionStart:\n    - hooks:\n        - type: command\n          command: \"$HOME/.local/bin/flywheel-captain-guard\"\n          timeout: 10\n";
+    let trimmed = frontmatter.trim_end();
+    let Some(head) = trimmed.strip_suffix("---") else {
+        return frontmatter.to_string();
+    };
+    let tail = &frontmatter[trimmed.len()..];
+    format!("{head}{HOOKS}---{tail}")
+}
+
 /// Pure (deterministic tests): frontmatter (with the command's description)
 /// + the playbook template + version/generated stamps.
 fn render_orchestration_prompt(
@@ -18723,9 +18739,13 @@ fn render_orchestration_prompt(
         .expect("orchestration command in table");
     let (frontmatter, body) = apply_argument_adapter(
         kind,
-        &frontmatter
-            .replace("{{COMMAND_NAME}}", name)
-            .replace("{{PHASE_DESCRIPTION}}", &yaml_double_quoted(description)),
+        &with_captain_guard_hooks(
+            kind,
+            name,
+            &frontmatter
+                .replace("{{COMMAND_NAME}}", name)
+                .replace("{{PHASE_DESCRIPTION}}", &yaml_double_quoted(description)),
+        ),
         tpl,
     );
     let out = body
@@ -22337,6 +22357,27 @@ mod integration_tests {
                 "{kind} must disable model invocation"
             );
             assert!(out.contains("name: swarm-mode"), "{kind} names skill");
+        }
+    }
+
+    /// bd-3u2og: only swarm-mode skills carry the captain-guard hooks.
+    #[test]
+    fn swarm_mode_skills_carry_captain_guard_hooks() {
+        for kind in ["skills", "claude"] {
+            let out = render_orchestration_prompt(kind, "swarm-mode", "0.1.0", "ts").unwrap();
+            assert!(
+                out.contains("flywheel-captain-guard"),
+                "{kind} wires the guard"
+            );
+            assert!(out.contains("Stop:"), "{kind} needs Stop");
+            assert!(out.contains("SessionStart:"), "{kind} needs SessionStart");
+        }
+        for (kind, name) in [("skills", "open-mode"), ("opencode", "swarm-mode")] {
+            let out = render_orchestration_prompt(kind, name, "0.1.0", "ts").unwrap();
+            assert!(
+                !out.contains("flywheel-captain-guard"),
+                "{kind}/{name} hook-free"
+            );
         }
     }
 

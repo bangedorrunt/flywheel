@@ -426,6 +426,23 @@ do_plugins() {
   notice_shared_opencode_server
 }
 
+# bd-3u2og: the swarm-mode skills frontmatter calls this hook, so the stack
+# ships it alongside the binaries. Byte-identical to the repo source; a
+# hand-edited install is overwritten on the next install.
+install_captain_guard() {
+  local src="$FLYWHEEL_SOURCE/scripts/flywheel-captain-guard"
+  local dst="${HOME}/.local/bin/flywheel-captain-guard"
+  [ -f "$src" ] || die "no captain guard at $src (set FLYWHEEL_SOURCE)"
+  if [ -f "$dst" ] && cmp -s "$src" "$dst"; then
+    echo "captain guard up to date: $dst"
+    return 0
+  fi
+  run mkdir -p "$(dirname "$dst")"
+  run cp "$src" "$dst"
+  run chmod 0755 "$dst"
+  echo "installed captain guard: $dst"
+}
+
 do_install() {
   while [ $# -gt 0 ]; do
     case "$1" in
@@ -465,6 +482,8 @@ do_install() {
     echo "installing toron from $TORON_SOURCE_RESOLVED/crates/toron-cli"
     run "${CARGO_CMD_ARR[@]}" install --path "$TORON_SOURCE_RESOLVED/crates/toron-cli" --force
   fi
+
+  install_captain_guard
 
   rewrite_logrotate_plist
 
