@@ -1,5 +1,5 @@
 //! Live comms matrix for docs/plans/comms-coverage.md S2, S3, S4, S8, S9,
-//! S10 (bd-dhx1s).
+//! S10, S15, S16, S17 (bd-dhx1s, bd-v2csf).
 //!
 //! One throwaway Rex session holds two opencode crew seats (spawned by the
 //! test); a captain shell seat lives in a second throwaway Rex session and is
@@ -25,6 +25,14 @@
 //!   channel posts by design and are audited by S4's own assertions.
 //! - S10: a second `flywheel add` mints a fresh pin, and a crew `arrive`
 //!   leaves the captain alias unchanged.
+//! - S15: a mail the recipient self-pulled with `toron next` is never
+//!   redelivered as a new plugin event after a client restart (delivery
+//!   log shows zero repeats).
+//! - S16: an urgent mail preempts a held wake on a busy pane (rings
+//!   while busy); the held normal wake still arrives exactly once on idle.
+//! - S17: after a client restart the reloaded watcher re-adopts its
+//!   stored session binding and delivers the next mail (no reconcile
+//!   refusal, no repeat).
 //!
 //! Every negative check is non-vacuous: the journal must exist and already
 //! hold rows for the pin before silence counts.
@@ -442,27 +450,35 @@ fn seat_pin_pane(row: &serde_json::Value) -> (String, String) {
 /// Provision: two opencode crew seats, a shell captain seat in a second
 /// session (bound by arrive + captain alias), and a shell busy seat in a
 /// third session (bound by arrive). Waits every pane to idle|done.
+///
+/// The spawn exports FLYWHEEL_TEST_DELIVERY_LOG_DIR so each crew seat's
+/// plugin writes a per-seat JSONL delivery log (S15/S17 observability;
+/// fleet seats never see this flag).
 #[allow(clippy::too_many_lines)]
 fn provision(env: MatrixEnv) -> MatrixWorld {
     let tag = format!("matrix-{}", std::process::id());
     let capt_session_label = format!("flywheel-{tag}-capt");
     let busy_session_label = format!("flywheel-{tag}-busy");
+    let delivery_dir = env.state_dir.join("delivery-logs");
+    std::fs::create_dir_all(&delivery_dir).expect("delivery log dir");
 
     run_ok(
         Command::new(&env.flywheel_bin).args(["init", &env.project]),
         "flywheel init matrix project",
     );
     run_ok(
-        Command::new(&env.flywheel_bin).args([
-            "spawn",
-            &env.project,
-            "--kind",
-            "opencode=2",
-            "--model",
-            "harness-default",
-            "--escape",
-            "--yes",
-        ]),
+        Command::new(&env.flywheel_bin)
+            .env("FLYWHEEL_TEST_DELIVERY_LOG_DIR", &delivery_dir)
+            .args([
+                "spawn",
+                &env.project,
+                "--kind",
+                "opencode=2",
+                "--model",
+                "harness-default",
+                "--escape",
+                "--yes",
+            ]),
         "flywheel spawn two opencode crews",
     );
 
@@ -1265,8 +1281,335 @@ fn s9_rings_have_mail_and_receipts_silent(world: &MatrixWorld) {
 }
 
 // ---------------------------------------------------------------------------
-// The live leg: provision once, run S2, S4, S8, S10, S3, then audit S9.
-// (S3 runs late: killing the plugin client disturbs later legs. S9 audits
+// S15: a self-pull is never redelivered as a new plugin event after a
+// client restart (bd-v2csf). The recipient consumes the mail with
+// `toron next`, the plugin client is killed, and the delivery log must
+// show zero repeats after the restart.
+// ---------------------------------------------------------------------------
+
+/// Delivery-log event ids for one seat (MCP_EVENTS_DELIVERY_LOG JSONL,
+// written because provision exports FLYWHEEL_TEST_DELIVERY_LOG_DIR).
+fn read_event_ids(path: &Path) -> Vec<String> {
+    journal_lines(path)
+        .iter()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .filter_map(|doc| {
+            doc.get("event_id")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_string)
+        })
+        .collect()
+}
+
+fn crew_plugin_seat_dir(env: &MatrixEnv, pin: &str) -> PathBuf {
+    env.state_dir
+        .join("mcp-events")
+        .join(sanitize_seg(&env.project))
+        .join(sanitize_seg(pin))
+}
+
+fn crew_delivery_log(env: &MatrixEnv, pin: &str) -> PathBuf {
+    env.state_dir.join("delivery-logs").join(format!(
+        "{}-{}.jsonl",
+        sanitize_seg(&env.project),
+        sanitize_seg(pin)
+    ))
+}
+
+/// True once the pin's pull cursor covers the event (`toron next`
+/// consumed it; `toron inbox cursor --json` carries `cursor_ids`).
+fn cursor_covers(env: &MatrixEnv, pin: &str, event_id: &str) -> bool {
+    let out = Command::new(&env.toron_bin)
+        .args([
+            "inbox",
+            "cursor",
+            "--project",
+            &env.project,
+            "--as",
+            pin,
+            "--json",
+        ])
+        .output();
+    let Ok(out) = out else { return false };
+    if !out.status.success() {
+        return false;
+    }
+    serde_json::from_str::<serde_json::Value>(&String::from_utf8_lossy(&out.stdout))
+        .ok()
+        .and_then(|doc| doc.get("cursor_ids").cloned())
+        .and_then(|ids| ids.as_array().cloned())
+        .is_some_and(|ids| ids.iter().any(|id| id.as_str() == Some(event_id)))
+}
+
+fn s15_self_pull_never_redelivered(world: &MatrixWorld) {
+    let env = &world.env;
+    let Some(plugin_kind) = opencode_plugin_kind(env) else {
+        eprintln!("S15 skipped: opencode is not plugin-switched in this fleet");
+        return;
+    };
+    let seat_dir = crew_plugin_seat_dir(env, &world.crew_b_pin);
+    wait_plugin_connected(env, &plugin_kind, &seat_dir, &world.crew_b_pin);
+    let log = crew_delivery_log(env, &world.crew_b_pin);
+
+    let marker = format!("matrix-s15-{}", std::process::id());
+    run_ok(
+        Command::new(&env.flywheel_bin).args([
+            "mail",
+            "send",
+            "--project",
+            &env.project,
+            "--as",
+            &world.crew_a_pin,
+            "--to",
+            &world.crew_b_pin,
+            "--subject",
+            &marker,
+            "--body",
+            &marker,
+        ]),
+        "flywheel mail send for the self-pull leg",
+    );
+    let receipt = wait_positive_delivery(env, &plugin_kind, &seat_dir);
+    assert!(
+        receipt.cursor.is_some(),
+        "S15: missing cursor in the positive delivery receipt"
+    );
+    let pre_kill = read_event_ids(&log).len();
+    assert!(
+        pre_kill > 0,
+        "S15: no delivery rows before the kill, so a repeat after restart would be vacuous"
+    );
+
+    let event_id = mail_event_id(env, &world.crew_b_pin, &marker)
+        .expect("S15: the s15 mail never landed in the recipient inbox");
+    run_ok(
+        Command::new(&env.toron_bin).args([
+            "next",
+            "--project",
+            &env.project,
+            "--as",
+            &world.crew_b_pin,
+        ]),
+        "toron next self-pulls the mail",
+    );
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        if cursor_covers(env, &world.crew_b_pin, &event_id) {
+            break;
+        }
+        if Instant::now() >= deadline {
+            panic!("S15: the pull cursor never covered the self-pulled mail");
+        }
+        std::thread::sleep(Duration::from_secs(1));
+    }
+
+    let Some(pid) = receipt.pid.filter(|&p| p > 0) else {
+        eprintln!("S15 kill leg skipped: delivery receipt carries no client pid");
+        return;
+    };
+    let status = Command::new("kill")
+        .args(["-KILL", &pid.to_string()])
+        .status()
+        .expect("kill the plugin client");
+    assert!(status.success(), "S15: kill -KILL {pid} failed");
+
+    let _restarted = wait_positive_delivery(env, &plugin_kind, &seat_dir);
+    let delivered = read_event_ids(&log);
+    let replay_raw = run_ok(
+        Command::new(&env.flywheel_bin)
+            .args([
+                "__events-verify-delivery",
+                "--plugin",
+                &plugin_kind,
+                "--seat-dir",
+            ])
+            .arg(&seat_dir)
+            .args([
+                "--expected",
+                &delivered.join(","),
+                "--pre-kill",
+                &delivered
+                    .iter()
+                    .take(pre_kill)
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(","),
+                "--delivery-log",
+            ])
+            .arg(&log),
+        "verify zero repeats after client restart",
+    );
+    let replay: serde_json::Value =
+        serde_json::from_slice(&replay_raw).expect("replay receipt JSON");
+    let repeats = replay["repeats"].as_u64().expect("repeats in receipt");
+    assert_eq!(
+        repeats, 0,
+        "S15: the self-pull redelivered after restart ({repeats}): {replay}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// S16: an urgent mail preempts a held wake on a busy pane (bd-v2csf). The
+// fold's busy inject gate lets urgent through while a normal wake stays
+// held; on idle the held normal wake arrives exactly once.
+// ---------------------------------------------------------------------------
+
+fn s16_urgent_preempts_held_wake(world: &MatrixWorld) {
+    let env = &world.env;
+    inject_status(
+        &world.busy_session_label,
+        &world.busy_block,
+        "working",
+        false,
+    );
+    assert_eq!(
+        wait_pane_status(env, &world.busy_block, Duration::from_secs(120)),
+        "working",
+        "S16: the busy seat must read working before the wakes"
+    );
+    let marker = format!("matrix-s16-{}", std::process::id());
+    run_ok(
+        Command::new(&env.flywheel_bin).args([
+            "mail",
+            "send",
+            "--project",
+            &env.project,
+            "--as",
+            &world.crew_a_pin,
+            "--to",
+            BUSY_PIN,
+            "--subject",
+            &marker,
+            "--body",
+            &marker,
+        ]),
+        "flywheel mail send normal to busy seat",
+    );
+    let start = journal_lines_checked(&world.busy_journal, BUSY_PIN).len();
+    std::thread::sleep(RING_MARGIN);
+    let held = slice_rings_for_pin(
+        &journal_lines_checked(&world.busy_journal, BUSY_PIN),
+        start,
+        BUSY_PIN,
+        None,
+    );
+    assert!(
+        held.is_empty(),
+        "S16: the normal wake to a busy seat must be held: {held:?}"
+    );
+    let urgent_marker = format!("{marker}-urgent");
+    run_ok(
+        Command::new(&env.flywheel_bin).args([
+            "mail",
+            "send",
+            "--project",
+            &env.project,
+            "--as",
+            &world.crew_a_pin,
+            "--to",
+            BUSY_PIN,
+            "--subject",
+            &urgent_marker,
+            "--body",
+            &urgent_marker,
+            "--importance",
+            "urgent",
+        ]),
+        "flywheel mail send urgent to busy seat",
+    );
+    let rings = wait_new_rings(
+        &world.busy_journal,
+        BUSY_PIN,
+        start,
+        Duration::from_micros(EVENTS_ACK_BOUND_US) + SWEEP_MARGIN,
+    );
+    assert_eq!(
+        rings.len(),
+        1,
+        "S16: the urgent wake must preempt the held normal wake: {rings:?}"
+    );
+    inject_status(&world.busy_session_label, &world.busy_block, "idle", false);
+    assert_eq!(
+        wait_pane_status(env, &world.busy_block, Duration::from_secs(120)),
+        "idle",
+        "S16: the busy seat must read idle after release"
+    );
+    let deadline = Instant::now() + Duration::from_secs(120);
+    loop {
+        let rings = slice_rings_for_pin(
+            &journal_lines_checked(&world.busy_journal, BUSY_PIN),
+            start,
+            BUSY_PIN,
+            None,
+        );
+        if rings.len() >= 2 {
+            break;
+        }
+        if Instant::now() >= deadline {
+            panic!("S16: the held normal wake never arrived after idle: {rings:?}");
+        }
+        std::thread::sleep(Duration::from_secs(2));
+    }
+    assert_still(2, &world.busy_journal, BUSY_PIN, start, "S16");
+}
+
+// ---------------------------------------------------------------------------
+// S17: a same-project plugin reload re-adopts the bound session (bd-v2csf).
+// After the S15 restart the reloaded watcher must resume delivery under
+// its stored session binding instead of failing reconcile, so one more
+// addressed mail delivers with a cursor and no repeat.
+// ---------------------------------------------------------------------------
+
+fn s17_reload_reads_bound_session(world: &MatrixWorld) {
+    let env = &world.env;
+    let Some(plugin_kind) = opencode_plugin_kind(env) else {
+        eprintln!("S17 skipped: opencode is not plugin-switched in this fleet");
+        return;
+    };
+    let seat_dir = crew_plugin_seat_dir(env, &world.crew_b_pin);
+    wait_plugin_connected(env, &plugin_kind, &seat_dir, &world.crew_b_pin);
+    let log = crew_delivery_log(env, &world.crew_b_pin);
+    let before = read_event_ids(&log).len();
+    assert!(
+        before > 0,
+        "S17: no delivery rows yet, so resumed delivery after reload would be vacuous (S15 must run first)"
+    );
+
+    let marker = format!("matrix-s17-{}", std::process::id());
+    run_ok(
+        Command::new(&env.flywheel_bin).args([
+            "mail",
+            "send",
+            "--project",
+            &env.project,
+            "--as",
+            &world.crew_a_pin,
+            "--to",
+            &world.crew_b_pin,
+            "--subject",
+            &marker,
+            "--body",
+            &marker,
+        ]),
+        "flywheel mail send after the reload",
+    );
+    let receipt = wait_positive_delivery(env, &plugin_kind, &seat_dir);
+    assert!(
+        receipt.cursor.is_some(),
+        "S17: the reloaded watcher delivered nothing (reconcile refused the bound session?)"
+    );
+    let delivered = read_event_ids(&log);
+    assert_eq!(
+        delivered.len(),
+        before + 1,
+        "S17: the reload must deliver the new mail exactly once: {delivered:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// The live leg: provision once, run S2, S4, S8, S16, S10, S15, S17, S3, then audit S9.
+// (S15 and S3 both kill the plugin client, so they run late and S3 runs
+// last before the audit: the fallback leg leaves the client dead. S9 audits
 // every ring, so it runs last.)
 // ---------------------------------------------------------------------------
 
@@ -1282,7 +1625,10 @@ fn live_comms_matrix_s2_through_s10() {
     s2_background_job_still_rings_once(&world);
     s4_mention_wakes_only_named(&world);
     s8_busy_held_idle_rings_once(&world);
+    s16_urgent_preempts_held_wake(&world);
     s10_add_mints_fresh_pin_and_arrive_keeps_alias(&world);
+    s15_self_pull_never_redelivered(&world);
+    s17_reload_reads_bound_session(&world);
     s3_crew_to_crew_mail(&world);
     s9_rings_have_mail_and_receipts_silent(&world);
 }

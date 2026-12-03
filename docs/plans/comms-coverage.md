@@ -18,3 +18,6 @@ Goal: every swarm message reaches its pin through MCP Events first, with the doo
 | S12 | Daemon-pump harnesses (codex, grok, gemini) get mail | none live | live_codex_hooks covers stop hook only | none | gap |
 | S13 | Webhook delivery | conformance untestable (bd-qo7x7, parked) | e2e-doorbell-webhook.sh stale: needs the retired doorbell binary | none | revise: bd-jxjbr |
 | S14 | Plane parity: spawn, send, steer, recover, kill | n/a | e2e-plane-parity failed 2026-12-03, step unknown | none | investigate: bd-jxjbr |
+| S15 | Self-pull never redelivered after a client restart | live_comms_matrix s15 (delivery log zero repeats) | n/a (plugin-side) | SeenIds | partial: bd-v2csf (leg added; product fix pending the live signal) |
+| S16 | Urgent mail preempts a held wake on a busy pane | live_comms_matrix s16 | doorbell held-then-urgent ring | DeferredQueue, inject gate | covered: bd-v2csf (fold already preempts; leg proves it) |
+| S17 | Same-project plugin reload re-adopts the bound session | live_comms_matrix s17 + adapter manager-lifecycle tests | n/a (plugin-side) | Reconcile | covered: bd-v2csf (mcp-events 1556ac7; leg proves it live) |
