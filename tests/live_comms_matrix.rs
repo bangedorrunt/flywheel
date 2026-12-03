@@ -1,0 +1,1332 @@
+//! Live comms matrix for docs/plans/comms-coverage.md S2, S3, S4, S8, S9,
+//! S10 (bd-dhx1s).
+//!
+//! One throwaway Rex session holds two opencode crew seats (spawned by the
+//! test); a captain shell seat lives in a second throwaway Rex session and is
+//! bound by `flywheel arrive`. A third throwaway session holds a shell seat
+//! for the busy-pane leg. Everything the test creates (sessions, seats,
+//! projects) is torn down by Drop guards; the five-suite runner only kills
+//! its own project.
+//!
+//! What each scenario proves:
+//! - S2: `crew done` rings the captain exactly once, including while the
+//!   captain session runs a background job record (the bd-sw4qe shape:
+//!   idle session record + working child record must still read idle).
+//! - S3: crew-to-crew mail lands through the recipient plugin with no ring,
+//!   and rings through the doorbell once the plugin client is killed.
+//!   Skipped loudly when opencode is not plugin-switched (same rule as the
+//!   delivery witness); the kill leg additionally needs the client's pid
+//!   from the delivery receipt and skips loudly without it.
+//! - S4: a board @mention rings only the mentioned pin (a steer-channel
+//!   post; channel rings ride channel posts, not mail).
+//! - S8: a wake to a busy seat is held and delivered exactly once on idle.
+//! - S9: mail rings have mail behind them (inbox holds the marker); a
+//!   read (`toron next`) receipt rings nobody. Channel rings (S4) ride
+//!   channel posts by design and are audited by S4's own assertions.
+//! - S10: a second `flywheel add` mints a fresh pin, and a crew `arrive`
+//!   leaves the captain alias unchanged.
+//!
+//! Every negative check is non-vacuous: the journal must exist and already
+//! hold rows for the pin before silence counts.
+//!
+//! Live carve-out (AGENTS.md): every `#[test]` here is `#[ignore]`d AND gated
+//! on `FLYWHEEL_LIVE_E2E=1`. Crews write and compile-check this file; only
+//! the captain executes it, via scripts/e2e-live-five.sh (TESTS array) or:
+//!
+//! ```text
+//! FLYWHEEL_LIVE_E2E=1 FLYWHEEL_LIVE_PROJECT=e2e-live-five \
+//! FLYWHEEL_BIN=<export>/target/debug/flywheel TORON_BIN=<toron> \
+//!   cargo test --test live_comms_matrix -- --ignored --nocapture
+//! ```
+//!
+//! Env it reads (same names as the delivery witness):
+//!   FLYWHEEL_LIVE_E2E=1      the gate
+//!   FLYWHEEL_LIVE_PROJECT    throwaway base (must start with e2e-); the test
+//!                            derives `<base>-matrix` and tears it down itself
+//!   FLYWHEEL_BIN / TORON_BIN the CLIs under test (export builds)
+//!   FLYWHEEL_LIVE_STATE_DIR  the doorbell state dir (defaults like the rest)
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::{Duration, Instant};
+
+use doorbell_core::EVENTS_ACK_BOUND_US;
+
+const SWEEP_MARGIN: Duration = Duration::from_secs(12);
+const SEAT_SETTLE: Duration = Duration::from_secs(240);
+const RING_MARGIN: Duration = Duration::from_secs(30);
+
+/// Shell captain pin (novel CamelCase combo of attested words).
+const CAPT_PIN: &str = "AmberHarbor";
+/// Shell busy-seat pin for S8.
+const BUSY_PIN: &str = "GrayRidge";
+
+// ---------------------------------------------------------------------------
+// Small pure helpers (same shape as tests/live_events_delivery.rs).
+// ---------------------------------------------------------------------------
+
+fn run_ok(cmd: &mut Command, label: &str) -> Vec<u8> {
+    let out = cmd
+        .output()
+        .unwrap_or_else(|e| panic!("{label}: failed to execute: {e}"));
+    assert!(
+        out.status.success(),
+        "{label}: exited {}:\n{}{}",
+        out.status,
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    out.stdout
+}
+
+fn output_text(out: &std::process::Output) -> String {
+    format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    )
+}
+
+fn sanitize_seg(raw: &str) -> String {
+    raw.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+fn journal_lines(path: &Path) -> Vec<String> {
+    std::fs::read_to_string(path)
+        .map(|s| s.lines().map(str::to_string).collect())
+        .unwrap_or_default()
+}
+
+/// Non-vacuous gate: the journal must exist and already hold rows for the
+/// pin before any silence assertion counts.
+fn journal_lines_checked(path: &Path, pin: &str) -> Vec<String> {
+    let lines = journal_lines(path);
+    assert!(
+        path.is_file() && !lines.is_empty(),
+        "doorbell journal {} is missing or empty; negative checks would be vacuous",
+        path.display()
+    );
+    assert!(
+        lines.iter().any(|line| line.contains(pin)),
+        "doorbell journal {} has no rows for {pin}",
+        path.display()
+    );
+    lines
+}
+
+/// Wait for the seat journal to mention the pin (boot row), bounded.
+fn wait_for_seat_journal(path: &Path, pin: &str, timeout: Duration) -> Vec<String> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let lines = journal_lines(path);
+        if lines.iter().any(|line| line.contains(pin)) {
+            return lines;
+        }
+        if Instant::now() >= deadline {
+            panic!(
+                "doorbell journal {} never recorded a row for {pin} within {timeout:?}",
+                path.display()
+            );
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+}
+
+/// The doorbell journal is named by the seat's WORKSPACE, not the project.
+fn seat_journal_path(state_dir: &Path, workspace: &str) -> PathBuf {
+    doorbell_rt::FileStore::new(state_dir).journal_file(workspace)
+}
+
+/// One helper for the seat's workspace: `flywheel --robot-status` reports
+/// agents with `pane_id` and `workspace_id`.
+fn workspace_for_pane(doc: &serde_json::Value, pane_id: &str) -> Option<String> {
+    doc.get("agents")
+        .and_then(serde_json::Value::as_array)?
+        .iter()
+        .find(|agent| agent.get("pane_id").and_then(serde_json::Value::as_str) == Some(pane_id))?
+        .get("workspace_id")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_string)
+}
+
+/// A ring is a `Prompt` action addressed to the pin, on ANY journal row.
+fn slice_rings_for_pin(
+    lines: &[String],
+    start_idx: usize,
+    pin: &str,
+    event_id: Option<&str>,
+) -> Vec<String> {
+    lines
+        .iter()
+        .skip(start_idx)
+        .filter_map(|line| {
+            let doc = serde_json::from_str::<serde_json::Value>(line).ok()?;
+            let actions = doc.get("actions")?.as_array()?;
+            let claimed = event_id.is_none_or(|wanted| {
+                actions.iter().any(|action| {
+                    action
+                        .get("Audit")
+                        .and_then(|a| a.get("detail"))
+                        .and_then(|d| d.get("id"))
+                        .and_then(serde_json::Value::as_str)
+                        == Some(wanted)
+                })
+            });
+            let rang = claimed
+                && actions.iter().any(|action| {
+                    action
+                        .get("Prompt")
+                        .and_then(|p| p.get("pin"))
+                        .and_then(serde_json::Value::as_str)
+                        == Some(pin)
+                });
+            rang.then(|| line.clone())
+        })
+        .collect()
+}
+
+/// The event id of the pin's mail with this subject marker, if present.
+fn mail_event_id(env: &MatrixEnv, pin: &str, marker: &str) -> Option<String> {
+    let out = Command::new(&env.flywheel_bin)
+        .args([
+            "mail",
+            "inbox",
+            "--project",
+            env.project.as_str(),
+            "--as",
+            pin,
+            "--json",
+        ])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let rows: Vec<serde_json::Value> = serde_json::from_slice(&out.stdout).ok()?;
+    rows.into_iter().find_map(|row| {
+        let subject_match = row
+            .get("subject")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|s| s.contains(marker));
+        if !subject_match {
+            return None;
+        }
+        row.get("id")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string)
+    })
+}
+
+/// Brief id from `crew prompt` output (`Brief id: <id>` rides the body).
+fn parse_brief_id(output: &str) -> Option<String> {
+    output
+        .lines()
+        .find_map(|line| line.split_once("Brief id:"))
+        .map(|(_, tail)| tail.trim().to_string())
+        .filter(|id| !id.is_empty())
+}
+
+// ---------------------------------------------------------------------------
+// Env, provisioning, teardown.
+// ---------------------------------------------------------------------------
+
+struct MatrixEnv {
+    project: String,
+    state_dir: PathBuf,
+    flywheel_bin: String,
+    toron_bin: String,
+}
+
+fn matrix_env() -> Option<MatrixEnv> {
+    if std::env::var("FLYWHEEL_LIVE_E2E").ok().as_deref() != Some("1") {
+        return None;
+    }
+    let var = |k: &str| std::env::var(k).ok().filter(|v| !v.trim().is_empty());
+    let base = var("FLYWHEEL_LIVE_PROJECT")?;
+    assert!(
+        base.starts_with("e2e-"),
+        "FLYWHEEL_LIVE_PROJECT must be a throwaway e2e- name, got {base}"
+    );
+    let project = format!("{base}-matrix");
+    let state_dir = var("FLYWHEEL_LIVE_STATE_DIR")
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var("XDG_STATE_HOME")
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+                .map(|s| PathBuf::from(s).join("flywheel"))
+        })
+        .or_else(|| {
+            std::env::var("HOME")
+                .ok()
+                .map(|h| PathBuf::from(h).join(".local/state/flywheel"))
+        })?;
+    Some(MatrixEnv {
+        project,
+        state_dir,
+        flywheel_bin: var("FLYWHEEL_BIN").unwrap_or_else(|| "flywheel".to_string()),
+        toron_bin: var("TORON_BIN").unwrap_or_else(|| "toron".to_string()),
+    })
+}
+
+fn rex_session(label: &str) -> (String, String) {
+    let out = run_ok(
+        Command::new("rex").args(["new", label, "--json"]),
+        "rex new throwaway session",
+    );
+    let doc: serde_json::Value = serde_json::from_slice(&out).expect("parse rex new JSON");
+    let session = doc
+        .get("session_id")
+        .and_then(serde_json::Value::as_str)
+        .expect("rex new session_id")
+        .to_string();
+    let block = doc
+        .get("initial_windows")
+        .and_then(serde_json::Value::as_array)
+        .and_then(|w| w.first())
+        .and_then(|w| w.get("block_ids"))
+        .and_then(serde_json::Value::as_array)
+        .and_then(|b| b.first())
+        .and_then(serde_json::Value::as_str)
+        .expect("rex new first block")
+        .to_string();
+    (session, block)
+}
+
+/// Type text into a throwaway pane and press Enter (own panes only).
+fn pane_type(session_label: &str, block: &str, text: &str) {
+    run_ok(
+        Command::new("rex").args(["block", "send", "-s", session_label, "-b", block, text]),
+        "rex block send",
+    );
+    run_ok(
+        Command::new("rex").args([
+            "block",
+            "send-key",
+            "-s",
+            session_label,
+            "-b",
+            block,
+            "enter",
+        ]),
+        "rex block send-key enter",
+    );
+}
+
+/// Emit OSC 7501 records into a shell pane: an idle session record plus an
+/// optional working background-job record (the bd-sw4qe incident shape).
+fn inject_status(session_label: &str, block: &str, root_state: &str, bg_child: bool) {
+    pane_type(
+        session_label,
+        block,
+        &format!("printf '\\033]7501;state={root_state}\\033\\\\'"),
+    );
+    if bg_child {
+        pane_type(
+            session_label,
+            block,
+            "printf '\\033]7501;state=working:id=matrix-bg\\033\\\\'",
+        );
+    }
+}
+
+/// Detector status for one pane via `flywheel --robot-status`.
+fn pane_status(env: &MatrixEnv, pane_id: &str) -> Option<String> {
+    let out = Command::new(&env.flywheel_bin)
+        .arg("--robot-status")
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let doc: serde_json::Value = serde_json::from_slice(&out.stdout).ok()?;
+    doc.get("agents")?
+        .as_array()?
+        .iter()
+        .find(|agent| agent.get("pane_id").and_then(serde_json::Value::as_str) == Some(pane_id))?
+        .get("status")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_string)
+}
+
+fn wait_pane_status(env: &MatrixEnv, pane_id: &str, timeout: Duration) -> String {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Some(status) = pane_status(env, pane_id)
+            && (status == "idle" || status == "done")
+        {
+            return status;
+        }
+        if Instant::now() >= deadline {
+            panic!("pane {pane_id} never read idle|done within {timeout:?}");
+        }
+        std::thread::sleep(Duration::from_secs(5));
+    }
+}
+
+struct MatrixWorld {
+    env: MatrixEnv,
+    crew_a_pin: String,
+    crew_b_pin: String,
+    crew_a_journal: PathBuf,
+    crew_b_journal: PathBuf,
+    capt_journal: PathBuf,
+    busy_journal: PathBuf,
+    capt_session_label: String,
+    busy_session_label: String,
+    capt_block: String,
+    busy_block: String,
+    _teardown: MatrixTeardown,
+}
+
+struct MatrixTeardown {
+    flywheel_bin: String,
+    project: String,
+    pins: Vec<String>,
+    sessions: Vec<String>,
+}
+
+impl Drop for MatrixTeardown {
+    fn drop(&mut self) {
+        for pin in &self.pins {
+            let _ = Command::new(&self.flywheel_bin)
+                .args(["retire", pin, "--project", &self.project, "--force-working"])
+                .output();
+        }
+        for session in &self.sessions {
+            let _ = Command::new("rex").args(["kill", session]).output();
+        }
+        let _ = Command::new(&self.flywheel_bin)
+            .args([
+                "kill",
+                &self.project,
+                "--force",
+                "--force-working",
+                "--reap-crews",
+            ])
+            .output();
+    }
+}
+
+fn swarm_seats(env: &MatrixEnv) -> Vec<serde_json::Value> {
+    let raw = run_ok(
+        Command::new(&env.flywheel_bin).args(["swarm", "status", &env.project, "--json"]),
+        "flywheel swarm status --json",
+    );
+    let doc: serde_json::Value = serde_json::from_slice(&raw).expect("parse swarm status JSON");
+    doc.get("seats")
+        .and_then(serde_json::Value::as_array)
+        .cloned()
+        .unwrap_or_default()
+}
+
+fn seat_pin_pane(row: &serde_json::Value) -> (String, String) {
+    let pin = row["pin"].as_str().expect("seat pin").to_string();
+    let pane = row
+        .get("pane_id")
+        .or_else(|| row.get("pane"))
+        .and_then(serde_json::Value::as_str)
+        .expect("seat pane")
+        .to_string();
+    (pin, pane)
+}
+
+/// Provision: two opencode crew seats, a shell captain seat in a second
+/// session (bound by arrive + captain alias), and a shell busy seat in a
+/// third session (bound by arrive). Waits every pane to idle|done.
+#[allow(clippy::too_many_lines)]
+fn provision(env: MatrixEnv) -> MatrixWorld {
+    let tag = format!("matrix-{}", std::process::id());
+    let capt_session_label = format!("flywheel-{tag}-capt");
+    let busy_session_label = format!("flywheel-{tag}-busy");
+
+    run_ok(
+        Command::new(&env.flywheel_bin).args(["init", &env.project]),
+        "flywheel init matrix project",
+    );
+    run_ok(
+        Command::new(&env.flywheel_bin).args([
+            "spawn",
+            &env.project,
+            "--kind",
+            "opencode=2",
+            "--model",
+            "harness-default",
+            "--escape",
+            "--yes",
+        ]),
+        "flywheel spawn two opencode crews",
+    );
+
+    let mut pins: Vec<String> = Vec::new();
+    let deadline = Instant::now() + SEAT_SETTLE;
+    let (crew_a_pin, crew_a_pane, crew_b_pin, crew_b_pane) = loop {
+        let oc: Vec<serde_json::Value> = swarm_seats(&env)
+            .into_iter()
+            .filter(|s| s.get("harness").and_then(serde_json::Value::as_str) == Some("opencode"))
+            .collect();
+        if oc.len() >= 2
+            && oc.iter().all(|s| {
+                matches!(
+                    s.get("status").and_then(serde_json::Value::as_str),
+                    Some("idle" | "done")
+                )
+            })
+        {
+            let (a_pin, a_pane) = seat_pin_pane(&oc[0]);
+            let (b_pin, b_pane) = seat_pin_pane(&oc[1]);
+            pins.extend([a_pin.clone(), b_pin.clone()]);
+            break (a_pin, a_pane, b_pin, b_pane);
+        }
+        if Instant::now() >= deadline {
+            panic!("two opencode seats never both read idle|done within {SEAT_SETTLE:?}");
+        }
+        std::thread::sleep(Duration::from_secs(10));
+    };
+
+    let (_capt_session, capt_block) = rex_session(&capt_session_label);
+    run_ok(
+        Command::new(&env.flywheel_bin)
+            .args([
+                "arrive",
+                &env.project,
+                "--captain",
+                CAPT_PIN,
+                "--as",
+                CAPT_PIN,
+                "--skip-preflight",
+            ])
+            .env("REX_BLOCK", &capt_block)
+            .env("AGENT_NAME", CAPT_PIN),
+        "flywheel arrive binds the captain shell pane",
+    );
+
+    let (_busy_session, busy_block) = rex_session(&busy_session_label);
+    run_ok(
+        Command::new(&env.flywheel_bin)
+            .args(["arrive", &env.project, "--as", BUSY_PIN, "--skip-preflight"])
+            .env("REX_BLOCK", &busy_block)
+            .env("AGENT_NAME", BUSY_PIN),
+        "flywheel arrive binds the busy shell pane",
+    );
+
+    let status_json = run_ok(
+        Command::new(&env.flywheel_bin).arg("--robot-status"),
+        "flywheel --robot-status",
+    );
+    let status_doc: serde_json::Value =
+        serde_json::from_slice(&status_json).expect("parse --robot-status JSON");
+    let ws = |pane: &str| {
+        workspace_for_pane(&status_doc, pane)
+            .unwrap_or_else(|| panic!("no workspace_id for pane {pane}"))
+    };
+    let crew_a_journal = seat_journal_path(&env.state_dir, &ws(&crew_a_pane));
+    let crew_b_journal = seat_journal_path(&env.state_dir, &ws(&crew_b_pane));
+    let capt_journal = seat_journal_path(&env.state_dir, &ws(&capt_block));
+    let busy_journal = seat_journal_path(&env.state_dir, &ws(&busy_block));
+
+    for (journal, pin) in [
+        (&crew_a_journal, crew_a_pin.as_str()),
+        (&crew_b_journal, crew_b_pin.as_str()),
+        (&capt_journal, CAPT_PIN),
+        (&busy_journal, BUSY_PIN),
+    ] {
+        wait_for_seat_journal(journal, pin, Duration::from_secs(60));
+    }
+    wait_pane_status(&env, &capt_block, Duration::from_secs(120));
+    wait_pane_status(&env, &busy_block, Duration::from_secs(120));
+
+    pins.extend([CAPT_PIN.to_string(), BUSY_PIN.to_string()]);
+    let sessions = vec![capt_session_label.clone(), busy_session_label.clone()];
+    let teardown = MatrixTeardown {
+        flywheel_bin: env.flywheel_bin.clone(),
+        project: env.project.clone(),
+        pins,
+        sessions,
+    };
+    MatrixWorld {
+        env,
+        crew_a_pin,
+        crew_b_pin,
+        crew_a_journal,
+        crew_b_journal,
+        capt_journal,
+        busy_journal,
+        capt_session_label,
+        capt_block,
+        busy_session_label,
+        busy_block,
+        _teardown: teardown,
+    }
+}
+
+/// Dispatch a brief to a crew pin; returns the brief id from the open inbox.
+fn crew_prompt(env: &MatrixEnv, sender: &str, pin: &str, prompt: &str) -> String {
+    run_ok(
+        Command::new(&env.flywheel_bin).args([
+            "crew",
+            "prompt",
+            "--project",
+            &env.project,
+            "--as",
+            sender,
+            pin,
+            prompt,
+        ]),
+        "flywheel crew prompt",
+    );
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let out = run_ok(
+            Command::new(&env.flywheel_bin).args([
+                "crew",
+                "inbox",
+                "--project",
+                &env.project,
+                "--open",
+                "--pin",
+                pin,
+                "--json",
+            ]),
+            "flywheel crew inbox --open --json",
+        );
+        let doc: serde_json::Value = serde_json::from_slice(&out).expect("parse crew inbox JSON");
+        if let Some(id) = doc
+            .get("briefs")
+            .and_then(serde_json::Value::as_array)
+            .and_then(|rows| rows.first())
+            .and_then(|row| row.get("id"))
+            .and_then(serde_json::Value::as_str)
+        {
+            return id.to_string();
+        }
+        if Instant::now() >= deadline {
+            panic!("no open brief for {pin} within 30s of crew prompt");
+        }
+        std::thread::sleep(Duration::from_secs(2));
+    }
+}
+
+fn crew_done(env: &MatrixEnv, brief: &str, pin: &str, receipt: &str) {
+    run_ok(
+        Command::new(&env.flywheel_bin).args([
+            "crew",
+            "done",
+            brief,
+            "--receipt",
+            receipt,
+            "--project",
+            &env.project,
+            "--as",
+            pin,
+        ]),
+        "flywheel crew done",
+    );
+}
+
+/// New rings for the pin after `start_idx`, polled until at least one lands.
+fn wait_new_rings(journal: &Path, pin: &str, start_idx: usize, timeout: Duration) -> Vec<String> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let rings = slice_rings_for_pin(&journal_lines_checked(journal, pin), start_idx, pin, None);
+        if !rings.is_empty() {
+            return rings;
+        }
+        if Instant::now() >= deadline {
+            panic!("no ring for {pin} within {timeout:?} (journal non-vacuous)");
+        }
+        std::thread::sleep(Duration::from_secs(2));
+    }
+}
+
+fn assert_still(count: usize, journal: &Path, pin: &str, start_idx: usize, label: &str) {
+    std::thread::sleep(RING_MARGIN);
+    let now = slice_rings_for_pin(&journal_lines_checked(journal, pin), start_idx, pin, None);
+    assert_eq!(
+        now.len(),
+        count,
+        "{label}: ring count moved {count} -> {}: {now:?}",
+        now.len()
+    );
+}
+
+// ---------------------------------------------------------------------------
+// S2: crew done rings the captain exactly once (plain, then with a
+// background job record on the captain pane).
+// ---------------------------------------------------------------------------
+
+fn s2_crew_done_wakes_captain_once(world: &MatrixWorld) {
+    let env = &world.env;
+    let marker = format!("matrix-s2-{}", std::process::id());
+    let brief = crew_prompt(env, CAPT_PIN, &world.crew_a_pin, &marker);
+    let start = journal_lines_checked(&world.capt_journal, CAPT_PIN).len();
+    crew_done(env, &brief, &world.crew_a_pin, &format!("{marker} proof"));
+    let rings = wait_new_rings(
+        &world.capt_journal,
+        CAPT_PIN,
+        start,
+        Duration::from_secs(120),
+    );
+    assert_eq!(
+        rings.len(),
+        1,
+        "S2: crew done must ring the captain exactly once: {rings:?}"
+    );
+    assert_still(1, &world.capt_journal, CAPT_PIN, start, "S2");
+}
+
+fn s2_background_job_still_rings_once(world: &MatrixWorld) {
+    let env = &world.env;
+    // The bd-sw4qe shape: idle session record plus a working background-job
+    // record. The detector must read idle (proving the fix live); the wake
+    // must still land exactly once.
+    inject_status(&world.capt_session_label, &world.capt_block, "idle", true);
+    let status = wait_pane_status(env, &world.capt_block, Duration::from_secs(120));
+    assert!(
+        status == "idle" || status == "done",
+        "S2b: captain with a background job must read idle|done, got {status}"
+    );
+    let marker = format!("matrix-s2b-{}", std::process::id());
+    let brief = crew_prompt(env, CAPT_PIN, &world.crew_a_pin, &marker);
+    let start = journal_lines_checked(&world.capt_journal, CAPT_PIN).len();
+    crew_done(env, &brief, &world.crew_a_pin, &format!("{marker} proof"));
+    let rings = wait_new_rings(
+        &world.capt_journal,
+        CAPT_PIN,
+        start,
+        Duration::from_secs(120),
+    );
+    assert_eq!(
+        rings.len(),
+        1,
+        "S2b: crew done must ring the captain exactly once despite the background job: {rings:?}"
+    );
+    assert_still(1, &world.capt_journal, CAPT_PIN, start, "S2b");
+}
+
+// ---------------------------------------------------------------------------
+// S4: board @mention rings only the mentioned pin.
+// ---------------------------------------------------------------------------
+
+fn toron_jobs_for(env: &MatrixEnv, pin: &str) -> Vec<serde_json::Value> {
+    let out = run_ok(
+        Command::new(&env.toron_bin).args([
+            "job",
+            "list",
+            "--project",
+            &env.project,
+            "--assignee",
+            pin,
+            "--json",
+        ]),
+        "toron job list --assignee",
+    );
+    let doc: serde_json::Value = serde_json::from_slice(&out).expect("parse job list JSON");
+    if let Some(rows) = doc.as_array() {
+        return rows.clone();
+    }
+    if let Some(rows) = doc.get("jobs").and_then(serde_json::Value::as_array) {
+        return rows.clone();
+    }
+    panic!("unexpected toron job list shape: {doc}");
+}
+
+fn s4_mention_wakes_only_named(world: &MatrixWorld) {
+    let env = &world.env;
+    let channel = format!("steer-matrix-s4-{}", std::process::id());
+    run_ok(
+        Command::new(&env.toron_bin).args([
+            "channel",
+            "create",
+            &channel,
+            "--name",
+            &channel,
+            "--project",
+            &env.project,
+            "--as",
+            &world.crew_a_pin,
+        ]),
+        "toron channel create",
+    );
+    for pin in [&world.crew_a_pin, CAPT_PIN] {
+        run_ok(
+            Command::new(&env.toron_bin).args([
+                "channel",
+                "join",
+                &channel,
+                "--project",
+                &env.project,
+                "--as",
+                pin,
+                "--if-missing",
+            ]),
+            "toron channel join",
+        );
+    }
+    let marker = format!("matrix-s4-{}", std::process::id());
+    let capt_start = journal_lines_checked(&world.capt_journal, CAPT_PIN).len();
+    let a_start = journal_lines_checked(&world.crew_a_journal, &world.crew_a_pin).len();
+    run_ok(
+        Command::new(&env.toron_bin).args([
+            "channel",
+            "post",
+            &channel,
+            "--project",
+            &env.project,
+            "--as",
+            &world.crew_a_pin,
+            "--body",
+            &format!("@{CAPT_PIN} {marker}"),
+            "--mention",
+            CAPT_PIN,
+        ]),
+        "toron channel post --mention",
+    );
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        if !toron_jobs_for(env, CAPT_PIN).is_empty() {
+            break;
+        }
+        if Instant::now() >= deadline {
+            panic!("S4: no job for {CAPT_PIN} within 60s of the mention");
+        }
+        std::thread::sleep(Duration::from_secs(2));
+    }
+    let rings = wait_new_rings(
+        &world.capt_journal,
+        CAPT_PIN,
+        capt_start,
+        Duration::from_secs(120),
+    );
+    assert_eq!(
+        rings.len(),
+        1,
+        "S4: the mention must ring the named pin exactly once: {rings:?}"
+    );
+    let a_rings = slice_rings_for_pin(
+        &journal_lines_checked(&world.crew_a_journal, &world.crew_a_pin),
+        a_start,
+        &world.crew_a_pin,
+        None,
+    );
+    assert!(
+        a_rings.is_empty(),
+        "S4: the poster must not ring for its own mention: {a_rings:?}"
+    );
+    assert_still(1, &world.capt_journal, CAPT_PIN, capt_start, "S4");
+}
+
+// ---------------------------------------------------------------------------
+// S8: a wake to a busy seat is held, then delivered exactly once on idle.
+// ---------------------------------------------------------------------------
+
+fn s8_busy_held_idle_rings_once(world: &MatrixWorld) {
+    let env = &world.env;
+    inject_status(
+        &world.busy_session_label,
+        &world.busy_block,
+        "working",
+        false,
+    );
+    assert_eq!(
+        wait_pane_status(env, &world.busy_block, Duration::from_secs(120)),
+        "working",
+        "S8: the busy seat must read working before the wake"
+    );
+    let marker = format!("matrix-s8-{}", std::process::id());
+    run_ok(
+        Command::new(&env.flywheel_bin).args([
+            "mail",
+            "send",
+            "--project",
+            &env.project,
+            "--as",
+            &world.crew_a_pin,
+            "--to",
+            BUSY_PIN,
+            "--subject",
+            &marker,
+            "--body",
+            &marker,
+        ]),
+        "flywheel mail send to busy seat",
+    );
+    let start = journal_lines_checked(&world.busy_journal, BUSY_PIN).len();
+    std::thread::sleep(RING_MARGIN);
+    let held = slice_rings_for_pin(
+        &journal_lines_checked(&world.busy_journal, BUSY_PIN),
+        start,
+        BUSY_PIN,
+        None,
+    );
+    assert!(
+        held.is_empty(),
+        "S8: the wake to a busy seat must be held: {held:?}"
+    );
+    inject_status(&world.busy_session_label, &world.busy_block, "idle", false);
+    assert_eq!(
+        wait_pane_status(env, &world.busy_block, Duration::from_secs(120)),
+        "idle",
+        "S8: the busy seat must read idle after release"
+    );
+    let rings = wait_new_rings(
+        &world.busy_journal,
+        BUSY_PIN,
+        start,
+        Duration::from_secs(120),
+    );
+    assert_eq!(
+        rings.len(),
+        1,
+        "S8: the held wake must ring exactly once on idle: {rings:?}"
+    );
+    assert_still(1, &world.busy_journal, BUSY_PIN, start, "S8");
+}
+
+// ---------------------------------------------------------------------------
+// S10: a second add mints a fresh pin; a crew arrive keeps the alias.
+// ---------------------------------------------------------------------------
+
+fn captain_alias(env: &MatrixEnv) -> String {
+    let out = Command::new(&env.toron_bin)
+        .args(["contact", "captain", "--project", &env.project, "--json"])
+        .output()
+        .expect("toron contact captain");
+    let text = output_text(&out);
+    assert!(out.status.success(), "toron contact captain failed: {text}");
+    let doc: serde_json::Value =
+        serde_json::from_slice(&out.stdout).unwrap_or(serde_json::Value::Null);
+    if let Some(pin) = doc.as_str() {
+        return pin.to_string();
+    }
+    for key in ["captain", "pin", "alias"] {
+        if let Some(pin) = doc.get(key).and_then(serde_json::Value::as_str) {
+            return pin.to_string();
+        }
+    }
+    panic!("S10: cannot read the captain alias from: {text}");
+}
+
+fn s10_add_mints_fresh_pin_and_arrive_keeps_alias(world: &MatrixWorld) {
+    let env = &world.env;
+    let before: std::collections::BTreeSet<String> = swarm_seats(env)
+        .iter()
+        .filter_map(|s| s.get("pin").and_then(serde_json::Value::as_str))
+        .map(str::to_string)
+        .collect();
+    assert!(
+        before.contains(CAPT_PIN),
+        "S10: the captain alias pin must be a known pin before add"
+    );
+    run_ok(
+        Command::new(&env.flywheel_bin).args([
+            "add",
+            &env.project,
+            "--kind",
+            "opencode=1",
+            "--model",
+            "harness-default",
+            "--escape",
+            "--yes",
+        ]),
+        "flywheel add a third crew seat",
+    );
+    let deadline = Instant::now() + SEAT_SETTLE;
+    let fresh = loop {
+        let after: std::collections::BTreeSet<String> = swarm_seats(env)
+            .iter()
+            .filter_map(|s| s.get("pin").and_then(serde_json::Value::as_str))
+            .map(str::to_string)
+            .collect();
+        if let Some(pin) = after.difference(&before).next() {
+            break pin.clone();
+        }
+        if Instant::now() >= deadline {
+            panic!("S10: flywheel add minted no fresh pin within {SEAT_SETTLE:?}");
+        }
+        std::thread::sleep(Duration::from_secs(10));
+    };
+    assert_ne!(fresh, world.crew_a_pin, "S10: the added pin must be fresh");
+    assert_ne!(fresh, world.crew_b_pin, "S10: the added pin must be fresh");
+
+    let alias_before = captain_alias(env);
+    assert_eq!(
+        alias_before, CAPT_PIN,
+        "S10: the captain alias must name the shell captain before arrive"
+    );
+    let crew_b_block = swarm_seats(env)
+        .into_iter()
+        .find_map(|s| {
+            (s.get("pin").and_then(serde_json::Value::as_str) == Some(world.crew_b_pin.as_str()))
+                .then(|| seat_pin_pane(&s).1)
+        })
+        .expect("S10: crew B pane for the arrive");
+    run_ok(
+        Command::new(&env.flywheel_bin)
+            .args([
+                "arrive",
+                &env.project,
+                "--as",
+                &world.crew_b_pin,
+                "--skip-preflight",
+            ])
+            .env("REX_BLOCK", &crew_b_block)
+            .env("AGENT_NAME", &world.crew_b_pin),
+        "flywheel arrive as the crew pin",
+    );
+    assert_eq!(
+        captain_alias(env),
+        CAPT_PIN,
+        "S10: a crew arrive must leave the captain alias unchanged"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// S3: crew-to-crew mail lands through the recipient plugin with no ring,
+// then rings through the doorbell once the plugin client is killed.
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, serde::Deserialize)]
+struct MatrixHarnessRow {
+    canonical: String,
+    #[serde(default)]
+    events_client_mode: String,
+    plugin_kind: Option<String>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct MatrixDeliveryReceipt {
+    pid: Option<u64>,
+    cursor: Option<String>,
+}
+
+fn opencode_plugin_kind(env: &MatrixEnv) -> Option<String> {
+    let out = Command::new(&env.flywheel_bin)
+        .args(["__events-harness-specs", "--json"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let doc: serde_json::Value = serde_json::from_slice(&out.stdout).ok()?;
+    doc.get("harnesses")?
+        .as_array()?
+        .iter()
+        .filter_map(|row| serde_json::from_value::<MatrixHarnessRow>(row.clone()).ok())
+        .find(|row| row.canonical == "opencode" && row.events_client_mode == "plugin")
+        .and_then(|row| row.plugin_kind)
+}
+
+fn wait_plugin_connected(env: &MatrixEnv, plugin_kind: &str, seat_dir: &Path, pin: &str) {
+    let deadline = Instant::now() + Duration::from_secs(90);
+    loop {
+        let out = Command::new(&env.flywheel_bin)
+            .args([
+                "__events-verify-delivery",
+                "--plugin",
+                plugin_kind,
+                "--seat-dir",
+            ])
+            .arg(seat_dir)
+            .output()
+            .expect("run __events-verify-delivery for readiness");
+        if out.status.success() {
+            return;
+        }
+        if Instant::now() >= deadline {
+            panic!(
+                "S3: seat {pin} never connected its {plugin_kind} plugin: {}",
+                output_text(&out)
+            );
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+}
+
+fn wait_positive_delivery(
+    env: &MatrixEnv,
+    plugin_kind: &str,
+    seat_dir: &Path,
+) -> MatrixDeliveryReceipt {
+    let deadline = Instant::now() + Duration::from_secs(90);
+    loop {
+        let out = Command::new(&env.flywheel_bin)
+            .args([
+                "__events-verify-delivery",
+                "--plugin",
+                plugin_kind,
+                "--seat-dir",
+            ])
+            .arg(seat_dir)
+            .arg("--require-cursor")
+            .output()
+            .expect("run __events-verify-delivery");
+        if out.status.success() {
+            return serde_json::from_slice(&out.stdout).expect("parse delivery receipt JSON");
+        }
+        if Instant::now() >= deadline {
+            panic!(
+                "S3: never recorded positive {plugin_kind} delivery in {}: {}",
+                seat_dir.display(),
+                output_text(&out)
+            );
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+}
+
+fn s3_crew_to_crew_mail(world: &MatrixWorld) {
+    let env = &world.env;
+    let Some(plugin_kind) = opencode_plugin_kind(env) else {
+        eprintln!("S3 skipped: opencode is not plugin-switched in this fleet");
+        return;
+    };
+    let seat_dir = env
+        .state_dir
+        .join("mcp-events")
+        .join(sanitize_seg(&env.project))
+        .join(sanitize_seg(&world.crew_b_pin));
+    wait_plugin_connected(env, &plugin_kind, &seat_dir, &world.crew_b_pin);
+
+    let marker = format!("matrix-s3-{}", std::process::id());
+    run_ok(
+        Command::new(&env.flywheel_bin).args([
+            "mail",
+            "send",
+            "--project",
+            &env.project,
+            "--as",
+            &world.crew_a_pin,
+            "--to",
+            &world.crew_b_pin,
+            "--subject",
+            &marker,
+            "--body",
+            &marker,
+        ]),
+        "flywheel mail send crew A -> crew B",
+    );
+    let receipt = wait_positive_delivery(env, &plugin_kind, &seat_dir);
+    assert!(
+        receipt.cursor.is_some(),
+        "S3: missing cursor in the positive delivery receipt"
+    );
+    let start = journal_lines_checked(&world.crew_b_journal, &world.crew_b_pin).len();
+    std::thread::sleep(Duration::from_micros(EVENTS_ACK_BOUND_US) + SWEEP_MARGIN);
+    let early = slice_rings_for_pin(
+        &journal_lines_checked(&world.crew_b_journal, &world.crew_b_pin),
+        start,
+        &world.crew_b_pin,
+        None,
+    );
+    assert!(
+        early.is_empty(),
+        "S3: the doorbell must stay silent while the plugin delivers: {early:?}"
+    );
+
+    let Some(pid) = receipt.pid.filter(|&p| p > 0) else {
+        eprintln!("S3 kill leg skipped: delivery receipt carries no client pid");
+        return;
+    };
+    let status = Command::new("kill")
+        .args(["-KILL", &pid.to_string()])
+        .status()
+        .expect("kill the plugin client");
+    assert!(status.success(), "S3: kill -KILL {pid} failed");
+
+    let marker2 = format!("{marker}-2");
+    run_ok(
+        Command::new(&env.flywheel_bin).args([
+            "mail",
+            "send",
+            "--project",
+            &env.project,
+            "--as",
+            &world.crew_a_pin,
+            "--to",
+            &world.crew_b_pin,
+            "--subject",
+            &marker2,
+            "--body",
+            &marker2,
+        ]),
+        "flywheel mail send crew A -> crew B after kill",
+    );
+    let deadline = Instant::now() + Duration::from_micros(EVENTS_ACK_BOUND_US) + SWEEP_MARGIN;
+    loop {
+        let rings = slice_rings_for_pin(
+            &journal_lines_checked(&world.crew_b_journal, &world.crew_b_pin),
+            start,
+            &world.crew_b_pin,
+            None,
+        );
+        if !rings.is_empty() {
+            assert_eq!(
+                rings.len(),
+                1,
+                "S3: the fallback must ring exactly once: {rings:?}"
+            );
+            assert_still(1, &world.crew_b_journal, &world.crew_b_pin, start, "S3");
+            return;
+        }
+        if Instant::now() >= deadline {
+            panic!("S3: the doorbell never rang the fallback ring within ack bound + sweep");
+        }
+        std::thread::sleep(Duration::from_secs(2));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// S9: mail rings have mail behind them; read/ack receipts ring nobody.
+// (Channel rings ride channel posts by design; S4 audits those.)
+// ---------------------------------------------------------------------------
+
+fn s9_rings_have_mail_and_receipts_silent(world: &MatrixWorld) {
+    let env = &world.env;
+    // The S8 mail subject is ours, so the match is exact: the held ring
+    // below rode on this mail. (Done mails ride the S2 rings; their
+    // subjects belong to the dispatch path, so here we pin the inbox
+    // non-empty rather than guessing them.)
+    let s8_marker = format!("matrix-s8-{}", std::process::id());
+    assert!(
+        mail_event_id(env, BUSY_PIN, &s8_marker).is_some(),
+        "S9: the S8 mail is missing behind its ring"
+    );
+    let out = run_ok(
+        Command::new(&env.flywheel_bin).args([
+            "mail",
+            "inbox",
+            "--project",
+            &env.project,
+            "--as",
+            CAPT_PIN,
+            "--json",
+        ]),
+        "flywheel mail inbox for the captain",
+    );
+    let rows: Vec<serde_json::Value> =
+        serde_json::from_slice(&out).expect("parse captain inbox JSON");
+    assert!(
+        !rows.is_empty(),
+        "S9: the captain inbox is empty, yet S2 rang twice"
+    );
+    let marker = format!("matrix-s9-{}", std::process::id());
+    run_ok(
+        Command::new(&env.flywheel_bin).args([
+            "mail",
+            "send",
+            "--project",
+            &env.project,
+            "--as",
+            &world.crew_b_pin,
+            "--to",
+            &world.crew_a_pin,
+            "--subject",
+            &marker,
+            "--body",
+            &marker,
+        ]),
+        "flywheel mail send for the read-receipt leg",
+    );
+    assert!(
+        mail_event_id(env, &world.crew_a_pin, &marker).is_some(),
+        "S9: the receipt-test mail never landed"
+    );
+    run_ok(
+        Command::new(&env.toron_bin).args([
+            "next",
+            "--project",
+            &env.project,
+            "--as",
+            &world.crew_a_pin,
+        ]),
+        "toron next reads the mail",
+    );
+    let start = journal_lines_checked(&world.crew_a_journal, &world.crew_a_pin).len();
+    std::thread::sleep(Duration::from_micros(EVENTS_ACK_BOUND_US) + SWEEP_MARGIN);
+    let rings = slice_rings_for_pin(
+        &journal_lines_checked(&world.crew_a_journal, &world.crew_a_pin),
+        start,
+        &world.crew_a_pin,
+        None,
+    );
+    assert!(
+        rings.is_empty(),
+        "S9: a read receipt must ring nobody: {rings:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// The live leg: provision once, run S2, S4, S8, S10, S3, then audit S9.
+// (S3 runs late: killing the plugin client disturbs later legs. S9 audits
+// every ring, so it runs last.)
+// ---------------------------------------------------------------------------
+
+#[test]
+#[ignore = "gated live: FLYWHEEL_LIVE_E2E=1, run only via scripts/e2e-live-five.sh"]
+fn live_comms_matrix_s2_through_s10() {
+    let Some(env) = matrix_env() else {
+        eprintln!("live_comms_matrix skipped: set FLYWHEEL_LIVE_E2E=1 and FLYWHEEL_LIVE_PROJECT");
+        return;
+    };
+    let world = provision(env);
+    s2_crew_done_wakes_captain_once(&world);
+    s2_background_job_still_rings_once(&world);
+    s4_mention_wakes_only_named(&world);
+    s8_busy_held_idle_rings_once(&world);
+    s10_add_mints_fresh_pin_and_arrive_keeps_alias(&world);
+    s3_crew_to_crew_mail(&world);
+    s9_rings_have_mail_and_receipts_silent(&world);
+}
+
+#[cfg(test)]
+mod matrix_unit_tests {
+    use super::{parse_brief_id, slice_rings_for_pin, workspace_for_pane};
+
+    const RING_ROW: &str = r#"{"actions":[{"Audit":{"detail":{"id":"evt-1"},"kind":"deferred_ack_expired"}},{"Prompt":{"line":"[wake] hello","pin":"GrayBluff"}}],"executed":{"stage":"sweep"},"msg":{"rt_kind":"Sweep"}}"#;
+    const OTHER_ROW: &str = r#"{"actions":[{"Prompt":{"line":"[wake] hello","pin":"OtherPin"}}],"executed":{"stage":"sweep"},"msg":{"rt_kind":"Sweep"}}"#;
+
+    #[test]
+    fn brief_id_parses_from_prompt_output() {
+        assert_eq!(
+            parse_brief_id("queued\nBrief id: GrayBluff-1796287008086568\nreply thus"),
+            Some("GrayBluff-1796287008086568".to_string())
+        );
+        assert_eq!(parse_brief_id("no brief here"), None);
+        assert_eq!(parse_brief_id("Brief id:   \n"), None);
+    }
+
+    #[test]
+    fn ring_slices_attribute_to_the_named_pin() {
+        let rows = vec![RING_ROW.to_string(), OTHER_ROW.to_string()];
+        assert_eq!(slice_rings_for_pin(&rows, 0, "GrayBluff", None).len(), 1);
+        assert_eq!(slice_rings_for_pin(&rows, 1, "GrayBluff", None).len(), 0);
+        assert!(slice_rings_for_pin(&rows, 0, "Nobody", None).is_empty());
+        assert_eq!(
+            slice_rings_for_pin(&rows, 0, "GrayBluff", Some("evt-1")).len(),
+            1
+        );
+        assert!(slice_rings_for_pin(&rows, 0, "GrayBluff", Some("other")).is_empty());
+    }
+
+    #[test]
+    fn robot_status_names_the_seat_workspace() {
+        let doc: serde_json::Value = serde_json::from_str(
+            r#"{"agents":[{"pane_id":"block:aa","workspace_id":"session:cc","status":"idle"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            workspace_for_pane(&doc, "block:aa").as_deref(),
+            Some("session:cc")
+        );
+        assert!(workspace_for_pane(&doc, "block:missing").is_none());
+    }
+}
