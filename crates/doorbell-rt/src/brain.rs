@@ -313,6 +313,11 @@ impl<H: Host> Brain<H> {
             hear.remember_npub(&pin, host.pin_npub(&pin).as_deref());
         }
         let next_seq = store.last_seq(&cfg.workspace) + 1;
+        // bd-lxwg6: the dedup set survives restarts via the escalated file —
+        // the fork mail stays in the inbox, so a fresh set would re-page the
+        // captain after every daemon restart. Missing/corrupt reads as empty.
+        let mut escalated = doorbell_core::observe::EscalateSet::default();
+        escalated.restore(store.load_escalated(&cfg.workspace));
         let fold = store.fold_workspace(&cfg.workspace);
         let mut budgets = std::collections::BTreeMap::new();
         let mut watch_seen: std::collections::VecDeque<String> = std::collections::VecDeque::new();
@@ -435,7 +440,7 @@ impl<H: Host> Brain<H> {
             budgets,
             hear,
             blocked_since: std::collections::BTreeMap::new(),
-            escalated: doorbell_core::observe::EscalateSet::default(),
+            escalated,
             pending_forks: Vec::new(),
             release_waits: doorbell_core::observe::ReleaseWaits::default(),
             wake,
@@ -1279,6 +1284,17 @@ impl<H: Host> Brain<H> {
             .into_iter()
             .cloned()
             .collect::<Vec<_>>();
+        // bd-lxwg6: persist the dedup set whenever it changes (new episode
+        // or a cleared one). A restart between sweeps must not re-page an
+        // open episode. A failed write warns loud; the sweep already rang,
+        // so delivery degrades to at-most-once-per-restart, never silence.
+        if self.escalated.take_dirty()
+            && let Err(e) = self
+                .store
+                .save_escalated(&self.cfg.workspace, &self.escalated.snapshot())
+        {
+            eprintln!("observe escalated set not persisted: {e}");
+        }
         if fresh.is_empty() {
             return;
         }

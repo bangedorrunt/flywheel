@@ -263,6 +263,15 @@ impl FileStore {
         std::fs::write(&path, now_unix.to_string())
     }
 
+    /// bd-lxwg6: the already-escalated observe episodes. One small overwrite
+    /// beside the sweep stamp — never an append — so a host restart restores
+    /// the dedup set instead of re-escalating an open episode.
+    pub fn escalated_file(&self, workspace: &str) -> PathBuf {
+        self.state_dir
+            .join("doorbell")
+            .join(format!("{workspace}.escalated.json"))
+    }
+
     pub fn audit_file(&self, workspace: &str) -> PathBuf {
         self.state_dir
             .join("doorbell")
@@ -1231,6 +1240,36 @@ impl FileStore {
                     .collect()
             })
             .unwrap_or_default()
+    }
+
+    /// bd-lxwg6: the already-escalated observe episodes. Missing or
+    /// unparsable reads as empty (fail-open toward delivery, like the wake
+    /// row: re-escalating beats going silent).
+    pub fn load_escalated(
+        &self,
+        workspace: &str,
+    ) -> Vec<(doorbell_core::observe::ObserveKind, String)> {
+        std::fs::read_to_string(self.escalated_file(workspace))
+            .ok()
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or_default()
+    }
+
+    /// Overwrite the escalated set (one small write, never an append).
+    /// Atomic via temp + rename: a crash mid-write must not leave a
+    /// half-written set that reads back empty and re-pages the captain.
+    pub fn save_escalated(
+        &self,
+        workspace: &str,
+        keys: &[(doorbell_core::observe::ObserveKind, String)],
+    ) -> std::io::Result<()> {
+        let path = self.escalated_file(workspace);
+        if let Some(parent) = path.parent() {
+            private_dir(parent)?;
+        }
+        let tmp = path.with_extension("json.tmp");
+        std::fs::write(&tmp, serde_json::to_string(keys).unwrap_or_default())?;
+        std::fs::rename(&tmp, &path)
     }
 
     pub fn save_unanswered(&self, workspace: &str, pins: &[String]) {

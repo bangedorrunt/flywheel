@@ -13,7 +13,9 @@
 use std::collections::BTreeSet;
 
 /// The three arms `wave-observe` carried.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
 #[serde(rename_all = "kebab-case")]
 pub enum ObserveKind {
     /// A bead's pane sat in `blocked` for longer than the window.
@@ -65,11 +67,16 @@ impl ObserveEscalation {
 
 /// One escalation per (kind, subject) episode. A subject that stops escalating
 /// clears its key, so a recurrence rings again — the same shape as the
-/// awareness digest's episode rule, and the reason a fold restart cannot page
-/// the captain twice for one blocked bead.
+/// awareness digest's episode rule.
+///
+/// The live set MUST survive a host restart: the fork mail stays in the
+/// inbox, so a fresh set re-escalates the same line (bd-lxwg6). The brain
+/// persists the snapshot beside the journal and restores it at boot;
+/// `dirty` tracks whether the set changed since the last persist.
 #[derive(Debug, Default)]
 pub struct EscalateSet {
     live: BTreeSet<(ObserveKind, String)>,
+    dirty: bool,
 }
 
 impl EscalateSet {
@@ -81,6 +88,7 @@ impl EscalateSet {
     ) -> Vec<&'a ObserveEscalation> {
         let current: BTreeSet<(ObserveKind, String)> =
             escalations.iter().map(ObserveEscalation::key).collect();
+        let before = self.live.len();
         self.live.retain(|k| current.contains(k));
         let mut fresh = Vec::new();
         for e in escalations {
@@ -88,7 +96,28 @@ impl EscalateSet {
                 fresh.push(e);
             }
         }
+        if !fresh.is_empty() || self.live.len() != before {
+            self.dirty = true;
+        }
         fresh
+    }
+
+    /// Sorted live keys, for the persisted snapshot.
+    pub fn snapshot(&self) -> Vec<(ObserveKind, String)> {
+        self.live.iter().cloned().collect()
+    }
+
+    /// Restore a persisted snapshot. A restored set is clean: it matches
+    /// disk, so nothing needs persisting until it changes again.
+    pub fn restore(&mut self, keys: Vec<(ObserveKind, String)>) {
+        self.live = keys.into_iter().collect();
+        self.dirty = false;
+    }
+
+    /// True when the set changed since the last persist (or restore).
+    /// Clears the flag.
+    pub fn take_dirty(&mut self) -> bool {
+        std::mem::replace(&mut self.dirty, false)
     }
 }
 

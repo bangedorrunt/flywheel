@@ -4445,6 +4445,110 @@ mod parity_tests {
         let _ = std::fs::remove_dir_all(&proj_dir);
     }
 
+    /// bd-lxwg6 S7: one observe fork line per episode across restarts. The
+    /// first brain pages the captain and persists the dedup set; a second
+    /// brain over the same store dir (the daemon restart) replays the same
+    /// inbox fork and must stay silent.
+    #[tokio::test]
+    async fn observe_once_across_restart() {
+        struct ForkHost;
+        impl Host for ForkHost {
+            fn tick(&mut self, _msg: &BrainMsg) -> Vec<doorbell_rt::Effect> {
+                Vec::new()
+            }
+            fn now_unix(&self) -> u64 {
+                1_700_000_000
+            }
+            fn pins(&self) -> Vec<String> {
+                vec!["CyanCove".to_string()]
+            }
+            fn captain_pin(&self) -> Option<String> {
+                Some("SlateHarbor".to_string())
+            }
+            fn fetch_inbox(&self, _pin: &str, _since: &str) -> Vec<serde_json::Value> {
+                Vec::new()
+            }
+            fn scan_ack_sla(&mut self) -> Vec<String> {
+                Vec::new()
+            }
+            fn restart_wake(&mut self) -> bool {
+                false
+            }
+        }
+        async fn run_once(dir: &std::path::Path, ws: &str) -> Vec<String> {
+            let (tx, rx) = tokio::sync::mpsc::channel(doorbell_rt::BRAIN_CAP);
+            let mut sinks = SinkManager::new(tx.clone());
+            let (sink, sent) = MockSink::new();
+            sinks.add_sink("hc", Box::new(sink));
+            let brain = Brain::new(
+                BrainConfig::new(ws),
+                ForkHost,
+                FileStore::new(dir.to_path_buf()),
+                sinks,
+            );
+            let handle = tokio::spawn(async move { brain.run(rx).await });
+            tx.send(BrainMsg::InboxFetched {
+                pin: "CyanCove".into(),
+                rows: vec![
+                    serde_json::json!({"subject": "[fork] bd-once: fix here or hand over?"}),
+                ],
+            })
+            .await
+            .unwrap();
+            tx.send(BrainMsg::Sweep { now: 1_700_000_010 })
+                .await
+                .unwrap();
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                loop {
+                    if !sent.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
+                        return;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .ok();
+            tx.send(BrainMsg::Shutdown).await.unwrap();
+            drop(tx);
+            handle.await.unwrap();
+            sent.lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .map(|(pin, line)| format!("{pin}|{line}"))
+                .collect()
+        }
+        let dir = std::env::temp_dir().join(format!("observe-once-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let ws = "observe-once";
+        let first = run_once(&dir, ws).await;
+        let journal =
+            std::fs::read_to_string(dir.join(format!("journals/doorbell-journal-{ws}.jsonl")))
+                .unwrap_or_default();
+        let escalates = journal.lines().filter(|l| l.contains("escalate")).count();
+        assert_eq!(
+            first.len(),
+            1,
+            "the fork pages once: {first:?}\njournal:\n{journal}"
+        );
+        assert!(escalates >= 1, "the escalate row is journaled: {journal:?}");
+        assert!(
+            first[0].starts_with("SlateHarbor|[observe] fork bd-once:"),
+            "{first:?}"
+        );
+        let escalated = std::fs::read_to_string(dir.join(format!("doorbell/{ws}.escalated.json")))
+            .unwrap_or_default();
+        assert!(
+            escalated.contains("bd-once"),
+            "the persisted set names the episode: {escalated}"
+        );
+        let second = run_once(&dir, ws).await;
+        assert!(
+            second.is_empty(),
+            "the restarted brain must not re-page an open episode: {second:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn died_tick_parity() {
         let mut core = doorbell_rt::CoreReducer::default();
