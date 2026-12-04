@@ -47,6 +47,8 @@ mod decide;
 mod dispatch_bindings;
 mod doorbell;
 mod doorbell_host;
+#[allow(dead_code)]
+mod doorbell_owner_obs;
 mod doorbell_supervise;
 mod doorbell_tick;
 mod durable;
