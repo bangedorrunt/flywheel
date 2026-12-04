@@ -727,14 +727,21 @@ pub(crate) fn retire_project_supervisor(project: &str) -> String {
     }
 }
 
-/// bd-mz1c6: a bare-number slug (e2e-plane-parity's %H%M%S scratch name) is a
-/// temp-dir basename, never a registered project — refuse before launchd.
+const SCRATCH_SLUG_PREFIXES: [&str; 3] = ["e2e-", "pumpscratch", "scratch"];
+
+/// Why a supervisor slug must not get a launchd or systemd unit: empty,
+/// numeric-only, or named like a throwaway project (`e2e-*`, `pumpscratch*`,
+/// `scratch*`). Such units outlive the run and reload at boot.
 pub(crate) fn supervisor_slug_refused(slug: &str) -> Option<String> {
     if slug.is_empty() {
         Some("empty supervisor slug".to_string())
     } else if slug.bytes().all(|b| b.is_ascii_digit()) {
         Some(format!(
             "numeric-only supervisor slug {slug:?} (a scratch-dir basename, not a project)"
+        ))
+    } else if SCRATCH_SLUG_PREFIXES.iter().any(|p| slug.starts_with(p)) {
+        Some(format!(
+            "scratch supervisor slug {slug:?} (a throwaway project gets no unit outside a temp HOME)"
         ))
     } else {
         None
@@ -790,8 +797,7 @@ pub fn install_doorbell_supervisor(
     let project = project.as_str();
     let slug = doorbell_supervisor_key(project);
     if let Some(reason) = supervisor_slug_refused(&slug) {
-        eprintln!("flywheel: doorbell supervisor install skipped: {reason}");
-        return Ok(());
+        anyhow::bail!("doorbell supervisor install refused: {reason}");
     }
     let label = format!("dev.flywheel.doorbell.{slug}");
     let _ = retire_stale_supervisor_units(project, &slug, &crate::config::state_dir());
@@ -1414,8 +1420,24 @@ mod tests {
         assert!(super::supervisor_slug_refused("211827").is_some());
         assert!(super::supervisor_slug_refused("043021").is_some());
         assert!(super::supervisor_slug_refused("").is_some());
-        assert!(super::supervisor_slug_refused("e2e-live-five").is_none());
         assert!(super::supervisor_slug_refused("flywheel").is_none());
+    }
+
+    #[test]
+    fn supervisor_install_refuses_scratch_slugs() {
+        for slug in [
+            "e2e-live-five",
+            "e2e-red",
+            "pumpscratch",
+            "pumpscratch42",
+            "scratch",
+            "scratch-a",
+        ] {
+            let reason = super::supervisor_slug_refused(slug)
+                .unwrap_or_else(|| panic!("{slug} must be refused"));
+            assert!(reason.contains(slug), "{reason}");
+        }
+        assert!(super::supervisor_slug_refused("chiebukuro").is_none());
     }
 
     #[test]
