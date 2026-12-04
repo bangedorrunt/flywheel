@@ -10,6 +10,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 /// The ONE owner of agent-facing wake text (bd-ofa1s).
 pub mod agent_text;
+/// Pure decision core of the machine-wide doorbell owner.
+pub mod owner_core;
 /// Fenced wake kernel (bd-0nem): Model/Msg/Effect/tick live here.
 pub mod wake_core;
 /// Compat re-exports: decision vocabulary moved into `wake_core` (single
