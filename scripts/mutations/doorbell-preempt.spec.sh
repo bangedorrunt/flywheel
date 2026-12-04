@@ -30,9 +30,7 @@ mutation "W14  the preempt does not record its key, so the re-read rings again" 
     expect=an_act_now_preempt_records_its_key_so_the_reread_is_silent \
     find='            InjectGate::Inject
         ) {
-            if !key.is_empty() {
-                next.rung.insert(rung_key(&pin, &key));
-            }
+            rung_mark(&mut next.rung, &pin, &key, event_id.as_deref(), None);
             actions.push(DoorbellAction::Prompt {' \
     replace='            InjectGate::Inject
         ) {
@@ -42,6 +40,6 @@ mutation "W15  the already-rung guard is consulted only for injectable panes" \
     file=$CORE \
     expect=an_act_now_preempt_records_its_key_so_the_reread_is_silent \
     find='        .unwrap_or("unknown");
-    if !key.is_empty() && next.rung.contains(&rung_key(&pin, &key)) {' \
+    if rung_hit(&next.rung, &pin, &key, event_id.as_deref(), None) {' \
     replace='        .unwrap_or("unknown");
-    if should_inject(status) && !key.is_empty() && next.rung.contains(&rung_key(&pin, &key)) {'
+    if should_inject(status) && rung_hit(&next.rung, &pin, &key, event_id.as_deref(), None) {'

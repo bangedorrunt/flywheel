@@ -68,9 +68,9 @@ mutation "W9  an already-rung message rings again on the idle re-read" \
     file=$CORE \
     expect=the_idle_edge_asks_for_the_inbox_when_the_queue_is_empty \
     find='        .unwrap_or("unknown");
-    if !key.is_empty() && next.rung.contains(&rung_key(&pin, &key)) {' \
+    if rung_hit(&next.rung, &pin, &key, event_id.as_deref(), None) {' \
     replace='        .unwrap_or("unknown");
-    if false && next.rung.contains(&rung_key(&pin, &key)) {'
+    if false && rung_hit(&next.rung, &pin, &key, event_id.as_deref(), None) {'
 
 mutation "W10  the idle edge does not ask for the inbox" \
     file=$CORE \

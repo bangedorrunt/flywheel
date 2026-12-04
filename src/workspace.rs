@@ -1740,6 +1740,16 @@ pub fn tick_from_loop_msg(
 pub fn tick(model: &WorkspaceModel, msg: &Msg) -> (WorkspaceModel, Vec<Cmd>) {
     let mut next = model.clone();
     next.seq = model.seq.wrapping_add(1);
+    // bd-fqzxg: the doorbell fold renders the reader's pull door from its own
+    // project field, which nothing ever set in the embedded host — every fresh
+    // line came out bare ("toron next" with no --project/--as) while deferred
+    // lines rendered by the CLI carried the full door. Seed it from the
+    // workspace project every tick so all producers share one formatter input.
+    if let Some(project) = &model.project
+        && !project.is_empty()
+    {
+        next.doorbell.project = project.clone();
+    }
     let mut cmds: Vec<Cmd> = Vec::new();
 
     match msg {

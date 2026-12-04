@@ -5419,6 +5419,119 @@ mod off_runtime_tests {
         );
     }
 
+    /// bd-fqzxg gate 9: the journal refold stamps the mail id onto the queued
+    /// wake (mid) while the fold key stays empty and no event id rides the
+    /// refusal. The idle drain parks for a drain-time read, rings the wake
+    /// once on the fresh answer, and the inbox fetch of the same mail —
+    /// named by its id — must be already-rung, never a second ring. The ring
+    /// names the real pull door (shared formatter, not the bare line).
+    #[test]
+    fn refold_stamped_mid_owns_its_mail_against_the_inbox_fetch() {
+        let _home = crate::config::test_state_home();
+        let project = format!("mid-owns-{}", std::process::id());
+        let workspace = format!("session:mid-owns-{}", std::process::id());
+        let pin = "BlueRidge";
+        let created = 1_700_000_000_000_000i64;
+        let line = crate::doorbell::deferred_wake_line_for(&project, pin);
+        let (tx, _rx) = mpsc::channel(8);
+        let mut host = RtHost::new(Config::default(), &project, &workspace, tx).expect("host");
+        // Journal-refold shape: queued with an empty fold key, no event id.
+        host.tick(&BrainMsg::PlaneStatus {
+            pin: pin.to_string(),
+            status: "working".into(),
+            now_us: created as u64,
+        });
+        host.tick(&BrainMsg::PromptRefused {
+            pin: pin.to_string(),
+            line: line.clone(),
+            event_id: None,
+        });
+        host.stamp_deferred_mail(
+            pin,
+            &line,
+            &crate::doorbell::DeferredMailRef {
+                created_us: Some(created),
+                id: "m-1".into(),
+            },
+        );
+        // The idle edge parks for a drain-time read and rings nothing yet.
+        let parked = host.tick(&BrainMsg::PlaneStatus {
+            pin: pin.to_string(),
+            status: "idle".into(),
+            now_us: created as u64 + 1,
+        });
+        assert!(
+            parked
+                .iter()
+                .any(|e| matches!(e, Effect::ReadToronCursor { pin: p } if p == pin)),
+            "the idle edge asks for a drain-time read: {parked:?}"
+        );
+        assert!(
+            !parked
+                .iter()
+                .any(|e| matches!(e, Effect::Prompt { pin: p, .. } if p == pin)),
+            "no ring before the fresh answer: {parked:?}"
+        );
+        // The fresh answer proves the mail unread: exactly one ring, and the
+        // line names the reader's exact pull door.
+        let rung = host.tick(&BrainMsg::ToronCursor {
+            pin: pin.to_string(),
+            cursor_us: Some(0),
+            cursor_ids: Vec::new(),
+            read_at_secs: created as u64 / 1_000_000 + 1,
+        });
+        let lines: Vec<&str> = rung
+            .iter()
+            .filter_map(|e| match e {
+                Effect::Prompt { pin: p, line, .. } if p == pin => Some(line.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(lines.len(), 1, "one held wake, one ring: {rung:?}");
+        assert!(
+            lines[0].contains(&format!("toron next --project {project} --as {pin}")),
+            "the ring names the real pull door: {}",
+            lines[0]
+        );
+        // The same mail arrives via the inbox fetch, named by its id.
+        let again = host.tick(&BrainMsg::InboxFetched {
+            pin: pin.to_string(),
+            rows: vec![serde_json::json!({"id": "m-1"})],
+        });
+        assert!(
+            !again
+                .iter()
+                .any(|e| matches!(e, Effect::Prompt { pin: p, .. } if p == pin)),
+            "the inbox fetch of a rung mail must not ring again: {again:?}"
+        );
+        assert!(
+            again.iter().any(|e| matches!(
+                e,
+                Effect::Audit { kind, pin: p, .. } if kind == "already_rung" && p == pin
+            )),
+            "the second producer is audited, not rung: {again:?}"
+        );
+        // A different mail still rings — the dedupe is identity-scoped, not a
+        // blanket gag — and its fresh line names the real pull door too.
+        let next_mail = host.tick(&BrainMsg::InboxFetched {
+            pin: pin.to_string(),
+            rows: vec![serde_json::json!({"id": "m-2"})],
+        });
+        let fresh: Vec<&str> = next_mail
+            .iter()
+            .filter_map(|e| match e {
+                Effect::Prompt { pin: p, line, .. } if p == pin => Some(line.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(fresh.len(), 1, "a new mail still rings: {next_mail:?}");
+        assert!(
+            fresh[0].contains(&format!("toron next --project {project} --as {pin}")),
+            "fresh lines share the one formatter input: {}",
+            fresh[0]
+        );
+    }
+
     /// bd-tdpix follow-up: a conflict Prompt raised during a Sweep must claim
     /// its event before delivery, not after — the native path may have won.
     /// Driven through the real Brain so host tick, claim, gate and journal all

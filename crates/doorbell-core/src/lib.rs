@@ -728,6 +728,43 @@ fn rung_key(pin: &str, key: &str) -> String {
     format!("{pin}:{key}")
 }
 
+/// Every identity one delivery may be known by later (bd-fqzxg): the fold
+/// key, the typed event id, and the mail id. A second producer usually names
+/// the same mail by a different id (handoff journal vs inbox row vs bus
+/// event), so a delivery that records only one lets the same mail ring once
+/// per producer. An empty key never exempts the mark: a wake that carries
+/// only a mid/event id is still a delivery.
+fn rung_mark(
+    rung: &mut std::collections::BTreeSet<String>,
+    pin: &str,
+    key: &str,
+    event_id: Option<&str>,
+    mid: Option<&str>,
+) {
+    for id in [Some(key), event_id, mid]
+        .into_iter()
+        .flatten()
+        .filter(|id| !id.is_empty())
+    {
+        rung.insert(rung_key(pin, id));
+    }
+}
+
+/// Whether any identity of this mail already rang for the pin (bd-fqzxg).
+fn rung_hit(
+    rung: &std::collections::BTreeSet<String>,
+    pin: &str,
+    key: &str,
+    event_id: Option<&str>,
+    mid: Option<&str>,
+) -> bool {
+    [Some(key), event_id, mid]
+        .into_iter()
+        .flatten()
+        .filter(|id| !id.is_empty())
+        .any(|id| rung.contains(&rung_key(pin, id)))
+}
+
 /// The `hint` a composed line ends with: every class it carries, most urgent
 /// first, then the single pull the pane should run.
 pub fn composed_ring(queue: &[QueuedWake]) -> String {
@@ -1941,7 +1978,13 @@ pub fn tick(model: &DoorbellModel, msg: &DoorbellMsg) -> (DoorbellModel, Vec<Doo
                             now_us.saturating_sub(t.max(0) as u64) > EVENTS_ACK_BOUND_US
                         })
                     {
-                        if !next.rung.contains(&rung_key(&pin, &wake.key)) {
+                        if !rung_hit(
+                            &next.rung,
+                            &pin,
+                            &wake.key,
+                            wake.event_id.as_deref(),
+                            wake.mid.as_deref(),
+                        ) {
                             expired.push(wake);
                         }
                     } else {
@@ -2170,7 +2213,7 @@ fn defer_events_door_mail(
         created_us,
     } = input;
     let project = next.project.clone();
-    if !key.is_empty() && next.rung.contains(&rung_key(&pin, &key)) {
+    if rung_hit(&next.rung, &pin, &key, event_id.as_deref(), None) {
         actions.push(DoorbellAction::Audit {
             kind: "already_rung".into(),
             pin: pin.to_string(),
@@ -2266,9 +2309,13 @@ fn ring_draining(
         return;
     }
     for wake in &wakes {
-        if !wake.key.is_empty() {
-            next.rung.insert(rung_key(pin, &wake.key));
-        }
+        rung_mark(
+            &mut next.rung,
+            pin,
+            &wake.key,
+            wake.event_id.as_deref(),
+            wake.mid.as_deref(),
+        );
     }
     let line = composed_ring(&wakes);
     actions.push(DoorbellAction::Prompt {
@@ -2300,7 +2347,7 @@ fn route_or_queue(
         .get(&pin)
         .map(String::as_str)
         .unwrap_or("unknown");
-    if !key.is_empty() && next.rung.contains(&rung_key(&pin, &key)) {
+    if rung_hit(&next.rung, &pin, &key, event_id.as_deref(), None) {
         actions.push(DoorbellAction::Audit {
             kind: "already_rung".into(),
             pin: pin.to_string(),
@@ -2311,9 +2358,7 @@ fn route_or_queue(
     if should_inject(status) {
         match inject_gate_for_plane(status, is_act_now_line(&line)) {
             InjectGate::Inject => {
-                if !key.is_empty() {
-                    next.rung.insert(rung_key(&pin, &key));
-                }
+                rung_mark(&mut next.rung, &pin, &key, event_id.as_deref(), None);
                 actions.push(DoorbellAction::Prompt {
                     pin: pin.to_string(),
                     line,
@@ -2321,9 +2366,7 @@ fn route_or_queue(
                 });
             }
             InjectGate::Digest(reason) => {
-                if !key.is_empty() {
-                    next.rung.insert(rung_key(&pin, &key));
-                }
+                rung_mark(&mut next.rung, &pin, &key, event_id.as_deref(), None);
                 actions.push(DoorbellAction::Digest {
                     pin: pin.to_string(),
                     line: format!("{line} [{reason}]"),
@@ -2357,9 +2400,7 @@ fn route_or_queue(
             inject_gate_for_plane(status, is_act_now_line(&line)),
             InjectGate::Inject
         ) {
-            if !key.is_empty() {
-                next.rung.insert(rung_key(&pin, &key));
-            }
+            rung_mark(&mut next.rung, &pin, &key, event_id.as_deref(), None);
             actions.push(DoorbellAction::Prompt {
                 pin: pin.to_string(),
                 line,
@@ -4107,6 +4148,64 @@ mod tests {
             },
         );
         assert!(actions4.is_empty(), "terminal state emits nothing");
+    }
+
+    /// bd-fqzxg (gate 9): a deferral that rings on the idle drain must own
+    /// its mail against the inbox fetch of the same mail. The drain records
+    /// every identity the wake carries (key, event id, mail id), so a row
+    /// that names the mail by any of them is already-rung, not a second ring.
+    /// An empty fold key never exempts the check.
+    #[test]
+    fn a_drained_deferral_owns_its_mail_against_the_inbox_fetch() {
+        let mut model = model_with("BlueRidge");
+        model.project = "flywheel".into();
+        // An identified deferral with an empty fold key, like a handoff row
+        // whose identity rides the mail ref instead of the event id.
+        let (next, _) = tick(
+            &model,
+            &DoorbellMsg::PromptRefused {
+                pin: "BlueRidge".into(),
+                line: "wake A".into(),
+                event_id: Some("m-1".into()),
+            },
+        );
+        let (next, actions) = tick(
+            &next,
+            &DoorbellMsg::PlaneStatus {
+                pin: "BlueRidge".into(),
+                status: "idle".into(),
+                now_us: 1_700_000_000_000_000,
+            },
+        );
+        assert!(
+            actions.iter().any(|a| matches!(
+                a,
+                DoorbellAction::Prompt { pin, .. } if pin == "BlueRidge"
+            )),
+            "the drain rings the held wake: {actions:?}"
+        );
+        // The same mail arrives via the inbox fetch, named by its id.
+        let (_, actions) = tick(
+            &next,
+            &DoorbellMsg::InboxRows {
+                pin: "BlueRidge".into(),
+                rows: vec![serde_json::json!({"id": "m-1"})],
+            },
+        );
+        assert!(
+            !actions.iter().any(|a| matches!(
+                a,
+                DoorbellAction::Prompt { pin, .. } if pin == "BlueRidge"
+            )),
+            "one held wake, one ring: {actions:?}"
+        );
+        assert!(
+            actions.iter().any(|a| matches!(
+                a,
+                DoorbellAction::Audit { kind, .. } if kind == "already_rung"
+            )),
+            "the second producer is audited, not rung: {actions:?}"
+        );
     }
 
     /// bd-0uzrq.8, the live incident: a captain brief and a peer request land

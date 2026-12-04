@@ -1031,9 +1031,14 @@ impl FileHost {
         .ok()
         .and_then(|raw| serde_json::from_slice(&raw).ok());
         let wake_counters = crate::wake_brain::counters_for(&cfg.workspace);
+        let mut reducer = CoreReducer::default();
+        // bd-fqzxg: the fold renders the reader's pull door from its project;
+        // an empty project renders the bare line. Seed it so daemon lines
+        // name the real door, matching the embedded host (journal parity).
+        reducer.model.project = cfg.project.clone();
         Self {
             cfg,
-            reducer: CoreReducer::default(),
+            reducer,
             presence: BTreeMap::new(),
             presence_ts: BTreeMap::new(),
             hc: BTreeMap::new(),
