@@ -65,6 +65,8 @@ Tests spawning binaries or supervisor tools must:
    `~/.local/share/toron/index.sqlite`, or `~/.config/toron/`.
 3. Never print key material (`~/.config/toron/operator_nsec`).
 4. Never read ambient state without `config::test_state_home()`.
+5. Seats a test launches use the pi or opencode harness only, live suites
+   included.
 
 Only `tests/live_*.rs` (`#[ignore]`, `FLYWHEEL_LIVE_E2E`) is exempt.
 
