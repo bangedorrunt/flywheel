@@ -5344,6 +5344,21 @@ pub(crate) fn interactive_pane_args(
 
 /// clap command signature — params map 1:1 to CLI flags (ADR-0002 CLI surface).
 #[allow(clippy::too_many_arguments)]
+const PEER_PRIME_DIRECTIVE: &str = "This is your standing contract, not a task. Do BOOT now, \
+     then wait for a [wake] line or a captain dispatch. Reply only: ready.";
+
+/// The text inside the template's first code fence; the whole template when
+/// it has none.
+fn fenced_contract(tpl: &str) -> &str {
+    let Some((_, after_open)) = tpl.split_once("```\n") else {
+        return tpl;
+    };
+    after_open
+        .split_once("\n```")
+        .map_or(after_open, |(body, _)| body)
+        .trim()
+}
+
 /// Render the peer-aware self-poll template (ADR-0001 S.9.3) with all
 /// placeholders substituted. Pure + deterministic so the injected prompt is
 /// free of literal `{placeholder}` text (bd-pattern-peer-triggered).
@@ -5366,7 +5381,8 @@ fn peer_prompt_template(
     poll_budget_minutes: u32,
     max_peer_prompts: u32,
 ) -> String {
-    let rendered = tpl
+    let contract = fenced_contract(tpl);
+    let rendered = format!("{contract}\n\n{PEER_PRIME_DIRECTIVE}")
         .replace("{name}", name)
         .replace("{mail_identity}", mail_identity)
         .replace("{task}", "await the swarm loop's queue or help peers")
@@ -10320,6 +10336,32 @@ mod peer_encoding_tests {
             || s.contains("unread_only: true")
             || s.contains("unread_only,")
             || s.contains("(unread_only")
+    }
+
+    #[test]
+    fn peer_prime_is_the_contract_not_the_document() {
+        let rendered = peer_prompt_template(
+            &real_template(),
+            "flywheel-toron-oc4",
+            "DustySparrow",
+            5,
+            30,
+            3,
+        );
+        assert!(
+            !rendered.contains("# Peer-aware agent template"),
+            "{rendered}"
+        );
+        assert!(!rendered.contains("Invariants"), "{rendered}");
+        assert!(!rendered.contains("```"), "{rendered}");
+        assert!(rendered.starts_with("OPERATING CONTRACT"), "{rendered}");
+        assert!(
+            rendered.ends_with(
+                "This is your standing contract, not a task. Do BOOT now, then wait for a \
+                 [wake] line or a captain dispatch. Reply only: ready."
+            ),
+            "{rendered}"
+        );
     }
 
     #[test]
