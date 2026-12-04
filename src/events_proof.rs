@@ -151,17 +151,29 @@ fn load_marker_info(
             )
         })?;
     let ppid = marker.get("ppid").and_then(Value::as_u64);
-    let detail = if crate::daemon::process_alive(pid as u32) {
+    let pid_alive = crate::daemon::process_alive(pid as u32);
+    let ppid_alive = ppid.is_some_and(|ppid| crate::daemon::process_alive(ppid as u32));
+    let detail = if pid_alive {
         format!("pid {pid} alive")
     } else {
         match ppid {
-            Some(ppid) if crate::daemon::process_alive(ppid as u32) => {
+            Some(ppid) if ppid_alive => {
                 format!("pid {pid} exited (ppid {ppid} alive)")
             }
             Some(ppid) => format!("pid {pid} exited (ppid {ppid} dead)"),
             None => format!("pid {pid} exited"),
         }
     };
+    // bd-444rr: a marker whose whole host is gone is not a connected client.
+    // Failing fast here beats killing a corpse pid and waiting out the ack
+    // bound for a fallback that can never ring. A dead pid with a live ppid
+    // stays report-only: the launcher may still restart it.
+    if !pid_alive && !ppid_alive {
+        bail!(
+            "{plugin} load marker {} names no live plugin host ({detail})",
+            marker_path.display()
+        );
+    }
     Ok((pid, detail, marker_mtime))
 }
 
@@ -432,6 +444,24 @@ fn verify_v1_plugin(
         && named.is_dir()
     {
         contained_store_dir(seat_dir, &state_dir.join("load-marker.json"), &named)?;
+    }
+    // bd-444rr: an orphan server from a previous run keeps a reused seat dir
+    // warm (fresh mtimes, live pid) while predating the seat — the gate
+    // killed the orphan and waited out a fallback that could never ring. A
+    // marker that started before its seat is a stranger from a previous run,
+    // never this seat's client. Markers without a startedAt (legacy) and
+    // seats on filesystems without birthtime stay on the old mtime check.
+    if let Some(started) = seat_marker.get("startedAt").and_then(Value::as_str)
+        && let Ok(started) = chrono::DateTime::parse_from_rfc3339(started)
+        && let Ok(meta) = fs::metadata(seat_dir)
+        && let Ok(birth) = meta.created()
+        && let Ok(birth_dur) = birth.duration_since(std::time::UNIX_EPOCH)
+        && started.timestamp() < birth_dur.as_secs() as i64
+    {
+        bail!(
+            "{plugin} load marker started {} predates the seat start — a stale host from a previous run, not this seat's live client",
+            started.to_rfc3339()
+        );
     }
 
     let cursor_rows = all_v1_cursors(&state_dir)?;
@@ -732,6 +762,67 @@ mod tests {
         assert!(err.contains("legacy load marker"), "{err}");
         assert!(err.contains("expected v1 marker at"), "{err}");
         assert!(err.contains("state/load-marker.json"), "{err}");
+    }
+
+    fn write_v1_marker_full(seat: &Path, pid: u64, ppid: u64, started_at: &str) {
+        let state = seat.join("state");
+        fs::create_dir_all(&state).unwrap();
+        fs::write(
+            state.join("load-marker.json"),
+            json!({
+                "v": 1, "package": "mcp-events", "version": "0.0.0", "rev": "0006069",
+                "pid": pid, "ppid": ppid, "startedAt": started_at,
+            })
+            .to_string(),
+        )
+        .unwrap();
+    }
+
+    fn fresh_started_at() -> String {
+        chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+    }
+
+    /// bd-444rr: the gate killed an 11h-old orphan server while the seat
+    /// under test had no live plugin — the marker named a dead host, yet
+    /// verification passed and the kill leg proceeded to a fallback that
+    /// could never ring. A marker with no live host must fail fast.
+    #[test]
+    fn v1_verifier_rejects_marker_with_no_live_host() {
+        let dir = TempDir::new().unwrap();
+        let seat = dir.path().join("seat");
+        // Dead pid + dead ppid, fresh mtime, cursors past 0, active watches:
+        // every current check passes, but no live host exists.
+        write_v1_marker_full(&seat, 9_999_999, 9_999_998, &fresh_started_at());
+        write_v1_cursors(&seat, json!({"wk1": "42"}));
+        write_v1_watches(&seat, json!([{"id":"w1","phase":"active"}]));
+        let err = verify_plugin_delivery_record("opencode_inline", &seat, true)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("no live plugin host"), "{err}");
+    }
+
+    /// bd-444rr: an orphan server from a previous run keeps a reused seat
+    /// dir warm (fresh mtimes, live pid) while predating the seat — killing
+    /// it removes a stranger, not the seat's client. The marker must belong
+    /// to this seat life.
+    #[test]
+    fn v1_verifier_rejects_marker_predating_the_seat() {
+        let dir = TempDir::new().unwrap();
+        let seat = dir.path().join("seat");
+        // Live pid (this test process) but started long before the seat dir
+        // was born: an orphan squatting a reused seat path.
+        write_v1_marker_full(
+            &seat,
+            u64::from(std::process::id()),
+            u64::from(std::process::id()),
+            "2020-01-01T00:00:00.000Z",
+        );
+        write_v1_cursors(&seat, json!({"wk1": "42"}));
+        write_v1_watches(&seat, json!([{"id":"w1","phase":"active"}]));
+        let err = verify_plugin_delivery_record("opencode_inline", &seat, true)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("predates the seat start"), "{err}");
     }
 
     #[test]
