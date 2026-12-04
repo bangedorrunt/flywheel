@@ -128,6 +128,14 @@ pub(crate) fn run_push_with_rearm(
 /// still resolves. The 1s liveness poll decides; this only paces the probe.
 const WORKSPACE_PROBE_SECS: u64 = 30;
 
+/// bd-fqzxg: how often an unknown-presence pin with queued wakes gets a
+/// drain re-probe. Unknown never produces the idle edge the drain waits
+/// for, so without a re-probe the wake rots even when the pane sits at a
+/// prompt (rex re-verifies at type time — fail-closed — so the attempt is
+/// a probe, not a blind inject). The cooldown bounds the cost for a
+/// persistently unknown pane to one attempt per interval.
+const UNKNOWN_DRAIN_COOLDOWN_SECS: u64 = 60;
+
 // ---- bd-l5vb2 U8: toron events as a wake source for no-door harnesses ----
 // The PURE mapper/fold lives in `events_source.rs`; this file is the effect
 // layer: journal before invoke, stream/poll transport, cursor persistence.
@@ -390,6 +398,10 @@ pub struct RtHost {
     deferred_expired: std::collections::BTreeSet<String>,
     /// First sweep that saw a queued wake with no created stamp.
     deferred_seen: std::collections::BTreeMap<String, i64>,
+    /// bd-fqzxg: last unix second a synthetic idle edge was synthesized for
+    /// an unknown-presence pin, per pin. Bounds the re-probe cost for a
+    /// persistently unknown pane to one drain attempt per cooldown.
+    unknown_drain_attempt: std::collections::HashMap<String, u64>,
     /// bd-2l90d: due wakes parked on a journaled ReadToronCursor. Decided only
     /// by the fresh answer (or the timeout), never by a synchronous cache read.
     pending_expiry_reads: std::collections::BTreeMap<String, PendingExpiryRead>,
@@ -716,6 +728,7 @@ impl RtHost {
             conflict_seen: std::collections::BTreeSet::new(),
             deferred_expired: std::collections::BTreeSet::new(),
             deferred_seen: std::collections::BTreeMap::new(),
+            unknown_drain_attempt: std::collections::HashMap::new(),
             pending_expiry_reads: std::collections::BTreeMap::new(),
             plane_reads: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             #[cfg(test)]
@@ -2330,6 +2343,50 @@ impl Host for RtHost {
                 ) {
                     continue;
                 }
+                let (next, drain_cmds) = workspace::tick(
+                    &self.model,
+                    &crate::workspace::Msg::PlaneStatus {
+                        pin: pin.clone(),
+                        status: "idle".into(),
+                        now_us: self.clock.now_micros() as u64,
+                    },
+                );
+                self.model = next;
+                refold_drain_effects.extend(cmds_to_effects(drain_cmds));
+            }
+            // bd-fqzxg: the same trick for unknown presence. Unknown never
+            // produces the idle edge the drain waits for, so a queued wake
+            // rots even when the pane sits at a prompt (rex re-verifies at
+            // type time — fail-closed — so the attempt is a probe, not a
+            // blind inject). Re-probe at most once per cooldown per pin: a
+            // refused attempt re-queues, and without the cooldown a
+            // persistently unknown pane would burn a rex wait every sweep.
+            let now_s = self.clock.now_unix();
+            let mut unknown_pins: Vec<String> = self
+                .model
+                .doorbell
+                .queues
+                .iter()
+                .filter(|(_, wakes)| !wakes.is_empty())
+                .map(|(pin, _)| pin.clone())
+                .filter(|pin| {
+                    matches!(
+                        self.model.presence.get(pin),
+                        Some(workspace::Presence::Unknown)
+                    )
+                })
+                .collect();
+            unknown_pins.sort();
+            unknown_pins.dedup();
+            for pin in unknown_pins {
+                let due = self
+                    .unknown_drain_attempt
+                    .get(&pin)
+                    .is_none_or(|t| now_s.saturating_sub(*t) >= UNKNOWN_DRAIN_COOLDOWN_SECS);
+                if !due {
+                    continue;
+                }
+                self.unknown_drain_attempt.insert(pin.clone(), now_s);
                 let (next, drain_cmds) = workspace::tick(
                     &self.model,
                     &crate::workspace::Msg::PlaneStatus {
@@ -5298,6 +5355,67 @@ mod off_runtime_tests {
                 .iter()
                 .any(|e| matches!(e, Effect::Prompt { pin: p, .. } if p == pin)),
             "the deferred wake rings once the pane is idle: {effects:?}"
+        );
+    }
+
+    /// bd-fqzxg: an unknown-presence pin with a queued wake must drain on
+    /// sweep instead of rotting. Unknown never produces the idle edge the
+    /// drain waits for, yet rex re-verifies at type time (fail-closed), so
+    /// the attempt is a probe, not a blind inject. A second sweep without
+    /// a new edge must not re-attempt (cooldown, not a hammer).
+    #[test]
+    fn unknown_presence_with_queued_wake_drains_once_on_sweep() {
+        use std::sync::Arc;
+        struct MovingClock {
+            now_us: std::sync::atomic::AtomicI64,
+        }
+        impl crate::authority::Clock for MovingClock {
+            fn now_unix(&self) -> u64 {
+                self.now_us.load(std::sync::atomic::Ordering::SeqCst).max(0) as u64 / 1_000_000
+            }
+            fn now_micros(&self) -> i64 {
+                self.now_us.load(std::sync::atomic::Ordering::SeqCst)
+            }
+        }
+        let _home = crate::config::test_state_home();
+        let project = format!("unknown-drain-{}", std::process::id());
+        let workspace = format!("session:unknown-drain-{}", std::process::id());
+        let state_dir = crate::config::state_dir();
+        let pin = "BlueRidge";
+        crate::doorbell::append_deferred_wake(
+            &state_dir,
+            &project,
+            pin,
+            &crate::doorbell::deferred_wake_line(),
+        )
+        .expect("journal the deferral");
+        let clock = Arc::new(MovingClock {
+            now_us: std::sync::atomic::AtomicI64::new(1_700_000_000_000_000),
+        });
+        let (tx, _rx) = mpsc::channel(8);
+        let mut host = RtHost::new(Config::default(), &project, &workspace, tx)
+            .expect("host")
+            .with_clock(clock.clone());
+        // The plane cannot classify the pane: unknown, not idle.
+        host.tick(&BrainMsg::PlaneStatus {
+            pin: pin.to_string(),
+            status: "unknown".into(),
+            now_us: 1_700_000_000_000_000,
+        });
+        let effects = host.tick(&BrainMsg::Sweep { now: 1 });
+        assert!(
+            effects
+                .iter()
+                .any(|e| matches!(e, Effect::Prompt { pin: p, .. } if p == pin)),
+            "an unknown pane with a queued wake must be probed, not held forever: {effects:?}"
+        );
+        // Same steady unknown, no new edge: no second attempt (cooldown).
+        let again = host.tick(&BrainMsg::Sweep { now: 2 });
+        assert!(
+            !again
+                .iter()
+                .any(|e| matches!(e, Effect::Prompt { pin: p, .. } if p == pin)),
+            "the re-probe is once per cooldown, not every sweep: {again:?}"
         );
     }
 
