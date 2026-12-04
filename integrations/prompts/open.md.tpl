@@ -10,5 +10,3 @@ Plain chat needs no flywheel setup. Use `/open-mode` to join this one pane to to
 3. **Stay in this pane:** Work on the objective here with the harness's default model. Do not spawn a crew, split panes, start `loop-mode` or use harness subagents (`flywheel __subagent-guard`) unless asked.
 
 {{ARGUMENTS_NOTE}}
-
-{{VERSION}} {{GENERATED}}

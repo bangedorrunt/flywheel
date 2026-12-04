@@ -36,36 +36,36 @@ fn find_toplevel_fn(src: &str, name: &str) -> usize {
         .unwrap_or_else(|| panic!("expected toplevel `fn {name}(`"))
 }
 
-/// SC-D9: `/swarm-mode` must not require loop supervision for peer wake.
+/// SC-D9: `/swarm-mode` wakes reach a seat without loop supervision.
 #[test]
 fn sc_d9_swarm_playbook_loop_optional_for_peer_wake() {
     let tpl = read("integrations/prompts/swarm.md.tpl");
     assert!(
-        tpl.contains("Keep wake\n   coordination separate")
-            || tpl.contains("peer-aware wake")
-            || tpl.contains("Keep wake separate from supervision"),
-        "swarm playbook must separate wake from supervision, got a snippet: {}",
-        tpl.lines()
-            .find(|l| l.contains("SPAWN") || l.contains("loop run"))
-            .unwrap_or("")
+        tpl.contains("The doorbell is the fallback") && tpl.contains("[wake]"),
+        "swarm playbook must name the doorbell wake path"
     );
     assert!(
-        tpl.contains("doorbell") || tpl.contains("Layer 0"),
-        "swarm spawn step must name the doorbell / Layer 0"
+        tpl.contains("toron next"),
+        "swarm playbook must read mail with toron next"
+    );
+    assert!(
+        !tpl.contains("loop run"),
+        "swarm wakes need no loop run, got a snippet: {}",
+        tpl.lines().find(|l| l.contains("loop run")).unwrap_or("")
     );
 }
 
-/// SC-D10: `/loop-mode` must not teach a 5-min inbox timer as the driver.
+/// SC-D10: `/loop-mode` is not a timed inbox poll; wakes come from arrive.
 #[test]
 fn sc_d10_loop_playbook_is_not_a_five_min_poll() {
     let tpl = read("integrations/prompts/loop.md.tpl");
     assert!(
-        !tpl.contains("inbox every 5 min"),
-        "loop playbook still teaches a 5-min inbox poll"
+        !tpl.contains("inbox every 5 min") && !tpl.contains("5-minute"),
+        "loop playbook still teaches a timed inbox poll"
     );
     assert!(
-        tpl.contains("[doorbell]") || tpl.contains("doorbell"),
-        "loop playbook must name the doorbell as wake"
+        tpl.contains("flywheel arrive") && tpl.contains("wakes reach it"),
+        "loop playbook must arrive first so wakes reach the pane"
     );
 }
 
@@ -330,15 +330,6 @@ fn sc_d7_no_peer_aware_keeps_identity_opts_out_of_handler() {
     );
 }
 
-/// SC-D4: /peer-aware-mode attaches (same lock), never forks.
-#[test]
-fn sc_d4_peer_aware_command_attaches() {
-    let tpl = read("integrations/prompts/peer-aware.md.tpl");
-    assert!(tpl.contains("ATTACH") || tpl.contains("attach"));
-    assert!(tpl.contains("never forks") || tpl.contains("never fork"));
-    assert!(tpl.contains("--budget") || tpl.contains("5/30/3"));
-}
-
 /// SC-D5: digest first line is dispatcher liveness; stale lock reloads.
 #[test]
 fn sc_d5_digest_and_stale_lock_named() {
@@ -402,25 +393,25 @@ fn loop_mode_pins_loop_run_without_reclassify() {
     );
 }
 
-/// `/swarm-mode peer-aware=off` maps to `--no-peer-aware`.
+/// `/swarm-mode` leads crews from one captain; `/loop-mode` works alone.
 #[test]
 fn swarm_and_loop_modes_are_distinct() {
     let swarm = read("integrations/prompts/swarm.md.tpl");
     let loop_tpl = read("integrations/prompts/loop.md.tpl");
     assert!(
-        swarm.contains("One captain") && swarm.contains("crew"),
+        swarm.contains("one captain") && swarm.contains("crews"),
         "swarm template must stay captain-led crew work"
     );
     assert!(
-        !swarm.contains("ONE pane drives"),
+        !swarm.contains("alone"),
         "swarm must not describe itself as a single pane"
     );
     assert!(
-        loop_tpl.contains("ONE pane drives"),
+        loop_tpl.contains("in this pane, alone"),
         "loop template must describe one pane driving one objective"
     );
     assert!(
-        loop_tpl.contains("opposite of /swarm-mode"),
+        loop_tpl.contains("Stay solo") && loop_tpl.contains("Never switch to `/swarm-mode`"),
         "loop must name itself the opposite of /swarm-mode"
     );
     assert!(

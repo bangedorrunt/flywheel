@@ -12,5 +12,3 @@
 Principles: `prove-it-works`, `fix-root-causes`, `never-block-on-the-human`, `sequence-verifiable-units`.
 
 {{ARGUMENTS_NOTE}}
-
-{{VERSION}} {{GENERATED}}

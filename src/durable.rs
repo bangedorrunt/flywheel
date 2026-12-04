@@ -2703,7 +2703,7 @@ PRINCIPLES each line `<principle-name> — <the decision it changed>`; names onl
 {peers}
 STANDING {project}/.flywheel/standing-orders.md + ~/.config/flywheel/standing-orders.md (lifecycle: claim → reserve → announce → execute → verify → close → sync → commit) — BY PATH ONLY.
 DIRT POLICY dirt outside source/, tests/, benches/, Cargo.toml, Cargo.lock, and pinned toolchains blocks a receipt; .beads/, .flywheel/, and editor artifacts never do (note + proceed); anything else dirty: post-and-stop.
-CONTRACTS renew your own file reservations (toron `renew_file_reservations`; the orchestrator cannot renew on your behalf). When a message has ack_required=true, call `acknowledge_message` after acting — the orchestrator cannot ack on your behalf. Above ~80% context: write {"context_pct": <pct>, "ts": "<now RFC3339>"} to .flywheel/agent-state/{AGENT_NAME}.json (best-effort), finish + sync this bead, reply exactly CONTEXT_LIMIT."#;
+CONTRACTS keep your own file reservations alive with `toron reserve renew --project {project} --as {AGENT_NAME}`; the orchestrator cannot renew on your behalf. Read mail with `toron next --project {project} --as {AGENT_NAME}`. When a message has ack_required=true, accept it after acting with `toron ack <msg_key> accept --project {project} --as {AGENT_NAME}`; the orchestrator cannot ack on your behalf. Above ~80% context: write {"context_pct": <pct>, "ts": "<now RFC3339>"} to .flywheel/agent-state/{AGENT_NAME}.json (best-effort), finish + sync this bead, reply exactly CONTEXT_LIMIT."#;
 
 /// The pointer brief template: `{verb}` / `{id}` / `{project}` filled by
 /// [`pointer_brief`]. Keep the first line the `GOAL ` form and keep the
@@ -11473,8 +11473,12 @@ mod tests {
                 "prompt must mention ack_required: {p}"
             );
             assert!(
-                p.contains("acknowledge_message"),
-                "prompt must require acknowledge_message: {p}"
+                p.contains("toron ack <msg_key> accept --project flywheel --as {AGENT_NAME}"),
+                "prompt must require toron ack: {p}"
+            );
+            assert!(
+                !p.contains("acknowledge_message") && !p.contains("renew_file_reservations"),
+                "prompt must not name retired mail tools: {p}"
             );
             assert!(
                 p.contains("cannot ack on your behalf"),

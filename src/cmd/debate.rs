@@ -47,9 +47,7 @@ pub(crate) fn cmd_debate(
 
     let mail_target = |agent: &str| resolve_mail_target_registry(&project, agent).clone();
 
-    let opening = format!(
-        "You are debating proposition: {proposition}\n\nArgue FOR it. Be concise and concise (<= 120 words). Provide your single strongest argument with a brief reason.\n\nAfter replying in this thread, acknowledge the orchestrator's opening message to signal your turn is done."
-    );
+    let opening = opening_prompt(proposition, &project, &mail_target(&a));
     mail_send(
         &*mail,
         &key,
@@ -67,9 +65,7 @@ pub(crate) fn cmd_debate(
         let speaker: &str = if round % 2 == 1 { &a } else { &b };
         if round > 1 {
             let reply = last_reply.clone().unwrap_or_default();
-            let counter = format!(
-                "You are debating proposition: {proposition}\n\nCounter the opponent's latest argument with a NEW point (do not repeat). <= 120 words. Acknowledge when done.\n\nOpponent's latest argument: {reply}"
-            );
+            let counter = counter_prompt(proposition, &reply, &project, &mail_target(speaker));
             mail_send(
                 &*mail,
                 &key,
@@ -91,9 +87,7 @@ pub(crate) fn cmd_debate(
         println!("debate {thread}: {} replied (round {})", speaker, round);
     }
 
-    let judge_prompt = format!(
-        "You are the judge of this debate on: {proposition}\n\nRead the full thread via summarize_thread. Pick a winner in <= 100 words: name the winner's argument and why it is stronger. Reply in thread and acknowledge when done."
-    );
+    let judge_prompt = judge_prompt(proposition, &project, &mail_target(&j));
     mail_send(
         &*mail,
         &key,
@@ -108,6 +102,34 @@ pub(crate) fn cmd_debate(
     let verdict = harvest_latest(mail.as_ref(), &key, &thread, &mail_target(&j))?;
     println!("debate {thread} verdict: {verdict}");
     Ok(())
+}
+
+/// How a debater reads its turn and accepts it when done.
+fn turn_ack_line(project: &str, pin: &str) -> String {
+    format!(
+        "Read it with toron next and accept it with toron ack <msg_key> accept --project {project} --as {pin} when your turn is done."
+    )
+}
+
+fn opening_prompt(proposition: &str, project: &str, pin: &str) -> String {
+    format!(
+        "You are debating proposition: {proposition}\n\nArgue FOR it. Be concise and concrete (<= 120 words). Provide your single strongest argument with a brief reason.\n\nAfter replying in this thread: {}",
+        turn_ack_line(project, pin)
+    )
+}
+
+fn counter_prompt(proposition: &str, reply: &str, project: &str, pin: &str) -> String {
+    format!(
+        "You are debating proposition: {proposition}\n\nCounter the opponent's latest argument with a NEW point (do not repeat). <= 120 words. {}\n\nOpponent's latest argument: {reply}",
+        turn_ack_line(project, pin)
+    )
+}
+
+fn judge_prompt(proposition: &str, project: &str, pin: &str) -> String {
+    format!(
+        "You are the judge of this debate on: {proposition}\n\nRead the full thread via summarize_thread. Pick a winner in <= 100 words: name the winner's argument and why it is stronger. Reply in thread. {}",
+        turn_ack_line(project, pin)
+    )
 }
 
 /// Reviewer structured tokens (leading token required).
@@ -955,5 +977,29 @@ mod plan_review_tests {
             ".flywheel/plans/bd-1.md"
         );
         assert_eq!(extract_plan_path("no path here", "fb.md"), "fb.md");
+    }
+}
+
+#[cfg(test)]
+mod debate_prompt_tests {
+    use super::*;
+
+    #[test]
+    fn debate_prompts_use_one_mail_vocabulary_and_no_stutter() {
+        let prompts = [
+            opening_prompt("tabs", "toron", "DustySparrow"),
+            counter_prompt("tabs", "spaces win", "toron", "DustySparrow"),
+            judge_prompt("tabs", "toron", "DustySparrow"),
+        ];
+        for p in &prompts {
+            assert!(
+                p.contains("toron ack <msg_key> accept --project toron --as DustySparrow"),
+                "{p}"
+            );
+            assert!(p.contains("toron next"), "{p}");
+            assert!(!p.contains("acknowledge_message"), "{p}");
+            assert!(!p.contains("concise and concise"), "{p}");
+        }
+        assert!(prompts[1].ends_with("Opponent's latest argument: spaces win"));
     }
 }

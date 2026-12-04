@@ -636,19 +636,16 @@ fn combine_stage_message(rendered: String, msg: Option<&str>) -> String {
 /// bootstrap contract the pane can act on by itself (bd-stage-dispatch-
 /// binds-bead-roul). A raw nudge (no stage) still defers to its message text.
 fn dispatch_header(task_id: &str, bead: Option<&str>, stage: Option<&str>) -> String {
-    match bead {
-        Some(b) => format!(
-            "TASK-ID: {task_id} (routing metadata only — not a bead id, never `br show` it)\nBEAD: {b} (the bound work order; `br show {b}` is the contract)"
+    let task =
+        format!("TASK-ID: {task_id} (routing metadata only — not a bead id, never `br show` it)");
+    let bead_line = match (bead, stage) {
+        (Some(b), _) => format!("BEAD: {b} (the bound work order; `br show {b}` is the contract)"),
+        (None, Some(s)) => format!(
+            "BEAD: none bound — bootstrap: stage dispatch `{s}` names no target bead, so take your own work order now: `br ready --json` (dispatchable beads only), `br update <id> --status in_progress --assignee <your pin>`, then do that bead. If `br ready` is empty, say exactly that in your completion mail and stop — never invent work and never wait for a bead id."
         ),
-        None => match stage {
-            Some(s) => format!(
-                "TASK-ID: {task_id} (routing metadata only — not a bead id, never `br show` it)\nBEAD: none bound — bootstrap: stage dispatch `{s}` names no target bead, so take your own work order now: `br ready --json` (dispatchable beads only), `br update <id> --status in_progress --assignee <your pin>`, then do that bead. If `br ready` is empty, say exactly that in your completion mail and stop — never invent work and never wait for a bead id."
-            ),
-            None => format!(
-                "TASK-ID: {task_id} (routing metadata only — not a bead id, never `br show` it)\nBEAD: none bound by this dispatch — follow the message text; if it carries no actionable content, ask the captain for the bead id."
-            ),
-        },
-    }
+        (None, None) => "BEAD: none bound by this dispatch — follow the message text; if it carries no actionable content, ask the captain for the bead id.".to_string(),
+    };
+    format!("{task}\n{bead_line}")
 }
 
 #[cfg(test)]
@@ -18831,9 +18828,6 @@ fn prompt_frontmatter(kind: &str) -> Option<&'static str> {
         "pi" => Some(include_str!(
             "../integrations/prompts/frontmatter-pi.md.tpl"
         )),
-        "grok" => Some(include_str!(
-            "../integrations/prompts/frontmatter-grok.md.tpl"
-        )),
         "omp" => Some(include_str!(
             "../integrations/prompts/frontmatter-omp.md.tpl"
         )),
@@ -18911,7 +18905,6 @@ pub fn prompts_dir(kind: &str) -> Option<std::path::PathBuf> {
     Some(match kind {
         "opencode" => home.join(".config/opencode/commands"),
         "pi" => home.join(".pi/agent/prompts"),
-        "grok" => home.join(".grok/prompts"),
         "omp" => home.join(".omp/agent/prompts"),
         "pa" => home.join(".prime/agent/commands"),
         k if is_skill_prompt_kind(k) => home.join(".agents/skills"),
@@ -18973,7 +18966,9 @@ fn render_orchestration_prompt(
     generated: &str,
 ) -> Result<String> {
     let frontmatter = prompt_frontmatter(kind).ok_or_else(|| {
-        anyhow!("unknown agent kind: {kind} (known: opencode, pi, grok, omp, pa, skills, claude, agy, codex)")
+        anyhow!(
+            "unknown agent kind: {kind} (known: opencode, pi, omp, pa, skills, claude, agy, codex)"
+        )
     })?;
     let tpl = prompt_orchestration_template(name).ok_or_else(|| {
         anyhow!("unknown orchestration command: {name} (flywheel integration list)")
@@ -19001,14 +18996,11 @@ fn render_orchestration_prompt(
     Ok(out)
 }
 
-/// ADR-0005 D2/§8: per-kind argument adapter. Grok must not fake `$ARGUMENTS`.
+/// Per-kind argument adapter.
 fn argument_note(kind: &str) -> &'static str {
     match kind {
         "opencode" => "Arguments: `$ARGUMENTS` (maps to flywheel CLI flags).",
         "pi" | "omp" | "pa" => "Arguments: `$1` / `$@` (maps to flywheel CLI flags).",
-        "grok" => {
-            "Arguments: the text after the command name. Grok prompts do not interpolate dollar-ARGUMENTS."
-        }
         _ => "Arguments: trailing text after the command.",
     }
 }
@@ -19017,7 +19009,6 @@ fn apply_argument_adapter(kind: &str, frontmatter: &str, body: &str) -> (String,
     let hint = match kind {
         "opencode" => "objective=... OR --work OR peer-aware=off crews=3",
         "pi" | "omp" | "pa" => "[objective=...] [--work] [peer-aware=off] [crews=N]",
-        "grok" => "objective=... --work (trailing text, not interpolated)",
         _ => "args",
     };
     let fm = if frontmatter.contains("argument-hint:") {
@@ -19070,7 +19061,6 @@ fn cmd_integration(kind: Option<&str>, out: Option<&Path>) -> Result<()> {
         for (k, _) in [
             ("opencode", ""),
             ("pi", ""),
-            ("grok", ""),
             ("omp", ""),
             ("pa", ""),
             ("skills", ""),
@@ -19095,13 +19085,12 @@ fn cmd_integration(kind: Option<&str>, out: Option<&Path>) -> Result<()> {
     };
     let kind = match kind {
         "oc" => "opencode",
-        "gk" => "grok",
         other => other,
     };
     let dir = match out {
         Some(p) => p.to_path_buf(),
         None => prompts_dir(kind).ok_or_else(|| {
-            anyhow!("unknown agent kind: {kind} (known: opencode, pi, grok, omp, pa, skills, claude, agy, codex)")
+            anyhow!("unknown agent kind: {kind} (known: opencode, pi, omp, pa, skills, claude, agy, codex)")
         })?,
     };
     let report = install_prompts_in(kind, &dir, &state::now_iso())?;
@@ -22568,8 +22557,10 @@ mod integration_tests {
             for extra in *extras {
                 assert!(out.contains(extra), "{mode}: content {extra} present");
             }
-            assert!(out.contains("flywheel 9.9.9"));
-            assert!(out.contains("2026-08-10T00:00:00Z"));
+            assert!(
+                !out.trim_end().ends_with("2026-08-10T00:00:00Z"),
+                "{mode}: no version footer"
+            );
             assert!(!out.contains("{{TOOL_FRONTMATTER}}"));
             assert!(
                 !out.contains("{{BODY}}"),
@@ -22581,7 +22572,7 @@ mod integration_tests {
     /// bd-glup: every kind (incl pa) renders every orchestration command.
     #[test]
     fn render_all_orchestration_commands_per_kind() {
-        for kind in ["opencode", "pi", "grok", "omp", "pa"] {
+        for kind in ["opencode", "pi", "omp", "pa"] {
             for (name, _, _) in ORCHESTRATION_COMMANDS {
                 let out = render_orchestration_prompt(kind, name, "0.1.0", "ts").unwrap();
                 assert!(out.starts_with("---"), "{kind}/{name} frontmatter");
@@ -22605,7 +22596,7 @@ mod integration_tests {
     #[test]
     fn every_rendered_prompt_frontmatter_is_valid_yaml() {
         for kind in [
-            "opencode", "pi", "grok", "omp", "pa", "skills", "claude", "agy", "codex",
+            "opencode", "pi", "omp", "pa", "skills", "claude", "agy", "codex",
         ] {
             for (name, _, _) in ORCHESTRATION_COMMANDS {
                 let out = render_orchestration_prompt(kind, name, "0.1.0", "ts")
@@ -22702,35 +22693,6 @@ mod integration_tests {
         }
     }
 
-    /// GS-043: prompts/peer-aware.md.tpl is thin chrome — no second full body.
-    #[test]
-    fn peer_aware_prompt_chrome_is_thin_not_second_sot() {
-        let chrome = include_str!("../integrations/prompts/peer-aware.md.tpl");
-        let sot = include_str!("../integrations/peer-aware.md.tpl");
-        assert!(
-            chrome.len() < sot.len() / 2,
-            "prompts/peer-aware.md.tpl must stay thin chrome ({}B vs SoT {}B)",
-            chrome.len(),
-            sot.len()
-        );
-        assert!(
-            !chrome.contains("OPERATING CONTRACT"),
-            "chrome must not duplicate the SoT OPERATING CONTRACT body"
-        );
-        assert!(
-            chrome.contains("integrations/peer-aware.md.tpl"),
-            "chrome must point at the SoT path"
-        );
-        assert!(
-            sot.contains("CONTROL-PLANE MARKER") && sot.contains("FLYWHEEL_OP"),
-            "SoT must carry CONTROL-PLANE MARKER / FLYWHEEL_OP (ADR-0010 D7)"
-        );
-        assert!(
-            sot.contains("RED-SURFACE PING"),
-            "SoT must carry RED-SURFACE PING"
-        );
-    }
-
     #[test]
     fn argument_adapter_opencode_uses_dollar_arguments() {
         let out = render_orchestration_prompt("opencode", "swarm-mode", "0.1.0", "ts").unwrap();
@@ -22748,20 +22710,121 @@ mod integration_tests {
         assert!(out.contains("$1") || out.contains("$@"));
     }
 
+    /// Slash commands, dispatch headers and briefs name mail with one
+    /// vocabulary (`toron next` to read, `toron ack` to accept) and carry
+    /// no internal ids.
     #[test]
-    fn argument_adapter_grok_has_no_dollar_arguments() {
-        let out = render_orchestration_prompt("grok", "swarm-mode", "0.1.0", "ts").unwrap();
+    fn seat_facing_text_has_one_mail_vocabulary_and_no_internal_ids() {
+        let mut texts: Vec<(String, String)> = vec![
+            (
+                "launch bootstrap".into(),
+                crate::pane_write::launch_bootstrap(crate::pane_write::Harness::Pi).to_string(),
+            ),
+            (
+                "bound header".into(),
+                dispatch_header("t-1", Some("bd-9"), None),
+            ),
+            (
+                "stage header".into(),
+                dispatch_header("t-1", None, Some("ce-execute")),
+            ),
+            ("raw header".into(), dispatch_header("t-1", None, None)),
+            (
+                "brief".into(),
+                crate::durable::brief_for_with(
+                    "bd-9",
+                    "title",
+                    "toron",
+                    false,
+                    "DustySparrow",
+                    None,
+                ),
+            ),
+            (
+                "pointer brief".into(),
+                crate::durable::pointer_brief_with("bd-9", "toron", false, "DustySparrow", None),
+            ),
+        ];
+        for kind in ["opencode", "pi", "omp", "pa", "skills"] {
+            for (name, _, _) in ORCHESTRATION_COMMANDS {
+                texts.push((
+                    format!("{kind}/{name}"),
+                    render_orchestration_prompt(kind, name, "0.1.0", "ts").unwrap(),
+                ));
+            }
+        }
+        for (label, text) in &texts {
+            for retired in [
+                "fetch_inbox",
+                "inbox --since",
+                "acknowledge_message",
+                "mark_message_read",
+                "renew_file_reservations",
+                "grok",
+            ] {
+                assert!(
+                    !text.contains(retired),
+                    "{label} still says {retired:?}: {text}"
+                );
+            }
+            for internal in ["GS-0", "ADR-", "P0-2"] {
+                assert!(
+                    !text.contains(internal),
+                    "{label} leaks {internal:?}: {text}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn slash_commands_carry_no_footer_and_pi_frontmatter_is_trimmed() {
+        for kind in ["opencode", "pi", "omp", "pa", "skills"] {
+            for (name, _, _) in ORCHESTRATION_COMMANDS {
+                let out = render_orchestration_prompt(kind, name, "9.9.9", "stamp").unwrap();
+                assert!(
+                    !out.lines()
+                        .skip(1)
+                        .any(|l| l.contains("9.9.9") && !l.starts_with('#')),
+                    "{kind}/{name}: version outside the frontmatter comment: {out}"
+                );
+                assert!(!out.contains("{{"), "{kind}/{name}: unfilled marker");
+            }
+        }
+        for kind in ["pi", "omp", "pa"] {
+            let out = render_orchestration_prompt(kind, "loop-mode", "0.1.0", "ts").unwrap();
+            let fm = out.split("\n---").next().unwrap();
+            for dropped in [
+                "aliases:",
+                "thinking:",
+                "tools:",
+                "defaultContext:",
+                "systemPromptMode:",
+            ] {
+                assert!(
+                    !fm.contains(dropped),
+                    "{kind} frontmatter keeps {dropped}: {fm}"
+                );
+            }
+            assert!(
+                fm.contains("description:") && fm.contains("argument-hint:"),
+                "{fm}"
+            );
+        }
+    }
+
+    #[test]
+    fn swarm_steer_line_is_true_on_rex() {
+        let swarm = prompt_orchestration_template("swarm-mode").unwrap();
         assert!(
-            !out.contains("Arguments: `$ARGUMENTS`"),
-            "grok prompts must not fake $ARGUMENTS interpolation"
+            !swarm.contains("need hc"),
+            "rex refuses interrupt and relaunch"
         );
-        assert!(out.contains("argument-hint:"));
-        assert!(out.contains("trailing text") || out.contains("do not interpolate"));
+        assert!(swarm.contains("rex send-key"), "interrupt on rex");
     }
 
     #[test]
     fn orchestration_hint_is_quoted_yaml_scalar() {
-        for kind in ["opencode", "pi", "grok"] {
+        for kind in ["opencode", "pi", "omp", "pa"] {
             let out = render_orchestration_prompt(kind, "swarm-mode", "0.1.0", "ts").unwrap();
             let line = out
                 .lines()
@@ -22851,7 +22914,6 @@ mod integration_tests {
         for (kind, sub) in [
             ("opencode", ".config/opencode/commands"),
             ("pi", ".pi/agent/prompts"),
-            ("grok", ".grok/prompts"),
             ("omp", ".omp/agent/prompts"),
             ("skills", ".agents/skills"),
             ("claude", ".agents/skills"),

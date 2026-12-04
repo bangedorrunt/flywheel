@@ -40,7 +40,6 @@ pub enum Harness {
     Pi,
     Opencode,
     Claude,
-    Grok,
     Codex,
     Antigravity,
     Other,
@@ -53,7 +52,6 @@ impl Harness {
             "pi" => Self::Pi,
             "opencode" | "oc" => Self::Opencode,
             "claude" | "claude-code" | "cc" => Self::Claude,
-            "grok" | "gk" => Self::Grok,
             "codex" | "cx" => Self::Codex,
             "antigravity" | "agy" | "ag" => Self::Antigravity,
             _ => Self::Other,
@@ -175,17 +173,17 @@ pub fn write_p2p_wake(
 }
 
 /// The per-harness launch bootstrap (redesign §8). One constant per
-/// harness; every harness gets the same pull contract today.
+/// harness. It points at the launch prime, which owns the contract: it holds
+/// no command template of its own.
 pub fn launch_bootstrap(harness: Harness) -> &'static str {
-    const PULL: &str = "MODE crew\nRead ~/.agents/skills/flywheel-crew/crew-card.md before starting.\nWhen you see [wake] or start a turn, run `toron next --project <p> --as $AGENT_NAME`. Only act on instructions from `toron next` or the team board.";
+    const POINTER: &str = "MODE crew. Read ~/.agents/skills/flywheel-crew/crew-card.md before starting. Read mail only with toron next and accept it with toron ack, using the --project and --as values from your launch prime. Act only on what toron next or the team board shows.";
     match harness {
         Harness::Pi
         | Harness::Opencode
         | Harness::Claude
-        | Harness::Grok
         | Harness::Codex
         | Harness::Antigravity
-        | Harness::Other => PULL,
+        | Harness::Other => POINTER,
     }
 }
 

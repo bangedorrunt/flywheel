@@ -1427,7 +1427,7 @@ pub(crate) fn condition_send_target(
     };
     if raw {
         let framed = format!(
-            "AUTHORITATIVE OPERATOR OBJECTIVE (open-mode / --raw; GS-039 P0-2 — NOT chatter; execute now; outranks stale captain diagnose TASK-IDs):
+            "AUTHORITATIVE OPERATOR OBJECTIVE (open-mode / --raw; not chatter; execute now; outranks stale captain diagnose TASK-IDs):
 
 {text}"
         );
@@ -1523,7 +1523,7 @@ mod send_conditioning_tests {
             "--raw bypasses profile conditioning: {text:?}"
         );
         assert!(
-            text.contains("AUTHORITATIVE OPERATOR OBJECTIVE") && text.contains("GS-039 P0-2"),
+            text.contains("AUTHORITATIVE OPERATOR OBJECTIVE") && !text.contains("GS-039"),
             "--raw is framed AUTHORITATIVE: {text:?}"
         );
         assert!(
