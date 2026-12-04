@@ -100,6 +100,12 @@ pub struct HarnessCaps {
     pub structured_question: Capability,
     /// This harness serving its own MCP surface.
     pub mcp: Capability,
+    /// Screen text proving the harness sits at a ready prompt (bd-el5j9).
+    /// Used ONLY when the plane reports Unknown (harnesses that never send
+    /// OSC 7501 state); `None` means no fallback — wait for the plane.
+    /// A marker must be prompt-specific: a login wall or spinner must never
+    /// match, or a stuck seat reads as ready.
+    pub ready_screen_marker: Option<&'static str>,
 }
 
 impl HarnessCaps {
@@ -126,6 +132,12 @@ impl HarnessCaps {
         if self.steer.supported && !(self.hook.is_some() && self.verified_by.is_some()) {
             return Err(format!(
                 "{}.steer: a steer door needs the verified hook row",
+                self.harness
+            ));
+        }
+        if self.ready_screen_marker.is_some_and(str::is_empty) {
+            return Err(format!(
+                "{}.ready_screen_marker: an empty marker matches everything",
                 self.harness
             ));
         }
@@ -165,6 +177,12 @@ fn hc_pane_caps(harness: &'static str) -> HarnessCaps {
         resume: Capability::supported(SINK_WITNESS),
         structured_question: Capability::unsupported(Fallback::Explicit),
         mcp: Capability::unsupported(Fallback::Explicit),
+        ready_screen_marker: match harness {
+            // Captured prompt: the input box names itself; the login wall
+            // ("Waiting for approval") and spinners carry no such line.
+            "gemini" => Some("Type your message"),
+            _ => None,
+        },
     }
 }
 
@@ -197,6 +215,7 @@ const fn fake_caps() -> HarnessCaps {
         resume: Capability::supported(FAKE_WITNESS),
         structured_question: Capability::unsupported(Fallback::Explicit),
         mcp: Capability::unsupported(Fallback::Explicit),
+        ready_screen_marker: None,
     }
 }
 
@@ -245,6 +264,19 @@ pub fn row(kind: &str) -> Option<HarnessCaps> {
         "the capability table's invariants hold in debug builds"
     );
     found
+}
+
+/// The ready-prompt marker for a harness, if it has one (bd-el5j9). Used
+/// ONLY when the plane reports Unknown: a harness that never sends OSC
+/// 7501 state still proves readiness through its screen.
+pub fn ready_screen_marker(kind: &str) -> Option<&'static str> {
+    row(kind).and_then(|r| r.ready_screen_marker)
+}
+
+/// Does this captured screen show the harness waiting at a prompt? The
+/// marker is prompt-specific, so login walls and spinners never match.
+pub fn screen_shows_ready(kind: &str, tail: &str) -> bool {
+    ready_screen_marker(kind).is_some_and(|m| tail.contains(m))
 }
 
 /// Interrupt unless this harness is capable and the hook block is installed.
@@ -640,6 +672,45 @@ mod tests {
         assert_eq!(
             wake_route_for("pi", Some("ses-abc"), false),
             WakeRoute::Inject { interrupt: true }
+        );
+    }
+
+    /// bd-el5j9: gemini's ready prompt carries a marker; the login wall does
+    /// not. Both screens are real rex captures, not hand-written.
+    #[test]
+    fn gemini_ready_marker_matches_only_the_prompt() {
+        let ready = std::fs::read_to_string(format!(
+            "{}/tests/fixtures/ready-screens/gemini-ready.txt",
+            env!("CARGO_MANIFEST_DIR")
+        ))
+        .expect("captured gemini ready screen");
+        let wall = std::fs::read_to_string(format!(
+            "{}/tests/fixtures/ready-screens/grok-login-wall.txt",
+            env!("CARGO_MANIFEST_DIR")
+        ))
+        .expect("captured grok login wall");
+        assert_eq!(
+            super::ready_screen_marker("gemini"),
+            Some("Type your message"),
+            "the marker names the gemini input box"
+        );
+        assert!(super::ready_screen_marker("grok").is_none());
+        assert!(super::ready_screen_marker("opencode").is_none());
+        assert!(
+            super::screen_shows_ready("gemini", &ready),
+            "a ready gemini prompt reads as ready"
+        );
+        assert!(
+            !super::screen_shows_ready("gemini", &wall),
+            "a sign-in wall never reads as ready"
+        );
+        assert!(
+            !super::screen_shows_ready("opencode", &ready),
+            "a marker never fires for the wrong harness"
+        );
+        assert!(
+            !super::screen_shows_ready("gemini", ""),
+            "an empty capture never reads as ready"
         );
     }
 

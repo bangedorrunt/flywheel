@@ -963,6 +963,205 @@ pub(crate) fn wait_rex_shell_ready(
     }
 }
 
+/// Read a pane's current screen tail through the rex CLI (bd-el5j9).
+/// Used ONLY as the readiness fallback for harnesses that never send OSC
+/// state: the caller already knows the plane says Unknown. `None` on any
+/// failure — an unreadable pane keeps waiting, never reads as ready.
+pub(crate) fn rex_capture_tail(workspace_id: &str, pane_id: &str) -> Option<String> {
+    let out = std::process::Command::new("rex")
+        .env("REX_BLOCK", pane_id)
+        .args(["--timeout", "15s", "block", "capture", "-s", workspace_id])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    String::from_utf8(out.stdout).ok()
+}
+
+/// Wait for a freshly added seat to reach a prompt (bd-el5j9).
+/// Status-derived first; a harness that never sends OSC state (plane
+/// Unknown) falls back to its harness_caps ready-screen marker read through
+/// `read_screen`. A marker is prompt evidence only — a login wall or spinner
+/// never matches, so a stuck seat still times out with the same shape the
+/// backend wait reports. `read_screen` takes the pane's workspace id and id
+/// and returns the captured tail, or `None` when the pane cannot be read.
+pub(crate) fn wait_for_agent_ready(
+    backend: &dyn MultiplexerBackend,
+    pane_id: &str,
+    _name: &str,
+    kind: &str,
+    timeout: Duration,
+    read_screen: &dyn Fn(&str, &str) -> Option<String>,
+) -> std::result::Result<crate::hc::AgentInfo, crate::hc::BackendError> {
+    use crate::hc::AgentStatus;
+    let start = std::time::Instant::now();
+    let mut last_status = AgentStatus::Unknown;
+    loop {
+        match backend.agent_list() {
+            Ok(agents) => {
+                if let Some(a) = agents.iter().find(|a| a.pane_id == pane_id) {
+                    last_status = a.agent_status;
+                    match a.agent_status {
+                        AgentStatus::Idle | AgentStatus::Working => return Ok(a.clone()),
+                        AgentStatus::Unknown
+                            if read_screen(&a.workspace_id, pane_id).is_some_and(|tail| {
+                                crate::harness_caps::screen_shows_ready(kind, &tail)
+                            }) =>
+                        {
+                            return Ok(a.clone());
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Err(e) => {
+                let msg = format!("{e:#}");
+                if start.elapsed() >= timeout {
+                    return Err(crate::hc::BackendError::timeout(msg));
+                }
+            }
+        }
+        if start.elapsed() >= timeout {
+            return Err(crate::hc::BackendError::timeout(format!(
+                "rex status {last_status:?} did not become [Idle, Working]"
+            )));
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+}
+
+#[cfg(test)]
+mod ready_wait_tests {
+    use super::wait_for_agent_ready;
+    use crate::backend::MultiplexerBackend;
+    use crate::hc::{AgentInfo, AgentStatus, BackendError};
+    use std::time::Duration;
+
+    fn row(pane_id: &str, status: AgentStatus) -> AgentInfo {
+        AgentInfo {
+            agent: None,
+            agent_status: status,
+            cwd: None,
+            display_agent: None,
+            focused: false,
+            foreground_cwd: None,
+            interactive_ready: false,
+            launch_pending: false,
+            name: Some("Probe".to_string()),
+            pane_id: pane_id.to_string(),
+            revision: 0,
+            state_change_seq: 0,
+            completion_seq: None,
+            state_labels: serde_json::Map::new(),
+            tab_id: String::new(),
+            terminal_id: String::new(),
+            terminal_title: None,
+            workspace_id: "w0".to_string(),
+        }
+    }
+
+    struct ScriptedBackend {
+        agents: Vec<AgentInfo>,
+    }
+
+    impl MultiplexerBackend for ScriptedBackend {
+        fn name(&self) -> &'static str {
+            "rex-test"
+        }
+
+        fn agent_list(&self) -> Result<Vec<AgentInfo>, BackendError> {
+            Ok(self.agents.clone())
+        }
+    }
+
+    fn backend_with(status: AgentStatus) -> ScriptedBackend {
+        ScriptedBackend {
+            agents: vec![row("block:probe", status)],
+        }
+    }
+
+    #[test]
+    fn idle_status_needs_no_screen() {
+        let backend = backend_with(AgentStatus::Idle);
+        let read = |_: &str, _: &str| -> Option<String> {
+            panic!("no capture needed when the plane already knows")
+        };
+        let agent = wait_for_agent_ready(
+            &backend,
+            "block:probe",
+            "Probe",
+            "gemini",
+            Duration::from_secs(5),
+            &read,
+        )
+        .expect("idle is ready");
+        assert_eq!(agent.pane_id, "block:probe");
+    }
+
+    #[test]
+    fn unknown_with_ready_marker_counts_as_ready() {
+        let backend = backend_with(AgentStatus::Unknown);
+        let ready = std::fs::read_to_string(format!(
+            "{}/tests/fixtures/ready-screens/gemini-ready.txt",
+            env!("CARGO_MANIFEST_DIR")
+        ))
+        .expect("captured gemini ready screen");
+        let agent = wait_for_agent_ready(
+            &backend,
+            "block:probe",
+            "Probe",
+            "gemini",
+            Duration::from_secs(5),
+            &|_, _| Some(ready.clone()),
+        )
+        .expect("ready prompt counts as ready");
+        assert_eq!(agent.pane_id, "block:probe");
+    }
+
+    #[test]
+    fn login_wall_never_counts_as_ready() {
+        let backend = backend_with(AgentStatus::Unknown);
+        let wall = std::fs::read_to_string(format!(
+            "{}/tests/fixtures/ready-screens/grok-login-wall.txt",
+            env!("CARGO_MANIFEST_DIR")
+        ))
+        .expect("captured login wall");
+        let err = wait_for_agent_ready(
+            &backend,
+            "block:probe",
+            "Probe",
+            "gemini",
+            Duration::from_millis(100),
+            &|_, _| Some(wall.clone()),
+        )
+        .expect_err("a login wall is not a prompt");
+        assert!(
+            format!("{err:?}").contains("did not become"),
+            "same timeout shape as the backend wait: {err:?}"
+        );
+    }
+
+    #[test]
+    fn marker_never_fires_for_the_wrong_harness() {
+        let backend = backend_with(AgentStatus::Unknown);
+        let ready = std::fs::read_to_string(format!(
+            "{}/tests/fixtures/ready-screens/gemini-ready.txt",
+            env!("CARGO_MANIFEST_DIR")
+        ))
+        .expect("captured gemini ready screen");
+        wait_for_agent_ready(
+            &backend,
+            "block:probe",
+            "Probe",
+            "opencode",
+            Duration::from_millis(100),
+            &|_, _| Some(ready.clone()),
+        )
+        .expect_err("opencode has no marker");
+    }
+}
+
 /// Rex arm of [`spawn_crew_into`]: same registry/mail/launch contract over
 /// `&dyn MultiplexerBackend`, never `Client::connect`. Kept as a separate
 /// function so the hc path below stays byte-identical and this arm lifts

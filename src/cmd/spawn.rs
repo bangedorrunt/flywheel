@@ -485,16 +485,15 @@ pub(crate) fn cmd_add_rex(
             if let Err(e) = backend.agent_rename(&prev, Some(identity)) {
                 eprintln!("flywheel: warn: add rename {prev} → {identity} failed: {e:#}");
             }
-            backend
-                .agent_wait(
-                    &prev,
-                    &[
-                        crate::hc::AgentStatus::Idle,
-                        crate::hc::AgentStatus::Working,
-                    ],
-                    Some(90_000),
-                )
-                .map_err(|e| anyhow!("add {name}: agent did not reach ready in {prev}: {e:#}"))?;
+            crate::pane::wait_for_agent_ready(
+                &*backend,
+                &prev,
+                &name,
+                &kind,
+                std::time::Duration::from_secs(90),
+                &crate::pane::rex_capture_tail,
+            )
+            .map_err(|e| anyhow!("add {name}: agent did not reach ready in {prev}: {e:#}"))?;
             if settle_secs > 0 {
                 std::thread::sleep(Duration::from_secs(settle_secs));
             }
