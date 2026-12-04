@@ -1228,6 +1228,10 @@ pub struct Draining {
 
 /// How long a drain waits for the toron read before ringing toward delivery.
 pub const DRAIN_CURSOR_BOUND_US: u64 = 3_000_000;
+/// bd-gtj47: a cached toron pull-cursor read is reusable for 5s after the
+/// read, no longer. Event-time freshness alone never expires, so without
+/// this bound a pre-pull read decides folds forever.
+pub const TORON_READ_REUSE_SECS: u64 = 5;
 /// bd-slt2n: an events-door seat's pump may never arm (bad token, MCP refusal)
 /// or may not deliver inside the ack window. After this bound the doorbell
 /// types the wake itself, so a seat is never left silent by a dead pump.
@@ -1392,10 +1396,10 @@ pub struct ParkedMail {
 }
 
 /// A cached toron read is fresh for a mail when the read answered no
-/// more than 5s before the mail's own event time (bd-yc6jf). Both
-/// stamps are journaled, so the verdict replays exactly.
+/// more than the reuse window before the mail's own event time
+/// (bd-yc6jf). Both stamps are journaled, so the verdict replays exactly.
 pub fn toron_read_is_fresh(read: &ToronRead, created_secs: u64) -> bool {
-    read.read_at_secs.saturating_add(5) >= created_secs
+    read.read_at_secs.saturating_add(TORON_READ_REUSE_SECS) >= created_secs
 }
 
 /// FB2's power-of-two audit throttle for repeated cursor read failures. Count
@@ -1538,6 +1542,24 @@ fn expand_inbox_rows(v: &serde_json::Value) -> Vec<&serde_json::Value> {
 /// Pure, total, deterministic: no I/O, no &mut, no hc/toron calls.
 pub fn tick(model: &DoorbellModel, msg: &DoorbellMsg) -> (DoorbellModel, Vec<DoorbellAction>) {
     let mut next = model.clone();
+    // bd-gtj47: a cached pull-cursor read is only reusable inside its window.
+    // Event-time freshness never expires on its own, so a read taken before
+    // the seat pulled keeps deciding later folds and the drain rings on
+    // pre-pull data. Drop reads older than the window at every arm that
+    // carries a now; the next fold parks and asks instead of deciding stale.
+    // Replay-deterministic: the bound compares journaled stamps only.
+    let now_secs = match msg {
+        DoorbellMsg::Sweep { now_us } => Some(now_us / 1_000_000),
+        DoorbellMsg::PlaneStatus { now_us, .. } => Some(now_us / 1_000_000),
+        DoorbellMsg::ToronCursor { read_at_secs, .. } => Some(*read_at_secs),
+        _ => None,
+    };
+    if let Some(now) = now_secs {
+        next.toron_cursor.retain(|_, read| {
+            read.cursor_us.is_none()
+                || read.read_at_secs.saturating_add(TORON_READ_REUSE_SECS) >= now
+        });
+    }
     let mut actions = Vec::new();
     match msg {
         DoorbellMsg::WatchNdjson { line } | DoorbellMsg::WatchDecideOnly { line } => {
@@ -4205,6 +4227,58 @@ mod tests {
                 DoorbellAction::Audit { kind, .. } if kind == "already_rung"
             )),
             "the second producer is audited, not rung: {actions:?}"
+        );
+    }
+
+    /// bd-gtj47: a cached pull-cursor read must not decide folds after its
+    /// window. The read predates the seat's pull; a later watch event for
+    /// the mail must park and ask for a fresh read, never ring on the
+    /// pre-pull data.
+    #[test]
+    fn a_stale_cached_read_parks_instead_of_deciding() {
+        let mut model = model_with("BlueRidge");
+        model.project = "flywheel".into();
+        // A read taken at T0 showing nothing pulled.
+        model.toron_cursor.insert(
+            "BlueRidge".into(),
+            ToronRead {
+                cursor_us: Some(0),
+                cursor_ids: Vec::new(),
+                read_at_secs: 1_700_000_000,
+            },
+        );
+        // A sweep a minute later retires the stale read.
+        let (next, _) = tick(
+            &model,
+            &DoorbellMsg::Sweep {
+                now_us: 1_700_000_060_000_000,
+            },
+        );
+        assert!(
+            !next.toron_cursor.contains_key("BlueRidge"),
+            "the stale read is purged"
+        );
+        // A watch event for a mail created just after the read: the read
+        // looks fresh by event time, but it predates the seat's pull.
+        let line = r#"{"kind":9,"id":"e1","pubkey":"senderpk","created_at":1700000001,"tags":[["p","BlueRidge"],["t","flywheel"],["toron-kind","mail-delivered"],["mid","m-1"]],"content":"mail"}"#;
+        let (_, actions) = tick(
+            &next,
+            &DoorbellMsg::WatchNdjson {
+                line: line.to_string(),
+            },
+        );
+        assert!(
+            actions.iter().any(|a| matches!(
+                a,
+                DoorbellAction::ReadToronCursor { pin } if pin == "BlueRidge"
+            )),
+            "a stale read parks and asks: {actions:?}"
+        );
+        assert!(
+            !actions
+                .iter()
+                .any(|a| matches!(a, DoorbellAction::Prompt { .. })),
+            "never rings on pre-pull data: {actions:?}"
         );
     }
 

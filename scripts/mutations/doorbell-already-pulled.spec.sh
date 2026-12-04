@@ -15,7 +15,12 @@ mutation "R3  the host feeds a bogus full cursor at ring time" \
     file=src/doorbell_host.rs \
     expect=a_same_second_foreign_cursor_id_still_rings \
     find='                    std::iter::once(self.workspace.clone()),
-                    &|pin| pull_cursors.get(pin).cloned().unwrap_or_default(),
+                    &|pin| {
+                        hosted
+                            .contains(pin)
+                            .then(|| self.read_toron_pull_cursor(pin))
+                            .flatten()
+                    },
                 ) {' \
     replace='                    std::iter::once(self.workspace.clone()),
                     &|_pin| Some(crate::doorbell::PullCursor { cursor_us: i64::MAX, cursor_ids: Vec::new() }),

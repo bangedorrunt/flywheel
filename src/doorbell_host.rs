@@ -2227,13 +2227,11 @@ impl Host for RtHost {
                 .iter()
                 .flat_map(|(pin, wakes)| wakes.iter().map(move |w| expiry_key(pin, w)))
                 .collect();
-            let pull_cursors: std::collections::HashMap<
-                String,
-                Option<crate::doorbell::PullCursor>,
-            > = hosted
-                .iter()
-                .map(|pin| (pin.clone(), self.read_toron_pull_cursor(pin)))
-                .collect();
+            // bd-gtj47: the sweep read every hosted pin's toron pull cursor
+            // up front — one CLI per pin per second — even when no handoff
+            // row names the pin. Read lazily per row pin instead: pins with
+            // no rows cost nothing, pins with rows read exactly as before.
+            // Non-hosted rows still resolve to no cursor, as before.
             let state_dir = crate::config::state_dir();
             if !self.boot_refolded {
                 self.boot_refolded = true;
@@ -2242,7 +2240,12 @@ impl Host for RtHost {
                 for (pin, line, mail) in crate::doorbell::unrung_deferrals_after(
                     &state_dir,
                     std::iter::once(self.workspace.clone()),
-                    &|pin| pull_cursors.get(pin).cloned().unwrap_or_default(),
+                    &|pin| {
+                        hosted
+                            .contains(pin)
+                            .then(|| self.read_toron_pull_cursor(pin))
+                            .flatten()
+                    },
                 ) {
                     // bd-evuag: a pin already idle during the restart gap never
                     // produces the working->idle edge the drain relies on. Feed
@@ -2302,7 +2305,12 @@ impl Host for RtHost {
                 &state_dir,
                 &self.project,
                 &hosted,
-                &|pin| pull_cursors.get(pin).cloned().unwrap_or_default(),
+                &|pin| {
+                    hosted
+                        .contains(pin)
+                        .then(|| self.read_toron_pull_cursor(pin))
+                        .flatten()
+                },
             ) {
                 refold_taken.push(pin.clone());
                 let (next, cmds) = workspace::tick(
@@ -2551,6 +2559,45 @@ impl Host for RtHost {
         self.fetch_inbox_cli(pin, since)
     }
 
+    /// bd-gtj47: DETACH the fetch — the daemon's bd-1i8c lane already did.
+    /// The sweep drives a fetch per pin per cycle; running the toron scan
+    /// inline parked the brain for the whole scan (gate 9 measured ~5s
+    /// spawns against a 1s ticker), so sweeps ran minutes behind and held
+    /// wakes missed their windows. Rows come back as InboxFetched messages.
+    /// With no async runtime (unit tests, CLI one-shots) the fetch stays
+    /// inline, exactly as before.
+    fn fetch_inbox_detached(
+        &mut self,
+        pins: Vec<(String, String)>,
+    ) -> Vec<(String, Vec<serde_json::Value>)> {
+        if pins.is_empty() {
+            return Vec::new();
+        }
+        let Some(handle) = tokio::runtime::Handle::try_current().ok() else {
+            return pins
+                .into_iter()
+                .map(|(pin, since)| {
+                    let rows = self.fetch_inbox(&pin, &since);
+                    (pin, rows)
+                })
+                .filter(|(_, rows)| !rows.is_empty())
+                .collect();
+        };
+        let tx = self.brain_tx.clone();
+        let cfg = self.cfg.clone();
+        let toron_bin = self.toron_bin.clone();
+        let project = self.project.clone();
+        let workspace = self.workspace.clone();
+        handle.spawn_blocking(move || {
+            for (pin, since) in pins {
+                let rows = fetch_inbox_owned(&cfg, &toron_bin, &project, &workspace, &pin, &since);
+                if tx.try_send(BrainMsg::InboxFetched { pin, rows }).is_err() {
+                    break;
+                }
+            }
+        });
+        Vec::new()
+    }
     fn scan_ack_sla(&mut self) -> Vec<String> {
         let Some(mb) = crate::mail::try_mailbox() else {
             return Vec::new();
@@ -2748,70 +2795,103 @@ impl Host for RtHost {
 
 impl RtHost {
     fn fetch_inbox_process(&self, pin: &str, since: &str) -> Option<Vec<serde_json::Value>> {
-        crate::backend::run_mail_off_runtime_sync(|| {
-            let mail = crate::mail::Mail::from_config(Some(&self.cfg.toron_mail_config()))
-                .ok()
-                .flatten()?;
-            let filter = crate::mail::MailInboxFilter {
-                since_ts: Some(since.to_string()),
-                limit: 50,
-                include_bodies: true,
-                ..Default::default()
-            };
-            let v = mail.inbox_filtered(&self.project, pin, &filter).ok()?;
-            v.as_array().cloned()
-        })
+        fetch_inbox_via_process(&self.cfg, &self.project, pin, since)
     }
 
     fn fetch_inbox_cli(&self, pin: &str, since: &str) -> Vec<serde_json::Value> {
-        let output = std::process::Command::new(&self.toron_bin)
-            .args(crate::cmd::internal::mail_inbox_fallback_argv(
-                pin,
-                &self.project,
-                since,
-            ))
-            .output();
-        let Ok(output) = output else {
-            doorbell::audit_append(
-                &config::state_dir(),
-                &self.workspace,
-                serde_json::json!({
-                    "ts": chrono::Utc::now().to_rfc3339(),
-                    "workspace": self.workspace,
-                    "kind": "inbox_error",
-                    "pin": pin,
-                    "error": "toron spawn failed",
-                }),
-            );
-            return Vec::new();
+        fetch_inbox_via_cli(&self.toron_bin, &self.project, &self.workspace, pin, since)
+    }
+}
+
+/// bd-gtj47: the owned half of the inbox fetch (see
+/// `RtHost::fetch_inbox_detached`). Same sources in the same order as the
+/// tick path: the process mailbox first, the toron CLI fallback second.
+fn fetch_inbox_owned(
+    cfg: &Config,
+    toron_bin: &str,
+    project: &str,
+    workspace: &str,
+    pin: &str,
+    since: &str,
+) -> Vec<serde_json::Value> {
+    if let Some(rows) = fetch_inbox_via_process(cfg, project, pin, since) {
+        return rows;
+    }
+    fetch_inbox_via_cli(toron_bin, project, workspace, pin, since)
+}
+
+fn fetch_inbox_via_process(
+    cfg: &Config,
+    project: &str,
+    pin: &str,
+    since: &str,
+) -> Option<Vec<serde_json::Value>> {
+    crate::backend::run_mail_off_runtime_sync(|| {
+        let mail = crate::mail::Mail::from_config(Some(&cfg.toron_mail_config()))
+            .ok()
+            .flatten()?;
+        let filter = crate::mail::MailInboxFilter {
+            since_ts: Some(since.to_string()),
+            limit: 50,
+            include_bodies: true,
+            ..Default::default()
         };
-        if !output.status.success() {
-            doorbell::audit_append(
-                &config::state_dir(),
-                &self.workspace,
-                serde_json::json!({
-                    "ts": chrono::Utc::now().to_rfc3339(),
-                    "workspace": self.workspace,
-                    "kind": "inbox_error",
-                    "pin": pin,
-                    "error": String::from_utf8_lossy(&output.stderr).to_string(),
-                }),
-            );
-            return Vec::new();
-        }
-        let raw = String::from_utf8_lossy(&output.stdout);
-        let parsed: serde_json::Value =
-            serde_json::from_str(&raw).unwrap_or(serde_json::Value::Null);
-        match &parsed {
-            serde_json::Value::Array(arr) => arr.clone(),
-            v if v.get("messages").is_some() => v
-                .get("messages")
-                .and_then(|m| m.as_array())
-                .cloned()
-                .unwrap_or_default(),
-            other if other.is_object() => vec![other.clone()],
-            _ => vec![],
-        }
+        let v = mail.inbox_filtered(project, pin, &filter).ok()?;
+        v.as_array().cloned()
+    })
+}
+
+fn fetch_inbox_via_cli(
+    toron_bin: &str,
+    project: &str,
+    workspace: &str,
+    pin: &str,
+    since: &str,
+) -> Vec<serde_json::Value> {
+    let output = std::process::Command::new(toron_bin)
+        .args(crate::cmd::internal::mail_inbox_fallback_argv(
+            pin, project, since,
+        ))
+        .output();
+    let Ok(output) = output else {
+        doorbell::audit_append(
+            &config::state_dir(),
+            workspace,
+            serde_json::json!({
+                "ts": chrono::Utc::now().to_rfc3339(),
+                "workspace": workspace,
+                "kind": "inbox_error",
+                "pin": pin,
+                "error": "toron spawn failed",
+            }),
+        );
+        return Vec::new();
+    };
+    if !output.status.success() {
+        doorbell::audit_append(
+            &config::state_dir(),
+            workspace,
+            serde_json::json!({
+                "ts": chrono::Utc::now().to_rfc3339(),
+                "workspace": workspace,
+                "kind": "inbox_error",
+                "pin": pin,
+                "error": String::from_utf8_lossy(&output.stderr).to_string(),
+            }),
+        );
+        return Vec::new();
+    }
+    let raw = String::from_utf8_lossy(&output.stdout);
+    let parsed: serde_json::Value = serde_json::from_str(&raw).unwrap_or(serde_json::Value::Null);
+    match &parsed {
+        serde_json::Value::Array(arr) => arr.clone(),
+        v if v.get("messages").is_some() => v
+            .get("messages")
+            .and_then(|m| m.as_array())
+            .cloned()
+            .unwrap_or_default(),
+        other if other.is_object() => vec![other.clone()],
+        _ => vec![],
     }
 }
 
@@ -5530,6 +5610,84 @@ mod off_runtime_tests {
             "fresh lines share the one formatter input: {}",
             fresh[0]
         );
+    }
+
+    /// bd-gtj47: the sweep pull gate must not fan out one toron CLI per
+    /// hosted pin per second. Pins with no handoff rows cost zero reads;
+    /// the pin whose row arrives costs exactly its own read.
+    #[test]
+    fn a_quiet_sweep_reads_no_pull_cursors() {
+        let _home = crate::config::test_state_home();
+        let project = format!("quiet-sweep-{}", std::process::id());
+        let workspace = format!("session:quiet-sweep-{}", std::process::id());
+        let reads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let probe = reads.clone();
+        let (tx, _rx) = mpsc::channel(8);
+        let mut host = RtHost::new(Config::default(), &project, &workspace, tx)
+            .expect("host")
+            .with_pull_cursor(move |_pin| {
+                probe.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                None
+            });
+        for pin in ["BlueRidge", "CopperHill", "DuneFox"] {
+            host.tick(&BrainMsg::Presence {
+                pin: pin.into(),
+                state: "working".into(),
+            });
+        }
+        host.tick(&BrainMsg::Sweep { now: 1 });
+        assert_eq!(
+            reads.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "a sweep with no handoff rows reads no pull cursors"
+        );
+        crate::doorbell::append_deferred_wake_with_mail(
+            &crate::config::state_dir(),
+            &project,
+            "BlueRidge",
+            &crate::doorbell::deferred_wake_line_for(&project, "BlueRidge"),
+            &crate::doorbell::DeferredMailRef {
+                created_us: None,
+                id: String::new(),
+            },
+            None,
+        )
+        .expect("journal the deferral");
+        host.tick(&BrainMsg::Sweep { now: 2 });
+        assert_eq!(
+            reads.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "only the row's pin costs a read"
+        );
+    }
+
+    /// bd-gtj47: the sweep fetch must not park the brain on synchronous
+    /// toron scans. With an async runtime the fetch detaches: the tick
+    /// returns no rows inline and the rows arrive as InboxFetched messages.
+    /// (Without a runtime — unit tests, CLI one-shots — it stays inline.)
+    #[tokio::test]
+    async fn detached_fetch_returns_at_once_and_delivers_rows_as_messages() {
+        let _home = crate::config::test_state_home();
+        let project = format!("detached-fetch-{}", std::process::id());
+        let workspace = format!("session:detached-fetch-{}", std::process::id());
+        let (tx, mut rx) = mpsc::channel(8);
+        let mut host = RtHost::new(Config::default(), &project, &workspace, tx)
+            .expect("host")
+            .with_toron_bin("true");
+        let out =
+            host.fetch_inbox_detached(vec![("BlueRidge".into(), "2026-01-01T00:00:00Z".into())]);
+        assert!(
+            out.is_empty(),
+            "a detached fetch never returns rows inline: {out:?}"
+        );
+        let msg = tokio::time::timeout(Duration::from_secs(10), rx.recv())
+            .await
+            .expect("rows arrive as messages")
+            .expect("channel open");
+        match msg {
+            BrainMsg::InboxFetched { pin, .. } => assert_eq!(pin, "BlueRidge"),
+            other => panic!("expected the fetch rows, got {other:?}"),
+        }
     }
 
     /// bd-tdpix follow-up: a conflict Prompt raised during a Sweep must claim
