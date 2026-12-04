@@ -4,10 +4,10 @@
 //! Supersedes `bd-znczi` (no-door `EventsProbe` assertions): once a harness row
 //! in `src/harness_registry.rs` (`HarnessSpec`) flips to `EventsClient::Plugin`,
 //! this test exercises the real harness-native MCP Events delivery path end to
-//! end per seat (`agy`, `opencode`, `claude`, `pi`):
+//! end per seat (`opencode`, `pi`):
 //!
 //! 1. Send addressed mail -> assert a **positive delivery record** from that
-//!    seat's plugin (`agy` `data/status.json`, `opencode`/`claude`/`pi` plugin state).
+//!    seat's plugin (`opencode`/`pi` plugin state).
 //! 2. Assert **no doorbell ring** within `EVENTS_ACK_BOUND_US`.
 //! 3. After plugin wake + `toron next` -> assert **no doorbell ring** when the
 //!    ack window expires.
@@ -62,24 +62,13 @@ struct SeatLiveProfile {
     verify_client_process: &'static str,
 }
 
-/// Per-harness live seat overrides. Follow-on switch beads flip their row in
-/// `src/harness_registry.rs` to `EventsClient::Plugin` and can extend this
-/// table (for example multi-seat `agy` isolation) without rewriting the loop.
+/// Per-harness live seat overrides. Operator rule (2026-12-04): live suites
+/// spawn pi or opencode only, so only those rows exist here.
 const LIVE_PROFILES: &[SeatLiveProfile] = &[
-    SeatLiveProfile {
-        canonical: "antigravity",
-        spawn_kind: "agy",
-        verify_client_process: "agy-mcp-events",
-    },
     SeatLiveProfile {
         canonical: "opencode",
         spawn_kind: "opencode",
         verify_client_process: "opencode",
-    },
-    SeatLiveProfile {
-        canonical: "claude",
-        spawn_kind: "claude",
-        verify_client_process: "claude-mcp-events",
     },
     SeatLiveProfile {
         canonical: "pi",
@@ -183,6 +172,9 @@ fn load_plugin_harnesses(env: &LiveEnv) -> Vec<HarnessProofRow> {
         .harnesses
         .into_iter()
         .filter(|row| row.events_client_mode == "plugin")
+        // Operator rule (2026-12-04): live suites spawn pi or opencode
+        // only; other Plugin harnesses stay out of the live loop.
+        .filter(|row| row.canonical == "pi" || row.canonical == "opencode")
         .filter(|row| {
             env.harness_filter.is_empty()
                 || env

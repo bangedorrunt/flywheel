@@ -390,7 +390,7 @@ done
         "$STAMP" "$PROVEN_SHA"
     printf '"session":"%s","block":"%s","pin":"%s","project":"%s","as":"%s",' \
         "$SESSION" "$BLOCK" "$PIN" "$PROJECT" "$AS"
-    printf '"notes":["bd-xswbw: gemini retired, agy replaced it; S12 uses codex, else agy via its ready-screen marker, else skips with a printed reason. Undo the grok park: drop grok from PARKED_PUMP_HARNESSES in tests/live_pump_and_restart.rs once grok login works."],'
+    printf '"notes":["S12 skipped: no daemon-pump harness allowed in tests (pi/opencode only)."],'
     printf '"passed":%d,"failed":%d,"results":[%s]}\n' \
         "$passed" "$failed" "${results%,}"
 } >"$RECEIPT"
