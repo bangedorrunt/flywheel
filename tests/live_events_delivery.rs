@@ -27,7 +27,10 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-const SWEEP_MARGIN: Duration = Duration::from_secs(12);
+// bd-444rr: sweeps run ~10s apart and gate 9 showed a stalled loop (1 sweep
+// row in 2min); 12s covered barely one period, so one slow inbox/cursor
+// roundtrip blew the 42s budget. 20s covers two periods with slack.
+const SWEEP_MARGIN: Duration = Duration::from_secs(20);
 const LIVE_SENDER: &str = "CobaltRidge";
 
 #[derive(Debug, Deserialize)]
@@ -848,6 +851,21 @@ fn verify_one_harness(env: &LiveEnv, row: &HarnessProofRow) {
             break;
         }
         std::thread::sleep(Duration::from_millis(500));
+    }
+    // bd-444rr: one final re-read — a ring journaled during the last 500ms
+    // sleep lands inside budget but after the loop's last check (gate 9 rang
+    // ~2s inside budget yet the loop had already exited).
+    if !fell_back
+        && (!slice_rings_for_pin(
+            &journal_lines_checked(&journal_path, &pin),
+            before_mail2,
+            &pin,
+            None,
+        )
+        .is_empty()
+            || recipient_pulled_marker(env, &pin, &marker2_id))
+    {
+        fell_back = true;
     }
     assert!(
         fell_back,
