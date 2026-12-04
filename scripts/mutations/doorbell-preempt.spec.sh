@@ -28,14 +28,20 @@ mutation "W13  a peer request counts as act-now and preempts the working pane" \
 mutation "W14  the preempt does not record its key, so the re-read rings again" \
     file=$CORE \
     expect=an_act_now_preempt_records_its_key_so_the_reread_is_silent \
-    find='            if !key.is_empty() {
-                next.rung.insert(key);
+    find='            InjectGate::Inject
+        ) {
+            if !key.is_empty() {
+                next.rung.insert(rung_key(&pin, &key));
             }
             actions.push(DoorbellAction::Prompt {' \
-    replace='            actions.push(DoorbellAction::Prompt {'
+    replace='            InjectGate::Inject
+        ) {
+            actions.push(DoorbellAction::Prompt {'
 
 mutation "W15  the already-rung guard is consulted only for injectable panes" \
     file=$CORE \
     expect=an_act_now_preempt_records_its_key_so_the_reread_is_silent \
-    find='    if !key.is_empty() && next.rung.contains(&key) {' \
-    replace='    if should_inject(status) && !key.is_empty() && next.rung.contains(&key) {'
+    find='        .unwrap_or("unknown");
+    if !key.is_empty() && next.rung.contains(&rung_key(&pin, &key)) {' \
+    replace='        .unwrap_or("unknown");
+    if should_inject(status) && !key.is_empty() && next.rung.contains(&rung_key(&pin, &key)) {'

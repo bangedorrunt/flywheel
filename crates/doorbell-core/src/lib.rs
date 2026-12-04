@@ -720,6 +720,14 @@ fn row_key(row: &serde_json::Value, _line: &str) -> String {
         .unwrap_or_default()
 }
 
+/// Rung keys are pin-scoped: the same event may ring two seats (a channel
+/// @mention names several pins), but must never ring one seat twice.
+/// (bd-iu806: a global key let the first pin's ring suppress the named
+/// recipient's wake.)
+fn rung_key(pin: &str, key: &str) -> String {
+    format!("{pin}:{key}")
+}
+
 /// The `hint` a composed line ends with: every class it carries, most urgent
 /// first, then the single pull the pane should run.
 pub fn composed_ring(queue: &[QueuedWake]) -> String {
@@ -1202,7 +1210,7 @@ pub struct DoorbellModel {
     /// Mail queues parked at the idle edge awaiting a fresh toron read.
     #[serde(default)]
     pub draining: BTreeMap<String, Draining>,
-    /// Message ids already rung (or digested) for this dispatcher. The idle
+    /// (Pin, message id) pairs already rung (or digested) for this dispatcher. The idle
     /// edge re-reads the inbox (bd-0uzrq.2), so the fold must know what it has
     /// already delivered or a still-unread row would ring on every transition.
     #[serde(default)]
@@ -1933,7 +1941,7 @@ pub fn tick(model: &DoorbellModel, msg: &DoorbellMsg) -> (DoorbellModel, Vec<Doo
                             now_us.saturating_sub(t.max(0) as u64) > EVENTS_ACK_BOUND_US
                         })
                     {
-                        if !next.rung.contains(&wake.key) {
+                        if !next.rung.contains(&rung_key(&pin, &wake.key)) {
                             expired.push(wake);
                         }
                     } else {
@@ -2162,7 +2170,7 @@ fn defer_events_door_mail(
         created_us,
     } = input;
     let project = next.project.clone();
-    if next.rung.contains(&key) && !key.is_empty() {
+    if !key.is_empty() && next.rung.contains(&rung_key(&pin, &key)) {
         actions.push(DoorbellAction::Audit {
             kind: "already_rung".into(),
             pin: pin.to_string(),
@@ -2259,7 +2267,7 @@ fn ring_draining(
     }
     for wake in &wakes {
         if !wake.key.is_empty() {
-            next.rung.insert(wake.key.clone());
+            next.rung.insert(rung_key(pin, &wake.key));
         }
     }
     let line = composed_ring(&wakes);
@@ -2292,7 +2300,7 @@ fn route_or_queue(
         .get(&pin)
         .map(String::as_str)
         .unwrap_or("unknown");
-    if !key.is_empty() && next.rung.contains(&key) {
+    if !key.is_empty() && next.rung.contains(&rung_key(&pin, &key)) {
         actions.push(DoorbellAction::Audit {
             kind: "already_rung".into(),
             pin: pin.to_string(),
@@ -2304,7 +2312,7 @@ fn route_or_queue(
         match inject_gate_for_plane(status, is_act_now_line(&line)) {
             InjectGate::Inject => {
                 if !key.is_empty() {
-                    next.rung.insert(key);
+                    next.rung.insert(rung_key(&pin, &key));
                 }
                 actions.push(DoorbellAction::Prompt {
                     pin: pin.to_string(),
@@ -2314,7 +2322,7 @@ fn route_or_queue(
             }
             InjectGate::Digest(reason) => {
                 if !key.is_empty() {
-                    next.rung.insert(key);
+                    next.rung.insert(rung_key(&pin, &key));
                 }
                 actions.push(DoorbellAction::Digest {
                     pin: pin.to_string(),
@@ -2350,7 +2358,7 @@ fn route_or_queue(
             InjectGate::Inject
         ) {
             if !key.is_empty() {
-                next.rung.insert(key);
+                next.rung.insert(rung_key(&pin, &key));
             }
             actions.push(DoorbellAction::Prompt {
                 pin: pin.to_string(),
@@ -2883,6 +2891,115 @@ mod tests {
     /// drops with an audit, uncovered mail rings, an unanswered toron
     /// rings anyway with an audit. A read older than 5s by event time
     /// re-asks; a dateless line rings as today (no ask without event time).
+    /// bd-iu806: a channel @mention must ring the named seat. Red first:
+    /// a kind-43001 mention dispatch (assignee tag) folded at idle must
+    /// produce exactly one Prompt for the pin.
+    /// bd-iu806: same mention, hostile index — the live doorbell may lack
+    /// npub mappings when whois is down. A kind-9 post must still ring via
+    /// its @-mention content, and the 43001 via its assignee tag.
+    #[test]
+    fn mention_rings_with_pin_only_index_no_npubs() {
+        let mut index = SelfIndex::default();
+        index.insert_pin("BlueRidge".into(), None);
+        index.insert_pin("MaroonPanther".into(), None);
+        let model = DoorbellModel {
+            index,
+            statuses: [("BlueRidge".into(), "idle".into())].into(),
+            ..DoorbellModel::default()
+        };
+        let post = r#"{"kind":9,"id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","pubkey":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","content":"@BlueRidge hello","tags":[["h","mpchan1"],["t","flywheel"],["p","cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"]]}"#.to_string();
+        let (_, a1) = tick(&model, &DoorbellMsg::WatchNdjson { line: post });
+        assert!(
+            a1.iter()
+                .any(|a| matches!(a, DoorbellAction::Prompt { pin, .. } if pin == "BlueRidge")),
+            "kind-9 @-mention must ring via content scan without any npub: {a1:?}"
+        );
+        let job = r#"{"kind":43001,"id":"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd","pubkey":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","content":"{\"title\":\"mention for BlueRidge\"}","tags":[["e","aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"],["assignee","BlueRidge"],["t","flywheel"]]}"#.to_string();
+        let (_, a2) = tick(&model, &DoorbellMsg::WatchNdjson { line: job });
+        assert!(
+            a2.iter()
+                .any(|a| matches!(a, DoorbellAction::Prompt { pin, .. } if pin == "BlueRidge")),
+            "43001 assignee must ring via registry name without any npub: {a2:?}"
+        );
+    }
+
+    /// bd-iu806: a channel post that names two pins (p-tagged peer plus
+    /// @-mentioned captain) must ring BOTH pins, not just the first in
+    /// order. A global rung key lets the first pin's ring suppress the
+    /// named recipient's wake.
+    #[test]
+    fn mention_rings_every_named_pin_not_just_the_first() {
+        let mut index = SelfIndex::default();
+        index.insert_pin(
+            "MaroonPanther".into(),
+            Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into()),
+        );
+        index.insert_pin("ProbeCaptain".into(), None);
+        let model = DoorbellModel {
+            index,
+            statuses: [
+                ("MaroonPanther".into(), "idle".into()),
+                ("ProbeCaptain".into(), "idle".into()),
+            ]
+            .into_iter()
+            .collect(),
+            ..DoorbellModel::default()
+        };
+        let line = r#"{"kind":9,"id":"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc","pubkey":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","content":"@ProbeCaptain hello","tags":[["h","mpchan1"],["t","flywheel"],["p","aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"]]}"#.to_string();
+        let (_, actions) = tick(&model, &DoorbellMsg::WatchNdjson { line });
+        let rung: Vec<String> = actions
+            .iter()
+            .filter_map(|a| match a {
+                DoorbellAction::Prompt { pin, .. } => Some(pin.clone()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            rung.contains(&"ProbeCaptain".to_string()),
+            "the named pin must ring even when another pin matches first: {actions:?}"
+        );
+    }
+
+    /// bd-iu806: probe the exact live line. A kind-9 channel mention
+    /// must resolve to exactly the named pin (p-tag npub or @-mention),
+    /// never zero and never a stranger.
+    #[test]
+    fn probe_live_mention_line_targets_only_the_named_pin() {
+        let mut index = SelfIndex::default();
+        index.insert_pin(
+            "MaroonPanther".into(),
+            Some("1c0dafa197dea24b0514d5a71ea1f8d1cfba26c4beaccc0621c255f9f9bffed1".into()),
+        );
+        index.insert_pin(
+            "ProbeCaptain".into(),
+            Some("ac8c31cc74e7fb93067c0c68b06a55909a183d32b001c4e19a69989a56d59ac7".into()),
+        );
+        let line = r#"{"kind":9,"id":"6c07ef4d93abf9e083ad1a0eca0ac0a9127ac0aca5b4c8fd6beadc879","pubkey":"1c0dafa197dea24b0514d5a71ea1f8d1cfba26c4beaccc0621c255f9f9bffed1","content":"@ProbeCaptain hello-mention-1 probe","tags":[["h","mpchan1"],["t","e2e-mentionprobe1"],["p","ac8c31cc74e7fb93067c0c68b06a55909a183d32b001c4e19a69989a56d59ac7"]],"created_at":1796327470}"#.to_string();
+        let mut targets = super::watch_targets(&line, &index);
+        targets.sort();
+        assert_eq!(
+            targets,
+            vec!["ProbeCaptain".to_string()],
+            "only the mentioned pin is a target: {targets:?}"
+        );
+    }
+
+    #[test]
+    fn mention_rings_the_named_pin_once() {
+        let mut model = model_with("BlueRidge");
+        model.statuses.insert("BlueRidge".into(), "idle".into());
+        let line = r#"{"kind":43001,"id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","pubkey":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","content":"{\"title\":\"mention for BlueRidge\"}","tags":[["e","cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"],["assignee","BlueRidge"],["t","flywheel"]],"created_at":1700000000}"#.to_string();
+        let (_, actions) = tick(&model, &DoorbellMsg::WatchNdjson { line });
+        assert_eq!(
+            actions
+                .iter()
+                .filter(|a| matches!(a, DoorbellAction::Prompt { pin, .. } if pin == "BlueRidge"))
+                .count(),
+            1,
+            "one mention dispatch, one ring: {actions:?}"
+        );
+    }
+
     #[test]
     fn a_cli_pull_at_or_after_created_at_suppresses_the_next_ring() {
         let npub = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
@@ -4223,7 +4340,7 @@ mod tests {
             "act-now preempts the working pane: {actions:?}"
         );
         assert!(
-            next.rung.contains("9f2e"),
+            next.rung.contains(&rung_key("BlueRidge", "9f2e")),
             "the preempt is recorded as rung: {:?}",
             next.rung
         );
@@ -4836,7 +4953,7 @@ mod tests {
             matches!(&actions[..], [DoorbellAction::Prompt { pin, line, .. }] if pin == "BlueRidge" && line.contains("toron next")),
             "push path must ring the idle pin immediately: {actions:?}"
         );
-        assert!(next.rung.contains("msg-1"));
+        assert!(next.rung.contains(&rung_key("BlueRidge", "msg-1")));
 
         let row = serde_json::json!({
             "id": "msg-1",
@@ -4912,7 +5029,7 @@ mod tests {
             actions.iter().any(|a| matches!(a, DoorbellAction::Prompt { pin, line, .. } if pin == "BlueRidge" && line.contains("toron next"))),
             "hex-npub p tag with mid must ring idle pin once toron answers behind it: {actions:?}"
         );
-        assert!(next.rung.contains("msg-hex-1"));
+        assert!(next.rung.contains(&rung_key("BlueRidge", "msg-hex-1")));
     }
 
     /// bd-0uzrq.18: two mails on one thread are two messages and must both ring.
@@ -5113,7 +5230,7 @@ mod tests {
     fn the_same_bus_event_id_rings_once_across_both_sources() {
         let mut model = events_model();
         // wake.sock already rang this bus event; its id is journaled in `rung`.
-        model.rung.insert("bus-e1".into());
+        model.rung.insert(rung_key("AmberProbe", "bus-e1"));
         let line = super::doorbell_line(super::EventClass::PlanePMail, "toron next");
         let (_, actions) = super::tick(
             &model,
@@ -5337,7 +5454,11 @@ mod tests {
         assert!(unread_actions.iter().any(
             |a| matches!(a, DoorbellAction::Audit { kind, .. } if kind == "events-ack-timeout")
         ));
-        assert!(unread_actions_model.rung.contains("msg-fb-1"));
+        assert!(
+            unread_actions_model
+                .rung
+                .contains(&rung_key("BlueRidge", "msg-fb-1"))
+        );
     }
 
     #[test]
