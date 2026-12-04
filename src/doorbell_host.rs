@@ -3472,10 +3472,17 @@ async fn run_embedded_async(
     // selected plane, resolving pin -> pane through the spawn registry.
     let sink_cfg = cfg.clone();
     let sink_project = project.to_string();
+    let sink_workspace = workspace.to_string();
     sinks.add_sink_with_factory(
         "hc",
-        Box::new(PlanePromptSink::new(cfg.clone(), project)),
-        move || Box::new(PlanePromptSink::new(sink_cfg.clone(), &sink_project)),
+        Box::new(PlanePromptSink::new(cfg.clone(), project, workspace)),
+        move || {
+            Box::new(PlanePromptSink::new(
+                sink_cfg.clone(),
+                &sink_project,
+                &sink_workspace,
+            ))
+        },
     );
     if crate::comms_send::enabled(&cfg) {
         _inbox_guard = Some(crate::inbox_host::InboxHost::spawn(
@@ -5104,6 +5111,25 @@ mod inbox_flag_tests {
         );
         assert!(tail.contains("InboxHost::spawn("));
     }
+
+    /// bd-3v182: the registry is per-project, so a test pin can resolve to a
+    /// live pane from another session (AmberProbe -> SteadyHarbor's pane).
+    /// The sink must refuse panes outside its own workspace session.
+    #[test]
+    fn the_plane_typer_refuses_panes_outside_its_session() {
+        let src = include_str!("doorbell_host.rs");
+        // rfind: the search string itself appears in this test body, so a
+        // forward find would match here and make the guard vacuous (bd-9w95).
+        let b = src
+            .rfind("impl doorbell_rt::PromptSink for PlanePromptSink")
+            .unwrap();
+        let tail = &src[b..b + 3000];
+        assert!(tail.contains("fn send("), "guard must cover send()");
+        assert!(
+            tail.contains("pane_in_workspace"),
+            "PlanePromptSink::send must filter registry panes by workspace session"
+        );
+    }
 }
 
 /// bd-3vkpe: the fixture that reproduces the digest conflict — six gone pins
@@ -6559,13 +6585,15 @@ fn panes_in_session(
 pub struct PlanePromptSink {
     cfg: Config,
     project: String,
+    workspace: String,
 }
 
 impl PlanePromptSink {
-    pub fn new(cfg: Config, project: &str) -> Self {
+    pub fn new(cfg: Config, project: &str, workspace: &str) -> Self {
         Self {
             cfg,
             project: project.to_string(),
+            workspace: workspace.to_string(),
         }
     }
 }
@@ -6575,6 +6603,11 @@ impl doorbell_rt::PromptSink for PlanePromptSink {
         let registry = state::load_spawn_registry(&self.project);
         let Some(pane) = registry
             .iter()
+            // bd-3v182: the registry is per-project, so a pin can resolve to
+            // a pane from another session (a test pin typed into a live
+            // pane). Only this host's session is routable; anything else is
+            // undelivered (loud), never a cross-session type.
+            .filter(|e| crate::state::pane_in_workspace(&e.pane_id, &self.workspace))
             .find(|e| e.mail_identity.as_deref() == Some(pin))
             .map(|e| e.pane_id.clone())
             .filter(|p| !p.is_empty())

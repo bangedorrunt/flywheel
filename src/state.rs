@@ -734,6 +734,25 @@ pub struct SpawnEntry {
     pub incarnation: u64,
 }
 
+/// bd-3v182: a rex pane id carries its session (`block:<session>-...`) and a
+/// doorbell workspace names its session (`session:<session>-...`). The spawn
+/// registry is per-project, so a test pin can resolve to a live pane from
+/// another session; the prompt sink must refuse those. Unknown formats stay
+/// routable (fail-open, matching `panes_in_session`): only a proven session
+/// mismatch refuses.
+pub fn pane_in_workspace(pane_id: &str, workspace: &str) -> bool {
+    let pane = pane_id
+        .strip_prefix("block:")
+        .and_then(|s| s.split('-').next());
+    let ws = workspace
+        .strip_prefix("session:")
+        .and_then(|s| s.split('-').next());
+    match (pane, ws) {
+        (Some(p), Some(w)) => p == w,
+        _ => true,
+    }
+}
+
 impl SpawnEntry {
     /// A legacy-format entry: pane + name, no profile.
     pub fn legacy(pane_id: impl Into<String>, name: impl Into<String>) -> Self {
@@ -5375,5 +5394,27 @@ mod legacy_log_shape_tests {
             spawn_slug, "e2e-live-five-events",
             "the live key is path-hashed, not bare slug"
         );
+    }
+
+    /// bd-3v182: the prompt sink must never type into a pane outside its own
+    /// session, even when the per-project registry maps the pin there.
+    #[test]
+    fn pane_in_workspace_refuses_cross_session_panes() {
+        // The exact bd-3v182 pair: AmberProbe's registry pane lives in
+        // session 01a20fdb; the ringing loop serves session 01a23ffd.
+        assert!(!super::pane_in_workspace(
+            "block:01a20fdb-ccc3-7860-b76d-8136b11eac04",
+            "session:01a23ffd-278b-754f-ba86-6c399f0c90cf",
+        ));
+        // Same-session panes stay routable.
+        assert!(super::pane_in_workspace(
+            "block:01a23ffd-4a45-73f7-a8db-cadaca012986",
+            "session:01a23ffd-278b-754f-ba86-6c399f0c90cf",
+        ));
+        // Unknown formats carry no session to compare: fail open.
+        assert!(super::pane_in_workspace(
+            "pane:legacy",
+            "session:01a23ffd-278b-754f-ba86-6c399f0c90cf",
+        ));
     }
 }
