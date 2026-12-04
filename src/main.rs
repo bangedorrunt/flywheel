@@ -49,6 +49,8 @@ mod doorbell;
 mod doorbell_host;
 #[allow(dead_code)]
 mod doorbell_owner_obs;
+#[allow(dead_code)]
+mod doorbell_owner_store;
 mod doorbell_supervise;
 mod doorbell_tick;
 mod durable;
