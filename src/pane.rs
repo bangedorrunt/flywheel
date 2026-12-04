@@ -1916,6 +1916,7 @@ pub(crate) fn review_bind(
         mode: None,
         context: crate::stages::StageContext::Fresh,
         reviews_author: authors,
+        caller: None,
     };
     Some(crate::seat_binder::bind(
         &need,
@@ -6090,6 +6091,7 @@ mod tests {
             &seats,
             &crate::compose_join::JoinRoles::default(),
             8,
+            None,
         );
         assert!(
             plan.steps[0].pin.is_some(),

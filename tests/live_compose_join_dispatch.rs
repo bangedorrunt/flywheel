@@ -78,6 +78,14 @@ fn find_seat<'a>(doc: &'a serde_json::Value, role: &str) -> Option<&'a serde_jso
             json_field(s, "role").as_deref() == Some(role)
                 && json_field(s, "pin").is_some()
                 && json_field(s, "name").is_some()
+                // The poll above waits for an idle seat, but the doc is a
+                // fresh snapshot: require idle|done here too, so the chosen
+                // seat is live at compose time and not a dead leftover row
+                // that the join (liveness-filtered) would rightly skip.
+                && matches!(
+                    json_field(s, "status").as_deref(),
+                    Some("idle" | "done")
+                )
         })
 }
 

@@ -179,6 +179,7 @@ pub fn plan_join(
     seats: &[LiveSeat],
     roles: &JoinRoles,
     crew_max: usize,
+    caller: Option<&str>,
 ) -> JoinPlan {
     let seats = normalized_seats(seats, roles);
     let policy = crate::seat_binder::BindPolicy {
@@ -222,6 +223,7 @@ pub fn plan_join(
             mode: None,
             context,
             reviews_author,
+            caller: caller.map(str::to_string),
         };
         let binding = bind(&need, &seats, &policy);
         let (pin, spawn, wait) = match binding {
@@ -372,7 +374,7 @@ mod tests {
             dispatch_step("execute", "coder", "ce-execute"),
             dispatch_step("review", "reviewer", "ce-review"),
         ]);
-        let plan = plan_join(&wf, &four_crew(), &JoinRoles::default(), 8);
+        let plan = plan_join(&wf, &four_crew(), &JoinRoles::default(), 8, None);
         assert_eq!(plan.steps[0].pin.as_deref(), Some("Alpha"));
         assert!(plan.steps[0].stage.as_deref() == Some("ce-execute"));
         assert!(plan.steps[1].spawn, "no reviewer seat: {plan:?}");
@@ -390,7 +392,7 @@ mod tests {
         ];
         let mut roles = JoinRoles::default();
         roles.aliases.insert("reviewer".into(), "reviewer".into());
-        let plan = plan_join(&wf, &seats, &roles, 8);
+        let plan = plan_join(&wf, &seats, &roles, 8, None);
         // Both seats are candidate authors, so neither is eligible: the binder
         // waits rather than letting a reviewer audit its own work.
         assert!(plan.steps[0].pin.is_none(), "{plan:?}");
@@ -403,7 +405,7 @@ mod tests {
             dispatch_step("execute", "coder", "ce-execute"),
             dispatch_step("review", "reviewer", "ce-review"),
         ]);
-        let plan = plan_join(&wf, &four_crew(), &JoinRoles::default(), 8);
+        let plan = plan_join(&wf, &four_crew(), &JoinRoles::default(), 8, None);
         let lines = render_preview(&plan);
         assert_eq!(lines.len(), 2);
         assert!(lines[0].contains("seat Alpha"), "{lines:?}");
@@ -416,7 +418,7 @@ mod tests {
     #[test]
     fn a_bound_step_dispatches_to_the_pin_with_the_bead_header() {
         let wf = workflow(vec![dispatch_step("execute", "coder", "ce-execute")]);
-        let plan = plan_join(&wf, &four_crew(), &JoinRoles::default(), 8);
+        let plan = plan_join(&wf, &four_crew(), &JoinRoles::default(), 8, None);
         let bound = apply_join_bindings(&wf, &plan, Some("bd-42"));
         let Action::DispatchJob { assignee, spec, .. } = &bound.steps[0].action else {
             panic!("the step must stay a dispatch: {:?}", bound.steps[0]);
@@ -445,7 +447,7 @@ mod tests {
     #[test]
     fn an_unbound_step_keeps_its_original_dispatch() {
         let wf = workflow(vec![dispatch_step("review", "reviewer", "ce-review")]);
-        let plan = plan_join(&wf, &four_crew(), &JoinRoles::default(), 8);
+        let plan = plan_join(&wf, &four_crew(), &JoinRoles::default(), 8, None);
         let bound = apply_join_bindings(&wf, &plan, Some("bd-42"));
         assert_eq!(
             format!("{:?}", bound.steps[0]),
@@ -468,7 +470,7 @@ mod tests {
             },
         };
         let wf = workflow(vec![nested]);
-        let plan = plan_join(&wf, &four_crew(), &JoinRoles::default(), 8);
+        let plan = plan_join(&wf, &four_crew(), &JoinRoles::default(), 8, None);
         let names: Vec<&str> = plan.steps.iter().map(|b| b.step.as_str()).collect();
         assert_eq!(
             names,
@@ -500,7 +502,7 @@ mod tests {
     #[test]
     fn a_join_without_live_seats_spawns_every_role() {
         let wf = workflow(vec![dispatch_step("execute", "coder", "ce-execute")]);
-        let plan = plan_join(&wf, &[], &JoinRoles::default(), 8);
+        let plan = plan_join(&wf, &[], &JoinRoles::default(), 8, None);
         assert!(plan.steps[0].spawn);
         assert_eq!(plan.spawns, vec!["coder".to_string()]);
     }

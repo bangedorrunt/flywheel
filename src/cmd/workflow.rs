@@ -1293,11 +1293,16 @@ pub(crate) fn cmd_workflow(cfg: &Config, cmd: &WorkflowCmd) -> Result<()> {
                 let project_name = crate::cron::detect_project(cfg, project.as_deref())
                     .ok_or_else(|| anyhow::anyhow!("workflow compose --join: no project"))?;
                 let seats = join_live_seats(cfg, &project_name);
+                // The compose runs as AGENT_NAME; a seat running work for
+                // immediate run keeps its own step when it is an idle
+                // candidate (bind prefers the caller over alphabetical).
+                let caller = std::env::var("AGENT_NAME").ok().filter(|p| !p.is_empty());
                 let plan = crate::compose_join::plan_join(
                     &composed,
                     &seats,
                     &crate::compose_join::JoinRoles::default(),
                     crew_max.unwrap_or(crate::crew::DEFAULT_CREW_MAX) as usize,
+                    caller.as_deref(),
                 );
                 if plan.needs_yes && !*yes && !*dry_run {
                     bail!(

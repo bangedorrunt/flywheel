@@ -24,6 +24,13 @@ pub struct StepNeed {
     /// stage contract `reads` were bound to). Empty = no author constraint.
     #[serde(default)]
     pub reviews_author: std::collections::BTreeSet<String>,
+    /// The pin invoking the compose run (`AGENT_NAME`), if any. A Warm step
+    /// prefers its invoker's own idle seat over the alphabetical first idle
+    /// match, so a seat running work in its own session keeps the step
+    /// instead of yielding to an older leftover. Never overrides the author
+    /// exclusion above: the caller wins only inside the non-author set.
+    #[serde(default)]
+    pub caller: Option<String>,
 }
 
 /// Where a live seat runs.
@@ -144,12 +151,22 @@ pub fn bind(need: &StepNeed, seats: &[LiveSeat], policy: &BindPolicy) -> Binding
         .copied()
         .collect();
 
-    if need.context == StageContext::Warm
-        && let Some(seat) = idle_matching.first()
-    {
-        return Binding::Reuse {
-            pin: seat.pin.clone(),
+    if need.context == StageContext::Warm {
+        // A seat composing work for immediate run keeps its own step when
+        // it is an idle same-role candidate; otherwise the alphabetical
+        // first idle match wins as before.
+        let reuse = match need.caller.as_deref() {
+            Some(caller) => idle_matching
+                .iter()
+                .find(|s| s.pin.as_str() == caller)
+                .or_else(|| idle_matching.first()),
+            None => idle_matching.first(),
         };
+        if let Some(seat) = reuse {
+            return Binding::Reuse {
+                pin: seat.pin.clone(),
+            };
+        }
     }
 
     if need.context == StageContext::Fresh {
@@ -231,6 +248,7 @@ mod tests {
             mode: None,
             context,
             reviews_author: std::collections::BTreeSet::new(),
+            caller: None,
         }
     }
 
@@ -267,6 +285,44 @@ mod tests {
             bind(&need, &seats, &policy(5, false)),
             Binding::Reuse {
                 pin: "a".to_string()
+            }
+        );
+    }
+
+    /// The gate-10 compose shape: the seat running the compose (the caller)
+    /// is an idle same-role candidate alongside an alphabetically earlier
+    /// leftover. The caller keeps its own step instead of yielding to the
+    /// leftover.
+    #[test]
+    fn seat_binder_warm_prefers_the_callers_own_idle_seat() {
+        let mut need = need("coder", StageContext::Warm);
+        need.caller = Some("LilacBeaver".to_string());
+        let seats = vec![
+            seat("LilacBeaver", "coder", true, false),
+            seat("AzureBeaver", "coder", true, false),
+        ];
+        assert_eq!(
+            bind(&need, &seats, &policy(5, false)),
+            Binding::Reuse {
+                pin: "LilacBeaver".to_string()
+            }
+        );
+    }
+
+    /// The caller preference needs an idle seat: a busy caller falls back
+    /// to the alphabetical first idle match.
+    #[test]
+    fn seat_binder_warm_busy_caller_falls_back_to_first_idle() {
+        let mut need = need("coder", StageContext::Warm);
+        need.caller = Some("LilacBeaver".to_string());
+        let seats = vec![
+            seat("LilacBeaver", "coder", false, false),
+            seat("AzureBeaver", "coder", true, false),
+        ];
+        assert_eq!(
+            bind(&need, &seats, &policy(5, false)),
+            Binding::Reuse {
+                pin: "AzureBeaver".to_string()
             }
         );
     }
@@ -399,6 +455,7 @@ mod tests {
             mode: Some("isolated".to_string()),
             context: StageContext::Warm,
             reviews_author: std::collections::BTreeSet::new(),
+            caller: None,
         };
         let seats = vec![LiveSeat {
             pin: "a".to_string(),
