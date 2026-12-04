@@ -190,7 +190,13 @@ pub(crate) fn cmd_squad(cfg: &Config, cmd: &SquadCmd) -> Result<()> {
                     let info =
                         backend.agent_start(&agent_name, &spec.harness, &workspace, &args)?;
                     if let Some(ref pin) = mail_identity {
-                        prime_profile_identity(backend.as_ref(), &info.pane_id, &agent_name, pin);
+                        prime_profile_identity(
+                            backend.as_ref(),
+                            &info.pane_id,
+                            &agent_name,
+                            pin,
+                            project_key,
+                        );
                         bind_pane_mail_identity(
                             cfg,
                             project_key,

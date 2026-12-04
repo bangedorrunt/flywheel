@@ -134,13 +134,22 @@ pub fn wake_line_with_preview(
 }
 
 /// P2P multiplayer reactive wake dispatch line (bd-p2p-multiplayer-mesh-xf1da).
-pub fn p2p_wake_line(verb: &str, sender: &str, path: &str, _wm: u64) -> String {
+pub fn p2p_wake_line(
+    verb: &str,
+    sender: &str,
+    path: &str,
+    project: &str,
+    recipient: &str,
+    _wm: u64,
+) -> String {
     doorbell_core::agent_text::render(
         doorbell_core::EventClass::P2p,
         &doorbell_core::agent_text::WakeCtx {
             command: verb,
             sender,
             path,
+            project,
+            recipient,
             ..Default::default()
         },
     )
@@ -769,6 +778,8 @@ mod tests {
             "request-release",
             "BoldCliff",
             "src/peer.rs",
+            "flywheel",
+            "SlateHarbor",
             0x1a,
         ));
         lines.push(crate::workspace::doorbell_mail_line(

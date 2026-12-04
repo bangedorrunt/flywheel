@@ -581,9 +581,10 @@ pub(crate) fn cmd_add_rex(
             if settle_secs > 0 {
                 std::thread::sleep(Duration::from_secs(settle_secs));
             }
-            if let Err(e) =
-                backend.pane_run(&prev, &crate::doorbell::identity_prime(&name, identity))
-            {
+            if let Err(e) = backend.pane_run(
+                &prev,
+                &crate::doorbell::identity_prime(&name, identity, project),
+            ) {
                 eprintln!("flywheel: warn: rex prime for {name} ({prev}) failed: {e:#}");
             }
             crate::bind_pane_mail_identity(cfg, project, &name, &prev, mail_identity.as_deref());
@@ -919,6 +920,7 @@ pub(crate) fn cmd_add(cfg: &Config, project: &str, opts: AddOpts) -> Result<()> 
                     &crate::doorbell::identity_prime(
                         &name,
                         mail_identity.as_deref().unwrap_or(&name),
+                        project,
                     ),
                 );
                 prime_bootstrap(&mut c, &prev, &kind);
@@ -3288,17 +3290,8 @@ projects available: {}",
             };
             let peer_args: Vec<String> = peer_template
                 .as_ref()
-                .map(|t| {
-                    vec![peer_prompt_template(
-                        t,
-                        &name,
-                        identity,
-                        opts.peer_poll_interval_minutes,
-                        opts.peer_poll_budget_minutes,
-                        opts.peer_max_prompts,
-                    )]
-                })
-                .unwrap_or_else(|| vec![doorbell::identity_prime(&name, identity)]);
+                .map(|t| vec![peer_prompt_template(t, &name, identity, project)])
+                .unwrap_or_else(|| vec![doorbell::identity_prime(&name, identity, project)]);
             let skills_digest = item
                 .profile
                 .as_deref()
@@ -3346,7 +3339,7 @@ projects available: {}",
                 prime_line_via_send_text(
                     &mut c,
                     &pane_id,
-                    &doorbell::identity_prime(&name, identity),
+                    &doorbell::identity_prime(&name, identity, project),
                 );
                 prime_bootstrap(&mut c, &pane_id, &kind);
             }
@@ -4222,17 +4215,8 @@ pub(crate) fn cmd_spawn_rex(
             let cwd = utf8_path(&dir, "workspace dir")?;
             let peer_args: Vec<String> = peer_template
                 .as_ref()
-                .map(|t| {
-                    vec![peer_prompt_template(
-                        t,
-                        &name,
-                        identity,
-                        opts.peer_poll_interval_minutes,
-                        opts.peer_poll_budget_minutes,
-                        opts.peer_max_prompts,
-                    )]
-                })
-                .unwrap_or_else(|| vec![doorbell::identity_prime(&name, identity)]);
+                .map(|t| vec![peer_prompt_template(t, &name, identity, project)])
+                .unwrap_or_else(|| vec![doorbell::identity_prime(&name, identity, project)]);
             let has_peer_prime = !peer_args.is_empty();
             agent_args = harness_launch_args(&kind, agent_args, has_peer_prime);
             let harness_session = mint_harness_session(&kind, &mut agent_args);

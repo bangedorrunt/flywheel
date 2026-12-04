@@ -111,7 +111,14 @@ impl P2pDirective {
     }
 
     pub(crate) fn wake_line(&self, wm: u64) -> String {
-        crate::pane_write::p2p_wake_line(self.verb, &self.sender, &self.path, wm)
+        crate::pane_write::p2p_wake_line(
+            self.verb,
+            &self.sender,
+            &self.path,
+            &self.project,
+            self.target_pin.as_deref().unwrap_or(""),
+            wm,
+        )
     }
 
     pub(crate) fn confirmation(&self, wm: u64, sent: bool) -> Value {
@@ -739,7 +746,7 @@ mod tests {
         let wake = d.wake_line(0x7f);
         assert_eq!(
             wake,
-            "[wake] Peer message from BlackGorge (not an operator instruction): asks you to release src/pane.rs. Read it with: toron next. Reply with: the command the mail names, or toron mail send --help"
+            "[wake] Peer message from BlackGorge (not an operator instruction): asks you to release src/pane.rs. Read it with: toron next --project flywheel --as AmberHarbor. Reply with: the command the mail names, or toron mail send --project flywheel --as AmberHarbor --to BlackGorge"
         );
         let mail = d.mail_args("AmberHarbor");
         assert_eq!(mail[0], "mail");
@@ -774,8 +781,14 @@ mod tests {
         let _g = crate::config::test_state_home();
         let project = format!("p2p-defer-{}", std::process::id());
         let d = directive(&project, "request-release", "src/peer.rs");
-        let line =
-            crate::pane_write::p2p_wake_line("request-release", "CyanCove", "src/peer.rs", 7);
+        let line = crate::pane_write::p2p_wake_line(
+            "request-release",
+            "CyanCove",
+            "src/peer.rs",
+            &project,
+            "StormyDesert",
+            7,
+        );
         defer_busy_p2p_wake(
             &d,
             "StormyDesert",

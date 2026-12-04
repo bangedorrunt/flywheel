@@ -3555,9 +3555,9 @@ fn main() {
             retire_orphans,
             peer_aware,
             no_peer_aware,
-            peer_poll_interval_minutes,
-            peer_poll_budget_minutes,
-            peer_max_prompts,
+            peer_poll_interval_minutes: _,
+            peer_poll_budget_minutes: _,
+            peer_max_prompts: _,
             settle_secs,
             join_channels,
             profile,
@@ -3584,9 +3584,6 @@ fn main() {
                 retire_orphans: *retire_orphans,
                 peer_aware: *peer_aware,
                 no_peer_aware: *no_peer_aware,
-                peer_poll_interval_minutes: *peer_poll_interval_minutes,
-                peer_poll_budget_minutes: *peer_poll_budget_minutes,
-                peer_max_prompts: *peer_max_prompts,
                 settle_secs: *settle_secs,
                 join_channels: join_channels.clone(),
                 assign: assign.clone(),
@@ -5341,57 +5338,14 @@ pub(crate) fn interactive_pane_args(
     Ok(plan.args().to_vec())
 }
 
-/// clap command signature — params map 1:1 to CLI flags (ADR-0002 CLI surface).
-#[allow(clippy::too_many_arguments)]
-const PEER_PRIME_DIRECTIVE: &str = "This is your standing contract, not a task. Do BOOT now, \
-     then wait for a [wake] line or a captain dispatch. Reply only: ready.";
-
-/// The text inside the template's first code fence; the whole template when
-/// it has none.
-fn fenced_contract(tpl: &str) -> &str {
-    let Some((_, after_open)) = tpl.split_once("```\n") else {
-        return tpl;
-    };
-    after_open
-        .split_once("\n```")
-        .map_or(after_open, |(body, _)| body)
-        .trim()
-}
-
-/// Render the peer-aware self-poll template (ADR-0001 S.9.3) with all
-/// placeholders substituted. Pure + deterministic so the injected prompt is
-/// free of literal `{placeholder}` text (bd-pattern-peer-triggered).
-///
-/// S8.3: `mail_identity` (the registered canonical name, resolved BEFORE
-/// the agent starts) is injected as "your mail identity is X" so the agent
-/// boots knowing the exact name its peers/assigns address it by.
-///
-/// bd-zq8u: the rendered output is the launch ARG — hc rejects any arg
-/// containing control characters (`arg.chars().any(char::is_control)`,
-/// hc src/app/agents.rs). The template file keeps markdown newlines for
-/// readability; the rendered string collapses them to spaces so the launch
-/// text is control-char-free. `ensure_ascii_launch_args` guards the same
-/// boundary defensively.
-fn peer_prompt_template(
-    tpl: &str,
-    name: &str,
-    mail_identity: &str,
-    poll_interval_minutes: u32,
-    poll_budget_minutes: u32,
-    max_peer_prompts: u32,
-) -> String {
-    let contract = fenced_contract(tpl);
-    let rendered = format!("{contract}\n\n{PEER_PRIME_DIRECTIVE}")
+/// Render the spawn prime: the template with its placeholders filled and
+/// every control character folded to a space. hc rejects any launch argument
+/// holding a control character, so the result is one line.
+fn peer_prompt_template(tpl: &str, name: &str, mail_identity: &str, project: &str) -> String {
+    tpl.trim()
         .replace("{name}", name)
         .replace("{mail_identity}", mail_identity)
-        .replace("{task}", "await the swarm loop's queue or help peers")
-        .replace(
-            "{poll_interval_minutes}",
-            &poll_interval_minutes.to_string(),
-        )
-        .replace("{poll_budget_minutes}", &poll_budget_minutes.to_string())
-        .replace("{max_peer_prompts}", &max_peer_prompts.to_string());
-    rendered
+        .replace("{project}", project)
         .chars()
         .map(|c| if c.is_control() { ' ' } else { c })
         .collect()
@@ -7935,9 +7889,6 @@ struct SpawnOpts {
     retire_orphans: bool,
     peer_aware: bool,
     no_peer_aware: bool,
-    peer_poll_interval_minutes: u32,
-    peer_poll_budget_minutes: u32,
-    peer_max_prompts: u32,
     settle_secs: u64,
     profile_name: Option<String>,
     profile_count: u32,
@@ -7977,9 +7928,6 @@ impl Default for SpawnOpts {
             retire_orphans: false,
             peer_aware: false,
             no_peer_aware: false,
-            peer_poll_interval_minutes: 5,
-            peer_poll_budget_minutes: 30,
-            peer_max_prompts: 3,
             settle_secs: 30,
             profile_name: None,
             profile_count: 1,
@@ -10216,30 +10164,27 @@ mod peer_encoding_tests {
         std::fs::read_to_string(&p).expect("peer-aware template readable")
     }
 
-    /// S9/bd-zq8u: the rendered peer template is ASCII-only AND free of
-    /// control characters for ALL substitution inputs — name,
-    /// mail_identity, and the three budget numbers. hc rejects any arg
-    /// with a control char (`arg.chars().any(char::is_control)`), so the
-    /// rendered launch text must pass the strict launch guard.
+    /// The rendered prime is ASCII-only and free of control characters for
+    /// every substitution input: hc rejects any launch arg with a control
+    /// character, so the text must pass the strict launch guard.
     #[test]
     fn peer_template_renders_ascii_for_all_inputs() {
         let tpl = real_template();
-        let inputs: &[(&str, &str, u32, u32, u32)] = &[
-            ("flywheel-toron-coder1", "DustySparrow", 5, 30, 3),
-            ("flywheel-hachiko-oc4", "BlueRidge", 10, 60, 5),
-            ("flywheel-xproj-gk2", "CoralFinch", 1, 1, 1),
-            ("flywheel-toron-omp", "GrayCarp", 60, 240, 0),
+        let inputs: &[(&str, &str, &str)] = &[
+            ("flywheel-toron-coder1", "DustySparrow", "toron"),
+            ("flywheel-hachiko-oc4", "BlueRidge", "hachiko"),
+            ("flywheel-xproj-gk2", "CoralFinch", "xproj"),
+            ("flywheel-toron-omp", "GrayCarp", "toron"),
         ];
-        for (name, identity, interval, budget, prompts) in inputs {
-            let rendered = peer_prompt_template(&tpl, name, identity, *interval, *budget, *prompts);
+        for (name, identity, project) in inputs {
+            let rendered = peer_prompt_template(&tpl, name, identity, project);
             assert!(
                 rendered.is_ascii(),
-                "rendered template must be ASCII for name={name} identity={identity}"
+                "ASCII for name={name} identity={identity}"
             );
             assert!(
                 !rendered.chars().any(char::is_control),
-                "rendered template must be control-char-free (hc rejects \
-                 is_control args) for name={name} identity={identity}"
+                "control-char-free for name={name} identity={identity}"
             );
             ensure_ascii_launch_args(std::slice::from_ref(&rendered))
                 .unwrap_or_else(|e| panic!("ASCII render must pass the launch guard: {e}"));
@@ -10326,72 +10271,62 @@ mod peer_encoding_tests {
         .expect("ASCII args pass");
     }
 
-    /// Toron projection has no read-state: `unread_only` is a documented
-    /// no-op. The launch template must poll by `since_ts` high-water and
-    /// must not teach unread as a working filter.
-    fn teaches_unread_filter(s: &str) -> bool {
-        s.contains("unread_only=true")
-            || s.contains("unread_only = true")
-            || s.contains("unread_only: true")
-            || s.contains("unread_only,")
-            || s.contains("(unread_only")
-    }
-
     #[test]
-    fn peer_prime_is_the_contract_not_the_document() {
+    fn peer_prime_is_one_short_line_with_the_project_and_first_command() {
         let rendered = peer_prompt_template(
             &real_template(),
             "flywheel-toron-oc4",
             "DustySparrow",
-            5,
-            30,
-            3,
+            "toron",
         );
         assert!(
-            !rendered.contains("# Peer-aware agent template"),
-            "{rendered}"
+            !rendered.contains('{'),
+            "no literal placeholder: {rendered}"
         );
-        assert!(!rendered.contains("Invariants"), "{rendered}");
-        assert!(!rendered.contains("```"), "{rendered}");
-        assert!(rendered.starts_with("OPERATING CONTRACT"), "{rendered}");
+        assert!(rendered.starts_with("MODE crew. "), "{rendered}");
         assert!(
-            rendered.ends_with(
-                "This is your standing contract, not a task. Do BOOT now, then wait for a \
-                 [wake] line or a captain dispatch. Reply only: ready."
-            ),
+            rendered.split_whitespace().count() <= 260,
+            "the prime stays short: {} words",
+            rendered.split_whitespace().count()
+        );
+        for command in [
+            "toron presence publish --project toron --as DustySparrow --state idle",
+            "toron next --project toron --as DustySparrow",
+            "toron ack <msg_key> accept --project toron --as DustySparrow",
+            "toron reserve acquire --project toron --as DustySparrow",
+        ] {
+            assert!(rendered.contains(command), "missing {command}: {rendered}");
+        }
+        assert!(
+            rendered.contains("You are flywheel-toron-oc4"),
             "{rendered}"
         );
+        assert!(rendered.contains("[wake]"), "{rendered}");
+        assert!(rendered.contains("flywheel crew done"), "{rendered}");
     }
 
     #[test]
-    fn peer_template_polls_since_ts_not_unread() {
+    fn the_shipped_prime_has_no_maintainer_notes_or_retired_mail_words() {
         let tpl = real_template();
-        assert!(
-            !teaches_unread_filter(&tpl),
-            "peer-aware template must not teach unread as a working filter"
-        );
-        assert!(
-            tpl.contains("since_ts"),
-            "peer-aware template must teach since_ts high-water"
-        );
-        assert!(
-            tpl.contains("[wake]"),
-            "ADR-0005: handler wakes on the [wake] line, not a poll timer"
-        );
-        assert!(
-            !tpl.contains("every {poll_interval_minutes} minutes\n  of idle"),
-            "ADR-0005: 5-min idle watch must not be the driver"
-        );
-        let rendered =
-            peer_prompt_template(&tpl, "flywheel-toron-coder1", "DustySparrow", 5, 30, 3);
-        assert!(
-            !teaches_unread_filter(&rendered),
-            "rendered launch prompt must not teach unread as a working filter"
-        );
-        assert!(
-            rendered.contains("since_ts"),
-            "rendered launch prompt must mention since_ts"
-        );
+        for banned in [
+            "# ",
+            "```",
+            "Invariants",
+            "--no-peer-aware",
+            "ADR",
+            "bd-",
+            "fetch_inbox",
+            "inbox --since",
+            "acknowledge_message",
+            "mark_message_read",
+            "renew_file_reservations",
+            "since_ts",
+        ] {
+            assert!(
+                !tpl.contains(banned),
+                "the shipped prime must not say {banned:?}"
+            );
+        }
     }
 }
 
@@ -12517,7 +12452,7 @@ fn arrive_maybe_bind_pane(cfg: &Config, project: &str, pin: &str) {
         }
         None => eprintln!(
             "flywheel: no REX_BLOCK and no HC_TERMINAL_ID — this session is pull-only; doorbell \
-             pushes stay digest-bound. Pull with `toron mail inbox --since last`."
+             pushes stay digest-bound. Pull with `toron next --project <p> --as <pin>`."
         ),
     }
 }
@@ -17331,8 +17266,8 @@ mod wake_identity_tests {
     /// identity — now the adj+noun PIN, not the slug.
     #[test]
     fn peer_prompt_injects_mail_identity() {
-        let tpl = "You are {name}. Your mail identity is {mail_identity}. Budget {poll_interval_minutes}/{poll_budget_minutes}/{max_peer_prompts}";
-        let out = peer_prompt_template(tpl, "flywheel-toron-oc4", "DustySparrow", 10, 60, 5);
+        let tpl = "You are {name}. Your mail identity is {mail_identity} in {project}.";
+        let out = peer_prompt_template(tpl, "flywheel-toron-oc4", "DustySparrow", "toron");
         assert!(out.contains("Your mail identity is DustySparrow"), "{out}");
         assert!(!out.contains('{'), "no literal placeholders: {out}");
     }
@@ -21279,6 +21214,7 @@ fn prime_profile_identity(
     pane_id: &str,
     name: &str,
     pin: &str,
+    project: &str,
 ) {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
     let mut ready = false;
@@ -21298,7 +21234,7 @@ fn prime_profile_identity(
             "flywheel: warn: {name} ({pane_id}) not input-ready within 15s — typing the identity prime anyway"
         );
     }
-    if let Err(e) = backend.prompt(pane_id, &doorbell::identity_prime(name, pin), None) {
+    if let Err(e) = backend.prompt(pane_id, &doorbell::identity_prime(name, pin, project), None) {
         eprintln!("flywheel: warn: identity prime for {name} ({pane_id}) failed: {e:#}");
     }
 }
@@ -22718,6 +22654,19 @@ mod integration_tests {
     #[test]
     fn seat_facing_text_has_one_mail_vocabulary_and_no_internal_ids() {
         let mut texts: Vec<(String, String)> = vec![
+            (
+                "peer prime".into(),
+                peer_prompt_template(
+                    &std::fs::read_to_string("integrations/peer-aware.md.tpl").unwrap(),
+                    "flywheel-toron-oc4",
+                    "DustySparrow",
+                    "toron",
+                ),
+            ),
+            (
+                "identity prime".into(),
+                crate::doorbell::identity_prime("flywheel-toron-oc4", "DustySparrow", "toron"),
+            ),
             (
                 "launch bootstrap".into(),
                 crate::pane_write::launch_bootstrap(crate::pane_write::Harness::Pi).to_string(),

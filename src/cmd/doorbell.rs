@@ -1310,9 +1310,9 @@ pub(crate) fn cmd_doorbell_re_inject(cfg: &Config, project: &str) -> Result<()> 
             );
             continue;
         }
-        let mut lines = vec![crate::doorbell::identity_prime(&e.name, identity)];
+        let mut lines = vec![crate::doorbell::identity_prime(&e.name, identity, project)];
         lines.push(crate::peer_prompt_template(
-            peer_tpl, &e.name, identity, 5, 30, 3,
+            peer_tpl, &e.name, identity, project,
         ));
         let mut ok = true;
         for line in lines {

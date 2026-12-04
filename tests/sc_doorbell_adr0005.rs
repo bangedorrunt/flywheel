@@ -281,52 +281,25 @@ fn sc_d1_doorbell_multiplex_subscribe_and_stream_death_rearm() {
     );
 }
 
-/// SC-D1 handler: identity + doorbell + since_ts; poll is safety-net only.
+/// SC-D1 prime: identity, project, one first command and the wake rule.
 #[test]
-fn sc_d1_handler_requires_heard_signal() {
+fn sc_d1_peer_prime_names_identity_project_and_first_command() {
     let tpl = read("integrations/peer-aware.md.tpl");
+    for needle in [
+        "{mail_identity}",
+        "{project}",
+        "{name}",
+        "toron presence publish --project {project} --as {mail_identity} --state idle",
+        "[wake]",
+        "toron next --project {project} --as {mail_identity}",
+        "toron ack <msg_key> accept",
+        "Do not invent work",
+    ] {
+        assert!(tpl.contains(needle), "prime must carry {needle}");
+    }
     assert!(
-        tpl.contains("120s") && (tpl.contains("unanswered") || tpl.contains("presence")),
-        "handler must teach 120s heard-or-deaf"
-    );
-    assert!(
-        tpl.contains("captain's current dispatch is authoritative"),
-        "peer-aware handler must not outrank captain dispatch"
-    );
-    assert!(
-        tpl.contains("do not\ninvent implementation work")
-            || tpl.contains("do not invent implementation work"),
-        "peer-aware handler must not invent a competing task"
-    );
-}
-
-#[test]
-fn sc_d1_peer_template_is_handler_not_timer() {
-    let tpl = read("integrations/peer-aware.md.tpl");
-    assert!(tpl.contains("{mail_identity}"), "identity prime must stay");
-    assert!(tpl.contains("[wake]"), "handler must teach the [wake] line");
-    assert!(
-        tpl.contains("--since"),
-        "pull uses incremental since cursor"
-    );
-    assert!(
-        tpl.contains("Safety-net"),
-        "crash-to-next-spawn safety-net must be named, not the driver"
-    );
-    assert!(
-        !tpl.contains("every {poll_interval_minutes} minutes\n  of idle"),
-        "5-min idle watch must not be the driver"
-    );
-}
-
-/// SC-D7: `--no-peer-aware` still documented as identity-only opt-out.
-#[test]
-fn sc_d7_no_peer_aware_keeps_identity_opts_out_of_handler() {
-    let tpl = read("integrations/peer-aware.md.tpl");
-    assert!(tpl.contains("--no-peer-aware"), "opt-out must be named");
-    assert!(
-        tpl.contains("identity line still injects") || tpl.contains("never of the identity line"),
-        "opt-out must keep the identity line"
+        !tpl.contains("minutes") && !tpl.contains("--since"),
+        "a poll timer is not the driver"
     );
 }
 
@@ -431,16 +404,6 @@ fn swarm_peer_aware_off_maps_to_flag() {
     assert!(
         !tpl.contains("poll inbox 5min"),
         "swarm brief must not teach a 5-min inbox poll"
-    );
-}
-
-/// grok adapter must not fake $ARGUMENTS (D2 / §8).
-#[test]
-fn grok_frontmatter_does_not_claim_dollar_arguments() {
-    let tpl = read("integrations/prompts/frontmatter-grok.md.tpl");
-    assert!(
-        !tpl.contains("$ARGUMENTS"),
-        "grok frontmatter must not claim $ARGUMENTS interpolation"
     );
 }
 

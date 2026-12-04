@@ -100,21 +100,21 @@ fn adr0010_d1_flat_digest_replaced_by_ladder() {
     let _ = DOORBELL;
 }
 
-/// D1 handler duty: fetch_inbox in rumor order, acknowledge_message /
-/// mark_message_read after handling; ID DISCIPLINE lines preserved.
+/// D1 handler duty: read with `toron next`, accept with `toron ack`; the
+/// task-id and BEAD line rules ride the prime.
 #[test]
 fn adr0010_d1_template_ack_duty_present() {
     assert!(
-        TPL.contains("fetch_inbox") || TPL.contains("inbox --since"),
-        "D1 (bd-w98c): template must teach fetch_inbox pull on doorbell"
+        TPL.contains("toron next --project {project} --as {mail_identity}"),
+        "D1 (bd-w98c): template must teach the toron next pull on a wake"
     );
     assert!(
-        TPL.contains("acknowledge_message") || TPL.contains("mark_message_read"),
-        "D1 (bd-w98c): template must teach acknowledge_message / mark_message_read (ack is the handling fact)"
+        TPL.contains("toron ack <msg_key> accept"),
+        "D1 (bd-w98c): template must teach toron ack (ack is the handling fact)"
     );
     assert!(
-        TPL.contains("ID DISCIPLINE"),
-        "D1 (bd-w98c): template must preserve the ID DISCIPLINE lines (Lane-2 shared)"
+        TPL.contains("The TASK-ID is routing only") && TPL.contains("BEAD line"),
+        "D1 (bd-w98c): template must preserve the TASK-ID and BEAD line rules"
     );
 }
 

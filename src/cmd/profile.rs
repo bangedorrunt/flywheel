@@ -411,7 +411,13 @@ pub(crate) fn cmd_profile(cfg: &Config, cmd: &ProfileCmd) -> Result<()> {
                 spec.backend
             );
             if let Some(ref pin) = mail_identity {
-                prime_profile_identity(backend.as_ref(), &info.pane_id, &agent_name, pin);
+                prime_profile_identity(
+                    backend.as_ref(),
+                    &info.pane_id,
+                    &agent_name,
+                    pin,
+                    host_project,
+                );
                 bind_pane_mail_identity(cfg, host_project, &agent_name, &info.pane_id, Some(pin));
             }
             bind_spawn_role(

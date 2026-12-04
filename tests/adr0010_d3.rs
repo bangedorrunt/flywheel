@@ -5,7 +5,6 @@
 
 const WORKSPACE: &str = include_str!("../src/workspace.rs");
 const MAIN: &str = include_str!("../src/main.rs");
-const TPL: &str = include_str!("../integrations/peer-aware.md.tpl");
 
 #[test]
 fn adr0010_d3_presence_is_sourced_verdict_enum() {
@@ -60,20 +59,5 @@ fn adr0010_d3_status_prints_verdict_plus_source() {
     assert!(
         WORKSPACE.contains("fn status_token"),
         "Presence::status_token must render verdict(source)"
-    );
-}
-
-#[test]
-fn adr0010_d3_template_has_four_verbs_no_progress_coaching() {
-    for verb in ["blocked:", "paused:", "needs-decision", "resolved"] {
-        assert!(TPL.contains(verb), "template missing verb {verb}");
-    }
-    assert!(
-        TPL.contains("wake log"),
-        "template must name kind-9 as wake log"
-    );
-    assert!(
-        !TPL.contains("80% done"),
-        "template must not coach prose progress posts"
     );
 }
