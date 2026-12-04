@@ -70,6 +70,14 @@ fn seats(bin: &str, project: &str) -> serde_json::Value {
     serde_json::from_slice(&status.stdout).expect("status JSON")
 }
 
+fn spawned_pin(doc: &serde_json::Value) -> Option<String> {
+    doc.get("seats")?
+        .as_array()?
+        .iter()
+        .find(|s| json_field(s, "role").as_deref() == Some("coder"))
+        .and_then(|s| json_field(s, "pin"))
+}
+
 fn find_seat<'a>(doc: &'a serde_json::Value, role: &str) -> Option<&'a serde_json::Value> {
     doc.get("seats")
         .and_then(serde_json::Value::as_array)?
@@ -89,6 +97,22 @@ fn find_seat<'a>(doc: &'a serde_json::Value, role: &str) -> Option<&'a serde_jso
         })
 }
 
+struct RetireSeat<'a> {
+    bin: &'a str,
+    project: &'a str,
+    pin: Option<String>,
+}
+
+impl Drop for RetireSeat<'_> {
+    fn drop(&mut self) {
+        if let Some(pin) = &self.pin {
+            let _ = Command::new(self.bin)
+                .args(["retire", pin, "--project", self.project, "--force-working"])
+                .output();
+        }
+    }
+}
+
 #[test]
 #[ignore = "gated live: FLYWHEEL_LIVE_E2E=1, run only via scripts/e2e-live-five.sh"]
 fn composed_join_dispatches_the_bound_step_to_the_live_pin() {
@@ -98,6 +122,11 @@ fn composed_join_dispatches_the_bound_step_to_the_live_pin() {
     }
     let project = live_var("FLYWHEEL_LIVE_PROJECT");
     let bin = flywheel();
+    let mut retire = RetireSeat {
+        bin: &bin,
+        project: &project,
+        pin: None,
+    };
 
     // The runner's seats are harness-named ("opencode"/"grok"), which are not
     // profile catalog entries. Spawn one real coder seat so role:coder is both
@@ -118,6 +147,7 @@ fn composed_join_dispatches_the_bound_step_to_the_live_pin() {
         ],
     );
     let spawn_log = text(&spawned);
+    retire.pin = spawned_pin(&seats(&bin, &project));
     assert!(spawned.status.success(), "spawn failed: {spawn_log}");
     let reuse = spawn_log
         .lines()

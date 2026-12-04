@@ -114,3 +114,21 @@ fn live_state_dir_defaults_to_the_flywheel_state_dir() {
         "FLYWHEEL_LIVE_STATE_DIR must default to the flywheel state dir: {line}"
     );
 }
+
+#[test]
+fn live_runner_roots_project_dirs_in_a_temp_workspace_and_checks_survivors() {
+    let runner = std::fs::read_to_string(format!("{}/scripts/e2e-live-five.sh", root()))
+        .expect("scripts/e2e-live-five.sh");
+    assert!(
+        runner.contains("export FLYWHEEL_ROOT=\"$LIVE_WORKSPACE\""),
+        "the runner must put project dirs under its temp workspace"
+    );
+    assert!(
+        runner.contains("mktemp -d \"${TMPDIR:-/tmp}/e2e-live-five-ws."),
+        "the temp workspace must come from mktemp under TMPDIR"
+    );
+    assert!(
+        runner.contains("scripts/live-survivors.sh"),
+        "teardown must run the survivor check"
+    );
+}

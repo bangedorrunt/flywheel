@@ -344,6 +344,49 @@ pub(crate) struct RexAddExtras<'a> {
     pub model: Option<&'a str>,
 }
 
+/// Throwaway (`e2e-`) seats must live under the temp dir: a seat started in
+/// the real HOME strands panes, doorbell loops and launchd units when a gate
+/// fails. Point `FLYWHEEL_ROOT` at a temp dir for live runs.
+pub(crate) fn refuse_non_temp_seat_dir(project: &str, dir: &std::path::Path) -> anyhow::Result<()> {
+    let name = std::path::Path::new(project)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(project);
+    if !name.starts_with("e2e-") || under_temp_dir(dir) {
+        return Ok(());
+    }
+    anyhow::bail!(
+        "refusing to start e2e- seat {project:?} outside a temp dir (got {}); point FLYWHEEL_ROOT at a temp dir",
+        dir.display()
+    )
+}
+
+fn under_temp_dir(dir: &std::path::Path) -> bool {
+    let tmp = std::env::temp_dir();
+    let canonical_tmp = tmp.canonicalize().ok();
+    let dir = lexically_normal(dir);
+    dir.starts_with(lexically_normal(&tmp))
+        || canonical_tmp.is_some_and(|t| {
+            dir.canonicalize()
+                .map_or_else(|_| dir.starts_with(&t), |d| d.starts_with(&t))
+        })
+}
+
+fn lexically_normal(path: &std::path::Path) -> std::path::PathBuf {
+    use std::path::Component;
+    let mut out = std::path::PathBuf::new();
+    for part in path.components() {
+        match part {
+            Component::ParentDir => {
+                out.pop();
+            }
+            Component::CurDir => {}
+            other => out.push(other),
+        }
+    }
+    out
+}
+
 pub(crate) fn cmd_add_rex(
     cfg: &Config,
     project: &str,
@@ -358,6 +401,7 @@ pub(crate) fn cmd_add_rex(
         model,
     } = extras;
     crate::check_project_spelling(project, "add")?;
+    refuse_non_temp_seat_dir(project, &crate::project_dir(cfg, project))?;
     // A mutating door must not pave over a corrupt fleet: refuse first.
     state::load_spawn_registry_strict(project).map_err(|e| anyhow!("{e}"))?;
     let plan = crate::recipe_counts(None, counts, kinds)?;
@@ -670,6 +714,7 @@ pub(crate) fn cmd_add(cfg: &Config, project: &str, opts: AddOpts) -> Result<()> 
     let request_key = request_key.as_deref();
     let join_channels = &join_channels;
     crate::check_project_spelling(project, "add")?;
+    refuse_non_temp_seat_dir(project, &crate::project_dir(cfg, project))?;
     let assign = super::spawn::parse_assign(&assign)?;
     let _ = &assign;
     // A mutating door must not pave over a corrupt fleet: refuse first.
@@ -2598,6 +2643,7 @@ fn bare_with_provider(
 
 pub(crate) fn cmd_spawn(cfg: &Config, project: &str, opts: SpawnOpts) -> Result<()> {
     check_project_spelling(project, "spawn")?;
+    refuse_non_temp_seat_dir(project, &crate::project_dir(cfg, project))?;
     let assign = super::spawn::parse_assign(&opts.assign)?;
     // A mutating door must not pave over a corrupt fleet: refuse first.
     state::load_spawn_registry_strict(project).map_err(|e| anyhow!("{e}"))?;
@@ -3719,6 +3765,7 @@ pub(crate) fn cmd_spawn_rex(
     // A mutating door must not pave over a corrupt fleet: refuse first.
     state::load_spawn_registry_strict(project).map_err(|e| anyhow!("{e}"))?;
     let dir = project_dir(cfg, project);
+    refuse_non_temp_seat_dir(project, &dir)?;
     let kind_count_escape =
         opts.counts.oc.unwrap_or(0) + opts.counts.pi.unwrap_or(0) + opts.counts.gk.unwrap_or(0) > 0
             || !opts.kinds.is_empty()
@@ -11873,5 +11920,54 @@ mod spawn_registry_merge_tests {
         )];
         let merged = merge_spawn_registry(existing, None, "rex", fresh);
         assert_eq!(panes(&merged), vec!["block:captain", "block:crew-a"]);
+    }
+}
+
+#[cfg(test)]
+mod throwaway_seat_dir_tests {
+    use super::refuse_non_temp_seat_dir;
+    use std::path::Path;
+
+    #[test]
+    fn live_projects_may_use_any_dir() {
+        refuse_non_temp_seat_dir("flywheel", Path::new("/Users/op/workspace/flywheel")).unwrap();
+    }
+
+    #[test]
+    fn throwaway_project_outside_temp_is_refused() {
+        let err = refuse_non_temp_seat_dir(
+            "e2e-killprobe",
+            Path::new("/Users/op/workspace/e2e-killprobe"),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("e2e-killprobe"), "{err}");
+        assert!(err.contains("FLYWHEEL_ROOT"), "{err}");
+    }
+
+    #[test]
+    fn throwaway_project_under_temp_is_allowed() {
+        let dir = std::env::temp_dir().join("fw-root").join("e2e-ok");
+        refuse_non_temp_seat_dir("e2e-ok", &dir).unwrap();
+    }
+
+    #[test]
+    fn parent_segments_cannot_climb_out_of_temp() {
+        let dir = std::env::temp_dir()
+            .join("..")
+            .join("home")
+            .join("e2e-escape");
+        assert!(refuse_non_temp_seat_dir("e2e-escape", &dir).is_err());
+    }
+
+    #[test]
+    fn absolute_project_path_is_judged_by_its_last_segment() {
+        assert!(
+            refuse_non_temp_seat_dir(
+                "/Users/op/workspace/e2e-abs",
+                Path::new("/Users/op/workspace/e2e-abs")
+            )
+            .is_err()
+        );
     }
 }

@@ -233,8 +233,8 @@ fn init_events_project(env: &LiveEnv) -> PathBuf {
         .map(PathBuf::from)
         .find(|path| path.file_name().and_then(|n| n.to_str()) == Some(env.project.as_str()));
     reported.unwrap_or_else(|| {
-        let home = std::env::var("HOME").expect("HOME for the workspace root");
-        PathBuf::from(home).join("workspace").join(&env.project)
+        let root = std::env::var("FLYWHEEL_ROOT").expect("FLYWHEEL_ROOT temp workspace root");
+        PathBuf::from(root).join(&env.project)
     })
 }
 

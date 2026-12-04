@@ -137,4 +137,20 @@ grep -q "launchctl bootout gui/.*/dev.flywheel.doorbell.e2e-live-five" "$TMP/shi
     || fail "the throwaway supervisor unit must be removed"
 pass "cleanup boots out and removes the throwaway doorbell unit"
 
+mkdir -p "$TMP/bin-survivor"
+printf '#!/usr/bin/env bash\n[ "$1" = list ] && echo "123 0 dev.flywheel.doorbell.e2e-live-five"\nexit 0\n' >"$TMP/bin-survivor/launchctl"
+chmod +x "$TMP/bin-survivor/launchctl"
+if surv_out="$(HOME="$TMP/home" XDG_CONFIG_HOME="$TMP/xdg/config" XDG_DATA_HOME="$TMP/xdg/data" \
+    XDG_STATE_HOME="$TMP/xdg/state" XDG_RUNTIME_DIR="$TMP/xdg/run" \
+    E2E_DRY_SHIM_LOG="$TMP/shims.log" PATH="$TMP/bin-survivor:$TMP/bin:$PATH" \
+    FLYWHEEL_LIVE_E2E=1 FLYWHEEL_LIVE_SESSION="self-session" TORON_BIN="$TMP/bin/cargo" \
+    bash "$ROOT/scripts/e2e-live-five.sh" --selftest 2>&1)"; then
+    fail "a unit still loaded after teardown must fail the run: $surv_out"
+fi
+case "$surv_out" in
+    *"survivors after teardown"*"dev.flywheel.doorbell.e2e-live-five"*) ;;
+    *) fail "the survivor check must name the leftover unit: $surv_out" ;;
+esac
+pass "a unit that outlives teardown fails the run"
+
 echo "ok"

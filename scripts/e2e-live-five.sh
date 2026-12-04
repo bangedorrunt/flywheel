@@ -4,7 +4,10 @@
 # Authoring-only companion of scripts/e2e-live.sh: `e2e-live.sh --five` execs
 # this. It creates one session, runs every tests/live_*.rs against it, prints a
 # per-test table, writes a JSON receipt under /tmp, and always tears the session
-# down (trap on EXIT/INT/TERM/HUP). Nothing is sandboxed here that the tests
+# down (trap on EXIT/INT/TERM/HUP). Project dirs live under a fresh temp
+# FLYWHEEL_ROOT, and a survivor check (scripts/live-survivors.sh) after teardown
+# fails the run and the receipt when any seat, doorbell loop, unit or rex
+# session of this run is still alive. Nothing is sandboxed here that the tests
 # need to be live — the pane IS the live thing, and `--dry-run` never touches it.
 #
 # Env it needs (all named, no ambient defaults beyond the session name):
@@ -168,6 +171,7 @@ env:      FLYWHEEL_LIVE_E2E=1
           FLYWHEEL_LIVE_PROJECT=$PROJECT
           FLYWHEEL_LIVE_AS=$AS
           TORON_BIN=${TORON_BIN:-<resolve at run time>}
+          FLYWHEEL_ROOT=<fresh temp dir, removed on exit>
 tests:    (from a clean export of the sha: $CARGO_BIN test --test <file> -- --ignored --nocapture)
 EOF
     for t in "${TESTS[@]}"; do
@@ -184,6 +188,11 @@ fi
 
 PLANE_SESSION=""
 SPAWNED_PIN=""
+LIVE_WORKSPACE="$(mktemp -d "${TMPDIR:-/tmp}/e2e-live-five-ws.XXXXXX")" || die "cannot create the temp workspace root"
+LIVE_WORKSPACE="$(cd "$LIVE_WORKSPACE" && pwd -P)"
+export FLYWHEEL_ROOT="$LIVE_WORKSPACE"
+mkdir -p "$LIVE_WORKSPACE/$PROJECT" "$LIVE_WORKSPACE/$PROJECT-events" "$LIVE_WORKSPACE/$PROJECT-matrix" \
+    "$LIVE_WORKSPACE/e2e-live-five"
 # bd-833ya: spawn installs a per-project doorbell supervisor. Retiring the
 # seats alone leaves the project registered, and the next stack install boots
 # that supervisor back up. Drop both the registration and the unit.
@@ -203,7 +212,34 @@ retire_throwaway_project() { # project
         rm -f "$HOME/.config/systemd/user/$1.service"
     fi
 }
+# Lists what this run left alive; waits briefly for kill to land first.
+survivors() {
+    local out="" attempt
+    for attempt in 1 2 3 4 5; do
+        if out="$(bash "$ROOT/scripts/live-survivors.sh" "$PROJECT" "$SESSION" "$LIVE_WORKSPACE" 2>&1)"; then
+            return 0
+        fi
+        sleep 2
+    done
+    printf '%s\n' "$out"
+    return 1
+}
+mark_receipt_survivors() { # survivor text
+    [ -f "$RECEIPT" ] || return 0
+    SURVIVORS="$1" RECEIPT_PATH="$RECEIPT" "$PYTHON_BIN" - <<'PY' || true
+import json, os
+path = os.environ["RECEIPT_PATH"]
+with open(path) as f:
+    doc = json.load(f)
+doc["survivors"] = [l for l in os.environ["SURVIVORS"].splitlines() if l]
+doc["failed"] = doc.get("failed", 0) + 1
+with open(path, "w") as f:
+    json.dump(doc, f)
+    f.write("\n")
+PY
+}
 cleanup() {
+    local rc=$? leftovers=""
     # bd-t38jb: FLYWHEEL_BIN normally lives INSIDE the export. Deleting the
     # export first made every teardown verb below "command not found" (all
     # swallowed by `|| true`), leaving registry rows and a live session.
@@ -221,9 +257,16 @@ cleanup() {
     if [ -n "$PLANE_SESSION" ] && [ "$KEEP" = 0 ]; then
         "$REX_BIN" kill "$PLANE_SESSION" >/dev/null 2>&1 || true
     fi
-    # An `if` (not `&&`) keeps cleanup's exit status 0 when a selftest has no
-    # export — otherwise the EXIT trap flips the script's exit code.
+    if [ "$KEEP" = 0 ]; then
+        if ! leftovers="$(survivors)"; then
+            printf 'e2e-live-five: survivors after teardown:\n%s\n' "$leftovers" >&2
+            mark_receipt_survivors "$leftovers"
+            [ "$rc" -ne 0 ] || rc=1
+        fi
+        if [ -n "$LIVE_WORKSPACE" ]; then rm -rf "$LIVE_WORKSPACE"; fi
+    fi
     if [ -n "${EXPORT_ROOT:-}" ]; then rm -rf "$EXPORT_ROOT"; fi
+    exit "$rc"
 }
 trap cleanup EXIT INT TERM HUP
 
