@@ -523,6 +523,12 @@ do_install() {
     done < <(installed_bins)
   fi
 
+  integration_args=(integration install --all)
+  if [ "$OPERATOR" -eq 1 ]; then
+    integration_args+=(--operator)
+  fi
+  run "$(bin_dir)/flywheel" "${integration_args[@]}" || echo "stack: integration install left stale parts (see above)" >&2
+
   if [ "$NO_RESTART" -eq 0 ]; then
     if [ "$(uname -s)" = "Darwin" ] && command -v launchctl >/dev/null 2>&1; then
       domain="gui/$(id -u)/com.doorbell.serve"

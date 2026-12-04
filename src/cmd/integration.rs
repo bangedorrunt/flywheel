@@ -21,21 +21,33 @@ pub(crate) struct IntegrationArgs {
     /// Operator escape for the fleet-mutation guard.
     #[arg(long)]
     pub(crate) operator: bool,
+    /// Treat this directory as HOME. Required to run under a temp HOME.
+    #[arg(long)]
+    pub(crate) root: Option<PathBuf>,
 }
 
 #[derive(Subcommand, Clone)]
 pub(crate) enum IntegrationCmd {
-    /// Install the owned trampoline entries.
+    /// Install the owned trampoline entries. With --all, bring every
+    /// harness present on this machine to a current state: plugin check,
+    /// toron MCP entry, slash prompts and skills, hooks.
     Install {
         #[command(flatten)]
         args: IntegrationArgs,
+        /// Every supported harness found on PATH or by its config dir.
+        #[arg(long, conflicts_with = "harness")]
+        all: bool,
+        /// toron MCP URL written to harness configs (with --all).
+        #[arg(long)]
+        url: Option<String>,
     },
     /// Remove exactly the entries install added.
     Uninstall {
         #[command(flatten)]
         args: IntegrationArgs,
     },
-    /// Report current, stale or missing per harness.
+    /// Report plugin, mcp, prompts and hooks per harness; exit 1 when any
+    /// part of a present harness is stale or missing.
     Status {
         #[command(flatten)]
         args: IntegrationArgs,
@@ -45,7 +57,7 @@ pub(crate) enum IntegrationCmd {
 impl IntegrationCmd {
     pub(crate) fn args(&self) -> &IntegrationArgs {
         match self {
-            Self::Install { args } | Self::Uninstall { args } | Self::Status { args } => args,
+            Self::Install { args, .. } | Self::Uninstall { args } | Self::Status { args } => args,
         }
     }
 }
@@ -152,12 +164,29 @@ fn read_json(path: &Path) -> Result<serde_json::Value> {
     serde_json::from_str(&raw).map_err(|e| anyhow::anyhow!("{} is not JSON: {e}", path.display()))
 }
 
+/// Copy `path` to `<path>.flywheel.bak` before its first edit. A backup that
+/// exists already holds the original and stays.
+pub(crate) fn backup_once(path: &Path) -> Result<()> {
+    if !path.is_file() {
+        return Ok(());
+    }
+    let mut name = path.as_os_str().to_owned();
+    name.push(".flywheel.bak");
+    let bak = PathBuf::from(name);
+    if !bak.exists() {
+        std::fs::copy(path, &bak)
+            .map_err(|e| anyhow::anyhow!("cannot back up {}: {e}", path.display()))?;
+    }
+    Ok(())
+}
+
 fn write_atomic(path: &Path, value: &serde_json::Value) -> Result<()> {
     if let Some(parent) = path.parent()
         && !parent.is_dir()
     {
         bail!("agent config dir {} does not exist", parent.display());
     }
+    backup_once(path)?;
     let raw = serde_json::to_string_pretty(value)?;
     let tmp = path.with_extension("flywheel.tmp");
     std::fs::write(&tmp, raw)?;
@@ -176,9 +205,87 @@ fn events_for(kind: &str) -> &'static [&'static str] {
     }
 }
 
+/// Write the trampoline entries for one hook harness; for codex also the
+/// `[features] hooks = true` flag. Returns the hooks file.
+pub(crate) fn install_hooks(kind: &str, paths: &IntegrationPaths) -> Result<PathBuf> {
+    let Some(path) = target(kind, paths) else {
+        bail!("unsupported harness: {kind}");
+    };
+    let canonical = crate::harness_registry::canonical(kind);
+    let mut config = if path.is_file() {
+        read_json(&path)?
+    } else {
+        serde_json::json!({})
+    };
+    install_entries(&mut config, &canonical, events_for(kind));
+    write_atomic(&path, &config)?;
+    if canonical == "codex" {
+        let cfg_path = codex_config(paths);
+        let raw = std::fs::read_to_string(&cfg_path).unwrap_or_default();
+        let wanted = with_codex_hooks_flag(&raw);
+        if wanted != raw {
+            backup_once(&cfg_path)?;
+            std::fs::write(&cfg_path, wanted)?;
+        }
+    }
+    Ok(path)
+}
+
+pub(crate) fn hooks_file(kind: &str, paths: &IntegrationPaths) -> Option<PathBuf> {
+    target(kind, paths)
+}
+
+/// Current only when the trampoline entries match and codex has its flag.
+pub(crate) fn hooks_state(
+    kind: &str,
+    paths: &IntegrationPaths,
+) -> Result<crate::integration::InstallStatus> {
+    use crate::integration::InstallStatus;
+    let Some(path) = target(kind, paths) else {
+        bail!("unsupported harness: {kind}");
+    };
+    let canonical = crate::harness_registry::canonical(kind);
+    let config = if path.is_file() {
+        read_json(&path)?
+    } else {
+        serde_json::Value::Null
+    };
+    let state = status_of(&config, &canonical, events_for(kind));
+    if canonical == "codex" && state == InstallStatus::Current {
+        let raw = std::fs::read_to_string(codex_config(paths)).unwrap_or_default();
+        if with_codex_hooks_flag(&raw) != raw {
+            return Ok(InstallStatus::Stale);
+        }
+    }
+    Ok(state)
+}
+
 pub fn cmd_integration(cfg: &Config, cmd: IntegrationCmd) -> Result<()> {
     let operator = cmd.args().operator;
     crate::authority::guard_fleet_mutation(cfg, None, operator, "flywheel integration")?;
+    match &cmd {
+        IntegrationCmd::Install {
+            args,
+            all: true,
+            url,
+        } => {
+            let env = crate::cmd::integration_all::env_from_process(
+                args.root.as_deref(),
+                url.as_deref(),
+            )?;
+            return crate::cmd::integration_all::print_lines(
+                crate::cmd::integration_all::install_all(&env),
+            );
+        }
+        IntegrationCmd::Status { args } => {
+            let env = crate::cmd::integration_all::env_from_process(args.root.as_deref(), None)?;
+            return crate::cmd::integration_all::print_lines(crate::cmd::integration_all::status(
+                &env,
+                &args.harness,
+            ));
+        }
+        _ => {}
+    }
     let harnesses: Vec<String> = if cmd.args().harness.is_empty() {
         vec!["claude".into(), "codex".into(), "grok".into(), "agy".into()]
     } else {
@@ -236,22 +343,7 @@ fn apply_integration(
         };
         match &cmd {
             IntegrationCmd::Install { .. } => {
-                let mut config = if path.is_file() {
-                    read_json(&path)?
-                } else {
-                    serde_json::json!({})
-                };
-                install_entries(
-                    &mut config,
-                    &crate::harness_registry::canonical(kind),
-                    events_for(kind),
-                );
-                write_atomic(&path, &config)?;
-                if crate::harness_registry::canonical(kind) == "codex" {
-                    let cfg_path = codex_config(paths);
-                    let raw = std::fs::read_to_string(&cfg_path).unwrap_or_default();
-                    std::fs::write(&cfg_path, with_codex_hooks_flag(&raw))?;
-                }
+                install_hooks(kind, paths)?;
                 println!("installed {kind} hooks at {}", path.display());
             }
             IntegrationCmd::Uninstall { .. } => {
@@ -336,7 +428,10 @@ mod tests {
             args: IntegrationArgs {
                 harness: vec![],
                 operator: false,
+                root: None,
             },
+            all: false,
+            url: None,
         };
         apply_integration(&install, &harnesses, &paths).unwrap();
         assert!(home.join(".codex/hooks.json").is_file());
@@ -368,7 +463,10 @@ mod tests {
             args: IntegrationArgs {
                 harness: vec!["codex".into()],
                 operator: false,
+                root: None,
             },
+            all: false,
+            url: None,
         };
         assert!(apply_integration(&install, &["codex".into()], &paths).is_err());
         assert!(!home.join(".codex/hooks.json").exists());
@@ -386,13 +484,17 @@ mod tests {
             args: IntegrationArgs {
                 harness: vec![],
                 operator: false,
+                root: None,
             },
+            all: false,
+            url: None,
         };
         apply_integration(&install, &harnesses, &paths).unwrap();
         let status = IntegrationCmd::Status {
             args: IntegrationArgs {
                 harness: vec![],
                 operator: false,
+                root: None,
             },
         };
         apply_integration(&status, &harnesses, &paths).unwrap();
@@ -400,6 +502,7 @@ mod tests {
             args: IntegrationArgs {
                 harness: vec![],
                 operator: false,
+                root: None,
             },
         };
         apply_integration(&uninstall, &harnesses, &paths).unwrap();
@@ -447,7 +550,10 @@ mod tests {
             args: IntegrationArgs {
                 harness: vec![],
                 operator: false,
+                root: None,
             },
+            all: false,
+            url: None,
         };
         apply_integration(&install, &harnesses, &paths).unwrap();
         for (kind, sub) in PROMPT_TARGETS {
@@ -468,7 +574,10 @@ mod tests {
             args: IntegrationArgs {
                 harness: vec!["opencode".into()],
                 operator: false,
+                root: None,
             },
+            all: false,
+            url: None,
         };
         apply_integration(&install, &["opencode".into()], &paths).unwrap();
         assert_eq!(
@@ -479,6 +588,7 @@ mod tests {
             args: IntegrationArgs {
                 harness: vec!["opencode".into()],
                 operator: false,
+                root: None,
             },
         };
         apply_integration(&status, &["opencode".into()], &paths).unwrap();

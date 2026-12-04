@@ -51,7 +51,7 @@ Conventions: `<p>` is the project slug. The full clap surface is `flywheel --hel
 | `worktree` | git worktree swarms (never on loop-owned beads) |
 | `guards`, `policy`, `safety` | Active policy guards, destructive-command policy, posture |
 | `daemon`, `serve` | Daemon lifecycle over the REST + SSE surface |
-| `integration` | Generate beads + workflow + orchestration prompts per harness kind |
+| `integration` | `install --all` wires every harness found on the machine (MCP entry, prompts, hooks); `status` reports plugin, mcp, prompts and hooks per harness and exits 1 on stale; `<kind>` generates orchestration prompts for one harness kind |
 | `config` | Configuration management |
 | `work` | bv/br pass-through work-graph surfaces |
 | `upgrade`, `tutorial` | Reinstall from source; interactive walkthrough |
