@@ -67,6 +67,8 @@ use doorbell_core::EVENTS_ACK_BOUND_US;
 const SWEEP_MARGIN: Duration = Duration::from_secs(12);
 const SEAT_SETTLE: Duration = Duration::from_secs(240);
 const RING_MARGIN: Duration = Duration::from_secs(30);
+/// How long a seat gets to open a brief after `crew prompt`; slow models need a minute.
+const BRIEF_OPEN_WAIT: Duration = Duration::from_secs(60);
 
 /// Per-run shell pins: toron pins hold one key (ADR-0037), so a hardcoded
 /// pin goes unresolvable after its first throwaway project. Minted fresh
@@ -945,7 +947,7 @@ fn crew_prompt(env: &MatrixEnv, sender: &str, pin: &str, prompt: &str) -> String
         ]),
         "flywheel crew prompt",
     );
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let deadline = Instant::now() + BRIEF_OPEN_WAIT;
     loop {
         let out = run_ok(
             Command::new(&env.flywheel_bin).args([
@@ -971,7 +973,7 @@ fn crew_prompt(env: &MatrixEnv, sender: &str, pin: &str, prompt: &str) -> String
             return id.to_string();
         }
         if Instant::now() >= deadline {
-            panic!("no open brief for {pin} within 30s of crew prompt");
+            panic!("no open brief for {pin} within {BRIEF_OPEN_WAIT:?} of crew prompt");
         }
         std::thread::sleep(Duration::from_secs(2));
     }
