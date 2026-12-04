@@ -2874,9 +2874,9 @@ pub fn run_embedded(cfg: &Config, project: &str, workspace: &str) -> anyhow::Res
             ));
         }
         Err(e) => {
-            return Err(anyhow::anyhow!(
+            return Err(anyhow::Error::new(HostExit::LeaseHeld).context(format!(
                 "flywheel doorbell: embedded refuse double-run (live lease): {e:?}"
-            ));
+            )));
         }
     };
     let exe_path = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("flywheel"));
@@ -3619,6 +3619,15 @@ async fn run_embedded_async(
             }
             ticks += 1;
             if ticks.is_multiple_of(WORKSPACE_PROBE_SECS) {
+                let owner_live = tokio::task::spawn_blocking(|| {
+                    doorbell::owner_lease_live(&config::state_dir(), doorbell_rt::lease::unix_now())
+                })
+                .await
+                .unwrap_or(false);
+                if owner_live {
+                    gone_streak = 0;
+                    continue;
+                }
                 let (cfg_p, project_p, ws_p) =
                     (probe_cfg.clone(), probe_project.clone(), probe_ws.clone());
                 let mut presence = tokio::task::spawn_blocking(move || {
@@ -3695,11 +3704,56 @@ async fn run_embedded_async(
 /// (that strands the host on dead code). Deliberate retires — pid file
 /// gone, workspace gone, daemon stop — return `Ok` and stay dead.
 fn stale_binary_exit() -> anyhow::Result<()> {
-    anyhow::bail!(
-        "flywheel doorbell: replaced binary detected — exiting nonzero so the \
-         supervisor restarts this host on the new binary (re-run the command \
-         to retire quietly instead of supervising it)"
-    )
+    Err(HostExit::StaleBinary.into())
+}
+
+/// Process exit code of a retired host (0 on `Ok`).
+pub const EXIT_RETIRED: i32 = 0;
+/// Another host holds the workspace lease.
+pub const EXIT_LEASE_HELD: i32 = 75;
+/// The binary on disk changed since this host started.
+pub const EXIT_STALE_BINARY: i32 = 76;
+
+/// Why a host child stopped other than a deliberate retire. Any other error
+/// is a crash and exits 1.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostExit {
+    LeaseHeld,
+    StaleBinary,
+}
+
+impl HostExit {
+    pub fn code(self) -> i32 {
+        match self {
+            Self::LeaseHeld => EXIT_LEASE_HELD,
+            Self::StaleBinary => EXIT_STALE_BINARY,
+        }
+    }
+}
+
+impl std::fmt::Display for HostExit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::LeaseHeld => {
+                f.write_str("flywheel doorbell: another host holds the workspace lease")
+            }
+            Self::StaleBinary => f.write_str(
+                "flywheel doorbell: replaced binary detected — exiting nonzero so the \
+                 supervisor restarts this host on the new binary (re-run the command \
+                 to retire quietly instead of supervising it)",
+            ),
+        }
+    }
+}
+
+impl std::error::Error for HostExit {}
+
+/// The exit code a `__doorbell` child reports for `result`.
+pub fn host_exit_code(result: &anyhow::Result<()>) -> i32 {
+    match result {
+        Ok(()) => EXIT_RETIRED,
+        Err(err) => err.downcast_ref::<HostExit>().map_or(1, |exit| exit.code()),
+    }
 }
 
 /// The in-process bus only fans out events published by THIS process. A toron
@@ -3817,6 +3871,46 @@ mod stale_retire_tests {
             "the host seam reads the injected clock"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn exit_codes_are_explicit() {
+        assert_eq!(super::host_exit_code(&Ok(())), 0);
+        assert_eq!(
+            super::host_exit_code(&super::stale_binary_exit()),
+            super::EXIT_STALE_BINARY
+        );
+        assert_eq!(
+            super::host_exit_code(&Err(anyhow::anyhow!("boom"))),
+            1,
+            "any other error is a crash"
+        );
+    }
+
+    #[test]
+    fn a_live_lease_elsewhere_exits_75() {
+        let _home = crate::config::test_state_home();
+        let ws = "exit-code-lease-held";
+        let now = doorbell_rt::lease::unix_now();
+        let _held = doorbell_rt::lease::acquire_lease(&crate::config::state_dir(), ws, now)
+            .expect("first claim");
+        let res = super::run_embedded(&crate::config::Config::default(), ws, ws);
+        assert_eq!(
+            super::host_exit_code(&res),
+            super::EXIT_LEASE_HELD,
+            "{res:?}"
+        );
+    }
+
+    #[test]
+    fn the_liveness_probe_yields_to_a_live_owner_lease() {
+        let src = include_str!("doorbell_host.rs");
+        let a = src.find("async fn run_embedded_async(").unwrap();
+        let tail = &src[a..a + 12000];
+        assert!(
+            tail.contains("owner_lease_live"),
+            "the child probes the plane only while the owner lease is stale"
+        );
     }
 
     #[test]

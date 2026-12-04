@@ -285,18 +285,86 @@ pub fn project_dispatchers(state_dir: &Path, project: &str) -> Vec<(String, Opti
 /// Canonical project key: a filesystem path names the same project as its
 /// directory slug (`…/workspace/chiebukuro` == `chiebukuro`), so a
 /// path-valued `--project` never starts a second dispatcher for one project
-/// (bd-1mi26). Pure and total: a bare slug is already canonical.
+/// (bd-1mi26). A bare slug is already canonical. An existing directory whose
+/// slug another directory has claimed gets a hash-suffixed key, so two
+/// projects with one folder name never share state.
 pub fn canonical_project(project: &str) -> String {
+    canonical_project_in(&crate::config::state_dir(), project)
+}
+
+/// Lease key of the machine-wide doorbell owner. Its lease lives in the same
+/// state file shape as a workspace lease.
+pub const OWNER_LEASE_WORKSPACE: &str = "__owner__";
+
+/// True while an owner holds a fresh lease: the owner then decides workspace
+/// death and a child must not probe the plane itself. No lease file, an
+/// unreadable one and a stale one all read false.
+pub fn owner_lease_live(state_dir: &Path, now_unix: u64) -> bool {
+    doorbell_rt::lease::read_lease(state_dir, OWNER_LEASE_WORKSPACE)
+        .is_some_and(|lease| !doorbell_rt::lease::lease_stale(&lease, now_unix))
+}
+
+fn project_dir_claim_file(state_dir: &Path, key: &str) -> PathBuf {
+    state_dir
+        .join("doorbell")
+        .join(format!("{key}.project-dir"))
+}
+
+/// The directory first registered for project key `key`.
+pub fn claimed_project_dir(state_dir: &Path, key: &str) -> Option<PathBuf> {
+    let raw = fs::read_to_string(project_dir_claim_file(state_dir, key)).ok()?;
+    let dir = raw.trim();
+    (!dir.is_empty()).then(|| PathBuf::from(dir))
+}
+
+/// Register `dir` as the home of project `key`. The first claim stays.
+pub fn claim_project_dir(state_dir: &Path, key: &str, dir: &Path) -> Result<()> {
+    let path = project_dir_claim_file(state_dir, key);
+    if path.exists() {
+        return Ok(());
+    }
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("project dir claim dir {}", parent.display()))?;
+    }
+    fs::write(&path, dir.to_string_lossy().as_bytes())
+        .with_context(|| format!("write project dir claim {}", path.display()))
+}
+
+/// The key a project dir gets when `claimed` already holds the plain slug
+/// for a different dir: the slug plus eight hex digits of the dir's hash.
+pub fn disambiguated_project(slug: &str, dir: &Path, claimed: Option<&Path>) -> String {
+    use sha2::{Digest, Sha256};
+    match claimed {
+        Some(owner) if owner != dir => {
+            let digest = Sha256::digest(dir.to_string_lossy().as_bytes());
+            let tag: String = digest.iter().take(4).map(|b| format!("{b:02x}")).collect();
+            format!("{slug}-{tag}")
+        }
+        _ => slug.to_string(),
+    }
+}
+
+/// [`canonical_project`] against an explicit state dir.
+pub fn canonical_project_in(state_dir: &Path, project: &str) -> String {
     let trimmed = project.trim();
     if !trimmed.contains(std::path::MAIN_SEPARATOR) && !trimmed.contains('/') {
         return trimmed.to_string();
     }
-    std::path::Path::new(trimmed)
+    let slug = std::path::Path::new(trimmed)
         .file_name()
         .and_then(|n| n.to_str())
         .map(str::to_string)
         .filter(|slug| !slug.is_empty())
-        .unwrap_or_else(|| trimmed.to_string())
+        .unwrap_or_else(|| trimmed.to_string());
+    let Ok(dir) = Path::new(trimmed).canonicalize() else {
+        return slug;
+    };
+    disambiguated_project(
+        &slug,
+        &dir,
+        claimed_project_dir(state_dir, &slug).as_deref(),
+    )
 }
 
 /// One project key for a path, a bare slug or a `flywheel-<slug>` label.
@@ -1782,7 +1850,13 @@ fn reap_detached(workspace: &str, mut child: std::process::Child) {
         });
 }
 
-fn spawn_child(exe: &Path, state_dir: &Path, project: &str, workspace: &str) -> Result<()> {
+fn spawn_child_in(
+    exe: &Path,
+    state_dir: &Path,
+    project: &str,
+    workspace: &str,
+    cwd: &Path,
+) -> Result<()> {
     let state_path = state_file(state_dir, workspace);
     let project = canonical_project(project);
     let mut cmd = Command::new(exe);
@@ -1793,6 +1867,7 @@ fn spawn_child(exe: &Path, state_dir: &Path, project: &str, workspace: &str) -> 
         "--workspace",
         workspace,
     ]);
+    cmd.current_dir(cwd);
     cmd.stdin(Stdio::null());
     // Keep the host's own diagnostics. `Stdio::null()` made a wedged or
     // crash-looping host invisible (the reason had to be reconstructed from
@@ -1862,7 +1937,19 @@ pub fn ensure_running(
     workspace: &str,
     project: &str,
 ) -> Result<LockAction> {
-    let project = &canonical_project(project);
+    let project_dir = Path::new(project.trim())
+        .canonicalize()
+        .ok()
+        .filter(|dir| dir.is_dir() && project.contains('/'));
+    let project = &canonical_project_in(state_dir, project);
+    if let Some(dir) = &project_dir {
+        let _ = claim_project_dir(state_dir, project, dir);
+    }
+    let child_cwd = project_dir
+        .or_else(|| claimed_project_dir(state_dir, project))
+        .filter(|dir| dir.is_dir())
+        .or_else(|| std::env::current_dir().ok())
+        .unwrap_or_else(|| PathBuf::from("."));
     if project_retired(state_dir, project) {
         return Err(anyhow::anyhow!(
             "doorbell: project {project} is retired — no dispatcher will be started"
@@ -1918,7 +2005,7 @@ pub fn ensure_running(
             if let Ok(_lock) = lock_state(&path) {
                 let _ = fs::remove_file(&path);
             }
-            spawn_child(exe, state_dir, project, workspace)?;
+            spawn_child_in(exe, state_dir, project, workspace, &child_cwd)?;
             Ok(action)
         }
         LockAction::Start | LockAction::Reloaded { .. } => {
@@ -1928,7 +2015,7 @@ pub fn ensure_running(
                     let _ = fs::remove_file(&path);
                 }
             }
-            spawn_child(exe, state_dir, project, workspace)?;
+            spawn_child_in(exe, state_dir, project, workspace, &child_cwd)?;
             Ok(action)
         }
     }
@@ -4898,14 +4985,14 @@ mod tests {
         permissions.set_mode(0o755);
         fs::set_permissions(&exe, permissions).expect("chmod");
 
-        spawn_child(&exe, &dir, "proj", "w1").expect("first spawn");
+        spawn_child_in(&exe, &dir, "proj", "w1", &dir).expect("first spawn");
         let first = read_state(&dir, "w1").expect("first state");
         assert_eq!(first.project.as_deref(), Some("proj"));
         assert!(first.pid.is_some_and(pid_alive));
         stop(&dir, "w1");
         assert!(read_state(&dir, "w1").is_none());
 
-        spawn_child(&exe, &dir, "proj", "w1").expect("second spawn");
+        spawn_child_in(&exe, &dir, "proj", "w1", &dir).expect("second spawn");
         let second = read_state(&dir, "w1").expect("second state");
         assert!(second.pid.is_some_and(pid_alive));
         assert_ne!(first.pid, second.pid, "respawn installs the new child pid");
@@ -6255,7 +6342,7 @@ mod bd_gefp_host_exit_tests {
             drop(f);
             std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-            spawn_child(&script, &dir, "proj", "ws").unwrap();
+            spawn_child_in(&script, &dir, "proj", "ws", &dir).unwrap();
             let pid = read_state(&dir, "ws")
                 .and_then(|s| s.pid)
                 .expect("spawn_child records its pid");
@@ -6278,6 +6365,133 @@ mod bd_gefp_host_exit_tests {
             );
             let _ = std::fs::remove_dir_all(&dir);
         }
+    }
+}
+
+#[cfg(test)]
+mod child_contract_tests {
+    use super::*;
+
+    fn scratch(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "fw-child-contract-{tag}-{}-{}",
+            std::process::id(),
+            unix_now()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir.canonicalize().unwrap()
+    }
+
+    fn lease_at(heartbeat_unix: u64) -> doorbell_rt::lease::OwnerLease {
+        doorbell_rt::lease::OwnerLease {
+            pid: std::process::id(),
+            boot_id: doorbell_rt::lease::boot_id(),
+            host: doorbell_rt::lease::host_name(),
+            started_unix: heartbeat_unix,
+            heartbeat_unix,
+            process_start_unix: doorbell_rt::lease::process_start_unix(std::process::id())
+                .unwrap_or(1),
+            kind: None,
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_child_starts_in_the_project_dir() {
+        use std::io::Write as _;
+        use std::os::unix::fs::PermissionsExt as _;
+        let state = scratch("cwd-state");
+        let project_dir = scratch("cwd-project");
+        let out = state.join("pwd.txt");
+        let script = state.join("child.sh");
+        let mut f = fs::File::create(&script).unwrap();
+        writeln!(f, "#!/bin/sh\npwd -P > '{}'", out.display()).unwrap();
+        drop(f);
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+
+        spawn_child_in(&script, &state, "proj", "ws", &project_dir).unwrap();
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !out.exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let seen = fs::read_to_string(&out).expect("child wrote its cwd");
+        assert_eq!(seen.trim(), project_dir.to_str().unwrap());
+        let _ = fs::remove_dir_all(&state);
+        let _ = fs::remove_dir_all(&project_dir);
+    }
+
+    #[test]
+    fn two_projects_with_one_folder_name_keep_two_keys() {
+        let state = scratch("collide-state");
+        let root = scratch("collide-root");
+        let a = root.join("a/proj");
+        let b = root.join("b/proj");
+        fs::create_dir_all(&a).unwrap();
+        fs::create_dir_all(&b).unwrap();
+        let a = a.canonicalize().unwrap();
+        let b = b.canonicalize().unwrap();
+
+        assert_eq!(canonical_project_in(&state, a.to_str().unwrap()), "proj");
+        claim_project_dir(&state, "proj", &a).unwrap();
+
+        let key_a = canonical_project_in(&state, a.to_str().unwrap());
+        let key_b = canonical_project_in(&state, b.to_str().unwrap());
+        assert_eq!(key_a, "proj", "the claimant keeps the bare slug");
+        assert_ne!(
+            key_b, key_a,
+            "a second dir of the same name must not share state"
+        );
+        assert!(key_b.starts_with("proj-"), "{key_b}");
+        assert_eq!(
+            key_b,
+            canonical_project_in(&state, b.to_str().unwrap()),
+            "the key is stable"
+        );
+        assert_eq!(canonical_project_in(&state, "proj"), "proj");
+        let _ = fs::remove_dir_all(&state);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_claim_keeps_its_first_dir() {
+        let state = scratch("claim-state");
+        let first = scratch("claim-first");
+        let second = scratch("claim-second");
+        claim_project_dir(&state, "proj", &first).unwrap();
+        claim_project_dir(&state, "proj", &second).unwrap();
+        assert_eq!(claimed_project_dir(&state, "proj"), Some(first.clone()));
+        assert_eq!(claimed_project_dir(&state, "other"), None);
+        let _ = fs::remove_dir_all(&state);
+        let _ = fs::remove_dir_all(&first);
+        let _ = fs::remove_dir_all(&second);
+    }
+
+    #[test]
+    fn no_owner_lease_reads_not_live() {
+        let state = scratch("owner-none");
+        assert!(!owner_lease_live(&state, unix_now()));
+        let _ = fs::remove_dir_all(&state);
+    }
+
+    #[test]
+    fn a_fresh_owner_lease_reads_live_and_an_old_one_stale() {
+        let state = scratch("owner-fresh");
+        let now = unix_now();
+        let path = doorbell_rt::lease::state_file(&state, OWNER_LEASE_WORKSPACE);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        write_lease_file(&path, &lease_at(now));
+        assert!(owner_lease_live(&state, now), "fresh heartbeat is live");
+        write_lease_file(&path, &lease_at(now - 200));
+        assert!(!owner_lease_live(&state, now), "an old heartbeat is stale");
+        let _ = fs::remove_dir_all(&state);
+    }
+
+    fn write_lease_file(path: &Path, lease: &doorbell_rt::lease::OwnerLease) {
+        let body = serde_json::json!({ "lease": lease });
+        fs::write(path, serde_json::to_vec(&body).unwrap()).unwrap();
     }
 }
 

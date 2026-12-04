@@ -1377,7 +1377,16 @@ pub(crate) fn cmd_internal_doorbell(
             Ok(())
         }
         crate::doorbell::DoorbellHost::Embedded => {
-            crate::doorbell_host::run_embedded(cfg, project, workspace)
+            let result = crate::doorbell_host::run_embedded(cfg, project, workspace);
+            match crate::doorbell_host::host_exit_code(&result) {
+                0 | 1 => result,
+                code => {
+                    if let Err(err) = &result {
+                        eprintln!("{err:#}");
+                    }
+                    std::process::exit(code)
+                }
+            }
         }
     }
 }
@@ -4035,7 +4044,7 @@ mod doorbell_canonical_project_tests {
     #[test]
     fn spawn_child_carries_the_slug() {
         let src = include_str!("../doorbell.rs");
-        let at = src.find("fn spawn_child(").expect("spawn_child");
+        let at = src.find("fn spawn_child_in(").expect("spawn_child_in");
         let body = &src[at..];
         let end = body.find("\n}\n").expect("body end");
         assert!(
