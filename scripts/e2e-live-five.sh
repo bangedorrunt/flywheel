@@ -390,6 +390,7 @@ done
         "$STAMP" "$PROVEN_SHA"
     printf '"session":"%s","block":"%s","pin":"%s","project":"%s","as":"%s",' \
         "$SESSION" "$BLOCK" "$PIN" "$PROJECT" "$AS"
+    printf '"notes":["bd-2tv30: grok parked (no sign-in on this box); S12 uses another daemon-pump harness when installed, else skips with a printed reason. Undo: drop grok from PARKED_PUMP_HARNESSES in tests/live_pump_and_restart.rs once grok login works."],'
     printf '"passed":%d,"failed":%d,"results":[%s]}\n' \
         "$passed" "$failed" "${results%,}"
 } >"$RECEIPT"

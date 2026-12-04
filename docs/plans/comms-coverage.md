@@ -15,7 +15,7 @@ Goal: every swarm message reaches its pin through MCP Events first, with the doo
 | S9 | Every wake has unread mail behind it; receipts never wake | none | live_comms_matrix s9_rings_have_mail_and_receipts_silent (unit cbc44a17) | none | partial: live leg gated (bd-dhx1s) |
 | S10 | Pins stay unique: add never reuses a live pin, crew arrive never takes the captain seat | n/a | live_comms_matrix s10_add_mints_fresh_pin_and_arrive_keeps_alias; unit only (35c40bd1, 56d79ad5) | none | partial: live leg gated (bd-dhx1s) |
 | S11 | Daemon restart keeps queued wakes | none live | none live | WakeClaim, journals | partial |
-| S12 | Daemon-pump harnesses (codex, grok, gemini) get mail | none live | live_codex_hooks covers stop hook only | none | gap |
+| S12 | Daemon-pump harnesses (codex, gemini; grok parked bd-2tv30, no sign-in) get mail | none live | live_codex_hooks covers stop hook only | none | gap (undo park: drop "grok" from PARKED_PUMP_HARNESSES in tests/live_pump_and_restart.rs once `grok login` works) |
 | S13 | Webhook delivery | conformance untestable (bd-qo7x7, parked) | e2e-doorbell-webhook.sh stale: needs the retired doorbell binary | none | revise: bd-jxjbr |
 | S14 | Plane parity: spawn, send, steer, recover, kill | n/a | e2e-plane-parity failed 2026-12-03, step unknown | none | investigate: bd-jxjbr |
 | S15 | Self-pull never redelivered after a client restart | live_comms_matrix s15 (delivery log zero repeats) | n/a (plugin-side) | SeenIds | partial: bd-v2csf (leg added; product fix pending the live signal) |
