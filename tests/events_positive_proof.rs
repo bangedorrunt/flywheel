@@ -181,6 +181,7 @@ fn plugin_delivery_verifier_accepts_positive_records_and_rejects_missing_or_fail
 
         let ok = sandbox
             .command(flywheel_bin())
+            .env("PATH", sandbox.path_env())
             .args(["__events-verify-delivery", "--plugin", plugin, "--seat-dir"])
             .arg(&seat)
             .output()
@@ -193,6 +194,7 @@ fn plugin_delivery_verifier_accepts_positive_records_and_rejects_missing_or_fail
 
         let fail = sandbox
             .command(flywheel_bin())
+            .env("PATH", sandbox.path_env())
             .args(["__events-verify-delivery", "--plugin", plugin, "--seat-dir"])
             .arg(&seat)
             .args(["--require-cursor"])
@@ -206,6 +208,7 @@ fn plugin_delivery_verifier_accepts_positive_records_and_rejects_missing_or_fail
         write_cursors(&seat, "142");
         let ok2 = sandbox
             .command(flywheel_bin())
+            .env("PATH", sandbox.path_env())
             .args(["__events-verify-delivery", "--plugin", plugin, "--seat-dir"])
             .arg(&seat)
             .args(["--require-cursor"])
@@ -221,6 +224,7 @@ fn plugin_delivery_verifier_accepts_positive_records_and_rejects_missing_or_fail
         std::fs::remove_file(seat.join("state/load-marker.json")).unwrap();
         let miss = sandbox
             .command(flywheel_bin())
+            .env("PATH", sandbox.path_env())
             .args(["__events-verify-delivery", "--plugin", plugin, "--seat-dir"])
             .arg(&seat)
             .output()
@@ -302,6 +306,7 @@ fn plugin_delivery_verifier_reads_adapter_store_sublayouts_and_v1_cursor_objects
         }
         let out = sandbox
             .command(flywheel_bin())
+            .env("PATH", sandbox.path_env())
             .args(["__events-verify-delivery", "--plugin", plugin, "--seat-dir"])
             .arg(&seat)
             .args(["--require-cursor"])
@@ -354,6 +359,7 @@ fn plugin_delivery_verifier_reads_nested_store_layout() {
     .unwrap();
     let out = sandbox
         .command(flywheel_bin())
+        .env("PATH", sandbox.path_env())
         .args([
             "__events-verify-delivery",
             "--plugin",
@@ -411,6 +417,7 @@ fn plugin_delivery_verifier_rejects_store_marker_pointing_outside_the_seat() {
     .unwrap();
     let out = sandbox
         .command(flywheel_bin())
+        .env("PATH", sandbox.path_env())
         .args([
             "__events-verify-delivery",
             "--plugin",
@@ -458,6 +465,7 @@ fn delivery_replay_counting_uses_the_kill_point_and_a_delivery_log() {
         std::fs::write(&log, rows).unwrap();
         let out = sandbox
             .command(flywheel_bin())
+            .env("PATH", sandbox.path_env())
             .args([
                 "__events-verify-delivery",
                 "--plugin",
