@@ -239,7 +239,7 @@ fn opencode_palette_open(tail: &str) -> bool {
 
 /// Classifies a screen structurally when the registry recorded no harness.
 pub fn input_line_for_unknown_harness(tail: &str, last_typed: Option<&str>) -> InputLine {
-    for harness in ["opencode", "claude", "gemini", "pi"] {
+    for harness in ["opencode", "claude", "pi"] {
         let line = input_line_for(harness, tail, last_typed);
         if line != InputLine::Unknown {
             return line;
@@ -261,21 +261,18 @@ pub fn input_line_for(harness: &str, tail: &str, last_typed: Option<&str>) -> In
     let content: Option<String> = match harness.as_str() {
         "opencode" => marker_box(tail, "┃", &is_input_footer),
         "claude" => marker_box(tail, "❯", &|_| false),
-        "gemini" => marker_box(tail, "│", &|text| !text.starts_with('>')),
         "pi" => pi_box(tail),
         _ => return InputLine::Unknown,
     };
     let placeholders: &[&str] = match harness.as_str() {
         "opencode" => &["Ask anything…", "Ask anything..."],
         "claude" => &["Try \""],
-        "gemini" => &["Type your message"],
         _ => &[],
     };
     let Some(content) = content else {
         return InputLine::Unknown;
     };
-    // gemini prefixes the content with `>` inside the box.
-    let content = content.trim_start_matches('>').trim();
+    let content = content.trim();
     if content.is_empty()
         || placeholders.iter().any(|p| content.starts_with(p))
         || last_typed.is_some_and(|typed| !typed.is_empty() && content == typed.trim())

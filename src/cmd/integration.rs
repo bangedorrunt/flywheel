@@ -113,7 +113,7 @@ fn grok_hooks(p: &IntegrationPaths) -> PathBuf {
     p.home.join(".grok/hooks/flywheel.json")
 }
 
-fn gemini_hooks(p: &IntegrationPaths) -> PathBuf {
+fn agy_hooks(p: &IntegrationPaths) -> PathBuf {
     p.home.join(".gemini/config/hooks.json")
 }
 
@@ -141,7 +141,7 @@ fn target(kind: &str, p: &IntegrationPaths) -> Option<PathBuf> {
         "claude" => None,
         "codex" => Some(codex_hooks(p)),
         "grok" => Some(grok_hooks(p)),
-        "antigravity" | "gemini" => Some(gemini_hooks(p)),
+        "antigravity" => Some(agy_hooks(p)),
         _ => None,
     }
 }
@@ -180,12 +180,7 @@ pub fn cmd_integration(cfg: &Config, cmd: IntegrationCmd) -> Result<()> {
     let operator = cmd.args().operator;
     crate::authority::guard_fleet_mutation(cfg, None, operator, "flywheel integration")?;
     let harnesses: Vec<String> = if cmd.args().harness.is_empty() {
-        vec![
-            "claude".into(),
-            "codex".into(),
-            "grok".into(),
-            "gemini".into(),
-        ]
+        vec!["claude".into(), "codex".into(), "grok".into(), "agy".into()]
     } else {
         cmd.args().harness.clone()
     };
@@ -229,6 +224,12 @@ fn apply_integration(
                 }
             }
             continue;
+        }
+        // A retired harness fails fast pointing at its successor (bd-xswbw).
+        if let Some(next) = crate::harness_registry::retired_harness(kind) {
+            anyhow::bail!(
+                "unsupported harness: {kind} is retired; agy replaced it — use `--harness {next}` instead"
+            );
         }
         let Some(path) = target(kind, paths) else {
             bail!("unsupported harness: {kind}");
@@ -330,7 +331,7 @@ mod tests {
         for dir in [".codex", ".grok/hooks", ".gemini/config"] {
             std::fs::create_dir_all(home.join(dir)).unwrap();
         }
-        let harnesses = vec!["codex".into(), "grok".into(), "gemini".into()];
+        let harnesses = vec!["codex".into(), "grok".into(), "agy".into()];
         let install = IntegrationCmd::Install {
             args: IntegrationArgs {
                 harness: vec![],
@@ -441,7 +442,7 @@ mod tests {
         ] {
             std::fs::create_dir_all(home.join(dir)).unwrap();
         }
-        let harnesses = vec!["codex".into(), "grok".into(), "gemini".into()];
+        let harnesses = vec!["codex".into(), "grok".into(), "agy".into()];
         let install = IntegrationCmd::Install {
             args: IntegrationArgs {
                 harness: vec![],

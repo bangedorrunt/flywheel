@@ -5033,6 +5033,19 @@ pub(crate) fn prefer_kind(
     prefs: &crate::preferences::PreferenceSet,
     project: &str,
 ) -> Result<String> {
+    let kind = prefer_kind_inner(cfg, item, catalog, registry, prefs, project)?;
+    crate::harness_registry::refuse_retired_harness("--kind", &kind)?;
+    Ok(kind)
+}
+
+fn prefer_kind_inner(
+    cfg: &Config,
+    item: &SpawnItem,
+    catalog: &profile::ProfileCatalog,
+    registry: &models::ModelRegistry,
+    prefs: &crate::preferences::PreferenceSet,
+    project: &str,
+) -> Result<String> {
     if item.profile.is_some() {
         if let Some(k) = item.kind.as_deref().filter(|k| !k.is_empty()) {
             return Ok(k.to_string());
@@ -5054,6 +5067,17 @@ pub(crate) fn prefer_kind(
 }
 
 fn spawn_item_kind(
+    cfg: &Config,
+    item: &SpawnItem,
+    catalog: &profile::ProfileCatalog,
+    registry: &models::ModelRegistry,
+) -> Result<String> {
+    let kind = spawn_item_kind_inner(cfg, item, catalog, registry)?;
+    crate::harness_registry::refuse_retired_harness("--kind", &kind)?;
+    Ok(kind)
+}
+
+fn spawn_item_kind_inner(
     cfg: &Config,
     item: &SpawnItem,
     catalog: &profile::ProfileCatalog,

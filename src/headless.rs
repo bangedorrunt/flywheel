@@ -40,7 +40,7 @@ pub struct HarnessOutcome {
 ///
 /// Which harnesses degrade effort LOUDLY (no native effort flag): everything
 /// except the harnesses with one. pi wires `--thinking`, grok wires
-/// `--reasoning-effort`, agy wires `--effort`; opencode, gemini, fx, claude,
+/// `--reasoning-effort`, agy wires `--effort`; opencode, fx, claude,
 /// codex (and unknown harnesses) emit nothing, so the stderr warning fires.
 pub fn effort_degraded(harness: &str) -> bool {
     crate::harness_registry::spec(&crate::harness_registry::canonical(harness))
@@ -105,7 +105,7 @@ pub enum ModeDelivery {
 }
 
 /// Mode argv for `mode: read-only` (verified `grok --help`, `agy --help`,
-/// `pi --help --tools`, `gemini --help`, `opencode run --help`).
+/// `pi --help --tools`, `opencode run --help`).
 /// `workspace-write` and `isolated` emit nothing today (degraded).
 #[must_use]
 pub fn mode_launch_args(harness: &str, mode: &str) -> (Vec<String>, ModeDelivery) {
@@ -700,18 +700,13 @@ mod tests {
 
     /// ADR-0022 phase 2a (bd-adapters-model-effort-ptgf7): the adapter rows.
     /// grok delivers effort via `--reasoning-effort` (verified `grok --help`);
-    /// gemini takes `-m` (verified `gemini --help`); agy takes `--model` +
-    /// `--effort` (verified `agy --help`: low|medium|high|xhigh|max).
-    /// fx/claude/codex stay flag-less by policy.
+    /// agy takes `--model` + `--effort` (verified `agy --help`:
+    /// low|medium|high|xhigh|max). fx/claude/codex stay flag-less by policy.
     #[test]
     fn phase2a_adapter_rows_deliver_model_and_effort() {
         assert_eq!(
             model_args("grok", "grok-4", Some("high")),
             vec!["-m", "grok-4", "--reasoning-effort", "high"]
-        );
-        assert_eq!(
-            model_args("gemini", "gemini-2.5-pro", None),
-            vec!["-m", "gemini-2.5-pro"]
         );
         assert_eq!(
             model_args("agy", "agy/some-model", Some("high")),
@@ -734,7 +729,7 @@ mod tests {
         );
         assert!(model_args("claude", "x", None).is_empty());
         assert!(model_args("codex", "x", None).is_empty());
-        for h in ["opencode", "gemini", "fx", "claude", "codex"] {
+        for h in ["opencode", "fx", "claude", "codex"] {
             assert!(effort_degraded(h), "{h} has no effort flag");
         }
         for h in ["pi", "grok", "agy", "antigravity", "ag"] {
@@ -777,14 +772,6 @@ mod tests {
             );
             assert_eq!(delivery, ModeDelivery::Honored, "{harness}");
         }
-        let (args, delivery) = mode_launch_args("gemini", "read-only");
-        assert_eq!(args, vec!["--approval-mode", "default"]);
-        assert_eq!(
-            delivery,
-            ModeDelivery::Degraded {
-                reason: "approval-gated, not enforced".to_string()
-            }
-        );
         for harness in ["fx", "claude", "codex"] {
             let (args, delivery) = mode_launch_args(harness, "read-only");
             assert!(args.is_empty(), "{harness}: no read-only flag");
@@ -1042,17 +1029,6 @@ mod tests {
         );
         assert_eq!(argv, s(&["opencode", "run", "--agent", "plan", "PROMPT"]));
         assert!(warn.is_none(), "honored mode stays quiet");
-        let (argv, warn) = apply_mode_argv(
-            s(&["gemini", "PROMPT"]),
-            "gemini",
-            Some("read-only"),
-            "PROMPT",
-        );
-        assert_eq!(argv, s(&["gemini", "--approval-mode", "default", "PROMPT"]));
-        assert!(
-            warn.is_some_and(|w| w.contains("gemini")),
-            "degraded mode warns naming the harness"
-        );
         let (argv, warn) = apply_mode_argv(s(&["fx", "PROMPT"]), "fx", Some("read-only"), "PROMPT");
         assert_eq!(argv, s(&["fx", "PROMPT"]), "no flag: argv untouched");
         assert!(warn.is_some(), "no flag still warns, never silent");

@@ -967,7 +967,7 @@ pub fn pane_process_info(c: &Client, pane_id: &str) -> Result<PaneProcessInfo> {
 pub fn kind_process_names(kind: &str) -> &'static [&'static str] {
     match kind {
         "opencode" => &["opencode"],
-        "pi" => &["pi", "gemini"],
+        "pi" => &["pi"],
         "grok" => &["grok", "grok-build"],
         _ => &[],
     }

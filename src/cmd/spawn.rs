@@ -192,6 +192,20 @@ fn plan_includes_grok(
             .any(|(short, n)| *n > 0 && resolve(short) == "grok")
 }
 
+/// Refuse a retired harness anywhere a plan names one (bd-xswbw): `--kind
+/// gemini` (or `gm`, or a custom kinds mapping that resolves to it) fails
+/// here instead of launching the retired binary.
+pub(crate) fn refuse_retired_plan(
+    kinds: &[(String, u32)],
+    resolve: impl Fn(&str) -> String,
+) -> Result<()> {
+    for (short, _) in kinds {
+        crate::harness_registry::refuse_retired_harness("--kind", short)?;
+        crate::harness_registry::refuse_retired_harness("--kind", &resolve(short))?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod grok_auth_tests {
     use super::GrokAuthRefusal;
@@ -255,6 +269,32 @@ mod grok_auth_tests {
             |s| { if s == "gk" { "grok".into() } else { s.into() } }
         ));
         assert!(!plan_includes_grok(&counts(None), &[("oc".into(), 1)], id));
+    }
+}
+
+#[cfg(test)]
+mod retired_harness_tests {
+    use super::refuse_retired_plan;
+
+    #[test]
+    fn retired_kind_refuses_with_the_successor() {
+        let id = |s: &str| s.to_string();
+        let err = refuse_retired_plan(&[("gemini".into(), 1)], id).expect_err("gemini is retired");
+        let msg = format!("{err:#}");
+        assert!(msg.contains("gemini"), "names the retired harness: {msg}");
+        assert!(msg.contains("agy"), "points at the successor: {msg}");
+        let err = refuse_retired_plan(&[("gm".into(), 1)], id).expect_err("gm is retired");
+        assert!(format!("{err:#}").contains("agy"));
+        assert!(refuse_retired_plan(&[("oc".into(), 1)], id).is_ok());
+        assert!(refuse_retired_plan(&[("grok".into(), 1)], id).is_ok());
+        assert!(refuse_retired_plan(&[], id).is_ok());
+    }
+
+    #[test]
+    fn custom_kinds_mapping_to_gemini_refuses() {
+        let err = refuse_retired_plan(&[("x".into(), 1)], |_| "gemini".to_string())
+            .expect_err("a custom mapping onto gemini is still gemini");
+        assert!(format!("{err:#}").contains("agy"));
     }
 }
 #[cfg(test)]
@@ -639,6 +679,8 @@ pub(crate) fn cmd_add(cfg: &Config, project: &str, opts: AddOpts) -> Result<()> 
     if plan_includes_grok(counts, kinds, |s| cfg.resolve_kind(s)) {
         check_grok_auth("grok").map_err(|e| anyhow!("{e}"))?;
     }
+    // Retired harnesses never reach a pane (bd-xswbw).
+    refuse_retired_plan(kinds, |s| cfg.resolve_kind(s))?;
     // One plane resolution for the whole door, with spawn's guard: a typo'd
     // backend refuses before any side effect (the hc arm below dials the
     // socket directly, bypassing the factory), and an explicit rex pin with no
@@ -2623,6 +2665,14 @@ projects available: {}",
         Err(_e) if opts.profile_name.is_some() => Vec::new(),
         Err(e) => return Err(e),
     };
+    // Retired harnesses never reach a pane (bd-xswbw).
+    refuse_retired_plan(
+        &plan
+            .iter()
+            .map(|(s, n)| (s.clone(), *n))
+            .collect::<Vec<_>>(),
+        |s| cfg.resolve_kind(s),
+    )?;
     let catalog = profile::ProfileCatalog::load()?;
     let model_reg = models::ModelRegistry::load_routing()?;
     let profile_plan = match opts.profile_name.as_deref() {
@@ -3683,6 +3733,14 @@ pub(crate) fn cmd_spawn_rex(
         Err(_e) if opts.profile_name.is_some() => Vec::new(),
         Err(e) => return Err(e),
     };
+    // Retired harnesses never reach a pane (bd-xswbw).
+    refuse_retired_plan(
+        &plan
+            .iter()
+            .map(|(s, n)| (s.clone(), *n))
+            .collect::<Vec<_>>(),
+        |s| cfg.resolve_kind(s),
+    )?;
     let catalog = profile::ProfileCatalog::load()?;
     let model_reg = models::ModelRegistry::load_routing()?;
     let profile_plan = match opts.profile_name.as_deref() {
@@ -4697,7 +4755,7 @@ mod spawn_profile_plan_tests {
             "opencode",
             "oc",
             "pi",
-            "gemini",
+            "agy",
             "antigravity",
             "grok",
             "codex",
@@ -4718,7 +4776,7 @@ mod spawn_profile_plan_tests {
         }
     }
 
-    /// bd-rrlo2: spawning a pi, opencode and gemini seat mints a 0600 token
+    /// bd-rrlo2: spawning a pi, opencode and agy seat mints a 0600 token
     /// file plus a journal row without plaintext; a second pass reuses the
     /// file, and an expired token rotates. A skipped mint leaves nothing.
     #[test]
@@ -4734,7 +4792,7 @@ mod spawn_profile_plan_tests {
         for (kind, pin) in [
             ("pi", "PiSeat"),
             ("opencode", "OpencodeSeat"),
-            ("gemini", "GemSeat"),
+            ("agy", "AgySeat"),
             ("claude", "ClaudeSeat"),
         ] {
             if !crate::harness_registry::has_events_door(kind) {
@@ -4785,20 +4843,6 @@ mod spawn_profile_plan_tests {
         let outcome =
             super::ensure_seat_events_token(&cli, &state, "demo", "PiSeat", late).expect("rotate");
         assert_eq!(outcome, super::SeatTokenOutcome::Rotated);
-        // The pump sees the minted seats under the default config.
-        let seats = [
-            ("pi", "PiSeat"),
-            ("opencode", "OpencodeSeat"),
-            ("gemini", "GemSeat"),
-            ("claude", "ClaudeSeat"),
-            ("fx", "FxSeat"),
-        ]
-        .into_iter()
-        .map(|(harness, pin)| {
-            let token = crate::events_tokens::token_path(&state, "demo", pin).is_file();
-            (harness.to_string(), Some(pin.to_string()), token)
-        })
-        .collect::<Vec<_>>();
         let enabled = crate::config::Config::default().doorbell_toron_events_in(&state);
         assert!(enabled, "minted tokens switch the default pump on");
         assert!(
@@ -4809,9 +4853,12 @@ mod spawn_profile_plan_tests {
             !crate::events_tokens::token_path(&state, "demo", "FxSeat").is_file(),
             "a registered no-door harness keeps no token file"
         );
+        // The pump covers the no-door seat once its token exists. grok stays
+        // the daemon-pump witness (agy rides its own plugin, not the pump).
+        let seats = vec![("grok".to_string(), Some("GrokSeat".to_string()), true)];
         assert_eq!(
             crate::events_source::seats_to_pump(enabled, &seats),
-            vec!["GemSeat".to_string()],
+            vec!["GrokSeat".to_string()],
             "the pump covers the no-door seat once its token exists (pi/opencode ride their own config)"
         );
     }
@@ -8911,9 +8958,9 @@ mod plan_gate_tests {
         let mut plan = Plan::new("swarm");
         plan.seats.push(seat_with_model(
             "coder",
-            "gemini",
+            "agy",
             Some(field(
-                "gemini-2.5-pro",
+                "agy/some-model",
                 Provenance::User,
                 FieldStatus::Blocked {
                     remedy: "pick another harness".into(),
@@ -8971,9 +9018,9 @@ mod plan_gate_tests {
         let mut plan = Plan::new("swarm");
         plan.seats.push(seat_with_model(
             "coder",
-            "gemini",
+            "agy",
             Some(field(
-                "gemini-2.5-pro",
+                "agy/some-model",
                 Provenance::User,
                 FieldStatus::Blocked {
                     remedy: "pick another harness".into(),
@@ -9751,7 +9798,7 @@ mod resolver_property_tests {
         "claude",
         "fx",
         "antigravity",
-        "gemini",
+        "agy",
     ];
 
     fn herm_registry(with_slot: bool) -> crate::models::ModelRegistry {
@@ -10557,7 +10604,7 @@ mod acceptance1_harness_pair {
     fn registry() -> crate::models::ModelRegistry {
         use crate::models::ModelEntry;
         let mut models = BTreeMap::new();
-        models.insert("gemini/gemini-2.5-pro".to_string(), ModelEntry::default());
+        models.insert("agy/some-model".to_string(), ModelEntry::default());
         crate::models::ModelRegistry {
             models,
             slots: BTreeMap::new(),
@@ -10567,17 +10614,17 @@ mod acceptance1_harness_pair {
     }
 
     /// ADR-0022 acceptance 1 (bd-6setu.10): one explicit-model ask is honored on
-    /// gemini, whose launch argv carries it, and BLOCKED on fx, which has no model
+    /// agy, whose launch argv carries it, and BLOCKED on fx, which has no model
     /// flag at all. The plan says which is which; the argv is read from the
     /// launcher, not from the status.
     #[test]
-    fn acceptance1_gemini_honored_fx_blocked() {
+    fn acceptance1_agy_honored_fx_blocked() {
         let cfg = crate::config::Config::default();
         let catalog = crate::profile::ProfileCatalog::default();
         let prefs = crate::preferences::PreferenceSet::new();
         let reg = registry();
 
-        let items = spawn_items_from_plan(vec![("gemini".to_string(), 1)], None);
+        let items = spawn_items_from_plan(vec![("agy".to_string(), 1)], None);
         let plan = build_dry_run_plan(
             &cfg,
             &catalog,
@@ -10586,27 +10633,27 @@ mod acceptance1_harness_pair {
             "test",
             PlanAsk {
                 items: &items,
-                bare_model: "gemini-2.5-pro",
+                bare_model: "agy/some-model",
                 bare_provider: "",
                 overrides: &BTreeMap::new(),
             },
         )
-        .expect("gemini plan builds");
+        .expect("agy plan builds");
         let field = plan.seats[0].model.as_ref().expect("model field");
         assert_eq!(
             field.status,
             crate::swarm_plan::FieldStatus::Honored,
-            "gemini honours an explicit model: {field:?}"
+            "agy honours an explicit model: {field:?}"
         );
         // A pane seat launches through interactive_model_plan, not the raw
         // headless argv helper. Both resolve to the same argv today; asserting
-        // on the launcher keeps this witness on the path a gemini seat uses.
-        let launch = crate::headless::interactive_model_plan("gemini", "gemini-2.5-pro", None);
+        // on the launcher keeps this witness on the path an agy seat uses.
+        let launch = crate::headless::interactive_model_plan("agy", "agy/some-model", None);
         let args = launch.args();
         assert!(
             args.windows(2)
-                .any(|w| w[0] == "-m" && w[1] == "gemini-2.5-pro"),
-            "the interactive launch carries -m gemini-2.5-pro: {args:?}"
+                .any(|w| w[0] == "--model" && w[1] == "agy/some-model"),
+            "the interactive launch carries --model agy/some-model: {args:?}"
         );
 
         let items = spawn_items_from_plan(vec![("fx".to_string(), 1)], None);
@@ -10618,7 +10665,7 @@ mod acceptance1_harness_pair {
             "test",
             PlanAsk {
                 items: &items,
-                bare_model: "gemini-2.5-pro",
+                bare_model: "agy/some-model",
                 bare_provider: "",
                 overrides: &BTreeMap::new(),
             },

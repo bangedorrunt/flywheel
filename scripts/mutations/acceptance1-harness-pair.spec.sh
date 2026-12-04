@@ -4,11 +4,11 @@
 # the false green acceptance 1 exists to catch.
 
 CARGO_ARGS=(--bin flywheel)
-TEST_FILTER=(acceptance1_gemini_honored_fx_blocked)
+TEST_FILTER=(acceptance1_agy_honored_fx_blocked)
 
-mutation "A1  a gemini pane drops its interactive model argv" \
+mutation "A1  an agy pane drops its interactive model argv" \
     file=src/headless.rs \
-    expect=acceptance1_gemini_honored_fx_blocked \
+    expect=acceptance1_agy_honored_fx_blocked \
     find='    InteractiveModelPlan::Argv(model_args(harness, model, effort))' \
     replace='    InteractiveModelPlan::HarnessDefault'
 

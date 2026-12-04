@@ -1,0 +1,24 @@
+
+      ▄▀▀▄        Antigravity CLI 1.5.24
+     ▀▀▀▀▀▀       braden.truong@gmail.com (Antigravity Starter Quota)
+    ▀▀▀▀▀▀▀▀      Gemini 4 Hydrogen (High)
+   ▄▀▀    ▀▀▄     ~
+  ▄▀▀      ▀▀▄
+
+⚠ Warning
+  ⎿  "Gemini 4 Neon (Medium)" is no longer available. Using "Gemini 4 Hydrogen
+     (High)".
+
+
+
+
+
+
+
+
+
+
+────────────────────────────────────────────────────────────────────────────────
+> Accept-edits mode: file edits auto-approved (shift+tab to cycle)
+────────────────────────────────────────────────────────────────────────────────
+? for shortcuts                          accept-edits · Gemini 4 Hydrogen · high

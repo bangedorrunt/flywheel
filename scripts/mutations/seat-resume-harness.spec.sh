@@ -1,11 +1,11 @@
 # Sourced by scripts/verify-mutations.sh.
-# Seat resume: each harness reopens its own way, Claude keeps its plugin, gemini is deprecated.
+# Seat resume: each harness reopens its own way, Claude keeps its plugin, gemini is retired.
 
 CARGO_ARGS=(-p flywheel --bin flywheel)
 TEST_FILTER=(
     each_supported_harness_reopens_its_own_way
     claude_resume_keeps_the_seat_plugin
-    gemini_is_deprecated_for_antigravity
+    retired_harness_names_the_successor
     claude_session_is_a_uuid_passed_with_session_id
     arrive_moves_a_seat_only_when_its_row_names_another_pane
     prune_keeps_dropped_pinned_rows_newest_per_pin
@@ -31,11 +31,11 @@ mutation "R3  resume drops the Claude plugin" \
     find='    args.extend(crate::harness_registry::plugin_dir_args(harness));' \
     replace='    let _ = crate::harness_registry::plugin_dir_args(harness);'
 
-mutation "R4  gemini is no longer deprecated" \
+mutation "R4  retired gemini stops failing" \
     file=src/harness_registry.rs \
-    expect=gemini_is_deprecated_for_antigravity \
-    find='        deprecated_for: Some("antigravity"),' \
-    replace='        deprecated_for: None,'
+    expect=retired_harness_names_the_successor \
+    find='        "gemini" | "gm" => Some("agy"),' \
+    replace='        "gm" => Some("agy"),'
 
 mutation "R5  claude spawn mints a non-uuid session" \
     file=src/cmd/spawn.rs \

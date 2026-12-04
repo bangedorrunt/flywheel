@@ -178,9 +178,10 @@ fn hc_pane_caps(harness: &'static str) -> HarnessCaps {
         structured_question: Capability::unsupported(Fallback::Explicit),
         mcp: Capability::unsupported(Fallback::Explicit),
         ready_screen_marker: match harness {
-            // Captured prompt: the input box names itself; the login wall
+            // Captured prompt: the input box names itself; a login wall
             // ("Waiting for approval") and spinners carry no such line.
-            "gemini" => Some("Type your message"),
+            // Canonical name only: aliases resolve to it before this runs.
+            "antigravity" => Some("? for shortcuts"),
             _ => None,
         },
     }
@@ -675,33 +676,33 @@ mod tests {
         );
     }
 
-    /// bd-el5j9: gemini's ready prompt carries a marker; the login wall does
-    /// not. Both screens are real rex captures, not hand-written.
+    /// bd-el5j9/bd-xswbw: agy's ready prompt carries a marker; a login wall
+    /// does not. Both screens are real rex captures, not hand-written.
     #[test]
-    fn gemini_ready_marker_matches_only_the_prompt() {
+    fn agy_ready_marker_matches_only_the_prompt() {
         let ready = std::fs::read_to_string(format!(
-            "{}/tests/fixtures/ready-screens/gemini-ready.txt",
+            "{}/tests/fixtures/ready-screens/agy-ready.txt",
             env!("CARGO_MANIFEST_DIR")
         ))
-        .expect("captured gemini ready screen");
+        .expect("captured agy ready screen");
         let wall = std::fs::read_to_string(format!(
             "{}/tests/fixtures/ready-screens/grok-login-wall.txt",
             env!("CARGO_MANIFEST_DIR")
         ))
         .expect("captured grok login wall");
         assert_eq!(
-            super::ready_screen_marker("gemini"),
-            Some("Type your message"),
-            "the marker names the gemini input box"
+            super::ready_screen_marker("agy"),
+            Some("? for shortcuts"),
+            "the marker names the agy prompt chrome"
         );
-        assert!(super::ready_screen_marker("grok").is_none());
+        assert!(super::ready_screen_marker("gemini").is_none());
         assert!(super::ready_screen_marker("opencode").is_none());
         assert!(
-            super::screen_shows_ready("gemini", &ready),
-            "a ready gemini prompt reads as ready"
+            super::screen_shows_ready("agy", &ready),
+            "a ready agy prompt reads as ready"
         );
         assert!(
-            !super::screen_shows_ready("gemini", &wall),
+            !super::screen_shows_ready("agy", &wall),
             "a sign-in wall never reads as ready"
         );
         assert!(
@@ -709,7 +710,7 @@ mod tests {
             "a marker never fires for the wrong harness"
         );
         assert!(
-            !super::screen_shows_ready("gemini", ""),
+            !super::screen_shows_ready("agy", ""),
             "an empty capture never reads as ready"
         );
     }

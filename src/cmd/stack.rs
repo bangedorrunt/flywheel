@@ -896,11 +896,7 @@ mod tests {
                 "PiPin".to_string(),
                 "pi".to_string(),
             ),
-            (
-                "other".to_string(),
-                "GemPin".to_string(),
-                "gemini".to_string(),
-            ),
+            ("other".to_string(), "AgyPin".to_string(), "agy".to_string()),
             (
                 "flywheel".to_string(),
                 "ClaudePin".to_string(),
@@ -913,11 +909,7 @@ mod tests {
         assert_eq!(
             super::tokenless_events_seats(&rows, &tokened),
             vec![
-                (
-                    "other".to_string(),
-                    "GemPin".to_string(),
-                    "gemini".to_string()
-                ),
+                ("other".to_string(), "AgyPin".to_string(), "agy".to_string()),
                 (
                     "flywheel".to_string(),
                     "ClaudePin".to_string(),

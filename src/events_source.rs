@@ -427,9 +427,14 @@ mod tests {
 
     #[test]
     fn only_the_named_no_door_harnesses_get_an_events_pump() {
-        for kind in ["gemini", "grok", "codex", "gk", "cx"] {
+        for kind in ["grok", "codex", "gk", "cx"] {
             assert!(events_only_harness(kind), "{kind} has no inbound door");
         }
+        // Retired harness, not a pump row anymore (bd-xswbw).
+        assert!(
+            !events_only_harness("gemini"),
+            "gemini is retired, not pumped"
+        );
         for kind in ["opencode", "oc", "claude", "pi", "antigravity", "agy"] {
             assert!(!events_only_harness(kind), "{kind} has a native door");
         }

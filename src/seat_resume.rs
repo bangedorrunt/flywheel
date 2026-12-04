@@ -313,13 +313,17 @@ mod tests {
     }
 
     #[test]
-    fn gemini_is_deprecated_for_antigravity() {
-        let line = deprecation_notice("gm").expect("gemini is deprecated");
-        assert!(
-            line.contains("gemini") && line.contains("antigravity"),
-            "{line}"
-        );
+    fn gemini_is_removed_not_deprecated() {
+        // Retired, not deprecated: no soft notice, resume fails closed, and
+        // the add/spawn doors refuse up front pointing at agy (bd-xswbw).
+        assert_eq!(deprecation_notice("gm"), None);
+        assert_eq!(deprecation_notice("gemini"), None);
         assert_eq!(deprecation_notice("agy"), None);
         assert_eq!(deprecation_notice("claude"), None);
+        assert!(resume_args("gemini", Some("x")).is_err());
+        assert_eq!(
+            crate::harness_registry::retired_harness("gemini"),
+            Some("agy")
+        );
     }
 }

@@ -363,6 +363,11 @@ impl ProfileCatalog {
     /// Validated against the same oracle as `profile create` (aliases
     /// normalized, unknown rejected loudly).
     pub fn apply_harness_override(&mut self, kind: &str) -> anyhow::Result<()> {
+        if let Some(next) = crate::harness_registry::retired_harness(kind) {
+            anyhow::bail!(
+                "--harness {kind:?} names retired harness `{kind}`; agy replaced it — use `--harness {next}`"
+            );
+        }
         let canonical = self.canonical_harness(kind).ok_or_else(|| {
             anyhow::anyhow!(
                 "--harness {kind:?} is not spawnable — known: {} (short aliases oc/gk are \

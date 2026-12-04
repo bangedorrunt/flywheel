@@ -533,7 +533,7 @@ mod tests {
         // blocks exactly when it outranks the stage contract.
         for p in ladder {
             let blocked = matches!(
-                field_status(false, p, "gemini", "model"),
+                field_status(false, p, "widget", "model"),
                 FieldStatus::Blocked { .. }
             );
             assert_eq!(
@@ -561,16 +561,16 @@ mod tests {
             Provenance::HarnessDefault,
         ] {
             assert_eq!(
-                field_status(true, from, "gemini", "model"),
+                field_status(true, from, "widget", "model"),
                 FieldStatus::Honored,
                 "delivered must honour (from={from:?})"
             );
         }
         // Undelivered user/preference asks block, and the remedy names both.
         for from in [Provenance::User, Provenance::Preference] {
-            match field_status(false, from, "gemini", "model") {
+            match field_status(false, from, "widget", "model") {
                 FieldStatus::Blocked { remedy } => {
-                    assert!(remedy.contains("gemini"), "remedy names harness: {remedy}");
+                    assert!(remedy.contains("widget"), "remedy names harness: {remedy}");
                     assert!(remedy.contains("model"), "remedy names field: {remedy}");
                 }
                 other => panic!("user ask must block, got {other:?}"),
@@ -595,16 +595,16 @@ mod tests {
     }
 
     #[test]
-    fn gemini_model_from_user_is_honored() {
-        let launch = launch_for("gemini", "gemini-2.5-pro", None);
+    fn agy_model_from_user_is_honored() {
+        let launch = launch_for("agy", "agy/some-model", None);
         assert_eq!(
             launch.args(),
-            &["-m".to_string(), "gemini-2.5-pro".to_string()],
-            "phase 2a: gemini delivers the model as -m"
+            &["--model".to_string(), "agy/some-model".to_string()],
+            "phase 2a: agy delivers the model as --model"
         );
         let (model, _) = seat_status(
-            "gemini",
-            Some(("gemini-2.5-pro".to_string(), Provenance::User)),
+            "agy",
+            Some(("agy/some-model".to_string(), Provenance::User)),
             None,
             &launch,
         );
@@ -613,7 +613,7 @@ mod tests {
         assert_eq!(
             field.status,
             FieldStatus::Honored,
-            "phase 2a: gemini takes a model flag: {field:?}"
+            "phase 2a: agy takes a model flag: {field:?}"
         );
     }
 
@@ -788,12 +788,12 @@ mod tests {
     }
 
     #[test]
-    fn mode_field_stage_readonly_on_gemini_is_degraded() {
-        let f = mode_field("gemini", Some(("read-only".to_string(), Provenance::Stage)))
+    fn mode_field_stage_readonly_on_codex_is_degraded() {
+        let f = mode_field("codex", Some(("read-only".to_string(), Provenance::Stage)))
             .expect("field present");
         assert!(
             matches!(f.status, FieldStatus::Degraded { .. }),
-            "stage read-only on gemini degrades: {:?}",
+            "stage read-only on codex degrades: {:?}",
             f.status
         );
     }

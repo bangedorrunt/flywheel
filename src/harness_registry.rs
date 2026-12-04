@@ -92,7 +92,7 @@ pub enum EventsPlugin {
 pub enum EventsClient {
     /// No MCP Events door; doorbell only.
     None,
-    /// Daemon-side `events_source` pump (`gemini`, `grok`, `codex`).
+    /// Daemon-side `events_source` pump (`grok`, `codex`).
     DaemonPump,
     /// Pinned MCP Events plugin installed into the seat.
     Plugin(EventsPlugin),
@@ -346,28 +346,29 @@ pub const REGISTRY: &[HarnessSpec] = &[
         },
         events_client: EventsClient::Plugin(EventsPlugin::AgyBridge),
     },
-    HarnessSpec {
-        canonical: "gemini",
-        session: SessionResume::Unsupported,
-        deprecated_for: Some("antigravity"),
-        aliases: &["gm"],
-        tier: HarnessTier::Closed,
-        implied_slot: None,
-        coupled: false,
-        model_flag: Some("-m"),
-        pane_model_by_env: false,
-        effort_flag: None,
-        read_only: (
-            &["--approval-mode", "default"],
-            Some("approval-gated, not enforced"),
-        ),
-        hc_target: None,
-        phase_plan: (&[], true),
-        phase_implement: (&[], false),
-        api: ApiDoor::None,
-        events_client: EventsClient::DaemonPump,
-    },
 ];
+
+/// Retired harnesses and their successors (bd-xswbw). The operator retired
+/// gemini; agy is its successor. `--kind` naming one fails fast pointing at
+/// the successor — the binary itself is untouched.
+pub fn retired_harness(name: &str) -> Option<&'static str> {
+    match name.trim() {
+        "gemini" | "gm" => Some("agy"),
+        _ => None,
+    }
+}
+
+/// Refuse a retired harness with its successor. `where_` names the door
+/// (`--kind`, a profile name) so the operator knows what to change.
+pub fn refuse_retired_harness(where_: &str, name: &str) -> anyhow::Result<()> {
+    if let Some(next) = retired_harness(name) {
+        anyhow::bail!(
+            "{where_}: harness `{name}` is retired; agy replaced it — use `--kind {next}` \
+             (or a profile with harness `{next}`) instead"
+        );
+    }
+    Ok(())
+}
 
 /// Resolve any accepted spelling to its canonical name.
 ///
@@ -666,14 +667,13 @@ mod tests {
         assert!(!tier_of("codex").unwrap().may_be_asked_for_a_model());
     }
 
-    /// bd-universal-harness-antigravity-mhp43: the frontier harnesses
-    /// antigravity and gemini resolve (canonical + aliases), are Closed, and
-    /// are never handed a model.
+    /// bd-universal-harness-antigravity-mhp43: the frontier harness
+    /// antigravity resolves (canonical + aliases), is Closed, and is never
+    /// handed a model. bd-xswbw: gemini is retired — it resolves to no row
+    /// and names agy instead.
     #[test]
-    fn antigravity_and_gemini_resolve_and_are_closed() {
-        for (canonical_name, aliases) in
-            [("antigravity", &["agy", "ag"][..]), ("gemini", &["gm"][..])]
-        {
+    fn antigravity_resolves_and_is_closed() {
+        for (canonical_name, aliases) in [("antigravity", &["agy", "ag"][..])] {
             assert_eq!(canonical(canonical_name), canonical_name);
             let spec = spec(canonical_name).expect("registered");
             assert_eq!(spec.tier, HarnessTier::Closed);
@@ -685,6 +685,30 @@ mod tests {
                 assert!(!tier_of(alias).unwrap().may_be_asked_for_a_model());
             }
         }
+    }
+
+    /// bd-xswbw: the retired harness names its successor instead of
+    /// resolving. Unknown names are not retired — the config-added-harness
+    /// rule (canonical passthrough) is untouched.
+    #[test]
+    fn retired_harness_names_the_successor() {
+        assert_eq!(retired_harness("gemini"), Some("agy"));
+        assert_eq!(retired_harness("gm"), Some("agy"));
+        assert_eq!(retired_harness("opencode"), None);
+        assert_eq!(retired_harness("widget"), None);
+        assert!(spec("gemini").is_none(), "no row, no route");
+        assert!(spec("gm").is_none(), "no row, no route");
+    }
+
+    /// bd-xswbw: the refusal names the retired harness and its successor.
+    #[test]
+    fn retired_harness_refusal_points_at_agy() {
+        let err = refuse_retired_harness("--kind", "gemini").expect_err("gemini is retired");
+        let msg = format!("{err:#}");
+        assert!(msg.contains("gemini"), "names the retired harness: {msg}");
+        assert!(msg.contains("agy"), "points at the successor: {msg}");
+        assert!(refuse_retired_harness("--kind", "opencode").is_ok());
+        assert!(refuse_retired_harness("--kind", "widget").is_ok());
     }
 
     /// Every alias resolves back to its own canonical — the round trip the four
@@ -761,6 +785,9 @@ mod tests {
 
     /// A guard against the registry quietly losing a harness: the count is
     /// named so adding one has to be a deliberate edit here.
+    /// bd-xswbw: gemini is retired, agy is its successor — the registry
+    /// holds every CURRENT harness by exact name, so adding one has to be
+    /// a deliberate edit here.
     #[test]
     fn the_registry_holds_exactly_the_named_harnesses() {
         let got: BTreeSet<&str> = REGISTRY.iter().map(|s| s.canonical).collect();
@@ -772,7 +799,6 @@ mod tests {
             "claude",
             "fx",
             "antigravity",
-            "gemini",
         ]
         .into_iter()
         .collect();
@@ -926,7 +952,6 @@ mod tests {
             ("claude", true, false, true, false, true),
             ("fx", false, false, false, false, false),
             ("antigravity", true, false, true, false, false),
-            ("gemini", true, true, false, false, false),
         ];
         for (name, door, only, pin, pi_style, plugin_dir) in expected_events {
             assert_eq!(has_events_door(name), door, "{name}.has_events_door");

@@ -1091,7 +1091,7 @@ mod ready_wait_tests {
             &backend,
             "block:probe",
             "Probe",
-            "gemini",
+            "agy",
             Duration::from_secs(5),
             &read,
         )
@@ -1103,15 +1103,15 @@ mod ready_wait_tests {
     fn unknown_with_ready_marker_counts_as_ready() {
         let backend = backend_with(AgentStatus::Unknown);
         let ready = std::fs::read_to_string(format!(
-            "{}/tests/fixtures/ready-screens/gemini-ready.txt",
+            "{}/tests/fixtures/ready-screens/agy-ready.txt",
             env!("CARGO_MANIFEST_DIR")
         ))
-        .expect("captured gemini ready screen");
+        .expect("captured agy ready screen");
         let agent = wait_for_agent_ready(
             &backend,
             "block:probe",
             "Probe",
-            "gemini",
+            "agy",
             Duration::from_secs(5),
             &|_, _| Some(ready.clone()),
         )
@@ -1131,7 +1131,7 @@ mod ready_wait_tests {
             &backend,
             "block:probe",
             "Probe",
-            "gemini",
+            "agy",
             Duration::from_millis(100),
             &|_, _| Some(wall.clone()),
         )
@@ -1146,10 +1146,10 @@ mod ready_wait_tests {
     fn marker_never_fires_for_the_wrong_harness() {
         let backend = backend_with(AgentStatus::Unknown);
         let ready = std::fs::read_to_string(format!(
-            "{}/tests/fixtures/ready-screens/gemini-ready.txt",
+            "{}/tests/fixtures/ready-screens/agy-ready.txt",
             env!("CARGO_MANIFEST_DIR")
         ))
-        .expect("captured gemini ready screen");
+        .expect("captured agy ready screen");
         wait_for_agent_ready(
             &backend,
             "block:probe",

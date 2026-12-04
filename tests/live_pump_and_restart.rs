@@ -3,12 +3,12 @@
 //! Run only through `FLYWHEEL_LIVE_E2E=1 bash scripts/e2e-live-five.sh`.
 //! Every test is `#[ignore]`d AND gated, so a plain `cargo test` never runs it.
 //!
-//! - S12: a daemon-pump seat (codex first; gemini when installed; grok is
-//!   parked by the operator, bd-2tv30) gets addressed mail with no doorbell
-//!   double ring. The five suites share one gate session and project, so the
-//!   extra seat joins the live fleet (`spawn --join`) instead of a fresh
-//!   spawn. Undo the park: drop "grok" from PARKED_PUMP_HARNESSES below once
-//!   `grok login` works again.
+//! - S12: a daemon-pump seat (codex first; agy next; grok is parked,
+//!   gemini retired to agy by the operator, bd-xswbw) gets addressed mail
+//!   with no doorbell double ring. The five suites share one gate session
+//!   and project, so the extra seat joins the live fleet (`spawn --join`)
+//!   instead of a fresh spawn. Undo the park: drop "grok" from
+//!   PARKED_PUMP_HARNESSES below once `grok login` works again.
 //! - S11: a sandbox toron daemon restart keeps one queued wake (exactly-once).
 //!   The sandbox owns its HOME, XDG_* homes, data dir and operator key, and
 //!   the daemon env carries no TORON_MCP_URL / TORON_OPERATOR_KEY /
@@ -79,11 +79,12 @@ fn poll_secs(secs: u64, mut ready: impl FnMut() -> bool) -> bool {
 ///
 /// Grok is parked by the operator with no return date (bd-2tv30): it is not
 /// signed in on this box, so a grok seat would sit Blocked on a browser
-/// sign-in screen. The S12 leg uses another daemon-pump harness when one
-/// exists, else skips with a printed reason instead of failing. Undo: drop
-/// "grok" from PARKED_PUMP_HARNESSES once `grok login` works again.
+/// sign-in screen. Gemini is retired (bd-xswbw); agy is its successor. The
+/// S12 leg uses codex, else agy (readiness via its ready-screen marker,
+/// bd-el5j9), else skips with a printed reason instead of failing. Undo the
+/// park: drop "grok" from PARKED_PUMP_HARNESSES once `grok login` works again.
 fn pump_harness() -> Option<&'static str> {
-    pick_pump_harness(&["codex", "grok", "gemini"], have_cli)
+    pick_pump_harness(&["codex", "agy", "grok"], have_cli)
 }
 
 /// Harnesses the operator parked: never selected, even when installed.
@@ -116,7 +117,7 @@ fn daemon_pump_seat_receives_mail_without_double_ring() {
                  and no other daemon-pump harness is installed"
             );
         } else {
-            eprintln!("S12 skipped: no codex/gemini CLI installed (grok parked, bd-2tv30)");
+            eprintln!("S12 skipped: no codex/agy CLI installed (bd-xswbw: gemini retired)");
         }
         return;
     };
@@ -142,9 +143,19 @@ fn daemon_pump_seat_receives_mail_without_double_ring() {
     let status = run(&bin, &["swarm", "status", &project, "--json"]);
     assert!(status.status.success(), "status: {}", text(&status));
     let doc: serde_json::Value = serde_json::from_slice(&status.stdout).expect("status JSON");
+    // Seats report the canonical harness name while the pick uses the CLI
+    // spelling (`agy` binary vs `antigravity` row); match either.
+    let want = if harness == "agy" {
+        "antigravity"
+    } else {
+        harness
+    };
     let pin = doc["seats"]
         .as_array()
-        .and_then(|rows| rows.iter().find(|s| s["harness"] == harness))
+        .and_then(|rows| {
+            rows.iter()
+                .find(|s| s["harness"] == harness || s["harness"] == want)
+        })
         .and_then(|s| s["pin"].as_str())
         .unwrap_or_else(|| panic!("no spawned {harness} seat: {doc}"))
         .to_string();
@@ -587,7 +598,7 @@ mod pump_pick_tests {
     #[test]
     fn codex_first_when_present() {
         assert_eq!(
-            pick_pump_harness(&["codex", "grok", "gemini"], installed(&["codex", "grok"])),
+            pick_pump_harness(&["codex", "agy", "grok"], installed(&["codex", "agy"])),
             Some("codex")
         );
     }
@@ -595,16 +606,24 @@ mod pump_pick_tests {
     #[test]
     fn parked_grok_is_skipped_even_when_first_and_installed() {
         assert_eq!(
-            pick_pump_harness(&["grok", "gemini"], installed(&["grok", "gemini"])),
-            Some("gemini")
+            pick_pump_harness(&["grok", "agy"], installed(&["grok", "agy"])),
+            Some("agy")
         );
         assert_eq!(pick_pump_harness(&["grok"], installed(&["grok"])), None);
     }
 
     #[test]
+    fn agy_serves_when_codex_is_absent() {
+        assert_eq!(
+            pick_pump_harness(&["codex", "agy", "grok"], installed(&["agy", "grok"])),
+            Some("agy")
+        );
+    }
+
+    #[test]
     fn nothing_installed_selects_nothing() {
         assert_eq!(
-            pick_pump_harness(&["codex", "grok", "gemini"], installed(&[])),
+            pick_pump_harness(&["codex", "agy", "grok"], installed(&[])),
             None
         );
     }

@@ -99,8 +99,8 @@ fn every_captured_screen_classifies() {
         harnesses += 1;
     }
     assert!(
-        harnesses >= 4,
-        "expected at least four captured harnesses (opencode, claude, gemini, pi), found {harnesses}"
+        harnesses >= 3,
+        "expected at least three captured harnesses (opencode, claude, pi), found {harnesses}"
     );
 }
 
