@@ -11,7 +11,7 @@ Pluggable multiplexer + mail. Spine targets traits, not concretes.
 
 Factory: `src/backend/factory.rs`. Code: `src/backend/`.
 
-bd-f888z: a wake's delivery route is decided once in `harness_caps::wake_route_for` — an opencode seat with a recorded `ses-*` session wakes through `harness_api` (`session.prompt`, delivery `queue`/`steer`, idempotent `msg_`), never by typing into the pane. Any API failure falls back to the plane's Inject sink; the chosen route is journaled before invoke. This is orthogonal to the pane backend below: both hc and rex seats use the same API route decision, and only the Inject fallback differs by plane.
+A wake's delivery route is decided once in `harness_caps::wake_route_for` — an opencode seat with a recorded `ses-*` session wakes through `harness_api` (`session.prompt`, delivery `queue`/`steer`, idempotent `msg_`), never by typing into the pane. Any API failure falls back to the plane's Inject sink; the chosen route is journaled before invoke. This is orthogonal to the pane backend below: both hc and rex seats use the same API route decision, and only the Inject fallback differs by plane.
 
 ## Identity vocabulary (ids never match across backends)
 
@@ -104,7 +104,7 @@ list.
 
 hc OpenRPC. Socket: `HC_SOCKET_PATH` or `$XDG_STATE_HOME/herdr-core/$HC_SESSION/$HC_SESSION.sock`.
 
-## Backend conformance (bd-egvr6)
+## Backend conformance
 
 `toron_plane::backend::conformance` runs one generic contract over every
 `Backend` impl. All trait methods answer a typed result: `Ok`, `Err(Unsupported)`

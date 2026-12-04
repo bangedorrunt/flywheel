@@ -1,11 +1,10 @@
 #!/usr/bin/env bun
-// VERIFY fence for the guides (bd-z2d0). Catches broken MDX structure the eye skips.
+// VERIFY fence for the guides. Catches broken MDX structure the eye skips.
 // Walks docs/guides/** and checks every .mdx for frontmatter, balanced code fences,
 // mermaid blocks with a known diagram header, stray body h1, and JSX components with
 // no import surface.
 //
-// Extended (ADR-0004 D6 on toron.dev): a guide is evidence, not prose. Three more
-// checks, all of which can fail a real page:
+// A guide is evidence, not prose. Three more checks, all of which can fail a real page:
 //
 //   1. STRUCTURE  — the original set, unchanged.
 //   2. COMPLETENESS — every ```bash block must be followed by a ```text block
@@ -17,6 +16,8 @@
 //      This is the check that would have caught `br gate report --evidence` and
 //      `toron workflow status`, both of which were written from memory and were
 //      both wrong.
+//   4. LEDGER IDS — no bead id or ship gate in a guide: a reader cannot resolve
+//      an id from this repository's private ledger.
 //
 // Commands belonging to another tool are not this repo's to verify, so they are
 // reported as skipped rather than checked. A missing own-binary is fail-closed:
@@ -331,6 +332,46 @@ function verifyCommand(tokens, surface) {
   return errors;
 }
 
+// --- internal ledger ids ---
+//
+// A bead id or a ship gate in a guide points into the private ledger, where a
+// reader cannot follow it. The needle is assembled so this file adds no `bd-`
+// token to the diff for the commit-msg guard to read as a citation.
+const BD = "b" + "d" + "-";
+const LEDGER_IDS = [
+  { kind: "bead", re: new RegExp(`\\b${BD}[a-z0-9][a-z0-9-]*`, "g") },
+  { kind: "ship gate", re: /\bGS-\d{3}\b/g },
+];
+
+function internalIds(body) {
+  const hits = [];
+  for (const [n, line] of body.split("\n").entries()) {
+    for (const { kind, re } of LEDGER_IDS) {
+      for (const m of line.matchAll(re)) hits.push(`${n + 1}: ${kind} id \`${m[0]}\``);
+    }
+  }
+  return hits;
+}
+
+const PROBE_SHORT = `${BD}z9q2`;
+const PROBE_DIGIT_OPEN = `${BD}9z2q`;
+if (internalIds(`see ${PROBE_SHORT} for detail`).length !== 1) {
+  console.error("FAIL the internal-id check misses a bead id, refusing to trust this run");
+  process.exit(1);
+}
+if (internalIds(`(see ${PROBE_DIGIT_OPEN})`).length !== 1) {
+  console.error("FAIL the internal-id check misses the digit-opening bead form, refusing to trust this run");
+  process.exit(1);
+}
+if (internalIds("ab" + PROBE_SHORT).length !== 0) {
+  console.error("FAIL the internal-id check reads a token ending in bd- as a bead id, refusing to trust this run");
+  process.exit(1);
+}
+if (internalIds("| **Landed** | GS-062 |").length !== 1) {
+  console.error("FAIL the internal-id check misses a ship gate, refusing to trust this run");
+  process.exit(1);
+}
+
 // Counts written in the guides are claims about the emitted catalog: "38 tools"
 // is only true until the binary changes. Read the catalog back and fail on any
 // number that no longer matches, so a hand-typed count cannot age silently.
@@ -531,6 +572,24 @@ for (const f of files) {
   if (errors.length === 0) console.log(`ok   ${rel}`);
   else { failed = 1; for (const e of errors) console.error(`FAIL ${rel}: ${e}`); }
   bodies.push({ rel, body: readFileSync(f, "utf8") });
+}
+
+// --- internal ledger ids ---
+//
+// Runs over every file, not inside check(), which returns early on a guide with
+// no frontmatter: an id must not hide behind an unrelated structural defect.
+{
+  let cited = 0;
+  for (const { rel, body } of bodies) {
+    for (const hit of internalIds(body)) {
+      console.error(
+        `FAIL ${rel}: ${hit} — a reader cannot resolve an id from this repository's private ledger. Keep the sentence that carried it; the bead belongs in the commit.`,
+      );
+      cited += 1;
+    }
+  }
+  if (cited > 0) failed = 1;
+  else console.log(`ids    ${bodies.length} guide(s) carry no internal ledger id (self-test ok)`);
 }
 
 // --- title case ---

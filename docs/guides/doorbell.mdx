@@ -3,9 +3,9 @@ title: The doorbell
 description: The wake plane. Wake hosting runs in per-workspace flywheel loops; room posts, mentions, jobs and events become one [wake] line, with journals that survive crashes.
 ---
 
-Nothing pushes into an agent's head; agents are woken. The doorbell follows the ADR-0016 effect-kernel boundary: observations become `Msg`, `doorbell-core::tick` returns commands, and `doorbell-rt` interprets them. Plane D was never consolidated into toron (ADR-0020 is only partially implemented: the standalone `:18980` daemon is retired and nothing listens there; toron serves mail/bus/MCP on `127.0.0.1:18080` and answers no doorbell `/health`). Wake hosting is per-workspace `flywheel __doorbell` loops driven by per-project supervise agents. `doorbell-core` is a pure tick reducer; `doorbell-rt` wires brain, sensors, and sinks inside the flywheel-hosted loop. Spawning a swarm installs a per-project launch agent (`dev.flywheel.doorbell.<project>`) that runs `flywheel doorbell supervise <project>`; `flywheel stack install` keeps those agents current, and `flywheel daemon start` covers only the flywheel daemon (serve + cron), not the wake plane.
+Nothing pushes into an agent's head; agents are woken. The doorbell follows the effect-kernel boundary: observations become `Msg`, `doorbell-core::tick` returns commands, and `doorbell-rt` interprets them. Plane D was never consolidated into toron (the standalone `:18980` daemon is retired and nothing listens there; toron serves mail/bus/MCP on `127.0.0.1:18080` and answers no doorbell `/health`). Wake hosting is per-workspace `flywheel __doorbell` loops driven by per-project supervise agents. `doorbell-core` is a pure tick reducer; `doorbell-rt` wires brain, sensors, and sinks inside the flywheel-hosted loop. Spawning a swarm installs a per-project launch agent (`dev.flywheel.doorbell.<project>`) that runs `flywheel doorbell supervise <project>`; `flywheel stack install` keeps those agents current, and `flywheel daemon start` covers only the flywheel daemon (serve + cron), not the wake plane.
 
-Every line an agent reads in a pane is rendered by `doorbell-core::agent_text` and begins with the single `[wake]` marker — that module is the only owner of wake wording, and a build-time jargon lint keeps stack vocabulary out of it. Seats with an events door ride the ADR-0039 `events/*` path when a per-pin token exists; without a token they warn at spawn and use the doorbell as the fallback. `FLYWHEEL_NO_DOORBELL_ENSURE=1` opts out of starting a down host; only then does an embedded degraded mode run locally, with a WARNING naming the remediation. `flywheel kill` never touches the daemon.
+Every line an agent reads in a pane is rendered by `doorbell-core::agent_text` and begins with the single `[wake]` marker — that module is the only owner of wake wording, and a build-time jargon lint keeps stack vocabulary out of it. Seats with an events door ride the MCP Events `events/*` path when a per-pin token exists; without a token they warn at spawn and use the doorbell as the fallback. `FLYWHEEL_NO_DOORBELL_ENSURE=1` opts out of starting a down host; only then does an embedded degraded mode run locally, with a WARNING naming the remediation. `flywheel kill` never touches the daemon.
 
 ```mermaid
 sequenceDiagram
@@ -38,7 +38,7 @@ See [Functional effect kernel](./effect-kernel) for the reducer/interpreter laws
 
 ## Sensor→Msg edges (vocabulary only)
 
-GS-045 P1-4 / ADR-0027–0028: sensors are **Msg producers**, not a GenServer
+Sensors are **Msg producers**, not a GenServer
 module. The live edges that feed `workspace::tick` (and the doorbell plane) are:
 
 | Sensor edge | Msg arm | Role |
@@ -106,8 +106,7 @@ rendered (the wake is otherwise readable only by grepping the journal).
 `flywheel doorbell why <project> <pin>` replays these rows: `why` honors
 the journal's `pins` attribution for daemon `InboxFetched`/digest rows (which
 carry no `workspace::Msg`), so a daemon inbox wake shows with a `[journaled]`
-label instead of reporting that nothing mentions the pin (bd-2i96; live-proven
-2026-09-21). The label is honesty, not a fold: the row is journal evidence,
+label instead of reporting that nothing mentions the pin (live-proven). The label is honesty, not a fold: the row is journal evidence,
 not a refolded reducer pass.
 
 To get an actual **prompt** for such a pin you need a real pane to route to
@@ -217,7 +216,7 @@ plane's own files rather than tracked in RAM, so it survives a restart:
 
 ### Reading `/health.wake`
 
-GS-062 (PR #16) puts wake-pipe liveness on flywheel `serve` `/health` (default
+Flywheel `serve` reports wake-pipe liveness on `/health` (default
 `:8787`). The object below is the serve `wake` view:
 
 ```json
@@ -273,7 +272,7 @@ is absent from `hc ls` now drops out of the sweep after a 120s
 grace, with ONE `registry_pin_stale` audit row naming pin, pane, and grace.
 A pane that reappears un-reaps it; an **empty** pane list means the plane did not
 answer, so nothing is reaped on a transient failure. `/health.injection`
-counts sweep-set pins only (reaped pins are excluded, bd-2i96), so the count
+counts sweep-set pins only (reaped pins are excluded), so the count
 matches the pins actually costing a fetch per tick; the reap itself stays
 visible as its `registry_pin_stale` audit row.
 - **The ack-SLA beat.** `toron ack-sla` re-reports every corr still past SLA,
@@ -294,7 +293,7 @@ deletes an abandoned one.
 ### The prompt hop's precondition (`/health.injection`)
 
 A wake reaching a pane needs an *injectable* pane: one typed `InjectGate`
-(bd-zawk) unifies the plane-status gate with the presence parse, so `blocked`
+unifies the plane-status gate with the presence parse, so `blocked`
 means exactly one thing everywhere — `blocked` + urgent injects, `blocked` +
 routine digests with its reason, never a silent drop. Statuses come from
 `hc ls` mapped through the spawn registry. When the plane knows no agent, no wake can ever be
@@ -333,7 +332,7 @@ doorbell daemon binary to install or boot, and toron does not host wakes.
 | Why | `flywheel doorbell why <project> <pin> --seq <n> --corr <id>` |
 | History | `flywheel doorbell digest` |
 | Direct ring | `flywheel doorbell inject <project> <pin> "<line>"` (ratcheted, budgeted, digest-visible) |
-| Subscriptions | `flywheel doorbell subscribe\|subscriptions\|unsubscribe` (`--project` names the auto-host pair and is required: a project-less row is refused loud, bd-zawk — it would never ring) |
+| Subscriptions | `flywheel doorbell subscribe\|subscriptions\|unsubscribe` (`--project` names the auto-host pair and is required: a project-less row is refused loud — it would never ring) |
 | Cross-workspace | `flywheel doorbell subscribe --workspace wA --pin P --extra wB --project <slug>` (scope printed, never implicit; `--project` required) |
 | Human wake (no pane) | `flywheel doorbell subscribe --sink webhook --url http://host:port/path` + `DOORBELL_WEBHOOK_ALLOWLIST=host` on the daemon (see above) |
 | Always-on | `flywheel stack install` writes the per-project doorbell launch agents (launchd/systemd, idempotent); `flywheel daemon start` covers only the flywheel daemon (serve + cron), not the wake plane. Observe hosting with `flywheel doorbell status` (local state); `curl 127.0.0.1:8787/health` shows the flywheel serve aggregate (`status` plus the `wake` object documented above) |

@@ -1,11 +1,7 @@
 # Workflow, Cron, Recipe & Profile Authoring Guide
 
 > **Audience:** agents and captains driving flywheel. This is the practical "how to" for the
-> orchestration vocabulary: **create, list, select, execute, remove**. Governed by
-> [ADR-0005](../../toron/docs/decisions/0005-orchestration-layer.md) (the tier) and
-> [ADR-0010](../../toron/docs/decisions/0010-execution-wiring-model-registry-headless.md)
-> (execution wiring + model registry + headless).
->
+> orchestration vocabulary: **create, list, select, execute, remove**. >
 > **One-line mental model:** a **profile** is a role template (behavior + model + harness); a
 > **recipe/squad** is a group of profiles; a **workflow** is a reusable multi-step procedure;
 > **open mode** is one agent in this pane; **swarm mode** is a crew; a **loop** is the work
@@ -59,18 +55,18 @@ flywheel profile run hachiko-researcher --workflow validate-strategy --inputs '{
 flywheel profile remove hachiko-researcher
 ```
 
-**The six built-in profiles** (ADR-0005 Spec 1b): `oracle`, `planner`, `reviewer`, `coder`,
+**The six built-in profiles:** `oracle`, `planner`, `reviewer`, `coder`,
 `scout`, `housekeeper`. Each has a tuned `behavior` preamble (200+ words) + `model` + `skills`.
 `housekeeper` is the cron owner (idempotent, health-gated, honest reporting).
 
 **Default role routing:** `oracle`/`planner`/`reviewer` = `claude`, `coder`/`housekeeper` = `opencode`, `scout` = `pi`; all six default to `model = "harness-default"`. Explicit model overrides are optional on open harnesses (`opencode`/`pi`/`omp`) via `profiles.toml` or `models.toml`. If a pinned harness has no pane, pane-mode dispatch falls back to the step's `@role` pane with a loud WARNING naming the downgrade; it bails only when no role pane exists either.
 
 **Key fields:**
-- `harness` — `pi | oc | grok | omp | ...` (omp is a first-class hc kind; `hc run --bg --kind omp` works).
-- `model` — resolved against `~/.config/flywheel/models.toml` (ADR-0010 Spec D); injected into the spawn via the harness's model flag.
-- `behavior` — the system-prompt preamble. **Prepended to every dispatched prompt** (ADR-0010 Spec C) — this is how the role "takes effect."
+- `harness` — `pi | oc | omp | claude | codex | agy` (see `flywheel profile show --json` for the set this build knows).
+- `model` — resolved against `~/.config/flywheel/models.toml`; injected into the spawn via the harness's model flag.
+- `behavior` — the system-prompt preamble. **Prepended to every dispatched prompt** — this is how the role "takes effect."
 - `role` — free-form label, NOT access control. Prompt-shaping only.
-- `exec` *(ADR-0010)* — `pane` (default; you observe) or `headless` (autonomous; logged; no pane).
+- `exec` — `pane` (default; you observe) or `headless` (autonomous; logged; no pane).
 
 > **Harnesses:** `oc`/`pi`/`gk` are the legacy shorts (opencode/pi/grok). `omp` spawns directly
 > (`hc run --bg --kind omp`). `pa` (prime-agent) is NOT yet an hc kind — defer until
@@ -157,7 +153,7 @@ steps:
   - name: scope
     action: spawn
     profile: "@scout"
-    stage: fresh-eyes-explore        # named stage (Spec 2a; ADR-0009 — semantic names only)
+    stage: fresh-eyes-explore        # named stage (semantic names only)
     await: true                      # block until the scout finishes
   - name: plan
     action: spawn
@@ -180,7 +176,7 @@ flywheel workflow crew ship-feature     # preview the auto/inferred crew
 flywheel workflow run ship-feature --execute --inputs '{"feature":"add X"}' --crew auto
 ```
 
-**What happens on `--execute`** (ADR-0010 Spec A–C): flywheel pre-spawns the crew
+**What happens on `--execute`** : flywheel pre-spawns the crew
 (`crew → cmd_spawn → plane agent_start`), injecting each profile's `model` via the harness flag.
 Each `spawn` step's prompt is **prepended with the profile's `behavior` preamble** and dispatched
 to the bound pane. `parallel over: "@crew.coder"` fans the build across both coders; results
@@ -210,10 +206,10 @@ concurrently. Lint rejects cyclic graphs.
 **Actions:** `send_message`, `send_dm`, `dispatch_job`, `spawn`, `reduce` (bounded fold over a
 proper list: `all`/`any`/`count`/`sum`/`join`, one scalar), `request_approval`, `delay`,
 `park`, `verify`, `call_workflow`, `parallel`, `branch`, `retry`, `foreach`, `loop`. Two are
-**deprecated and fail-closed** (bd-i6kc): `react` and `call_webhook` are lint errors, and the
+**deprecated and fail-closed**: `react` and `call_webhook` are lint errors, and the
 boundary rejects them with `unsupported_action`. Do not author them into new workflows.
 
-**`park` (bd-ynef) is `delay`'s durable sibling, and the difference matters.** `delay { secs }`
+**`park` is `delay`'s durable sibling, and the difference matters.** `delay { secs }`
 sleeps for a *relative* span inside one process. `park { until_ms, max_wait_secs, reason }`
 waits until an *absolute* wake time and is re-drivable: the engine journals the intent before
 waiting, so a crash mid-park leaves a `Parked` journal row that a later run resumes from
@@ -275,11 +271,11 @@ refuses to run.
 
 ### 3e. Built-in library + slash commands
 
-**Built-in workflows (2026-09-06, ADR-0009):** `ce-brainstorm` · `ce-plan` · `beads` · `debate` · `goal` ·
+**Built-in workflows:** `ce-brainstorm` · `ce-plan` · `beads` · `debate` · `goal` ·
 `triage` + **`onboard`** (cold-start: read AGENTS.md + map structure + seed context + first task) +
 **`triage-deep`** (bv robot-triage → prioritize → assign → spawn) + **`weekly-review`** (the weekly
 self-improvement cron: scout-fanout → oracle → ONE follow-up bead; see §4) + **`ce-compound`** +
-**`ce-sweep`** (ADR-0009 learnings capture + corpus maintenance — any topology). Zero-config:
+**`ce-sweep`** (learnings capture + corpus maintenance — any topology). Zero-config:
 `flywheel workflow run debate --inputs '{"proposal":"..."}'` works on a fresh install.
 
 **Slash commands:** `flywheel integration <kind>` writes only the 3 operating-mode playbooks —
@@ -293,7 +289,7 @@ lifecycle delivery.
 
 ## 4. Cron — a workflow on a schedule
 
-Smart cron (ADR-0005 Spec 3 + ADR-0010 Spec E): a schedule owned by a profile that reports
+Smart cron: a schedule owned by a profile that reports
 failure → bead → escalation. Cron defaults to **headless** (no workspace churn; structured logs).
 
 ```yaml
@@ -303,7 +299,7 @@ name: weekly-docker-upgrade
 schedule: "30 3 * * 0"
 owner: housekeeper
 scope: host
-mode: headless                # ADR-0010: headless (default) | pane
+mode: headless                # headless (default) | pane
 steps:
   - { name: upgrade, action: call_workflow, workflow: docker-upgrade }
 ```
@@ -318,7 +314,7 @@ flywheel cron pause weekly-docker-upgrade
 flywheel cron resume weekly-docker-upgrade
 flywheel cron history weekly-docker-upgrade
 
-# Start the durable cron manager (Resonate durable-sleep loop; blocks)
+# Start the durable cron manager (durable-sleep loop; blocks)
 flywheel cron start
 
 # Remove
@@ -328,10 +324,10 @@ flywheel cron remove weekly-docker-upgrade
 **The self-reporting loop:** schedule due → ensure the owner profile's agent →
 `WorkflowEngine::invoke` → on SUCCESS `log`; on FAILURE → `br create` (bead with the failure
 bundle) → defined-fixer workflow (or human-in-loop) → repeat-failure ≥ threshold → escalate
-(kind-14 DM to captain). The scheduler is a Resonate durable-sleep loop — survives a flywheel
+(kind-14 DM to captain). The scheduler is a durable-sleep loop on the in-house engine — survives a flywheel
 restart with `latest` catch-up.
 
-**Headless cron** (ADR-0010 Spec E): each tick runs the owner harness one-shot
+**Headless cron:** each tick runs the owner harness one-shot
 (`<harness> -p --mode=json --model=X "<behavior + step prompt>"`), captures JSON →
 `~/.local/state/flywheel/runs/<run_id>.jsonl`. No panes, no workspace churn. Non-durable
 (idempotent re-run on crash). Local-only (not on the federated bus). Track via
@@ -339,7 +335,7 @@ restart with `latest` catch-up.
 
 ---
 
-## 5. Models — the registry (ADR-0010 Spec D)
+## 5. Models — the registry
 
 ```bash
 flywheel model list                       # the registry
@@ -382,17 +378,11 @@ Headless run logs (`runs/*.jsonl`) feed this view; pane runs feed from the proje
 | fan out N agents on one step | `parallel over: "@crew.<role>"` in a workflow |
 | add a new role/persona | `flywheel profile create <name> ...` |
 | pick a model per role | set `model` on the profile (+ `flywheel model add` to the registry) |
-| steer a peer crew (two live panes) | **plane S, NOT a workflow**: `toron channel join steer-<bead> --project <slug> --as "$AGENT_NAME"` → `toron channel post --mention` / `toron job claim`. No `flywheel channel` subcommand exists (ADR-0020 wave 1) and `workflow lint` does not resolve the toron CLI, so crew-to-crew steering is documented as a shell recipe, never a compiled-in workflow. Shared work on the room; secrets on plane P (`toron mail`). |
-
-> **Status note (ADR-0010):** the `--execute` real runner, `--mode headless`, model injection,
-> and the `remove`/`model` commands land in the P10.1–P10.5 beads. Until P10.3 lands,
-> `workflow run` (no `--execute`) is the no-op control-flow-only path; the **live swarm path
-> remains the bead-backed path `flywheel loop-mode run <project> --work`**. The broader
-> loop-mode surface is durable solo execution; `--work` is its bead-dispatch specialization.
+| steer a peer crew (two live panes) | **plane S, NOT a workflow**: `toron channel join steer-<bead> --project <slug> --as "$AGENT_NAME"` → `toron channel post --mention` / `toron job claim`. No `flywheel channel` subcommand exists and `workflow lint` does not resolve the toron CLI, so crew-to-crew steering is documented as a shell recipe, never a compiled-in workflow. Shared work on the room; secrets on plane P (`toron mail`). |
 
 ---
 
-## 7. Canonical spelling (bd-6tmi) — one graph, one runner, one verifier
+## 7. Canonical spelling — one graph, one runner, one verifier
 
 | Concern | Canonical | Sugar / legacy | Owner |
 |---|---|---|---|

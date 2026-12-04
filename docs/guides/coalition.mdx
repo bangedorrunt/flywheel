@@ -1,6 +1,6 @@
 ---
 title: Coalitions
-description: Captain-formed multi-crew coordination (ADR-0011). Steer and collab as always-on layers, the intent protocol, and the negotiation ladder.
+description: Captain-formed multi-crew coordination. Steer and collab as always-on layers, the intent protocol, and the negotiation ladder.
 ---
 
 A coalition is a captain-formed, per-goal grouping of pane crews that coordinates through **declared intents** instead of lock-and-block. Steer (captain to coalition: `coalition form|status|disband`) and collab (crew to crew: intents + request-release negotiation) are always-on layers; there is no mode transition. A coalition is a NIP-29 channel (the intent board; membership is access) plus a goal workflow run. Disband closes the channel and ends the run.

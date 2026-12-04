@@ -12,13 +12,13 @@ Four local-first tools turn a directory of terminal agents into a fleet that pla
 | **br** | The work ledger: beads with dependencies, gate rows, fail-closed closes | `br` |
 | **chiebukuro** | Knowledge and memory: compiled wiki (BM25 + vector), episodic memory, durable map-reduce | `chie` |
 
-**hc/rex** is the runtime under all of it: a terminal multiplexer that keeps real panes running, classifies agent state (`working`, `blocked`, `idle`, `done`), and survives client detach. flywheel drives hc/rex panes. Nothing in this stack replaces it.
+**rex** is the runtime under all of it, with **hc** as the fallback: a terminal multiplexer that keeps real panes running, classifies agent state (`working`, `blocked`, `idle`, `done`), and survives client detach. flywheel drives rex panes, or hc panes when rex is absent. Nothing in this stack replaces it.
 
 ## How they fit
 
 ```mermaid
 flowchart TB
-    subgraph H["pane plane (hc/rex)"]
+    subgraph H["pane plane (rex, hc fallback)"]
         P["terminal panes"]
     end
     subgraph F["flywheel (orchestration)"]

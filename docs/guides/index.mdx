@@ -1,29 +1,23 @@
 ---
 title: flywheel
-description: Fleet orchestration over hc/rex panes. The session door, topology classification, durable loops, workflow compose, and cron.
+description: Fleet orchestration over rex panes, with hc as fallback. The session door, topology classification, durable loops, workflow compose, and cron.
 ---
 
-flywheel turns a directory of terminal agents into a supervised fleet. It owns the session door, classifies each goal into exactly one dispatch primitive, drives hc/rex panes, and runs durable loops that crash-resume with the same invocation.
+flywheel turns a directory of terminal agents into a supervised fleet. It owns the session door, classifies each goal into exactly one dispatch primitive, drives rex panes (hc when rex is absent), and runs durable loops that crash-resume with the same invocation.
 
-Dependency direction is one way: flywheel depends on toron-workflow, toron-workflow on toron-core. Work is tracked in br; flywheel never forks its own tracker. Coordination rides toron; panes ride the selected plane (rex/hc).
+Dependency direction is one way: flywheel depends on toron-workflow, toron-workflow on toron-core. Work is tracked in br; flywheel never forks its own tracker. Coordination rides toron; panes ride the selected plane (rex first, hc fallback).
 
 ```mermaid
 flowchart LR
     F["flywheel<br/>orchestration"] --> TW["toron-workflow<br/>engine"]
     TW --> TC["toron-core<br/>mailbox, bus"]
-    F -->|"drives"| H["pane plane<br/>(hc/rex)"]
+    F -->|"drives"| H["pane plane<br/>(rex, hc fallback)"]
     F -->|"claims, closes"| B["br<br/>ledger"]
 ```
 
 ## Concepts
 
-| Noun | What it is | What it is not |
-|---|---|---|
-| **stage** | One named prompt. `send --stage ce-work`. Catalog: `stage list`. | Not a runner. |
-| **workflow** | An engine procedure: YAML steps or graph. A step may dispatch a stage to a role. | Not a topology. |
-| **compose token** | A bare `--parts` name (`wave-swarm`, `repair-until-verified`, `beads-lifecycle`) that expands a compiled pipeline inline, in one engine run, one artifact trail. | Not every builtin; ordinary builtins run via `workflow run <name> --execute`. |
-| **profile** | Role bound to harness + model + skills + preamble. `crew: auto` infers unique roles and packs to N (cap `crew.max`, default 5). | Not a compose token. |
-| **mode** | Who works: `open` (one agent in this pane) or `swarm` (a crew). Briefing prints `mode_text`, which names `flywheel-open` or `flywheel-captain`. A crew reads `flywheel-crew`. | Not a third mode named loop. |
+Five nouns carry the model: stage, workflow, compose token, profile and topology. [Vocabulary](../vocabulary.md) defines each one once.
 
 ## When to use what
 
@@ -41,7 +35,7 @@ stop everything         kill <p> --force
 
 ## State
 
-Everything durable lands under `~/.local/state/flywheel/`: loops, runs, journals, doorbell subscriptions, facts, coalitions. Resonate (`http://localhost:8001`) backs durable execution. Delete state and the fleet forgets; the ledger in br is the only work history.
+Everything durable lands under `~/.local/state/flywheel/`: loops, runs, journals, doorbell subscriptions, facts, coalitions. Delete state and the fleet forgets; the ledger in br is the only work history.
 
 Full configuration reference (layers, files, env, daemons, hosting, stale doctrine): [`../configuration.md`](../configuration.md).
 
@@ -68,3 +62,4 @@ Full configuration reference (layers, files, env, daemons, hosting, stale doctri
 | [Jev W2 enable procedure](./jev-w2-enable) | Turning the rerank gate on: keys, the model, and the path it gates |
 | [Judgment packs](./judgment-packs) | Authoring and shipping a judgment pack |
 | [The Stack](./stack) | The stack a fleet runs on: panes, agents, and what persists between sessions |
+| [stack-doctor](./stack-doctor) | One install door and the end-to-end doctor |

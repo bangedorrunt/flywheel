@@ -63,7 +63,7 @@ A genuinely broken, unavailable, or wrong gate is passed only with a written rec
 ```text
 BYPASS gate=P2-briefing-classifier (proposed swarm/coalition-form). Reason: classifier cited
 file contention, world shows joinable=false, pins=0, zero held paths under docs/guides/**,
-preflight resonate DOWN. Vehicle: none (raw), tracked by this bead.
+preflight engine store DOWN. Vehicle: none (raw), tracked by this bead.
 ```
 
 Only the operator waives gates. Agents pass wrong gates loudly or not at all. A close recorded without entry is flagged by `br doctor`; the fix is the door retroactively plus a note in the close reason.
@@ -76,6 +76,6 @@ Escaping a spawn (`--escape`) forfeits SIGNOFF and artifacts. If you escape, you
 
 Beyond the nine primitives above, `decide` also routes named playbooks to their builtins: `debate`, `brainstorm` (ce-brainstorm), bead-ready planning (ce-plan), the ship chain, `onboard`, `forensics`, `babysit-bead`, and `figure it out` (compose `--agent`: a planner authors the YAML, lint gates it). Each is still exactly one verdict with one argv.
 
-## Mid-session material reclassify (GS-048+)
+## Mid-session material reclassify
 
-When context is material mid-session, do not reuse a stale first-prompt route. Run `flywheel reclassify "<goal>"` (or `decide --json` + `workflow list --brief` + `stage list`), announce `vehicle: …` / `none: raw`, and honor sticky-open. See [orchestration](../agent-instructions/orchestration.md#mid-session-reclassify-gs-048).
+When context is material mid-session, do not reuse a stale first-prompt route. Run `flywheel reclassify "<goal>"` (or `decide --json` + `workflow list --brief` + `stage list`), announce `vehicle: …` / `none: raw`, and honor sticky-open. See [orchestration](../agent-instructions/orchestration.md#mid-session-reclassify).

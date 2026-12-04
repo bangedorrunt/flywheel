@@ -23,7 +23,7 @@ An install finishes by running `flywheel stack doctor`. If any probe fails, the 
 
 ## What a failure means
 
-- **`jobs … spawn failed`**: launchd is still holding the old binary's signature. `doctor --fix` boots the job out and bootstraps it from its plist, then re-probes. This is the bd-i4edn failure that once left the stack down for 31 hours while `stack status --check` said ok.
+- **`jobs … spawn failed`**: launchd is still holding the old binary's signature. `doctor --fix` boots the job out and bootstraps it from its plist, then re-probes. A stale signature leaves the stack down while `stack status --check` says ok, so the doctor probes the job itself.
 - **`doorbell … absent`**: no live dispatcher for a seated project; wakes will not reach that pane. Start the dispatcher or run install.
 - **`events … tokenless seats`**: an events-door harness has no minted token, so it falls back to the doorbell. Install again.
 - **`toron … refused`**: the daemon is down or the address is wrong. Check `FLYWHEEL_TORON_URL` and the daemon log.

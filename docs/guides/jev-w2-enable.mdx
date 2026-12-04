@@ -3,8 +3,8 @@ title: Jev W2 enable procedure
 description: Arming checklist for the reclassify enricher behind FLYWHEEL_JEV. Key custody, spend ceiling, pack re-validation CI, latency mining, rollback.
 ---
 
-Default state is **on when `TYPESAFE_API_KEY` is present** (bd-0glq P7
-operator order: Jev on by default). Key absent (flag unset) = unconfigured
+Default state is **on when `TYPESAFE_API_KEY` is present** (operator order:
+Jev on by default). Key absent (flag unset) = unconfigured
 lane: table passthrough with a loud `jev: unconfigured` reason marker,
 never escalate, never audit. Explicit `FLYWHEEL_JEV=1` forces on (deny
 escalates even keyless); explicit `0/false/no` forces off (byte-identical

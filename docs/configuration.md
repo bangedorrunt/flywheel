@@ -3,10 +3,8 @@
 # Configuration, inside out
 
 One document for everything tunable in the flywheel × toron × beads stack:
-every file, every layer, every daemon, and what rots when. Written
-2026-09-13 (bd-y6gw) because the configuration was tribal knowledge with
-no examples — toron already ships `toron/examples/toron.sample.toml`;
-this is the flywheel counterpart plus the cross-daemon map.
+every file, every layer, every daemon, and what rots when. toron ships `toron/examples/toron.sample.toml`; this is the flywheel
+counterpart plus the cross-daemon map.
 
 ## 1. The layer ladder
 
@@ -41,7 +39,7 @@ or leave it; there is no "disable builtin" flag. Exact merge points:
 
 ```toml
 [doorbell]
-url = "http://127.0.0.1:18080"  # unified toron daemon (ADR-0020); absent = embedded
+url = "http://127.0.0.1:18080"  # toron daemon (mail and MCP); absent = embedded
 beads_poller = true             # ready-bead/hold sensor, default on (false opts out)
 cron_doorbell_sink = false
 ```
@@ -144,7 +142,7 @@ ladder: CLI > `TORON_*` env > `./.toron.toml` > `~/.config/toron/`
 | `TORON_DATA_DIR` / `TORON_MCP_DATA_DIR` / `TORON_KEY_PASSPHRASE` | toron roots + operator key (never `TORON_OPERATOR_PASSPHRASE`) |
 | `HC_SOCKET_PATH` | hc session socket |
 | `AGENT_NAME` | the only pin env. `--as` wins. `TORON_AGENT` and `FLYWHEEL_MAIL_AS` do not supply a pin. Unset means the guard blocks the commit |
-| `FLYWHEEL_JEV` | judgment gate (bd-0glq P7: on by default). Unset = auto (enrich iff `TYPESAFE_API_KEY` is set, else loud `jev: unconfigured` passthrough, never escalate); `1/true/yes` = force on (deny escalates even keyless); `0/false/no` = force off (byte-identical) |
+| `FLYWHEEL_JEV` | judgment gate (on by default). Unset = auto (enrich iff `TYPESAFE_API_KEY` is set, else loud `jev: unconfigured` passthrough, never escalate); `1/true/yes` = force on (deny escalates even keyless); `0/false/no` = force off (byte-identical) |
 | `TYPESAFE_API_KEY` | System One key, mikasa-only custody. Absent = unconfigured lane (marker, no escalate); present + failure = I4 hard escalate. Never commit a real key |
 | `FLYWHEEL_JEV_THRESHOLDS` | provisional `topology,honesty,announce` floats (default `0.85,0.80,0.60`, captain-tunable, re-validation duty) |
 
@@ -155,7 +153,7 @@ ladder: CLI > `TORON_*` env > `./.toron.toml` > `~/.config/toron/`
 | toron | `toron serve` | 18080 | `com.toron.serve` | mail, reservations, pins, workflow host. One writer |
 | flywheel | `flywheel serve` | 8787 | `dev.flywheel.daemon` | HTTP window: health, snapshot, send, events. Not a second mail store |
 | flywheel cron | `flywheel cron start` | — | `dev.flywheel.cron` | cron ticks (30s `ElmCron`), the doorbell-supervisor minute schedule, and the host-native awareness digest (15 min, no agent), from the project root |
-| doorbell (wake plane D) | `toron serve` | 18080 | `com.toron.serve` | consolidated into toron (ADR-0020); no separate daemon or port |
+| doorbell (wake plane D) | flywheel | — | — | flywheel owns it; toron serves mail and events only, and the doorbell has no port |
 
 All units are launchd-persisted (macOS) / systemd user (Linux).
 `dev.flywheel.cron` is separate from `dev.flywheel.daemon` so a crashed HTTP
@@ -214,7 +212,7 @@ fresh-binary SIGKILL (ad-hoc `codesign -s -`); malformed plist env
 | doorbell journals | subscription present | rotation 5k lines / 5 MiB (never silent loss) | archive, never delete |
 | bead claims | `updated_at` movement | stale ~2h (agent) / ~1 day (human) | reclaim with audit comment |
 | toron bus events | — | 100k cap / 90d prune | — |
-| legacy slug identities | — | none (bead `bd-4a0u`) | operator follow-up |
+| legacy slug identities | — | none | operator follow-up |
 | unit definitions | file mtime vs loaded | none — `bootout`+`bootstrap` after `install` | (above) |
 
 Landed automation: the durable loop observes the open→closed transition in

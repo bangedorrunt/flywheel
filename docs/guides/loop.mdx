@@ -35,7 +35,7 @@ flowchart LR
 
 ## The tick
 
-The workspace doorbell is the same machinery at fleet scale (ADR-0027): one live workspace model owned by the doorbell loop, sends are doorbell-with-inbox, and correlated waiters park on `WaitCorr` until receipts drain them. Cron and timers are message producers, never a separate wake kind. `toron watch --live` plus `toron mail inbox --since last` collapse into one `[doorbell]` line per unit. The loop is bead dispatch; wake is the doorbell; neither requires the other to run.
+The workspace doorbell is the same machinery at fleet scale: one live workspace model owned by the doorbell loop, sends are doorbell-with-inbox, and correlated waiters park on `WaitCorr` until receipts drain them. Cron and timers are message producers, never a separate wake kind. `toron next` reads each wake; the pane line is one `[wake]` line per unit. The loop is bead dispatch; wake is the doorbell; neither requires the other to run.
 
 ## Fallbacks and recovery
 

@@ -2,7 +2,7 @@
 
 Multi-agent swarm orchestrator with **pluggable backends** (default: **rex** auto with **hc**
 fallback + **toron** coordination) — an NTM-parity daily loop for
-opencode / pi / grok. Spawn swarms, dispatch the daily-driver stages (P1→P8),
+opencode, pi, claude, codex and agy seats. Spawn swarms, dispatch the daily-driver stages (P1→P8),
 monitor states, checkpoint progress. Tracker: **br/bv**.
 
 Three operating topologies, one engine:
@@ -19,11 +19,7 @@ Three operating topologies, one engine:
 
 ## Vocabulary
 
-Five nouns, one meaning each — [definitions](docs/vocabulary.md): **stage** (one named
-prompt), **workflow** (engine procedure), **compose token** (bare `--parts` expander),
-**profile** (role template), **topology** (how work is supervised: loop / swarm / open).
-
-`flywheel squad` is a group of profiles (spawn shape). That is a different use of the word recipe.
+Five nouns, one meaning each: stage, workflow, compose token, profile and topology. [Definitions](docs/vocabulary.md). `flywheel squad` is a group of profiles (spawn shape).
 
 ## Install
 
@@ -33,8 +29,8 @@ cargo install --path . --force
 
 Config: `~/.config/flywheel/config.toml` (see `config.example.toml`).
 Copy [`.env.example`](.env.example) → `.env` for local backend overrides
-(`.env` is gitignored). Default stack needs a running pane plane (rex-first with hc
-fallback; hc socket via `HC_SOCKET_PATH` / `$XDG_STATE_HOME/herdr-core/…`) — `flywheel deps` checks everything.
+(`.env` is gitignored). Default stack needs a running pane plane (rex first, hc
+fallback) — `flywheel deps` checks everything.
 
 > Re-install after pulling: workflow-surface features resolve from the
 > installed binary, not your working tree.
@@ -173,14 +169,7 @@ is a compile-level `IllegalTransition`, table-tested.
 
 ## Doorbell (peer wake)
 
-One workspace, one supervised `toron watch` dispatcher (crash-survivable,
-lazily healed, `flywheel doorbell status` for liveness). Kind-9 `@pin`, jobs,
-reservation conflicts, and channel join/leave ring the target pane as a single
-`[doorbell]` line; the agent pulls the body. Plane-P mail stays sealed —
-delivery emits a metadata-only ring (from-pin, thread, importance; never
-content). Budget 5/30/3 with per-channel queues, rolling windows, and a
-microsecond high-water; the filter is deliberately tight (reactions are not
-wake-worthy).
+Agents are woken, not pushed to. A `[wake]` line in the pane tells the agent to run `toron next`. [Doorbell guide](docs/guides/doorbell.mdx).
 
 ## Supervisor host (Phase 4a)
 
@@ -214,7 +203,7 @@ These verbs cause something to run later on the operator's behalf. Allow-list
 them only when that is intended:
 
 - `Relaunch` of a lead (the host spawns `flywheel loop-mode supervise`)
-- hook install (edits an operator-owned file when a harness row is capable and verified; opencode, pi, grok, and omp are unverified, so a launch of those does not write a hook; the `fake` row is the fixture)
+- hook install (edits an operator-owned file when a harness row is capable and verified; opencode, pi, and omp are unverified, so a launch of those does not write a hook; the `fake` row is the fixture)
 - `--delta-file` (queues a goal the crew will act on)
 - `loop-mode supervise` (the host itself)
 
@@ -226,7 +215,7 @@ Safe set, read or append only: `supervisor fact`, `supervisor steer`, `superviso
 
 | Group | Commands |
 |---|---|
-| Swarm lifecycle | `init spawn add list status kill attach zoom` |
+| Swarm lifecycle | `init spawn add list status kill attach` |
 | Operator loop | `send interrupt view watch work loop-mode run/status/list/prune/doctor/replay/why` |
 | Evidence | `artifacts <run_id> [--json]` · `artifacts stitch <run_id>` · `ledger check/receipt` |
 | Assignment | `assign` (agent-mail bead dispatch) |
@@ -296,20 +285,9 @@ Poll cadence: `--interval N` (default 300) settled; `--interval-active N`
 (default 30, floor 5) while anyone works or right after a dispatch. Blocked
 alerts land within one active interval.
 
-## Command map
+## Stages
 
-Stages
-resolve by semantic name only (`fresh-eyes-explore`, `ce-execute` — p-codes
-retired, ADR-0009). `send --stage NAME --param k=v` substitutes template
-slots; a missing required slot exits naming it.
-
-## Backend protocol (rex-first plane, hc fallback)
-
-Pane plane resolves via `toron_plane::backend::plane` (rex primary, hc fallback per toron ADR-0045).
-OpenRPC over the hc session socket (`HC_SOCKET_PATH` or
-`$XDG_STATE_HOME/herdr-core/$HC_SESSION/$HC_SESSION.sock`);
-`events.subscribe` keeps a long-lived stream. See `src/hc_support.rs` and
-toron-core's `backend/hc.rs`.
+Stages resolve by semantic name only (`fresh-eyes-explore`, `ce-execute`). `send --stage NAME --param k=v` substitutes template slots; a missing required slot exits naming it.
 
 ## Collaboration patterns
 
@@ -318,7 +296,7 @@ toron-core's `backend/hc.rs`.
 | Debate | `flywheel debate "<proposition>" --rounds 3` | A/B + judge, thread `debate-<ts>` |
 | Plan→review→implement | `flywheel plan-review <project> "<feature>"` | APPROVE/CHANGES/VERIFIED/REJECT; paper-first |
 | Cross-project | `flywheel xproj send …` | product + contact; `--to-project` handshake, then name-based delivery |
-| Peer-triggered | spawn (doorbell ON) | kind-9 `@pin` / job / request-release → `[doorbell]`; agent pulls |
+| Peer-triggered | spawn (doorbell ON) | kind-9 `@pin` / job / request-release → `[wake]`; agent pulls |
 | Workflow run | `flywheel workflow run <name> --execute --mode headless\|pane` | declarative graph; role-conditioned dispatch; model-injected |
 | Coalition | `flywheel coalition form <goal> --crews <squad>` | intent protocol: declare → soft-conflict → propose → negotiate |
 | Cron | `flywheel cron start` | standalone scheduled primitive; body composes workflows; durable-sleep |
@@ -338,18 +316,5 @@ git cliff --bump                   # release: bump, tag, write
 
 0 ok · 1 hc/server error · 2 usage error. stdout = data, stderr = messages,
 `--json` for machine output (color auto-disabled when piped / `NO_COLOR`).
-
-## Roadmap
-
-**Open:**
-- Loop `--engine` parity gate (`bd-3aen`) — six hardened-loop scenarios
-  bar-for-bar on `--engine` vs legacy, then the full loop-as-durable-workflow
-  migration.
-- Loop reliability (`bd-bvwf.1–.5`) — orphan workspaces, first-poll detection,
-  stray loop processes.
-- On-demand `cron run` completion — the scheduled durable loop remains the
-  real path.
-- Deferred backlog (`bd-rwbn`, frozen) — pa harness, metered routing,
-  governance, deep federation.
 
 Feedback: open an issue at https://github.com/bangedorrunt/flywheel/issues
