@@ -353,6 +353,28 @@ fn apply_hook_turn_state(
     }
 }
 
+/// Expands reclassify commands against a world snapshot that `snapshot`
+/// reads. The read assembles the whole fleet view, so it runs only when a
+/// command asks to reclassify.
+fn expand_reclassify_with_snapshot(
+    model: &mut workspace::WorkspaceModel,
+    cmds: Vec<workspace::Cmd>,
+    project: &str,
+    authority: &crate::authority::RuntimeAuthority,
+    snapshot: impl Fn() -> crate::decide::Snapshot,
+) -> Vec<workspace::Cmd> {
+    let snap = std::cell::OnceCell::new();
+    workspace::expand_reclassify_cmds(model, cmds, project, authority, &|goal| {
+        let d = crate::decide::decide(goal, snap.get_or_init(&snapshot));
+        (
+            d.primitive.to_string(),
+            d.topology.to_string(),
+            d.argv,
+            d.reason,
+        )
+    })
+}
+
 /// The embedded host: owns the reducer model and every flywheel-shaped
 /// capability the brain orchestrates.
 type PullCursorReader = Arc<dyn Fn(&str) -> Option<crate::doorbell::PullCursor> + Send + Sync>;
@@ -2367,22 +2389,15 @@ impl Host for RtHost {
         let (next, cmds) = workspace::tick(&self.model, &wmsg);
         self.model = next;
         let stamp_effects = self.stamp_enqueued();
-        let snap = crate::backend::run_mail_off_runtime_sync(|| {
-            crate::live_decide_snapshot(&self.cfg, &self.project)
-        });
-        let cmds = workspace::expand_reclassify_cmds(
+        let cmds = expand_reclassify_with_snapshot(
             &mut self.model,
             cmds,
             &self.project,
             &self.authority,
-            &|goal| {
-                let d = crate::decide::decide(goal, &snap);
-                (
-                    d.primitive.to_string(),
-                    d.topology.to_string(),
-                    d.argv,
-                    d.reason,
-                )
+            || {
+                crate::backend::run_mail_off_runtime_sync(|| {
+                    crate::live_decide_snapshot(&self.cfg, &self.project)
+                })
             },
         );
         if let Some(topo) = self.model.session_topology.as_deref() {
@@ -5084,6 +5099,36 @@ mod inbox_flag_tests {
 /// bd-3vkpe: the fixture that reproduces the digest conflict — six gone pins
 /// and one live one. Only the live pin is a wake target, so only it can ever be
 /// "unanswered".
+#[cfg(test)]
+mod reclassify_snapshot_tests {
+    use super::expand_reclassify_with_snapshot;
+    use crate::workspace::{Cmd, WorkspaceModel};
+    use std::cell::Cell;
+
+    #[test]
+    fn a_tick_with_no_reclassify_never_reads_the_world_snapshot() {
+        let mut model = WorkspaceModel::from_environment();
+        let reads = Cell::new(0u32);
+        let cmds = vec![Cmd::LoudMiss { why: "x".into() }];
+        let out = expand_reclassify_with_snapshot(
+            &mut model,
+            cmds.clone(),
+            "proj",
+            &crate::authority::RuntimeAuthority::resolve(),
+            || {
+                reads.set(reads.get() + 1);
+                crate::decide::Snapshot::default()
+            },
+        );
+        assert_eq!(out, cmds);
+        assert_eq!(
+            reads.get(),
+            0,
+            "plain status ticks must not assemble the fleet view"
+        );
+    }
+}
+
 #[cfg(test)]
 mod live_pins_tests {
     use super::RtHost;
