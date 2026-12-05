@@ -976,6 +976,11 @@ impl<H: Host> Brain<H> {
         if let Some(c) = class {
             effect["class"] = serde_json::Value::String(c);
         }
+        if targets > 0 && effects.is_empty() {
+            effect["note"] = serde_json::Value::String(
+                "targets matched but the fold returned no prompt, digest or audit".into(),
+            );
+        }
         if let Some(id) = id {
             effect["watch_id"] = serde_json::Value::String(id);
         }
@@ -3797,6 +3802,33 @@ mod tests {
             reasons,
             ["redelivered", "history", "history"],
             "one reason row per dropped line: {reasons:?}"
+        );
+    }
+
+    /// Live S4: a Watch decision with targets and no effect at all (class Job,
+    /// targets 1, actions []) must say why in the row, not read as a lost line.
+    #[tokio::test]
+    async fn a_decision_with_targets_and_no_effect_says_so() {
+        let name = "targets-no-effect";
+        let (mut brain, _rx, _tx) = test_brain(name, vec![vec![]]);
+        brain.host.seed_pin("PinA", None);
+        let line = serde_json::json!({
+            "kind": 43001, "id": "37f74eea".repeat(8), "pubkey": "p",
+            "content": "", "tags": [["p", "PinA"]], "created_at": 1_796_458_653,
+        })
+        .to_string();
+        brain.dispatch(BrainMsg::Watch(line)).await;
+        let rows = journal_rows(name);
+        let row = rows
+            .iter()
+            .find(|r| r["msg"]["rt_kind"] == "Watch")
+            .expect("a Watch row");
+        assert_eq!(row["executed"]["effect"]["targets"], 1);
+        assert!(
+            row["executed"]["effect"]["note"]
+                .as_str()
+                .is_some_and(|n| n.contains("no prompt, digest or audit")),
+            "the row names the empty fold: {row}"
         );
     }
 

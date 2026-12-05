@@ -2542,12 +2542,22 @@ pub fn tick(model: &WorkspaceModel, msg: &Msg) -> (WorkspaceModel, Vec<Cmd>) {
     // showed the batch also swallowed MAIL wakes, so a normal-importance done
     // mail never rang the captain or a crew. A mail wake always reaches its
     // pane; routine channel chatter keeps the afk batch.
-    cmds.retain(|c| {
+    let (kept, stripped): (Vec<Cmd>, Vec<Cmd>) = cmds.into_iter().partition(|c| {
         !matches!(c, Cmd::Prompt { line, .. }
             if !is_urgent_line(line)
                 && !doorbell_core::is_mail_wake(line)
                 && !doorbell_core::is_p2p_wake(line))
     });
+    cmds = kept;
+    for cmd in stripped {
+        if let Cmd::Prompt { pin, line, .. } = cmd {
+            cmds.push(Cmd::Audit {
+                kind: "edge_triage".into(),
+                pin,
+                detail: format!("not injected (afk digest batches non-mail wakes): {line}"),
+            });
+        }
+    }
     if let Some(now) = match msg {
         Msg::AckSlaTick { now } | Msg::Sweep { now, .. } | Msg::Tick { now } => Some(*now),
         _ => None,
@@ -6483,6 +6493,31 @@ mod gs048_reclassify_tests {
                 .iter()
                 .any(|c| matches!(c, Cmd::Prompt { line, .. } if line.starts_with("[reclassify]"))),
             "routine wake must not announce reclassify: {cmds:?}"
+        );
+    }
+
+    /// Live S4: a job assigned to the captain (the board @mention) folds to
+    /// class Job, targets 1, and edge triage (ADR-0010 D5) strips its prompt
+    /// into the afk digest. The strip leaves a row so the decision is never
+    /// an empty action list.
+    #[test]
+    fn a_stripped_job_wake_leaves_an_edge_triage_row() {
+        let mut m = idle_captain();
+        m.doorbell.statuses.insert("cap".into(), "idle".into());
+        let line =
+            r#"{"kind":43001,"id":"37f74eea","tags":[["p","cap"]],"content":""}"#.to_string();
+        let (_next, cmds) = tick(&m, &Msg::WatchNdjson { line });
+        assert!(
+            !cmds.iter().any(|c| matches!(c, Cmd::Prompt { .. })),
+            "the job wake does not inject: {cmds:?}"
+        );
+        assert!(
+            cmds.iter().any(|c| matches!(
+                c,
+                Cmd::Audit { kind, pin, detail }
+                    if kind == "edge_triage" && pin == "cap" && detail.contains("job assignment")
+            )),
+            "the strip is journaled with the stripped line: {cmds:?}"
         );
     }
 
