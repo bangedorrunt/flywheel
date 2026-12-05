@@ -60,6 +60,31 @@ struct PendingExpiryRead {
 /// One wake per expiry decision. An id-less wake must NOT collapse onto the
 /// generic line core: two mails render the same line, so mail2 after mail1's
 /// read verdict would be swallowed by the empty-key dedupe (bd-2l90d live).
+/// Every identity one mail can carry: the bus event id, the mail id the watch
+/// tag names and the inbox row key. The inbox row and a bus event for the same
+/// mail differ in event id, so expiry must remember all of them.
+fn wake_identities(wake: &doorbell_core::QueuedWake) -> Vec<String> {
+    [
+        wake.event_id.as_deref(),
+        wake.mid.as_deref(),
+        Some(wake.key.as_str()),
+    ]
+    .into_iter()
+    .flatten()
+    .filter(|id| !id.is_empty())
+    .map(str::to_string)
+    .collect()
+}
+
+fn wake_already_expired(
+    expired: &std::collections::BTreeSet<String>,
+    pin: &str,
+    wake: &doorbell_core::QueuedWake,
+) -> bool {
+    expired.contains(&expiry_key(pin, wake))
+        || wake_identities(wake).iter().any(|id| expired.contains(id))
+}
+
 fn expiry_key(pin: &str, wake: &doorbell_core::QueuedWake) -> String {
     if let Some(id) = wake.event_id.as_deref().filter(|id| !id.is_empty()) {
         return id.to_string();
@@ -1661,6 +1686,13 @@ impl RtHost {
         out
     }
 
+    fn mark_wake_expired(&mut self, pin: &str, wake: &doorbell_core::QueuedWake) {
+        let key = expiry_key(pin, wake);
+        self.deferred_seen.remove(&key);
+        self.deferred_expired.insert(key);
+        self.deferred_expired.extend(wake_identities(wake));
+    }
+
     /// Earliest absolute deadline among queued events deferrals that have a
     /// stamp and have not already expired. Pure read of the model.
     pub(crate) fn next_events_ack_deadline_us(&self) -> Option<i64> {
@@ -1678,7 +1710,7 @@ impl RtHost {
             } else {
                 id
             };
-            if self.deferred_expired.contains(&key) {
+            if wake_already_expired(&self.deferred_expired, &pin, &wake) {
                 continue;
             }
             let created = wake
@@ -1786,7 +1818,7 @@ impl RtHost {
             let mut keep = Vec::new();
             for wake in wakes.drain(..) {
                 let key = expiry_key(pin, &wake);
-                if self.deferred_expired.contains(&key) {
+                if wake_already_expired(&self.deferred_expired, pin, &wake) {
                     out.push(Effect::Audit {
                         kind: "deferred_ack_expired_dropped".into(),
                         pin: pin.clone(),
@@ -1875,7 +1907,6 @@ impl RtHost {
         for parked in pending.wakes {
             let wake = parked.wake;
             let id = wake.event_id.clone().unwrap_or_default();
-            let key = expiry_key(pin, &wake);
             let mut identities = vec![id.as_str(), wake.key.as_str()];
             if let Some(mid) = wake.mid.as_deref() {
                 identities.push(mid);
@@ -1887,8 +1918,7 @@ impl RtHost {
                     .created_us
                     .is_some_and(|created| cursor_us.is_some_and(|cursor| created < cursor));
             if was_read {
-                self.deferred_expired.insert(key.clone());
-                self.deferred_seen.remove(&key);
+                self.mark_wake_expired(pin, &wake);
                 out.push(Effect::Audit {
                     kind: "deferred_ack_expired_read".into(),
                     pin: pin.to_string(),
@@ -1901,7 +1931,7 @@ impl RtHost {
                 continue;
             }
             if !id.is_empty() && crate::wake_rung::is_rung(&state_dir, &id) {
-                self.deferred_expired.insert(key);
+                self.mark_wake_expired(pin, &wake);
                 out.push(Effect::Audit {
                     kind: "deferred_ack_expired_claimed".into(),
                     pin: pin.to_string(),
@@ -1945,7 +1975,7 @@ impl RtHost {
         } else {
             format!("{pin}|{}", wake.core)
         };
-        self.deferred_expired.insert(key.clone());
+        self.mark_wake_expired(pin, &wake);
         self.deferred_seen.remove(&key);
         out.push(Effect::Audit {
             kind: "deferred_ack_expired".into(),
@@ -8127,6 +8157,82 @@ mod events_pump_arming_tests {
                 .any(|effect| matches!(effect, doorbell_rt::Effect::Prompt { .. })),
             "a pulled mail must never ring: {decided:?}"
         );
+    }
+
+    /// Live S2 rows: the inbox row rang under the mail id; a bus event for the
+    /// same mail then queued a second wake under its own event id and rang again.
+    #[test]
+    fn the_same_mail_under_a_second_event_id_rings_once() {
+        use crate::authority::Clock;
+        use doorbell_core::EVENTS_ACK_BOUND_US;
+
+        let (mut host, _tmp) = ack_host();
+        let clock = std::sync::Arc::new(MovingClock::new(1_700_000_000_000_000));
+        host = host.with_clock(clock.clone());
+        host = host.with_live_pins(&["SunnyDune"]);
+        host.model
+            .doorbell
+            .index
+            .insert_pin("SunnyDune".into(), Some("b".repeat(64)));
+        host.model
+            .doorbell
+            .events_door_pins
+            .insert("SunnyDune".into());
+        let mid = "c".repeat(64);
+        let bus_id = "d".repeat(64);
+        let created = clock.now_micros();
+        let rings = |effects: &[doorbell_rt::Effect]| {
+            effects
+                .iter()
+                .filter(|e| matches!(e, doorbell_rt::Effect::Prompt { .. }))
+                .count()
+        };
+        let expire = |host: &mut _, clock: &MovingClock| {
+            doorbell_rt::Host::tick(
+                host,
+                &doorbell_rt::BrainMsg::EventsAckDeadline {
+                    now_us: clock.now_unix(),
+                },
+            );
+            doorbell_rt::Host::tick(
+                host,
+                &doorbell_rt::BrainMsg::ToronCursor {
+                    pin: "SunnyDune".into(),
+                    cursor_us: None,
+                    cursor_ids: Vec::new(),
+                    read_at_secs: clock.now_unix(),
+                },
+            )
+        };
+
+        doorbell_rt::Host::tick(
+            &mut host,
+            &doorbell_rt::BrainMsg::InboxFetched {
+                pin: "SunnyDune".into(),
+                rows: vec![serde_json::json!({
+                    "id": mid, "created_ts_us": created,
+                    "tags": [["mid", mid]], "importance": "normal", "subject": "done"
+                })],
+            },
+        );
+        clock.advance(EVENTS_ACK_BOUND_US as i64 + 1);
+        assert_eq!(
+            rings(&expire(&mut host, &clock)),
+            1,
+            "the first expiry rings"
+        );
+
+        let watch = format!(
+            r#"{{"kind":9,"id":"{bus_id}","pubkey":"{}","created_at":{},"tags":[["p","{}"],["toron-kind","mail-delivered"],["mid","{mid}"],["ts_ms",{}]],"content":""}}"#,
+            "a".repeat(64),
+            created / 1_000_000,
+            "b".repeat(64),
+            created / 1_000,
+        );
+        doorbell_rt::Host::tick(&mut host, &doorbell_rt::BrainMsg::Watch(watch));
+        clock.advance(EVENTS_ACK_BOUND_US as i64 + 1);
+        let second = expire(&mut host, &clock);
+        assert_eq!(rings(&second), 0, "one mail, one ring: {second:?}");
     }
 
     /// bd-2l90d: wake_rung claims the BUS event id. If the native path already
