@@ -47,9 +47,8 @@ mod decide;
 mod dispatch_bindings;
 mod doorbell;
 mod doorbell_host;
-#[allow(dead_code)]
+mod doorbell_owner_host;
 mod doorbell_owner_obs;
-#[allow(dead_code)]
 mod doorbell_owner_store;
 mod doorbell_supervise;
 mod doorbell_tick;
@@ -3847,6 +3846,7 @@ fn main() {
                 )
                 .and_then(|()| cmd_doorbell_start(&cfg, project))
             }
+            DoorbellCmd::Own { install } => crate::cmd::doorbell::cmd_doorbell_own(*install),
             DoorbellCmd::Supervise { project, operator } => {
                 crate::authority::guard_fleet_mutation(
                     &cfg,

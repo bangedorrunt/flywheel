@@ -95,14 +95,6 @@ pub enum PlaneObservation {
     },
 }
 
-#[derive(Debug, Clone)]
-pub enum HcFrame {
-    Snapshot(Vec<Terminal>),
-    Hint(Hint),
-    Heartbeat,
-    Ignored,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RegistryProject {
     pub project: ProjectRef,
@@ -166,10 +158,6 @@ pub enum ObsMsg {
     },
     RegistrySnapshot {
         scan: RegistryScan,
-        at_ms: u64,
-    },
-    LeaseObserved {
-        row: LeaseRow,
         at_ms: u64,
     },
 }
@@ -412,53 +400,6 @@ pub fn hc_observation(
         plane: Plane::Hc,
         sessions,
         seats,
-    }
-}
-
-fn terminals_from(value: Option<&Value>) -> Result<Vec<Terminal>, String> {
-    serde_json::from_value(value.cloned().unwrap_or_else(|| Value::Array(Vec::new())))
-        .map_err(|e| format!("hc terminals: {e}"))
-}
-
-/// The `events.subscribe` reply: the snapshot taken at subscribe time.
-pub fn parse_hc_subscribe_ack(ack: &Value) -> Result<Vec<Terminal>, String> {
-    if let Some(err) = ack.get("error") {
-        return Err(format!("hc subscribe refused: {}", clip(&err.to_string())));
-    }
-    let result = ack
-        .get("result")
-        .ok_or("hc subscribe reply has no result")?;
-    terminals_from(result.get("terminals"))
-}
-
-/// One notification after the ack. `missed` carries a fresh snapshot.
-pub fn parse_hc_frame(line: &str) -> Result<HcFrame, String> {
-    let value: Value =
-        serde_json::from_str(line.trim()).map_err(|e| format!("hc frame: {e}: {}", clip(line)))?;
-    let Some(method) = text_at(&value, "/method") else {
-        return Ok(HcFrame::Ignored);
-    };
-    match method {
-        "missed" => Ok(HcFrame::Snapshot(terminals_from(
-            value.pointer("/params/terminals"),
-        )?)),
-        "heartbeat" => Ok(HcFrame::Heartbeat),
-        "event" => {
-            let Some(terminal) = text_at(&value, "/params/terminal")
-                .or_else(|| text_at(&value, "/params/data/address"))
-            else {
-                return Ok(HcFrame::Ignored);
-            };
-            let session = prefix_id(terminal);
-            Ok(match text_at(&value, "/params/type") {
-                Some("status" | "turn") => HcFrame::Hint(Hint::StatusChanged { session }),
-                Some("created" | "restarted" | "removed" | "lost" | "finished" | "labels") => {
-                    HcFrame::Hint(Hint::BlockChanged { session })
-                }
-                _ => HcFrame::Ignored,
-            })
-        }
-        _ => Ok(HcFrame::Ignored),
     }
 }
 
@@ -866,65 +807,6 @@ mod tests {
                 ..
             }
         ));
-    }
-
-    #[test]
-    fn hc_subscribe_ack_yields_the_snapshot() {
-        let ack = json!({"id":"1","result":{"terminals":[{"address":"t1"},{"address":"t2"}]}});
-        assert_eq!(parse_hc_subscribe_ack(&ack).unwrap().len(), 2);
-        assert!(
-            parse_hc_subscribe_ack(&json!({"id":"1","result":{}}))
-                .unwrap()
-                .is_empty()
-        );
-        assert!(parse_hc_subscribe_ack(&json!({"id":"1"})).is_err());
-        assert!(parse_hc_subscribe_ack(&json!({"id":"1","error":{"message":"no"}})).is_err());
-    }
-
-    #[test]
-    fn hc_frames_map_to_snapshots_and_hints() {
-        let missed = r#"{"method":"missed","params":{"terminals":[{"address":"t1"}]}}"#;
-        assert!(matches!(
-            parse_hc_frame(missed).unwrap(),
-            HcFrame::Snapshot(rows) if rows.len() == 1
-        ));
-        let status = r#"{"method":"event","params":{"type":"status","terminal":"t7","data":{}}}"#;
-        assert!(matches!(
-            parse_hc_frame(status).unwrap(),
-            HcFrame::Hint(Hint::StatusChanged { session }) if session == "hc:t7"
-        ));
-        for kind in [
-            "created",
-            "restarted",
-            "removed",
-            "lost",
-            "finished",
-            "labels",
-        ] {
-            let line =
-                format!(r#"{{"method":"event","params":{{"type":"{kind}","terminal":"t7"}}}}"#);
-            assert!(
-                matches!(
-                    parse_hc_frame(&line).unwrap(),
-                    HcFrame::Hint(Hint::BlockChanged { ref session }) if session == "hc:t7"
-                ),
-                "{kind}"
-            );
-        }
-        assert!(matches!(
-            parse_hc_frame(r#"{"method":"heartbeat","params":{}}"#).unwrap(),
-            HcFrame::Heartbeat
-        ));
-        assert!(matches!(
-            parse_hc_frame(r#"{"method":"event","params":{"type":"size","terminal":"t7"}}"#)
-                .unwrap(),
-            HcFrame::Ignored
-        ));
-        assert!(matches!(
-            parse_hc_frame(r#"{"method":"event","params":{"type":"status"}}"#).unwrap(),
-            HcFrame::Ignored
-        ));
-        assert!(parse_hc_frame("garbage").is_err());
     }
 
     fn write_registry(dir: &Path, name: &str, body: &str) {

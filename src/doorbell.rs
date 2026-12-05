@@ -138,8 +138,14 @@ pub fn pid_alive(pid: u32) -> bool {
 }
 
 fn kill_pid(pid: u32) {
+    signal_pid(pid, false);
+}
+
+/// Send TERM, or KILL when `kill` is set. Pids 0 and 1 are never signalled.
+pub(crate) fn signal_pid(pid: u32, kill: bool) {
     if pid > 1 {
         let _ = Command::new("kill")
+            .arg(if kill { "-KILL" } else { "-TERM" })
             .arg(pid.to_string())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -302,6 +308,25 @@ pub const OWNER_LEASE_WORKSPACE: &str = "__owner__";
 pub fn owner_lease_live(state_dir: &Path, now_unix: u64) -> bool {
     doorbell_rt::lease::read_lease(state_dir, OWNER_LEASE_WORKSPACE)
         .is_some_and(|lease| !doorbell_rt::lease::lease_stale(&lease, now_unix))
+}
+
+/// File a caller drops to ask the owner for a fresh look. The owner removes
+/// it when it reads it.
+pub fn owner_nudge_file(state_dir: &Path) -> PathBuf {
+    state_dir.join("doorbell-owner.nudge")
+}
+
+pub fn write_owner_nudge(state_dir: &Path) -> Result<()> {
+    let path = owner_nudge_file(state_dir);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).with_context(|| format!("nudge dir {}", parent.display()))?;
+    }
+    fs::write(&path, b"").with_context(|| format!("write nudge {}", path.display()))
+}
+
+/// True once, when a nudge was waiting; the file is gone afterwards.
+pub fn take_owner_nudge(state_dir: &Path) -> bool {
+    fs::remove_file(owner_nudge_file(state_dir)).is_ok()
 }
 
 fn project_dir_claim_file(state_dir: &Path, key: &str) -> PathBuf {
@@ -1850,13 +1875,27 @@ fn reap_detached(workspace: &str, mut child: std::process::Child) {
         });
 }
 
-fn spawn_child_in(
+pub(crate) fn spawn_child_in(
     exe: &Path,
     state_dir: &Path,
     project: &str,
     workspace: &str,
     cwd: &Path,
 ) -> Result<()> {
+    let child = spawn_child_handle(exe, state_dir, project, workspace, cwd)?;
+    reap_detached(workspace, child);
+    Ok(())
+}
+
+/// Start the detached `__doorbell` child in `cwd` and record its state. The
+/// caller owns the `Child` and must wait on it.
+pub(crate) fn spawn_child_handle(
+    exe: &Path,
+    state_dir: &Path,
+    project: &str,
+    workspace: &str,
+    cwd: &Path,
+) -> Result<std::process::Child> {
     let state_path = state_file(state_dir, workspace);
     let project = canonical_project(project);
     let mut cmd = Command::new(exe);
@@ -1914,7 +1953,6 @@ fn spawn_child_in(
         .spawn()
         .with_context(|| format!("spawn doorbell for {workspace}"))?;
     let pid = child.id();
-    reap_detached(workspace, child);
     let generation = WatcherGen::capture(exe, unix_now());
     write_state(
         &state_path,
@@ -1924,7 +1962,7 @@ fn spawn_child_in(
             generation,
         },
     )?;
-    Ok(())
+    Ok(child)
 }
 
 /// Start or attach the detached `__doorbell` child. Never forks a second
@@ -1954,6 +1992,10 @@ pub fn ensure_running(
         return Err(anyhow::anyhow!(
             "doorbell: project {project} is retired — no dispatcher will be started"
         ));
+    }
+    if owner_lease_live(state_dir, unix_now()) {
+        write_owner_nudge(state_dir)?;
+        return Ok(LockAction::Attach { pid: 0 });
     }
     let _ = cleanup_legacy_sidecars(state_dir);
     let loaded = crate::config::Config::load().ok();
@@ -2344,51 +2386,26 @@ pub fn read_project_sidecar(state_dir: &Path, workspace: &str) -> Option<String>
     dispatcher_project(state_dir, workspace)
 }
 
-/// Every dispatcher workspace whose pid is missing or dead: (label, project).
-/// Workspaces without a sidecar are skipped — they predate the supervisor.
-pub fn dead_dispatchers(state_dir: &Path) -> Vec<(String, String)> {
-    let mut out = Vec::new();
-    let mut seen = std::collections::BTreeSet::new();
-    let Ok(entries) = fs::read_dir(state_dir.join("doorbell")) else {
-        return out;
-    };
-    for e in entries.flatten() {
-        let path = e.path();
-        let name = path
-            .file_name()
-            .and_then(|x| x.to_str())
-            .unwrap_or_default();
-        let Some(label) = name.strip_suffix(".state.json").map(str::to_string) else {
-            continue;
-        };
-        if label.is_empty() || !seen.insert(label.clone()) {
-            continue;
-        }
-        let state = read_state(state_dir, &label);
-        let alive = state.as_ref().and_then(|s| s.pid).is_some_and(pid_alive);
-        if !alive && let Some(project) = state.and_then(|s| s.project) {
-            out.push((label, project));
-        }
+/// The owner watchdog: while the owner lease is live nothing happens; a stale
+/// or missing lease calls `revive`, which restarts the owner unit. The
+/// watchdog starts no dispatcher itself.
+pub fn owner_watchdog(
+    state_dir: &Path,
+    now_unix: u64,
+    revive: impl FnOnce() -> anyhow::Result<String>,
+) -> anyhow::Result<Vec<String>> {
+    if owner_lease_live(state_dir, now_unix) {
+        return Ok(Vec::new());
     }
-    out
+    Ok(vec![revive()?])
 }
 
-/// The heal itself as a plain async fn (bd-flywheel-cron-elm-cn7p): the
-/// ElmCron host calls this directly; the old durable leaf and macro are gone.
+/// The cron body: the ElmCron host calls this directly.
 pub async fn heal_tick_body() -> anyhow::Result<Vec<String>> {
     let state_dir = crate::config::state_dir();
-    let exe = std::env::current_exe()?;
-    let mut healed = Vec::new();
-    for (label, project) in dead_dispatchers(&state_dir) {
-        if project_retired(&state_dir, &project) {
-            continue;
-        }
-        if let Err(e) = ensure_running(&exe, &state_dir, &label, &project) {
-            return Err(anyhow::anyhow!("supervisor heal {label}: {e:#}"));
-        }
-        healed.push(label.clone());
-    }
-    Ok(healed)
+    owner_watchdog(&state_dir, unix_now(), || {
+        crate::daemon::revive_doorbell_owner(&state_dir)
+    })
 }
 
 /// The cron the ElmCron host fires on: every minute (bd-flywheel-cron-elm-cn7p:
@@ -5001,6 +5018,72 @@ mod tests {
         assert_ne!(first.pid, second.pid, "respawn installs the new child pid");
         assert!(second.generation.is_some(), "respawn captures a generation");
         stop(&dir, "w1");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ensure_running_nudges_and_spawns_nothing_while_the_owner_lease_is_live() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = scratch("owner-live");
+        let exe = dir.join("fake-doorbell");
+        let marker = dir.join("spawned");
+        fs::write(
+            &exe,
+            format!("#!/bin/sh\ntouch {}\nexec sleep 2\n", marker.display()),
+        )
+        .expect("fake exe");
+        fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).expect("chmod");
+        doorbell_rt::lease::acquire_lease(&dir, OWNER_LEASE_WORKSPACE, unix_now())
+            .expect("owner lease");
+
+        ensure_running(&exe, &dir, "w1", "proj").expect("ensure");
+
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        assert!(
+            !marker.exists(),
+            "the owner hosts the loop; no child starts"
+        );
+        assert!(read_state(&dir, "w1").is_none());
+        assert!(take_owner_nudge(&dir), "the caller left a nudge");
+        assert!(!take_owner_nudge(&dir), "a nudge is read once");
+        stop(&dir, "w1");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_watchdog_leaves_a_live_owner_alone_and_revives_a_stale_one() {
+        let dir = scratch("watchdog");
+        let revived = std::cell::Cell::new(0);
+        let revive = || {
+            revived.set(revived.get() + 1);
+            Ok("restarted".to_string())
+        };
+        assert_eq!(
+            owner_watchdog(&dir, unix_now(), revive).expect("no lease"),
+            ["restarted"]
+        );
+        let mut lease = doorbell_rt::lease::acquire_lease(&dir, OWNER_LEASE_WORKSPACE, unix_now())
+            .expect("owner lease");
+        assert!(
+            owner_watchdog(&dir, unix_now(), revive)
+                .expect("live")
+                .is_empty()
+        );
+        assert_eq!(revived.get(), 1, "a live lease starts nothing");
+        let old = unix_now() - 3 * doorbell_rt::lease::LEASE_STALE_SECS;
+        assert!(doorbell_rt::lease::refresh_lease(
+            &dir,
+            OWNER_LEASE_WORKSPACE,
+            &mut lease,
+            old
+        ));
+        assert_eq!(
+            owner_watchdog(&dir, unix_now(), revive).expect("stale"),
+            ["restarted"]
+        );
+        assert_eq!(revived.get(), 2);
         let _ = fs::remove_dir_all(&dir);
     }
 

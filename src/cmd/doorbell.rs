@@ -33,6 +33,16 @@ pub(crate) enum DoorbellCmd {
         #[arg(long)]
         operator: bool,
     },
+    /// Run the machine-wide doorbell owner: one process that discovers every
+    /// workspace on rex and hc and keeps one dispatcher child per workspace.
+    /// The `dev.flywheel.doorbell-owner` unit runs this. A second owner exits
+    /// 0 at once; exit 76 asks the unit to restart a changed binary.
+    Own {
+        /// install and start the owner unit instead of running in the
+        /// foreground; refused under a temp HOME
+        #[arg(long)]
+        install: bool,
+    },
     /// Run the reboot-persistent supervisor loop (the installed unit runs
     /// this; it re-runs the idempotent start every minute and exits on its
     /// own binary change so the service manager restarts the new binary).
@@ -717,6 +727,21 @@ pub(crate) fn cmd_doorbell_start(cfg: &Config, project: &str) -> Result<()> {
             crate::doorbell::ensure_running(&exe, &crate::config::state_dir(), ws, project)
                 .with_context(|| format!("doorbell start {project}/{ws}"))?;
         println!("{project}/{ws}: {action:?}");
+    }
+    Ok(())
+}
+
+/// The owner body: install its unit, or run the owner loop here. A non-zero
+/// core exit code becomes the process exit code.
+pub(crate) fn cmd_doorbell_own(install: bool) -> Result<()> {
+    let state_dir = config::state_dir();
+    if install {
+        return crate::daemon::install_doorbell_owner(&state_dir);
+    }
+    let cfg = Config::load()?;
+    let code = crate::doorbell_owner_host::run_live(cfg.workspace_root(), &state_dir)?;
+    if code != 0 {
+        std::process::exit(code);
     }
     Ok(())
 }
@@ -4044,7 +4069,9 @@ mod doorbell_canonical_project_tests {
     #[test]
     fn spawn_child_carries_the_slug() {
         let src = include_str!("../doorbell.rs");
-        let at = src.find("fn spawn_child_in(").expect("spawn_child_in");
+        let at = src
+            .find("fn spawn_child_handle(")
+            .expect("spawn_child_handle");
         let body = &src[at..];
         let end = body.find("\n}\n").expect("body end");
         assert!(

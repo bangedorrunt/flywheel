@@ -161,10 +161,11 @@ pub fn plist_xml(
     binary: &Path,
     args: &[String],
     working_dir: Option<&Path>,
-    out_log: &Path,
-    err_log: &Path,
+    logs: (&Path, &Path),
     path_env: Option<&str>,
+    abandon_process_group: bool,
 ) -> String {
+    let (out_log, err_log) = logs;
     let mut program = format!("\t\t<string>{}</string>\n", binary.display());
     for arg in args {
         program.push_str(&format!("\t\t<string>{arg}</string>\n"));
@@ -178,6 +179,11 @@ pub fn plist_xml(
     let path_env = path_env.map_or_else(String::new, |path| {
         format!("\t\t<key>PATH</key>\n\t\t<string>{path}</string>\n")
     });
+    let abandon = if abandon_process_group {
+        "\t<key>AbandonProcessGroup</key>\n\t<true/>\n"
+    } else {
+        ""
+    };
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -197,7 +203,7 @@ pub fn plist_xml(
 	</dict>
 	<key>ThrottleInterval</key>
 	<integer>5</integer>
-	<key>StandardOutPath</key>
+{abandon}	<key>StandardOutPath</key>
 	<string>{}</string>
 	<key>StandardErrorPath</key>
 	<string>{}</string>
@@ -342,6 +348,7 @@ pub fn install(state: &Path, port: u16) -> anyhow::Result<()> {
             args: vec!["serve".into(), "--port".into(), port.to_string()],
             working_dir: None,
             stem: "serve",
+            abandon_process_group: false,
         },
     )
 }
@@ -353,6 +360,9 @@ struct UnitSpec<'a> {
     args: Vec<String>,
     working_dir: Option<&'a Path>,
     stem: &'a str,
+    /// Children outlive a restart of the unit: launchd must not kill the
+    /// process group, and systemd kills only the main process.
+    abandon_process_group: bool,
 }
 
 /// Write + bootstrap one unit. Idempotent: the old unit is booted out first so
@@ -378,9 +388,9 @@ fn install_unit(state: &Path, spec: &UnitSpec<'_>) -> anyhow::Result<()> {
                 &binary,
                 &spec.args,
                 spec.working_dir,
-                &out_log,
-                &err_log,
+                (&out_log, &err_log),
                 std::env::var("PATH").ok().as_deref(),
+                spec.abandon_process_group,
             ),
         )?;
         let _ = Command::new("launchctl")
@@ -413,10 +423,15 @@ fn install_unit(state: &Path, spec: &UnitSpec<'_>) -> anyhow::Result<()> {
         let path_env = std::env::var("PATH")
             .map(|path| format!("Environment=PATH={path}\n"))
             .unwrap_or_default();
+        let kill_mode = if spec.abandon_process_group {
+            "KillMode=process\n"
+        } else {
+            ""
+        };
         std::fs::write(
             &unit,
             format!(
-                "[Unit]\nDescription=flywheel {} host\n\n[Service]\n{working_dir}{path_env}ExecStart={} {}\nRestart=on-failure\nRestartSec=5\n\n[Install]\nWantedBy=default.target\n",
+                "[Unit]\nDescription=flywheel {} host\n\n[Service]\n{working_dir}{path_env}{kill_mode}ExecStart={} {}\nRestart=on-failure\nRestartSec=5\n\n[Install]\nWantedBy=default.target\n",
                 spec.stem,
                 binary.display(),
                 spec.args.join(" ")
@@ -766,6 +781,23 @@ fn supervisor_install_refusal(
         .then(|| format!("HOME {} is a temp dir", home.display()))
 }
 
+/// Why no unit may reach launchd or systemd from this process: the opt-out
+/// variable, or a HOME under a temp root.
+pub(crate) fn sandbox_refusal() -> Option<String> {
+    let tmp = std::env::temp_dir();
+    supervisor_install_refusal(
+        std::env::var("FLYWHEEL_NO_DOORBELL_ENSURE").ok().as_deref(),
+        std::env::var_os("HOME").as_deref().map(Path::new),
+        &[
+            &tmp,
+            Path::new("/tmp"),
+            Path::new("/private/tmp"),
+            Path::new("/private/var/folders"),
+            Path::new("/var/folders"),
+        ],
+    )
+}
+
 pub fn install_doorbell_supervisor(
     cfg: &crate::config::Config,
     project: &str,
@@ -777,19 +809,7 @@ pub fn install_doorbell_supervisor(
         eprintln!("flywheel: doorbell supervisor install skipped: test build");
         return Ok(());
     }
-    let tmp = std::env::temp_dir();
-    let refusal = supervisor_install_refusal(
-        std::env::var("FLYWHEEL_NO_DOORBELL_ENSURE").ok().as_deref(),
-        std::env::var_os("HOME").as_deref().map(Path::new),
-        &[
-            &tmp,
-            Path::new("/tmp"),
-            Path::new("/private/tmp"),
-            Path::new("/private/var/folders"),
-            Path::new("/var/folders"),
-        ],
-    );
-    if let Some(reason) = refusal {
+    if let Some(reason) = sandbox_refusal() {
         eprintln!("flywheel: doorbell supervisor install skipped: {reason}");
         return Ok(());
     }
@@ -819,8 +839,79 @@ pub fn install_doorbell_supervisor(
             ],
             working_dir,
             stem: &stem,
+            abandon_process_group: false,
         },
     )
+}
+
+/// The machine-wide doorbell owner's unit: `flywheel doorbell own`. One per
+/// machine. The name avoids the `dev.flywheel.doorbell.` prefix the per-project
+/// units use.
+pub const DOORBELL_OWNER_LABEL: &str = "dev.flywheel.doorbell-owner";
+
+fn owner_unit_spec() -> UnitSpec<'static> {
+    UnitSpec {
+        label: DOORBELL_OWNER_LABEL,
+        args: vec!["doorbell".to_string(), "own".to_string()],
+        working_dir: None,
+        stem: "doorbell-owner",
+        abandon_process_group: true,
+    }
+}
+
+/// Install and start the owner unit. A temp HOME or the opt-out variable
+/// refuses: the plist would land in a sandbox yet bootstrap into the real
+/// launchd domain. `refusal` and `install` are injected so tests touch
+/// neither.
+fn install_doorbell_owner_with(
+    state: &Path,
+    refusal: Option<String>,
+    install: impl FnOnce(&Path, &UnitSpec<'_>) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    if let Some(reason) = refusal {
+        anyhow::bail!("doorbell owner unit refused: {reason}");
+    }
+    install(state, &owner_unit_spec())
+}
+
+pub fn install_doorbell_owner(state: &Path) -> anyhow::Result<()> {
+    if cfg!(test) {
+        eprintln!("flywheel: doorbell owner install skipped: test build");
+        return Ok(());
+    }
+    install_doorbell_owner_with(state, sandbox_refusal(), install_unit)
+}
+
+/// Restart the owner unit, installing it first when launchd or systemd does
+/// not know it. Returns what it did.
+pub fn revive_doorbell_owner(state: &Path) -> anyhow::Result<String> {
+    if cfg!(test) {
+        return Ok("skipped: test build".to_string());
+    }
+    if let Some(reason) = sandbox_refusal() {
+        return Ok(format!("refused: {reason}"));
+    }
+    #[cfg(target_os = "macos")]
+    let kicked = Command::new("launchctl")
+        .args([
+            "kickstart",
+            "-k",
+            &format!("gui/{}/{DOORBELL_OWNER_LABEL}", current_uid()),
+        ])
+        .output()
+        .is_ok_and(|out| out.status.success());
+    #[cfg(target_os = "linux")]
+    let kicked = Command::new("systemctl")
+        .args(["--user", "restart", DOORBELL_OWNER_LABEL])
+        .output()
+        .is_ok_and(|out| out.status.success());
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    let kicked = false;
+    if kicked {
+        return Ok(format!("restarted {DOORBELL_OWNER_LABEL}"));
+    }
+    install_doorbell_owner(state)?;
+    Ok(format!("installed {DOORBELL_OWNER_LABEL}"))
 }
 
 /// The cron host's unit: `flywheel cron start` as its own supervised process.///
@@ -850,6 +941,7 @@ pub fn start_cron(state: &Path, working_dir: &Path, project: Option<&str>) -> an
             args,
             working_dir: Some(working_dir),
             stem: "cron",
+            abandon_process_group: false,
         },
     )
 }
@@ -1245,9 +1337,12 @@ mod tests {
                 "flywheel".to_string(),
             ],
             Some(Path::new("/work/flywheel")),
-            Path::new("/state/cron.out.log"),
-            Path::new("/state/cron.err.log"),
+            (
+                Path::new("/state/cron.out.log"),
+                Path::new("/state/cron.err.log"),
+            ),
             Some("/opt/homebrew/bin:/usr/bin:/bin"),
+            false,
         );
         assert!(xml.contains("<string>cron</string>"));
         assert!(xml.contains("<string>--project</string>"));
@@ -1267,9 +1362,12 @@ mod tests {
                 "8787".to_string(),
             ],
             None,
-            Path::new("/state/serve.out.log"),
-            Path::new("/state/serve.err.log"),
+            (
+                Path::new("/state/serve.out.log"),
+                Path::new("/state/serve.err.log"),
+            ),
             Some("/opt/homebrew/bin:/usr/bin:/bin"),
+            false,
         );
         assert!(serve.contains("<string>serve</string>"));
         assert!(!serve.contains("WorkingDirectory"));
@@ -1350,15 +1448,65 @@ mod tests {
                 SERVE_PORT_DEFAULT.to_string(),
             ],
             None,
-            Path::new("/tmp/out.log"),
-            Path::new("/tmp/err.log"),
+            (Path::new("/tmp/out.log"), Path::new("/tmp/err.log")),
             None,
+            false,
         );
         assert!(xml.contains("/usr/local/bin/flywheel"));
         assert!(xml.contains("<string>serve</string>"));
         assert!(xml.contains(&format!("<string>{SERVE_PORT_DEFAULT}</string>")));
         assert!(xml.contains("SuccessfulExit"));
         assert!(xml.contains("RunAtLoad"));
+    }
+
+    #[test]
+    fn the_owner_unit_abandons_its_process_group() {
+        let spec = owner_unit_spec();
+        let render = |abandon| {
+            plist_xml(
+                spec.label,
+                Path::new("/opt/bin/flywheel"),
+                &spec.args,
+                None,
+                (
+                    Path::new("/state/doorbell-owner.out.log"),
+                    Path::new("/state/doorbell-owner.err.log"),
+                ),
+                None,
+                abandon,
+            )
+        };
+        let xml = render(spec.abandon_process_group);
+        assert!(xml.contains("<string>dev.flywheel.doorbell-owner</string>"));
+        assert!(xml.contains("<string>doorbell</string>\n\t\t<string>own</string>"));
+        assert!(xml.contains("<key>AbandonProcessGroup</key>\n\t<true/>"));
+        assert!(!render(false).contains("AbandonProcessGroup"));
+        assert!(!DOORBELL_OWNER_LABEL.starts_with("dev.flywheel.doorbell."));
+    }
+
+    #[test]
+    fn the_owner_unit_is_refused_under_a_temp_home_and_installs_otherwise() {
+        let roots = [Path::new("/var/folders/x"), Path::new("/tmp")];
+        let installs = std::cell::Cell::new(0);
+        let count = |_: &Path, spec: &UnitSpec<'_>| {
+            assert_eq!(spec.label, DOORBELL_OWNER_LABEL);
+            installs.set(installs.get() + 1);
+            Ok(())
+        };
+        let refused = install_doorbell_owner_with(
+            Path::new("/state"),
+            supervisor_install_refusal(None, Some(Path::new("/tmp/h")), &roots),
+            count,
+        );
+        assert!(refused.is_err(), "a temp HOME gets no unit");
+        assert_eq!(installs.get(), 0);
+        install_doorbell_owner_with(
+            Path::new("/state"),
+            supervisor_install_refusal(None, Some(Path::new("/Users/op")), &roots),
+            count,
+        )
+        .expect("a real HOME installs");
+        assert_eq!(installs.get(), 1);
     }
 
     #[test]
