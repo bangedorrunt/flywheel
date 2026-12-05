@@ -15,12 +15,14 @@
 #
 # status is read-only. `--check` exits 1 when a binary is missing, a live
 # host generation differs from the installed flywheel, or toron daemon
-# status fails. The doorbell section probes DOORBELL_URL when it is set,
-# and otherwise reports the loaded dev.flywheel.doorbell.* supervise units:
-# nothing probes a default port.
+# status fails. The doorbell section reports the owner unit
+# (dev.flywheel.doorbell-owner) and its lease, then probes DOORBELL_URL when it
+# is set: nothing probes a default port. Loaded dev.flywheel.doorbell.* units
+# are legacy per-project supervisors.
 #
-# install also stops live hosts whose generation is stale and restarts their
-# per-project supervisors, so the replacement executes the new bytes.
+# install runs `flywheel doorbell own --install`: it installs the owner unit
+# and retires the per-project supervisors to the Trash. It also stops live
+# hosts whose generation is stale; the owner respawns them from the new bytes.
 #
 # install builds from FLYWHEEL_SOURCE (default: this repo) and TORON_SOURCE
 # (default: its sibling ../toron), ad-hoc codesigns on macOS, restarts any
@@ -204,7 +206,7 @@ host_pid_is_doorbell() {
 
 # A binary replacement cannot make an already-running host execute the new
 # bytes. Stop each live host whose watcher generation differs, then let the
-# per-project supervisor respawn it from the new binary. A vanished stale pid
+# doorbell owner respawn it from the new binary. A vanished stale pid
 # is not enough: the same workspace must come back live on the new hash.
 host_replacement_ready() {
   local health="$1"
@@ -252,11 +254,6 @@ recover_stale_hosts() {
     echo "  stopping stale host $pid ($project/$workspace)"
     kill "$pid" 2>/dev/null || true
     killed=$((killed + 1))
-    if [ -n "$project" ]; then
-      restart_label "dev.flywheel.doorbell.$project"
-    else
-      echo "  no project on $workspace row; supervisor not guessed" >&2
-    fi
   done <<<"$rows"
   [ "$killed" -gt 0 ] || return 1
 
@@ -272,6 +269,35 @@ recover_stale_hosts() {
   done
   echo "stale hosts not replaced after ${waited}s: $(printf '%s\n' "$original_rows" | tr '\n' ' ')" >&2
   return 1
+}
+
+# The owner unit and the age of its lease heartbeat. A switched-off owner
+# (FLYWHEEL_DOORBELL_OWNER=0) is reported, not failed.
+show_owner_status() {
+  local state lease now beat age loaded=no
+  if [ "${FLYWHEEL_DOORBELL_OWNER:-1}" = "0" ]; then
+    echo "owner: switched off (FLYWHEEL_DOORBELL_OWNER=0)"
+    return 0
+  fi
+  state="${XDG_STATE_HOME:-$HOME/.local/state}/flywheel"
+  if command -v launchctl >/dev/null 2>&1 \
+    && launchctl list 2>/dev/null | awk '{print $3}' | grep -qx 'dev.flywheel.doorbell-owner'; then
+    loaded=yes
+  fi
+  lease="$state/doorbell/owner-__owner__.json"
+  if [ -f "$lease" ] && beat="$(jq -r '.heartbeat_unix // empty' "$lease" 2>/dev/null)" && [ -n "$beat" ]; then
+    now="$(date +%s)"
+    age=$((now - beat))
+    if [ "$age" -le 90 ]; then
+      echo "owner: unit loaded=$loaded, lease live (heartbeat ${age}s ago)"
+    else
+      echo "owner: unit loaded=$loaded, lease STALE (heartbeat ${age}s ago)"
+      bad=1
+    fi
+  else
+    echo "owner: unit loaded=$loaded, no lease"
+    bad=1
+  fi
 }
 
 show_status() {
@@ -314,17 +340,18 @@ show_status() {
 
   echo
   echo "== doorbell =="
+  show_owner_status
   if [ -z "${DOORBELL_URL:-}" ]; then
-    # No probe target: report the supervise units that are actually loaded.
+    # No probe target: report the legacy supervise units that are still loaded.
     if command -v launchctl >/dev/null 2>&1; then
       units="$(launchctl list 2>/dev/null | awk '$3 ~ /^dev\.flywheel\.doorbell\./ {print $3}')"
       if [ -n "$units" ]; then
-        echo "supervise units:"
+        echo "legacy supervise units (retire with: flywheel doorbell own --install):"
         while IFS= read -r unit; do
           [ -n "$unit" ] && echo "  $unit"
         done <<<"$units"
       else
-        echo "supervise units: none loaded"
+        echo "legacy supervise units: none loaded"
       fi
     else
       echo "supervise units: unknown (no launchctl on this host)"
@@ -539,10 +566,14 @@ do_install() {
       for label in dev.flywheel.daemon dev.flywheel.cron; do
         restart_label "$label"
       done
-      # Per-project supervisors are named dev.flywheel.doorbell.<project>.
-      while IFS= read -r label; do
-        restart_label "$label"
-      done < <(launchctl list 2>/dev/null | awk '$3 ~ /^dev\.flywheel\.doorbell\./ {print $3}')
+      if [ "${FLYWHEEL_DOORBELL_OWNER:-1}" = "0" ]; then
+        # Rollback: per-project supervisors are named dev.flywheel.doorbell.<project>.
+        while IFS= read -r label; do
+          restart_label "$label"
+        done < <(launchctl list 2>/dev/null | awk '$3 ~ /^dev\.flywheel\.doorbell\./ {print $3}')
+      else
+        run "$(bin_dir)/flywheel" doorbell own --install || RESTART_FAILURES="$RESTART_FAILURES doorbell-owner"
+      fi
       if [ "$SKIP_TORON" -eq 0 ]; then
         restart_label com.toron.serve
       fi

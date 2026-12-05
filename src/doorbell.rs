@@ -310,6 +310,25 @@ pub fn owner_lease_live(state_dir: &Path, now_unix: u64) -> bool {
         .is_some_and(|lease| !doorbell_rt::lease::lease_stale(&lease, now_unix))
 }
 
+/// Marker `doorbell own --uninstall` leaves so the cron watchdog does not
+/// reinstall the owner; `doorbell own --install` removes it.
+pub fn owner_disabled_marker(state_dir: &Path) -> PathBuf {
+    state_dir.join("doorbell-owner.disabled")
+}
+
+/// The owner runs the loops unless `FLYWHEEL_DOORBELL_OWNER=0` or the
+/// disabled marker says the per-project path is back in force.
+pub fn owner_enabled_with(env: Option<&str>, marker_present: bool) -> bool {
+    env != Some("0") && !marker_present
+}
+
+pub fn owner_enabled(state_dir: &Path) -> bool {
+    owner_enabled_with(
+        std::env::var("FLYWHEEL_DOORBELL_OWNER").ok().as_deref(),
+        owner_disabled_marker(state_dir).exists(),
+    )
+}
+
 /// File a caller drops to ask the owner for a fresh look. The owner removes
 /// it when it reads it.
 pub fn owner_nudge_file(state_dir: &Path) -> PathBuf {
@@ -1993,7 +2012,7 @@ pub fn ensure_running(
             "doorbell: project {project} is retired — no dispatcher will be started"
         ));
     }
-    if owner_lease_live(state_dir, unix_now()) {
+    if owner_enabled(state_dir) && owner_lease_live(state_dir, unix_now()) {
         write_owner_nudge(state_dir)?;
         return Ok(LockAction::Attach { pid: 0 });
     }
@@ -2400,9 +2419,59 @@ pub fn owner_watchdog(
     Ok(vec![revive()?])
 }
 
-/// The cron body: the ElmCron host calls this directly.
+/// Every dispatcher workspace whose pid is missing or dead: (label, project).
+/// Workspaces without a project sidecar are skipped.
+pub fn dead_dispatchers(state_dir: &Path) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    let Ok(entries) = fs::read_dir(state_dir.join("doorbell")) else {
+        return out;
+    };
+    for e in entries.flatten() {
+        let path = e.path();
+        let name = path
+            .file_name()
+            .and_then(|x| x.to_str())
+            .unwrap_or_default();
+        let Some(label) = name.strip_suffix(".state.json").map(str::to_string) else {
+            continue;
+        };
+        if label.is_empty() || !seen.insert(label.clone()) {
+            continue;
+        }
+        let state = read_state(state_dir, &label);
+        let alive = state.as_ref().and_then(|s| s.pid).is_some_and(pid_alive);
+        if !alive && let Some(project) = state.and_then(|s| s.project) {
+            out.push((label, project));
+        }
+    }
+    out
+}
+
+/// The per-project heal the cron runs when the owner is switched off: restart
+/// every dead dispatcher.
+pub fn legacy_heal(state_dir: &Path) -> anyhow::Result<Vec<String>> {
+    let exe = std::env::current_exe()?;
+    let mut healed = Vec::new();
+    for (label, project) in dead_dispatchers(state_dir) {
+        if project_retired(state_dir, &project) {
+            continue;
+        }
+        if let Err(e) = ensure_running(&exe, state_dir, &label, &project) {
+            return Err(anyhow::anyhow!("supervisor heal {label}: {e:#}"));
+        }
+        healed.push(label.clone());
+    }
+    Ok(healed)
+}
+
+/// The cron body: the owner watchdog, or the per-project heal while the owner
+/// is switched off.
 pub async fn heal_tick_body() -> anyhow::Result<Vec<String>> {
     let state_dir = crate::config::state_dir();
+    if !owner_enabled(&state_dir) {
+        return legacy_heal(&state_dir);
+    }
     owner_watchdog(&state_dir, unix_now(), || {
         crate::daemon::revive_doorbell_owner(&state_dir)
     })
@@ -5049,6 +5118,64 @@ mod tests {
         assert!(take_owner_nudge(&dir), "the caller left a nudge");
         assert!(!take_owner_nudge(&dir), "a nudge is read once");
         stop(&dir, "w1");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_owner_is_off_for_the_env_flag_and_for_the_marker() {
+        assert!(owner_enabled_with(None, false));
+        assert!(owner_enabled_with(Some("1"), false));
+        assert!(!owner_enabled_with(Some("0"), false));
+        assert!(!owner_enabled_with(None, true));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_disabled_owner_lets_ensure_running_spawn_the_old_way() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = scratch("owner-disabled");
+        let exe = dir.join("fake-doorbell");
+        let marker = dir.join("spawned");
+        fs::write(
+            &exe,
+            format!("#!/bin/sh\ntouch {}\nexec sleep 2\n", marker.display()),
+        )
+        .expect("fake exe");
+        fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).expect("chmod");
+        doorbell_rt::lease::acquire_lease(&dir, OWNER_LEASE_WORKSPACE, unix_now())
+            .expect("owner lease");
+        fs::write(owner_disabled_marker(&dir), b"").expect("marker");
+
+        ensure_running(&exe, &dir, "w1", "proj").expect("ensure");
+
+        let mut waited = 0;
+        while !marker.exists() && waited < 50 {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            waited += 1;
+        }
+        assert!(marker.exists(), "the per-project path spawns the child");
+        assert!(!take_owner_nudge(&dir), "no nudge when the owner is off");
+        stop(&dir, "w1");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_legacy_heal_lists_only_dead_dispatchers_with_a_project() {
+        let dir = scratch("legacy-heal");
+        write_state(
+            &state_file(&dir, "dead"),
+            &DoorbellState {
+                pid: Some(u32::MAX - 1),
+                project: Some("proj".into()),
+                generation: None,
+            },
+        )
+        .expect("state");
+        assert_eq!(
+            dead_dispatchers(&dir),
+            [("dead".to_string(), "proj".to_string())]
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 

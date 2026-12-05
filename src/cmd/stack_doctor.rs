@@ -262,6 +262,65 @@ fn doorbell_probe(cfg: &Config) -> Probe {
     }
 }
 
+/// The owner unit and its lease. `lease_age_s` is None when no lease file
+/// reads; `lease_live` is the lease verdict from `owner_lease_live`.
+fn owner_probe_from(
+    enabled: bool,
+    unit_loaded: bool,
+    lease_age_s: Option<u64>,
+    lease_live: bool,
+    legacy_loaded: usize,
+) -> Probe {
+    let fix = "flywheel doorbell own --install".to_string();
+    let warn = (legacy_loaded > 0).then(|| {
+        format!("{legacy_loaded} per-project doorbell unit(s) still loaded; `flywheel doorbell own --install` retires them")
+    });
+    if !enabled {
+        return Probe {
+            name: "doorbell-owner",
+            ok: true,
+            detail: "switched off (FLYWHEEL_DOORBELL_OWNER=0 or doorbell own --uninstall); per-project doorbells in force".into(),
+            fix,
+            warn,
+        };
+    }
+    let lease = match (lease_live, lease_age_s) {
+        (true, Some(age)) => format!("lease live, heartbeat {age}s ago"),
+        (false, Some(age)) => format!("lease stale, heartbeat {age}s ago"),
+        (_, None) => "no lease".to_string(),
+    };
+    let unit = if unit_loaded {
+        "unit loaded"
+    } else {
+        "unit not loaded"
+    };
+    Probe {
+        name: "doorbell-owner",
+        ok: unit_loaded && lease_live,
+        detail: format!("{} {unit}; {lease}", crate::daemon::DOORBELL_OWNER_LABEL),
+        fix,
+        warn,
+    }
+}
+
+fn doorbell_owner_probe() -> Probe {
+    let state_dir = crate::config::state_dir();
+    let now = doorbell_rt::lease::unix_now();
+    let lease = doorbell_rt::lease::read_lease(&state_dir, crate::doorbell::OWNER_LEASE_WORKSPACE);
+    let age = lease.as_ref().map(|l| now.saturating_sub(l.heartbeat_unix));
+    let legacy = job_labels()
+        .iter()
+        .filter(|label| label.starts_with("dev.flywheel.doorbell."))
+        .count();
+    owner_probe_from(
+        crate::doorbell::owner_enabled(&state_dir),
+        job_health(crate::daemon::DOORBELL_OWNER_LABEL).0,
+        age,
+        crate::doorbell::owner_lease_live(&state_dir, now),
+        legacy,
+    )
+}
+
 fn daemon_port_probe() -> Probe {
     let port = std::env::var("FLYWHEEL_SERVE_PORT")
         .ok()
@@ -419,6 +478,7 @@ pub(crate) fn cmd_stack_doctor(cfg: &Config, json: bool, fix: bool) -> Result<()
     let (jobs, failed_jobs) = jobs_probe();
     probes.push(jobs);
     probes.push(toron_probe(cfg));
+    probes.push(doorbell_owner_probe());
     probes.push(doorbell_probe(cfg));
     probes.push(events_probe(cfg));
     probes.push(wake_probe());
@@ -445,6 +505,7 @@ pub(crate) fn cmd_stack_doctor(cfg: &Config, json: bool, fix: bool) -> Result<()
             let (jobs, _) = jobs_probe();
             probes.push(jobs);
             probes.push(toron_probe(cfg));
+            probes.push(doorbell_owner_probe());
             probes.push(doorbell_probe(cfg));
             probes.push(events_probe(cfg));
             probes.push(wake_probe());
@@ -485,6 +546,29 @@ pub(crate) fn cmd_stack_doctor(cfg: &Config, json: bool, fix: bool) -> Result<()
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_owner_probe_needs_a_loaded_unit_and_a_live_lease() {
+        let ok = owner_probe_from(true, true, Some(4), true, 0);
+        assert!(ok.ok, "{}", ok.detail);
+        assert!(ok.detail.contains("lease live, heartbeat 4s ago"));
+        let stale = owner_probe_from(true, true, Some(400), false, 0);
+        assert!(!stale.ok && stale.detail.contains("lease stale"));
+        let unloaded = owner_probe_from(true, false, None, false, 0);
+        assert!(!unloaded.ok);
+        assert!(
+            unloaded.detail.contains("unit not loaded") && unloaded.detail.contains("no lease")
+        );
+    }
+
+    #[test]
+    fn a_switched_off_owner_passes_and_legacy_units_warn() {
+        let off = owner_probe_from(false, false, None, false, 0);
+        assert!(off.ok && off.detail.contains("switched off"));
+        let legacy = owner_probe_from(true, true, Some(1), true, 3);
+        assert!(legacy.ok);
+        assert!(legacy.warn.is_some_and(|w| w.starts_with("3 per-project")));
+    }
 
     #[test]
     fn wait_for_port_polls_until_a_listener_binds() {

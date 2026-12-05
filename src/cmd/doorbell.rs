@@ -39,9 +39,14 @@ pub(crate) enum DoorbellCmd {
     /// 0 at once; exit 76 asks the unit to restart a changed binary.
     Own {
         /// install and start the owner unit instead of running in the
-        /// foreground; refused under a temp HOME
-        #[arg(long)]
+        /// foreground, then retire the per-project doorbell units; refused
+        /// under a temp HOME
+        #[arg(long, conflicts_with = "uninstall")]
         install: bool,
+        /// boot out the owner unit and move its unit file to the Trash; the
+        /// per-project path takes over again
+        #[arg(long)]
+        uninstall: bool,
     },
     /// Run the reboot-persistent supervisor loop (the installed unit runs
     /// this; it re-runs the idempotent start every minute and exits on its
@@ -731,12 +736,34 @@ pub(crate) fn cmd_doorbell_start(cfg: &Config, project: &str) -> Result<()> {
     Ok(())
 }
 
+fn report_owner_install(outcome: crate::daemon::OwnerInstallOutcome) -> Result<()> {
+    match outcome {
+        crate::daemon::OwnerInstallOutcome::OwnerNotLive => println!(
+            "doorbell owner installed, lease not live yet; per-project units kept (run again to migrate)"
+        ),
+        crate::daemon::OwnerInstallOutcome::Migrated(rows) if rows.is_empty() => {
+            println!("doorbell owner live; no per-project units to retire")
+        }
+        crate::daemon::OwnerInstallOutcome::Migrated(rows) => {
+            for (label, outcome) in rows {
+                println!("per-project unit {label}: {outcome:?}");
+            }
+        }
+    }
+    Ok(())
+}
+
 /// The owner body: install its unit, or run the owner loop here. A non-zero
 /// core exit code becomes the process exit code.
-pub(crate) fn cmd_doorbell_own(install: bool) -> Result<()> {
+pub(crate) fn cmd_doorbell_own(install: bool, uninstall: bool) -> Result<()> {
     let state_dir = config::state_dir();
     if install {
-        return crate::daemon::install_doorbell_owner(&state_dir);
+        return report_owner_install(crate::daemon::install_owner_and_migrate(&state_dir)?);
+    }
+    if uninstall {
+        let outcome = crate::daemon::uninstall_doorbell_owner(&state_dir)?;
+        println!("doorbell owner unit: {outcome:?}; per-project doorbells take over");
+        return Ok(());
     }
     let cfg = Config::load()?;
     let code = crate::doorbell_owner_host::run_live(cfg.workspace_root(), &state_dir)?;

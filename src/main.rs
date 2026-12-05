@@ -3846,7 +3846,9 @@ fn main() {
                 )
                 .and_then(|()| cmd_doorbell_start(&cfg, project))
             }
-            DoorbellCmd::Own { install } => crate::cmd::doorbell::cmd_doorbell_own(*install),
+            DoorbellCmd::Own { install, uninstall } => {
+                crate::cmd::doorbell::cmd_doorbell_own(*install, *uninstall)
+            }
             DoorbellCmd::Supervise { project, operator } => {
                 crate::authority::guard_fleet_mutation(
                     &cfg,
@@ -7319,13 +7321,16 @@ mod spawn_boot_reliability_tests {
     }
 
     #[test]
-    fn kill_reaps_the_project_supervisor_unit() {
+    fn kill_settles_the_project_supervisor_unit() {
         let src = include_str!("main.rs");
         let kbody = crate::tripwire::fn_body(src, "cmd_kill");
         assert!(
-            kbody.contains("retire_project_supervisor"),
-            "cmd_kill must boot out the project's supervisor unit on full close"
+            kbody.contains("settle_project_supervisor"),
+            "cmd_kill must nudge the owner, or boot out the project's supervisor unit when the owner is off"
         );
+        let daemon = include_str!("daemon.rs");
+        let settle = crate::tripwire::fn_body(daemon, "settle_project_supervisor");
+        assert!(settle.contains("retire_project_supervisor"));
     }
 
     #[test]
@@ -14772,11 +14777,7 @@ fn cmd_kill(
             println!("{project}: stopped {retired} retired dispatcher(s)");
         }
     }
-    // bd-sv1ti: every spawn installs a per-project supervisor unit and kill
-    // is the only verb that ends the project — reap it on full close, not in
-    // a script. (Captain-death Continue/Adopt returns above with crews alive,
-    // so their supervisor stays.)
-    println!("{}", daemon::retire_project_supervisor(project));
+    println!("{}", daemon::settle_project_supervisor(project));
     {
         use doorbell_rt::subscribe::{Actor, SubscriptionStore};
         let prefix = format!("spawn-{ws_label}-");

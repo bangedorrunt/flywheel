@@ -23,7 +23,7 @@ Conventions: `<p>` is the project slug. The full clap surface is `flywheel --hel
 | `crew` | `preview` + lifecycle `control` (interrupt, exit, relaunch) |
 | `rebind`, `recover` | Restore name bindings; restore or respawn agents |
 | `kill` | Close the swarm: `--force`, `--force-working`, `--drain` |
-| `doorbell` | Wake plane: status, start, stop, why, digest, inject, subscribe, unsubscribe, afk, re-inject; `gc` prunes dead workspaces' audit logs (writes only with `--yes`) |
+| `doorbell` | Wake plane: status, start, stop, why, digest, inject, subscribe, unsubscribe, afk, re-inject; `gc` prunes dead workspaces' audit logs (writes only with `--yes`); `own` runs the one machine-wide owner that hosts every workspace loop (`own --install` installs its launch agent and retires the per-project ones to the Trash, `own --uninstall` rolls back; cron only watches the owner lease; `FLYWHEEL_DOORBELL_OWNER=0` also selects the per-project path) |
 | `loop-mode` | `run\|status\|list\|prune\|doctor\|replay\|why`; `run --work` is the durable dispatcher |
 | `steer` | One compose call to done; `--direct` skips the tracker |
 | `captain` | `watch` (harness resume on the captain inbox); `directory` (read-only sessions, tiers, addressability); `approve` (verify + run or deny a parked hosted steer) |

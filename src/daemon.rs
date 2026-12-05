@@ -586,6 +586,39 @@ pub(crate) enum RetireOutcome {
 pub(crate) trait SupervisorPort {
     /// Boot one unit out. `Ok(Err(stderr))` = the tool ran and failed.
     fn bootout(&self, label: &str) -> Result<(), String>;
+    /// Move a retired unit file to the user's Trash. Never deletes it.
+    fn trash(&self, plist: &Path) -> Result<(), String>;
+}
+
+/// Move `file` into `dir` (created when missing), keeping its name and adding
+/// a numeric suffix when the name is taken. Returns the new path.
+pub(crate) fn move_into_dir(file: &Path, dir: &Path) -> Result<PathBuf, String> {
+    let name = file
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| format!("no file name in {}", file.display()))?;
+    std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let mut target = dir.join(name);
+    let mut n = 1u32;
+    while target.exists() {
+        target = dir.join(format!("{name}.{n}"));
+        n += 1;
+    }
+    std::fs::rename(file, &target).map_err(|e| format!("{}: {e}", file.display()))?;
+    Ok(target)
+}
+
+fn user_trash_dir() -> Result<PathBuf, String> {
+    let home = dirs::home_dir().ok_or_else(|| "no home directory".to_string())?;
+    Ok(if cfg!(target_os = "macos") {
+        home.join(".Trash")
+    } else {
+        home.join(".local/share/Trash/files")
+    })
+}
+
+fn trash_into_user_trash(plist: &Path) -> Result<(), String> {
+    move_into_dir(plist, &user_trash_dir()?).map(|_| ())
 }
 
 #[cfg(target_os = "macos")]
@@ -605,6 +638,10 @@ impl SupervisorPort for LaunchctlPort {
         let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
         Err(if stderr.is_empty() { stdout } else { stderr })
     }
+
+    fn trash(&self, plist: &Path) -> Result<(), String> {
+        trash_into_user_trash(plist)
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -621,6 +658,10 @@ impl SupervisorPort for SystemdPort {
         }
         Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
     }
+
+    fn trash(&self, plist: &Path) -> Result<(), String> {
+        trash_into_user_trash(plist)
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -632,8 +673,18 @@ fn supervisor_port() -> Box<dyn SupervisorPort> {
     Box::new(SystemdPort)
 }
 
-/// Retire one unit. The plist goes only on a proven-gone outcome; a failed
-/// bootout keeps it so the next install can still find and retry the unit.
+fn trash_retired_plist(port: &dyn SupervisorPort, plist: &Path) {
+    if let Err(e) = port.trash(plist) {
+        eprintln!(
+            "flywheel: retired unit file {} stays in place: {e}",
+            plist.display()
+        );
+    }
+}
+
+/// Retire one unit. The plist moves to the Trash only on a proven-gone
+/// outcome; a failed bootout keeps it so the next install can still find and
+/// retry the unit.
 pub(crate) fn retire_stale_unit(
     port: &dyn SupervisorPort,
     label: &str,
@@ -641,7 +692,7 @@ pub(crate) fn retire_stale_unit(
 ) -> RetireOutcome {
     match port.bootout(label) {
         Ok(()) => {
-            let _ = std::fs::remove_file(plist);
+            trash_retired_plist(port, plist);
             RetireOutcome::Retired
         }
         Err(stderr) => {
@@ -651,7 +702,7 @@ pub(crate) fn retire_stale_unit(
                 || lower.contains("not loaded")
                 || lower.contains("not-found");
             if not_loaded {
-                let _ = std::fs::remove_file(plist);
+                trash_retired_plist(port, plist);
                 RetireOutcome::NotLoaded
             } else {
                 RetireOutcome::BootoutFailed(stderr)
@@ -711,8 +762,18 @@ fn retire_stale_supervisor_units(project: &str, canonical: &str, state: &Path) -
     retired
 }
 
+/// Kill-path teardown with the owner on: nudge it, since it retires the
+/// project's loops itself. Otherwise the per-project teardown below.
+pub(crate) fn settle_project_supervisor(project: &str) -> String {
+    match nudge_owner_for_project(&crate::config::state_dir()) {
+        Ok(true) => format!("{project}: doorbell owner nudged"),
+        Ok(false) => retire_project_supervisor(project),
+        Err(e) => format!("{project}: doorbell owner nudge failed ({e:#})"),
+    }
+}
+
 /// Kill-path teardown: boot out and remove this project's own supervisor
-/// unit (bd-sv1ti). Every spawn installs one and kill is the only lifecycle
+/// unit. Every spawn installs one and kill is the only lifecycle
 /// verb that ends the project, so a full close must reap it or launchd keeps
 /// supervising a dead project. Returns a one-line outcome for the kill
 /// transcript. Never fails the kill: a failed bootout keeps the unit file
@@ -734,8 +795,8 @@ pub(crate) fn retire_project_supervisor(project: &str) -> String {
         return format!("{label}: no supervisor installed");
     }
     match retire_stale_unit(&*supervisor_port(), &label, &plist) {
-        RetireOutcome::Retired => format!("{label}: supervisor retired, unit file removed"),
-        RetireOutcome::NotLoaded => format!("{label}: supervisor not loaded, unit file removed"),
+        RetireOutcome::Retired => format!("{label}: supervisor retired, unit file in Trash"),
+        RetireOutcome::NotLoaded => format!("{label}: supervisor not loaded, unit file in Trash"),
         RetireOutcome::BootoutFailed(stderr) => format!(
             "{label}: STALE SUPERVISOR SURVIVED bootout: {stderr} — unit file kept so the next install can retry"
         ),
@@ -811,6 +872,9 @@ pub fn install_doorbell_supervisor(
     }
     if let Some(reason) = sandbox_refusal() {
         eprintln!("flywheel: doorbell supervisor install skipped: {reason}");
+        return Ok(());
+    }
+    if nudge_owner_for_project(&crate::config::state_dir())? {
         return Ok(());
     }
     let project = crate::doorbell::canonical_project(project);
@@ -912,6 +976,167 @@ pub fn revive_doorbell_owner(state: &Path) -> anyhow::Result<String> {
     }
     install_doorbell_owner(state)?;
     Ok(format!("installed {DOORBELL_OWNER_LABEL}"))
+}
+
+const LEGACY_DOORBELL_PREFIX: &str = "dev.flywheel.doorbell.";
+
+#[cfg(target_os = "macos")]
+fn unit_dir_and_ext() -> anyhow::Result<(PathBuf, &'static str)> {
+    Ok((home_launch_agents()?, "plist"))
+}
+
+#[cfg(target_os = "linux")]
+fn unit_dir_and_ext() -> anyhow::Result<(PathBuf, &'static str)> {
+    Ok((home_systemd_user()?, "service"))
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn unit_dir_and_ext() -> anyhow::Result<(PathBuf, &'static str)> {
+    anyhow::bail!("unit files: unsupported host")
+}
+
+/// Per-project doorbell unit files under `dir`: every `dev.flywheel.doorbell.*`
+/// label. The owner unit, whose label has a hyphen where the prefix has a dot,
+/// and every unit of another product never match.
+pub(crate) fn legacy_doorbell_units(dir: &Path, ext: &str) -> Vec<(String, PathBuf)> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut out: Vec<(String, PathBuf)> = entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().and_then(|e| e.to_str()) == Some(ext))
+        .filter_map(|path| {
+            let label = path.file_stem()?.to_str()?.to_string();
+            label
+                .starts_with(LEGACY_DOORBELL_PREFIX)
+                .then_some((label, path))
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+fn audit_owner_migration(state: &Path, label: &str, kind: &str, detail: Option<&str>) {
+    crate::doorbell::audit_append(
+        state,
+        "doorbell-owner",
+        serde_json::json!({
+            "ts": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            "kind": kind,
+            "label": label,
+            "detail": detail,
+        }),
+    );
+}
+
+/// Boot out each per-project doorbell unit and move its unit file to the
+/// Trash. A failed bootout keeps the file, so a second run retries it; with
+/// no such unit left the call does nothing.
+pub(crate) fn migrate_legacy_doorbell_units(
+    port: &dyn SupervisorPort,
+    dir: &Path,
+    ext: &str,
+    state: &Path,
+) -> Vec<(String, RetireOutcome)> {
+    legacy_doorbell_units(dir, ext)
+        .into_iter()
+        .map(|(label, plist)| {
+            audit_owner_migration(state, &label, "legacy_doorbell_unit_retire_intent", None);
+            let outcome = retire_stale_unit(port, &label, &plist);
+            let (kind, detail) = match &outcome {
+                RetireOutcome::Retired => ("legacy_doorbell_unit_retired", None),
+                RetireOutcome::NotLoaded => ("legacy_doorbell_unit_not_loaded", None),
+                RetireOutcome::BootoutFailed(e) => {
+                    ("legacy_doorbell_unit_bootout_failed", Some(e.as_str()))
+                }
+            };
+            audit_owner_migration(state, &label, kind, detail);
+            (label, outcome)
+        })
+        .collect()
+}
+
+/// What `doorbell own --install` did after the owner unit went in.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum OwnerInstallOutcome {
+    Migrated(Vec<(String, RetireOutcome)>),
+    OwnerNotLive,
+}
+
+/// Install the owner, wait until its lease is live, then retire the legacy
+/// units. Without a live owner the legacy units stay, so loops keep a host.
+pub(crate) fn install_owner_then_migrate(
+    install: impl FnOnce() -> anyhow::Result<()>,
+    owner_live: impl FnOnce() -> bool,
+    migrate: impl FnOnce() -> Vec<(String, RetireOutcome)>,
+) -> anyhow::Result<OwnerInstallOutcome> {
+    install()?;
+    if !owner_live() {
+        return Ok(OwnerInstallOutcome::OwnerNotLive);
+    }
+    Ok(OwnerInstallOutcome::Migrated(migrate()))
+}
+
+const OWNER_ADOPTION_WAIT: Duration = Duration::from_secs(30);
+
+fn wait_for_owner_lease(state: &Path, wait: Duration) -> bool {
+    let deadline = std::time::Instant::now() + wait;
+    loop {
+        if crate::doorbell::owner_lease_live(state, doorbell_rt::lease::unix_now()) {
+            return true;
+        }
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+}
+
+/// `doorbell own --install`: the owner unit, then the legacy migration.
+/// Clears the rollback marker first.
+pub(crate) fn install_owner_and_migrate(state: &Path) -> anyhow::Result<OwnerInstallOutcome> {
+    if let Some(reason) = sandbox_refusal() {
+        anyhow::bail!("doorbell owner unit refused: {reason}");
+    }
+    let _ = std::fs::remove_file(crate::doorbell::owner_disabled_marker(state));
+    install_owner_then_migrate(
+        || install_doorbell_owner(state),
+        || wait_for_owner_lease(state, OWNER_ADOPTION_WAIT),
+        || match unit_dir_and_ext() {
+            Ok((dir, ext)) => migrate_legacy_doorbell_units(&*supervisor_port(), &dir, ext, state),
+            Err(_) => Vec::new(),
+        },
+    )
+}
+
+/// Boot out the owner unit and move its unit file to the Trash.
+pub(crate) fn retire_owner_unit(port: &dyn SupervisorPort, dir: &Path, ext: &str) -> RetireOutcome {
+    let plist = dir.join(format!("{DOORBELL_OWNER_LABEL}.{ext}"));
+    retire_stale_unit(port, DOORBELL_OWNER_LABEL, &plist)
+}
+
+/// `doorbell own --uninstall`: retire the owner unit and leave the marker
+/// that keeps the cron watchdog from bringing it back.
+pub(crate) fn uninstall_doorbell_owner(state: &Path) -> anyhow::Result<RetireOutcome> {
+    if let Some(reason) = sandbox_refusal() {
+        anyhow::bail!("doorbell owner uninstall refused: {reason}");
+    }
+    std::fs::create_dir_all(state)?;
+    std::fs::write(crate::doorbell::owner_disabled_marker(state), b"")?;
+    let (dir, ext) = unit_dir_and_ext()?;
+    Ok(retire_owner_unit(&*supervisor_port(), &dir, ext))
+}
+
+/// Tell the owner a project changed instead of installing or retiring a
+/// per-project unit. False when the owner is switched off and the caller
+/// keeps the per-project path.
+pub(crate) fn nudge_owner_for_project(state: &Path) -> anyhow::Result<bool> {
+    if !crate::doorbell::owner_enabled(state) {
+        return Ok(false);
+    }
+    crate::doorbell::write_owner_nudge(state)?;
+    Ok(true)
 }
 
 /// The cron host's unit: `flywheel cron start` as its own supervised process.///
@@ -1710,6 +1935,10 @@ mod retire_outcomes_tests {
                 Some(e) => Err(e.clone()),
             }
         }
+
+        fn trash(&self, plist: &Path) -> Result<(), String> {
+            move_into_dir(plist, &plist.parent().unwrap().join("trash")).map(|_| ())
+        }
     }
 
     fn temp_plist(tag: &str) -> (std::path::PathBuf, std::path::PathBuf) {
@@ -1723,17 +1952,21 @@ mod retire_outcomes_tests {
 
     /// A successful bootout retires the unit and takes the plist with it.
     #[test]
-    fn retire_ok_removes_the_plist() {
+    fn retire_ok_trashes_the_plist() {
         let (dir, plist) = temp_plist("ok");
         let out = retire_stale_unit(&FakePort { fail: None }, "dev.flywheel.x", &plist);
         assert_eq!(out, RetireOutcome::Retired);
         assert!(!plist.exists(), "a retired unit's plist is gone");
+        assert!(
+            dir.join("trash").join(plist.file_name().unwrap()).exists(),
+            "the plist went to the Trash, not into the void"
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 
     /// "already gone" is a success: the plist still goes.
     #[test]
-    fn not_loaded_still_removes_the_plist() {
+    fn not_loaded_still_trashes_the_plist() {
         let (dir, plist) = temp_plist("gone");
         let out = retire_stale_unit(
             &FakePort {
@@ -1771,5 +2004,238 @@ mod retire_outcomes_tests {
             "the plist is the only index a later install has; keep it"
         );
         let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+#[cfg(test)]
+mod owner_migration_tests {
+    use super::*;
+    use std::cell::RefCell;
+
+    struct RecordingPort {
+        booted_out: RefCell<Vec<String>>,
+        fail_labels: Vec<String>,
+        trash: PathBuf,
+    }
+
+    impl RecordingPort {
+        fn new(trash: PathBuf) -> Self {
+            Self {
+                booted_out: RefCell::new(Vec::new()),
+                fail_labels: Vec::new(),
+                trash,
+            }
+        }
+    }
+
+    impl SupervisorPort for RecordingPort {
+        fn bootout(&self, label: &str) -> Result<(), String> {
+            self.booted_out.borrow_mut().push(label.to_string());
+            if self.fail_labels.iter().any(|l| l == label) {
+                return Err("Boot-out failed: 5: Input/output error".into());
+            }
+            Ok(())
+        }
+
+        fn trash(&self, plist: &Path) -> Result<(), String> {
+            move_into_dir(plist, &self.trash).map(|_| ())
+        }
+    }
+
+    struct Fixture {
+        root: PathBuf,
+        units: PathBuf,
+        trash: PathBuf,
+        state: PathBuf,
+    }
+
+    fn fixture(tag: &str, labels: &[&str]) -> Fixture {
+        let root = std::env::temp_dir().join(format!("fw-owner-mig-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let units = root.join("LaunchAgents");
+        std::fs::create_dir_all(&units).unwrap();
+        for label in labels {
+            std::fs::write(units.join(format!("{label}.plist")), "<plist/>").unwrap();
+        }
+        Fixture {
+            trash: root.join("Trash"),
+            state: root.join("state"),
+            units,
+            root,
+        }
+    }
+
+    const MIXED: [&str; 6] = [
+        "dev.flywheel.doorbell.chiebukuro",
+        "dev.flywheel.doorbell.-users-op-workspace-flywheel",
+        "dev.flywheel.doorbell-owner",
+        "dev.flywheel.cron",
+        "com.toron.serve",
+        "com.toron.logrotate",
+    ];
+
+    #[test]
+    fn move_into_dir_keeps_both_files_when_a_name_repeats() {
+        let fx = fixture("move", &[]);
+        for body in ["one", "two"] {
+            let file = fx.units.join("a.plist");
+            std::fs::write(&file, body).unwrap();
+            move_into_dir(&file, &fx.trash).unwrap();
+            assert!(!file.exists());
+        }
+        assert_eq!(
+            std::fs::read_to_string(fx.trash.join("a.plist")).unwrap(),
+            "one"
+        );
+        assert_eq!(
+            std::fs::read_to_string(fx.trash.join("a.plist.1")).unwrap(),
+            "two"
+        );
+        let _ = std::fs::remove_dir_all(fx.root);
+    }
+
+    #[test]
+    fn only_per_project_doorbell_units_are_legacy() {
+        let fx = fixture("scan", &MIXED);
+        let labels: Vec<String> = legacy_doorbell_units(&fx.units, "plist")
+            .into_iter()
+            .map(|(label, _)| label)
+            .collect();
+        assert_eq!(
+            labels,
+            [
+                "dev.flywheel.doorbell.-users-op-workspace-flywheel",
+                "dev.flywheel.doorbell.chiebukuro"
+            ]
+        );
+        let _ = std::fs::remove_dir_all(fx.root);
+    }
+
+    #[test]
+    fn migration_boots_out_and_trashes_legacy_units_and_spares_the_rest() {
+        let fx = fixture("run", &MIXED);
+        let port = RecordingPort::new(fx.trash.clone());
+        let rows = migrate_legacy_doorbell_units(&port, &fx.units, "plist", &fx.state);
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().all(|(_, o)| *o == RetireOutcome::Retired));
+        assert_eq!(
+            *port.booted_out.borrow(),
+            [
+                "dev.flywheel.doorbell.-users-op-workspace-flywheel",
+                "dev.flywheel.doorbell.chiebukuro"
+            ]
+        );
+        for kept in &MIXED[2..] {
+            assert!(
+                fx.units.join(format!("{kept}.plist")).exists(),
+                "{kept} must stay"
+            );
+        }
+        assert!(
+            fx.trash
+                .join("dev.flywheel.doorbell.chiebukuro.plist")
+                .exists()
+        );
+        assert!(
+            !fx.units
+                .join("dev.flywheel.doorbell.chiebukuro.plist")
+                .exists()
+        );
+        let _ = std::fs::remove_dir_all(fx.root);
+    }
+
+    #[test]
+    fn a_second_migration_finds_nothing_to_do() {
+        let fx = fixture("again", &MIXED);
+        let port = RecordingPort::new(fx.trash.clone());
+        migrate_legacy_doorbell_units(&port, &fx.units, "plist", &fx.state);
+        let again = RecordingPort::new(fx.trash.clone());
+        let rows = migrate_legacy_doorbell_units(&again, &fx.units, "plist", &fx.state);
+        assert!(rows.is_empty());
+        assert!(again.booted_out.borrow().is_empty());
+        let _ = std::fs::remove_dir_all(fx.root);
+    }
+
+    #[test]
+    fn a_failed_bootout_keeps_its_unit_file_for_the_next_run() {
+        let fx = fixture("fail", &MIXED);
+        let mut port = RecordingPort::new(fx.trash.clone());
+        port.fail_labels = vec!["dev.flywheel.doorbell.chiebukuro".into()];
+        let rows = migrate_legacy_doorbell_units(&port, &fx.units, "plist", &fx.state);
+        assert!(
+            rows.iter()
+                .any(|(l, o)| l == "dev.flywheel.doorbell.chiebukuro"
+                    && matches!(o, RetireOutcome::BootoutFailed(_)))
+        );
+        assert!(
+            fx.units
+                .join("dev.flywheel.doorbell.chiebukuro.plist")
+                .exists()
+        );
+        let _ = std::fs::remove_dir_all(fx.root);
+    }
+
+    #[test]
+    fn legacy_units_stay_until_the_owner_lease_is_live() {
+        let migrated = RefCell::new(false);
+        let out = install_owner_then_migrate(
+            || Ok(()),
+            || false,
+            || {
+                *migrated.borrow_mut() = true;
+                Vec::new()
+            },
+        )
+        .unwrap();
+        assert_eq!(out, OwnerInstallOutcome::OwnerNotLive);
+        assert!(!*migrated.borrow());
+
+        let out = install_owner_then_migrate(|| Ok(()), || true, Vec::new).unwrap();
+        assert_eq!(out, OwnerInstallOutcome::Migrated(Vec::new()));
+    }
+
+    #[test]
+    fn a_failed_owner_install_migrates_nothing() {
+        let migrated = RefCell::new(false);
+        let out = install_owner_then_migrate(
+            || anyhow::bail!("refused"),
+            || true,
+            || {
+                *migrated.borrow_mut() = true;
+                Vec::new()
+            },
+        );
+        assert!(out.is_err());
+        assert!(!*migrated.borrow());
+    }
+
+    #[test]
+    fn uninstall_trashes_the_owner_unit_and_nothing_else() {
+        let fx = fixture("uninstall", &MIXED);
+        let port = RecordingPort::new(fx.trash.clone());
+        let out = retire_owner_unit(&port, &fx.units, "plist");
+        assert_eq!(out, RetireOutcome::Retired);
+        assert_eq!(*port.booted_out.borrow(), [DOORBELL_OWNER_LABEL]);
+        assert!(!fx.units.join("dev.flywheel.doorbell-owner.plist").exists());
+        assert!(fx.trash.join("dev.flywheel.doorbell-owner.plist").exists());
+        assert!(
+            fx.units
+                .join("dev.flywheel.doorbell.chiebukuro.plist")
+                .exists()
+        );
+        assert!(fx.units.join("com.toron.serve.plist").exists());
+        let _ = std::fs::remove_dir_all(fx.root);
+    }
+
+    #[test]
+    fn the_nudge_replaces_a_unit_install_unless_the_owner_is_off() {
+        let fx = fixture("nudge", &[]);
+        std::fs::create_dir_all(&fx.state).unwrap();
+        assert!(nudge_owner_for_project(&fx.state).unwrap());
+        assert!(crate::doorbell::take_owner_nudge(&fx.state));
+        std::fs::write(crate::doorbell::owner_disabled_marker(&fx.state), b"").unwrap();
+        assert!(!nudge_owner_for_project(&fx.state).unwrap());
+        assert!(!crate::doorbell::take_owner_nudge(&fx.state));
+        let _ = std::fs::remove_dir_all(fx.root);
     }
 }
