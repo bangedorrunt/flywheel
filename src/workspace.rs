@@ -2542,11 +2542,18 @@ pub fn tick(model: &WorkspaceModel, msg: &Msg) -> (WorkspaceModel, Vec<Cmd>) {
     // showed the batch also swallowed MAIL wakes, so a normal-importance done
     // mail never rang the captain or a crew. A mail wake always reaches its
     // pane; routine channel chatter keeps the afk batch.
+    // A job whose text @mentions the target pin is a direct address (S4),
+    // not routine assignment: it injects for that pin only.
+    let mentioned = match msg {
+        Msg::WatchNdjson { line } => doorbell_core::job_mentioned_pins(line),
+        _ => std::collections::BTreeSet::new(),
+    };
     let (kept, stripped): (Vec<Cmd>, Vec<Cmd>) = cmds.into_iter().partition(|c| {
-        !matches!(c, Cmd::Prompt { line, .. }
+        !matches!(c, Cmd::Prompt { pin, line, .. }
             if !is_urgent_line(line)
                 && !doorbell_core::is_mail_wake(line)
-                && !doorbell_core::is_p2p_wake(line))
+                && !doorbell_core::is_p2p_wake(line)
+                && !(mentioned.contains(pin) && line.contains("a new job assignment")))
     });
     cmds = kept;
     for cmd in stripped {
@@ -6496,20 +6503,86 @@ mod gs048_reclassify_tests {
         );
     }
 
-    /// Live S4: a job assigned to the captain (the board @mention) folds to
-    /// class Job, targets 1, and edge triage (ADR-0010 D5) strips its prompt
-    /// into the afk digest. The strip leaves a row so the decision is never
-    /// an empty action list.
-    #[test]
-    fn a_stripped_job_wake_leaves_an_edge_triage_row() {
+    /// A coalesced mention job as toron builds it: tags `e`, `assignee`, `t`;
+    /// content is the JobRequest JSON whose spec lists the mentions.
+    fn mention_job_line(assignee: &str, mentioned: &str) -> String {
+        let content = serde_json::json!({
+            "title": format!("mention for {assignee}"),
+            "spec": {"coalesced": true, "count": 1, "mentions": [{
+                "assignee": mentioned,
+                "spec": {"text": format!("@{mentioned} matrix-s4-1")},
+            }]},
+            "assignee": assignee,
+        })
+        .to_string();
+        serde_json::json!({
+            "kind": 43001, "id": "37f74eea".repeat(8), "pubkey": "b".repeat(64),
+            "content": content,
+            "tags": [["e", "c".repeat(64)], ["assignee", assignee], ["t", "proj"]],
+            "created_at": 1_796_454_026,
+        })
+        .to_string()
+    }
+
+    fn captain_idle() -> WorkspaceModel {
         let mut m = idle_captain();
         m.doorbell.statuses.insert("cap".into(), "idle".into());
-        let line =
-            r#"{"kind":43001,"id":"37f74eea","tags":[["p","cap"]],"content":""}"#.to_string();
-        let (_next, cmds) = tick(&m, &Msg::WatchNdjson { line });
+        m
+    }
+
+    /// Captain decision: a job whose text @mentions the target pin is a
+    /// direct address and injects for that pin; board @mention wakes the
+    /// mentioned pin (comms-coverage S4).
+    #[test]
+    fn a_job_that_mentions_its_target_injects_for_that_pin() {
+        let (_next, cmds) = tick(
+            &captain_idle(),
+            &Msg::WatchNdjson {
+                line: mention_job_line("cap", "cap"),
+            },
+        );
+        let prompts: Vec<&Cmd> = cmds
+            .iter()
+            .filter(|c| matches!(c, Cmd::Prompt { .. }))
+            .collect();
+        assert_eq!(prompts.len(), 1, "one ring for the mentioned pin: {cmds:?}");
+        assert!(
+            matches!(prompts[0], Cmd::Prompt { pin, line, .. }
+                if pin == "cap" && line.contains("job assignment")),
+            "{prompts:?}"
+        );
+    }
+
+    /// A job that names a different pin in its mention text does not ring
+    /// the assignee: the direct address belongs to the mentioned pin only.
+    #[test]
+    fn a_job_mentioning_another_pin_does_not_inject_for_the_assignee() {
+        let (_next, cmds) = tick(
+            &captain_idle(),
+            &Msg::WatchNdjson {
+                line: mention_job_line("cap", "someone"),
+            },
+        );
         assert!(
             !cmds.iter().any(|c| matches!(c, Cmd::Prompt { .. })),
-            "the job wake does not inject: {cmds:?}"
+            "no direct address, so D5 digests it: {cmds:?}"
+        );
+    }
+
+    /// A plain assignment (no @mention) stays digested per ADR-0010 D5, and
+    /// the strip leaves an edge_triage row.
+    #[test]
+    fn a_plain_job_assignment_stays_digested_and_leaves_an_edge_triage_row() {
+        let line = serde_json::json!({
+            "kind": 43001, "id": "a".repeat(64), "pubkey": "b".repeat(64),
+            "content": r#"{"title":"fix auth","spec":{}}"#,
+            "tags": [["assignee", "cap"]], "created_at": 5,
+        })
+        .to_string();
+        let (_next, cmds) = tick(&captain_idle(), &Msg::WatchNdjson { line });
+        assert!(
+            !cmds.iter().any(|c| matches!(c, Cmd::Prompt { .. })),
+            "{cmds:?}"
         );
         assert!(
             cmds.iter().any(|c| matches!(
@@ -6517,7 +6590,7 @@ mod gs048_reclassify_tests {
                 Cmd::Audit { kind, pin, detail }
                     if kind == "edge_triage" && pin == "cap" && detail.contains("job assignment")
             )),
-            "the strip is journaled with the stripped line: {cmds:?}"
+            "the strip is journaled: {cmds:?}"
         );
     }
 

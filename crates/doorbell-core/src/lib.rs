@@ -1501,6 +1501,48 @@ pub fn is_mail_wake(line: &str) -> bool {
         || line.starts_with("Doorbell: mail from")
 }
 
+/// Pins a kind-43001 job line addresses directly: a coalesced mention batch
+/// (`content` is the JobRequest JSON; `spec.mentions[]` names each mentioned
+/// pin and carries the text that held the `@Pin`) lists the pin it mentions,
+/// or its text names it. A plain assignment lists none.
+pub fn job_mentioned_pins(line: &str) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
+        return out;
+    };
+    if v.get("kind").and_then(serde_json::Value::as_u64) != Some(43001) {
+        return out;
+    }
+    let Some(request) = v
+        .get("content")
+        .and_then(|c| c.as_str())
+        .and_then(|c| serde_json::from_str::<serde_json::Value>(c).ok())
+    else {
+        return out;
+    };
+    let Some(mentions) = request
+        .get("spec")
+        .and_then(|s| s.get("mentions"))
+        .and_then(|m| m.as_array())
+    else {
+        return out;
+    };
+    for mention in mentions {
+        let Some(pin) = mention.get("assignee").and_then(|a| a.as_str()) else {
+            continue;
+        };
+        let text = mention
+            .get("spec")
+            .and_then(|s| s.get("text"))
+            .and_then(|t| t.as_str())
+            .unwrap_or("");
+        if text.contains(&format!("@{pin}")) {
+            out.insert(pin.to_string());
+        }
+    }
+    out
+}
+
 /// May this line PREEMPT a pane that is already occupied? Only an explicit
 /// act-now does: the captain's urgent mail and an urgent steer.
 ///
@@ -2518,6 +2560,33 @@ mod tests {
             ),
             "the second held wake is journaled too: {second:?}"
         );
+    }
+
+    #[test]
+    fn job_mentioned_pins_reads_the_coalesced_mention_text() {
+        let content = serde_json::json!({
+            "title": "mention for BlueBluff",
+            "spec": {"coalesced": true, "mentions": [
+                {"assignee": "BlueBluff", "spec": {"text": "@BlueBluff matrix-s4-18423"}},
+                {"assignee": "Other", "spec": {"text": "no address here"}},
+            ]},
+            "assignee": "BlueBluff",
+        })
+        .to_string();
+        let line = serde_json::json!({
+            "kind": 43001, "id": "a", "content": content, "tags": [["assignee", "BlueBluff"]],
+        })
+        .to_string();
+        let got = job_mentioned_pins(&line);
+        assert_eq!(got.into_iter().collect::<Vec<_>>(), ["BlueBluff"]);
+        let plain = serde_json::json!({
+            "kind": 43001, "id": "b", "content": r#"{"title":"fix","spec":{}}"#, "tags": [],
+        })
+        .to_string();
+        assert!(job_mentioned_pins(&plain).is_empty());
+        let channel =
+            serde_json::json!({"kind": 9, "id": "c", "content": "@BlueBluff hi"}).to_string();
+        assert!(job_mentioned_pins(&channel).is_empty(), "only jobs");
     }
 
     /// Live S4: a job assigned to the captain's idle pin must ring (the
