@@ -800,8 +800,12 @@ mod tests {
             ["StormyDesert".to_string()].into_iter().collect();
         assert_eq!(
             crate::doorbell::take_deferred_wakes(&crate::config::state_dir(), &project, &hosted),
-            vec![("StormyDesert".to_string(), line.clone(), None)],
-            "the p2p line is on the handoff"
+            vec![(
+                "StormyDesert".to_string(),
+                line.clone(),
+                Some("p2p:request-release src/peer.rs".to_string())
+            )],
+            "the p2p line is on the handoff with its event id, so expiry dedupe can match it"
         );
         crate::doorbell::commit_deferred_wakes(&crate::config::state_dir(), &project);
 

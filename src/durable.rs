@@ -2692,18 +2692,18 @@ pub fn pointer_brief_with(
 /// `{project}` are filled by [`build_brief`]; `{AGENT_NAME}` is substituted
 /// at dispatch time (plan_actions) so the state-file path is concrete.
 const BRIEF_TEMPLATE: &str = r#"GOAL {goal}.
-SCOPE may-write only paths you hold an exclusive reservation on (reason={id}); anything else is may-not-write — no scope leak.
-CONTEXT pointers only, never paste file contents: br show {id} (acceptance criteria + ## VERIFY fence); thread-id {id}; state .flywheel/agent-state/{AGENT_NAME}.json; receipts .flywheel/receipts/.
+SCOPE may-write only paths you hold an exclusive reservation on (reason={id}); anything else is may-not-write.
+CONTEXT pointers only, no pasted file contents: br show {id} (acceptance criteria + ## VERIFY fence); thread-id {id}; state .flywheel/agent-state/{AGENT_NAME}.json; receipts .flywheel/receipts/.
 ACCEPTANCE close only when every acceptance criterion holds — one checkable line per criterion in the close reason.
-VERIFY run the bead's ## VERIFY command from its description; include its stdout in the REPORT. No ## VERIFY fence → say so explicitly; never substitute a whole-workspace matrix script.
-TIMEBOX ~90 min; expiry → partial findings + deviations, never a silent extension.
+VERIFY run the bead's ## VERIFY command from its description; include its stdout in the REPORT. No ## VERIFY fence → say so explicitly; never run a whole-workspace matrix script.
+TIMEBOX ~90 min; expiry → partial findings + deviations.
 FORBIDDEN DO NOT create new beads — report scope gaps in the thread. Never force-unlock a peer's reservation. No worktree. Stay inside SCOPE.
-REPORT status; commit sha (commit BEFORE close; bead id {id} IN the message); verdict; what you ran; deviations; PRINCIPLES. Then mail the captain thread_id={id}, subject [{id}] done, same fields — one report, two channels (close reason durable; mail = captain's).
-PRINCIPLES each line `<principle-name> — <the decision it changed>`; names only. REQUIRED for priority <= 2 beads — a name with no decision clause is a skip (cargo-cult citation).
+REPORT status; commit sha (commit BEFORE close; bead id {id} IN the message); verdict; what you ran; deviations; PRINCIPLES. Then mail the captain thread_id={id}, subject [{id}] done, same fields (close reason durable; mail = captain's).
+PRINCIPLES each line `<principle-name> — <the decision it changed>`; names only. REQUIRED for priority <= 2 beads; a name with no decision clause is a skip.
 {peers}
 STANDING {project}/.flywheel/standing-orders.md + ~/.config/flywheel/standing-orders.md (lifecycle: claim → reserve → announce → execute → verify → close → sync → commit) — BY PATH ONLY.
 DIRT POLICY dirt outside source/, tests/, benches/, Cargo.toml, Cargo.lock, and pinned toolchains blocks a receipt; .beads/, .flywheel/, and editor artifacts never do (note + proceed); anything else dirty: post-and-stop.
-CONTRACTS keep your own file reservations alive with `toron reserve renew --project {project} --as {AGENT_NAME}`; the orchestrator cannot renew on your behalf. Read mail with `toron next --project {project} --as {AGENT_NAME}`. When a message has ack_required=true, accept it after acting with `toron ack <msg_key> accept --project {project} --as {AGENT_NAME}`; the orchestrator cannot ack on your behalf. Above ~80% context: write {"context_pct": <pct>, "ts": "<now RFC3339>"} to .flywheel/agent-state/{AGENT_NAME}.json (best-effort), finish + sync this bead, reply exactly CONTEXT_LIMIT."#;
+CONTRACTS renew your own file reservations: `toron reserve renew --project {project} --as {AGENT_NAME}` (the orchestrator cannot renew on your behalf). Read mail: `toron next --project {project} --as {AGENT_NAME}`. ack_required=true: act, then `toron ack <msg_key> accept --project {project} --as {AGENT_NAME}` (the orchestrator cannot ack on your behalf). Above ~80% context: write {"context_pct": <pct>, "ts": "<now RFC3339>"} to .flywheel/agent-state/{AGENT_NAME}.json (best-effort), finish + sync this bead, reply exactly CONTEXT_LIMIT."#;
 
 /// The pointer brief template: `{verb}` / `{id}` / `{project}` filled by
 /// [`pointer_brief`]. Keep the first line the `GOAL ` form and keep the
