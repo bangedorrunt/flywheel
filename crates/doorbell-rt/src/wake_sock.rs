@@ -55,6 +55,9 @@ pub const AUDIT_SOCK_HANDSHAKE: &str = "wake_sock_handshake";
 /// ending, so it is the only one whose rate the brain's restart backoff never
 /// bounds — and until now the only one that wrote no row at all.
 pub const AUDIT_SOCK_SHED: &str = "wake_sock_shed";
+/// The sidecar answered our synthetic cold-start cursor with an `unknown`
+/// gap. Nothing was lost: the cursor was never a stored event.
+pub const AUDIT_SOCK_COLD_START_GAP: &str = "wake_sock_cold_start_gap";
 /// toron#17: the sidecar said events were lost (cap eviction) between our
 /// cursor and what it still stores. One row per frame, never sampled: a gap
 /// is rare and every one is a loss an operator must be able to find.
@@ -311,6 +314,14 @@ impl WakeOpts {
     }
 }
 
+/// A cold-start cursor is a time plus an all-zero event id: no stored event
+/// has that id, so the sidecar can only answer it with `unknown`.
+fn is_synthetic_cursor(cursor: &str) -> bool {
+    cursor
+        .split_once(':')
+        .is_some_and(|(_, id)| !id.is_empty() && id.bytes().all(|b| b == b'0'))
+}
+
 fn subscribe_line(opts: &WakeOpts, since_cursor: Option<&str>) -> String {
     serde_json::to_string(&serde_json::json!({
         "subscribe": {
@@ -471,6 +482,18 @@ async fn run_wake_loop(
                         }
                     }
                     Ok(FrameAction::Eose) => {}
+                    Ok(FrameAction::EventsLost { from, through })
+                        if through == "unknown"
+                            && cursor.as_deref().is_some_and(is_synthetic_cursor) =>
+                    {
+                        audit(
+                            AUDIT_SOCK_COLD_START_GAP,
+                            serde_json::json!({
+                                "from": from,
+                                "reason": "synthetic cold-start cursor is not a stored event; nothing lost",
+                            }),
+                        );
+                    }
                     Ok(FrameAction::EventsLost { from, through }) => {
                         lost_frames += 1;
                         audit(
@@ -976,6 +999,66 @@ mod tests {
         assert!(
             !rows.iter().any(|(k, _)| k == AUDIT_SOCK_SHED),
             "not a resync"
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// A synthetic cold-start cursor (zero event id) is unknown to the store by
+    /// construction: the sidecar's `through: unknown` says nothing was lost.
+    #[tokio::test]
+    async fn a_gap_frame_for_a_synthetic_cold_start_cursor_is_not_a_loss() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let path = std::env::temp_dir().join(format!("wake-cold-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let listener = tokio::net::UnixListener::bind(&path).expect("bind");
+        tokio::spawn(async move {
+            let Ok((mut s, _)) = listener.accept().await else {
+                return;
+            };
+            let mut buf = vec![0u8; 1024];
+            let _ = s.read(&mut buf).await;
+            let frames = concat!(
+                "{\"events_lost\":{\"from\":\"1000:0000000000000000000000000000000000000000000000000000000000000000\",\"through\":\"unknown\"}}\n",
+                "{\"event\":{\"kind\":9,\"id\":\"e1\",\"pubkey\":\"p\",\"content\":\"c\",\"tags\":[],\"created_at\":3}}\n",
+            );
+            let _ = s.write_all(frames.as_bytes()).await;
+        });
+        let opts = WakeOpts {
+            sock_path: path.clone(),
+            kinds: vec![9],
+            project: None,
+            handshake_timeout: Duration::from_secs(2),
+            idle_timeout: Duration::from_secs(2),
+            resync_floor: Duration::from_millis(10),
+            retired: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            resume_from: Some(format!("1000:{}", "0".repeat(64))),
+        };
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let seen: std::sync::Arc<std::sync::Mutex<Vec<String>>> = Default::default();
+        let sink = std::sync::Arc::clone(&seen);
+        let audit = std::sync::Arc::new(move |k: &str, _d: serde_json::Value| {
+            sink.lock().expect("audit lock").push(k.to_string());
+        });
+        run_wake_loop(opts, &tx, &audit).await;
+        drop(tx);
+        let mut got = Vec::new();
+        while let Some(o) = rx.recv().await {
+            got.push(o);
+        }
+        assert!(
+            !got.iter()
+                .any(|o| matches!(o, WakeOutcome::EventsLost { .. })),
+            "a synthetic cursor cannot lose events: {got:?}"
+        );
+        assert!(matches!(&got[0], WakeOutcome::Watch(_)), "{got:?}");
+        let rows = seen.lock().expect("audit lock");
+        assert!(
+            rows.iter().any(|k| k == AUDIT_SOCK_COLD_START_GAP),
+            "{rows:?}"
+        );
+        assert!(
+            !rows.iter().any(|k| k == AUDIT_SOCK_EVENTS_LOST),
+            "{rows:?}"
         );
         let _ = std::fs::remove_file(&path);
     }

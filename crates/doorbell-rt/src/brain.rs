@@ -883,14 +883,21 @@ impl<H: Host> Brain<H> {
                 .ok()
                 .and_then(|v| v.get("kind").and_then(|k| k.as_u64()))
                 .is_none_or(|k| k != 20001);
-            if let (Some(us), true) = (us, ring_candidate)
-                && self.dedup_high_us.is_none_or(|h| us > h)
-            {
-                self.dedup_high_us = Some(us);
+            if ring_candidate {
+                if let Some(us) = us
+                    && self.dedup_high_us.is_none_or(|h| us > h)
+                {
+                    self.dedup_high_us = Some(us);
+                }
                 self.journal(
                     &serde_json::json!({"rt_kind": "Watch"}),
                     &[],
-                    serde_json::json!({"stage": "dedup", "cursor_us": us}),
+                    serde_json::json!({
+                        "stage": "dedup",
+                        "reason": if redelivered { "redelivered" } else { "history" },
+                        "cursor_us": us,
+                        "watch_id": id,
+                    }),
                     &[],
                 );
             }
@@ -3555,6 +3562,85 @@ mod tests {
             .collect()
     }
 
+    fn job_line(created_at: u64) -> String {
+        serde_json::json!({
+            "kind": 43001,
+            "id": "4341b93c30047c42bc92ebed15ee333184ca1d95b25c9a00ca61ffdc9819d742",
+            "pubkey": "b328f0359d80d58563d35b1543fc9cde4efa3615d0302b470b4897a0761f4066",
+            "content": "",
+            "tags": [["p", "a".repeat(64)], ["assignee", "IvoryBluff"]],
+            "created_at": created_at,
+        })
+        .to_string()
+    }
+
+    fn journal_rows(name: &str) -> Vec<serde_json::Value> {
+        let dir = std::env::temp_dir().join(format!("dbrt-brain-{}-{}", std::process::id(), name));
+        std::fs::read_to_string(FileStore::new(&dir).journal_file("w"))
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+            .collect()
+    }
+
+    /// Live S4 rows: the child held plane cursor 1796447060 and had seen mail
+    /// watch ids; the job event at 1796447306 must reach the fold and journal.
+    #[tokio::test]
+    async fn a_job_event_newer_than_the_plane_cursor_is_folded_and_journaled() {
+        let name = "job-after-cursor";
+        let (mut brain, _rx, _tx) = test_brain(name, vec![vec![]]);
+        brain.wake.plane_s_cursor_us = Some(1_796_447_060_000_000);
+        for n in 0..8 {
+            brain.remember_watch_id(format!("{n:064x}"));
+        }
+        brain
+            .dispatch(BrainMsg::Watch(job_line(1_796_447_306)))
+            .await;
+        let rows = journal_rows(name);
+        assert!(
+            rows.iter().any(|r| r["msg"]["rt_kind"] == "Watch"
+                && r["executed"]["effect"]["watch_id"]
+                    == "4341b93c30047c42bc92ebed15ee333184ca1d95b25c9a00ca61ffdc9819d742"),
+            "the job event must journal a decided Watch row: {rows:?}"
+        );
+    }
+
+    /// No event may vanish: every dropped repeat or history line journals one
+    /// row naming why, not only the one that advances the dedup high-water.
+    #[tokio::test]
+    async fn every_dropped_watch_line_journals_its_reason() {
+        let name = "watch-drop-reasons";
+        let (mut brain, _rx, _tx) = test_brain(name, vec![vec![], vec![], vec![]]);
+        brain
+            .dispatch(BrainMsg::Watch(job_line(1_796_447_306)))
+            .await;
+        brain
+            .dispatch(BrainMsg::Watch(job_line(1_796_447_306)))
+            .await;
+        let older = serde_json::json!({
+            "kind": 43001, "id": "b".repeat(64), "pubkey": "p", "content": "",
+            "tags": [], "created_at": 1_796_447_100,
+        })
+        .to_string();
+        brain.dispatch(BrainMsg::Watch(older.clone())).await;
+        brain.dispatch(BrainMsg::Watch(older)).await;
+        let reasons: Vec<String> = journal_rows(name)
+            .iter()
+            .filter(|r| r["executed"]["stage"] == "dedup")
+            .map(|r| {
+                r["executed"]["reason"]
+                    .as_str()
+                    .unwrap_or("none")
+                    .to_string()
+            })
+            .collect();
+        assert_eq!(
+            reasons,
+            ["redelivered", "history", "history"],
+            "one reason row per dropped line: {reasons:?}"
+        );
+    }
+
     /// bd-0uzrq.20: an unroutable pin's rows used to hold the cursor, so every
     /// sweep refetched them — live: one toron round trip every ~3s for the
     /// captain's pin, each returning rows nobody could route. The pin is parked
@@ -4573,8 +4659,8 @@ mod tests {
         let journal = std::fs::read_to_string(brain.store.journal_file("w")).unwrap();
         assert_eq!(
             journal.matches("\"stage\":\"dedup\"").count(),
-            2,
-            "first 90 and 95 trace; the repeated 95 stays silent: {journal}"
+            3,
+            "90, 95 and the repeated 95 each trace with a reason: {journal}"
         );
     }
 
