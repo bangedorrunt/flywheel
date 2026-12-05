@@ -1046,7 +1046,11 @@ fn on_boot(m: &mut Model, boot: &Boot, out: &mut Vec<Effect>) {
                 ws.until_ms = Some(until_ms);
             }
             RowStatus::DeadLettered => ws.state = WsState::Parked,
-            RowStatus::Succeeded | RowStatus::Cancelled => continue,
+            RowStatus::Succeeded | RowStatus::Cancelled => {
+                ws.state = WsState::Retired;
+                ws.revivable = true;
+                ws.attempts = 0;
+            }
         }
         m.workspaces.insert(row.key.clone(), ws);
     }

@@ -1596,7 +1596,31 @@ mod owner_core {
     }
 
     #[test]
-    fn a_dead_letter_row_stays_parked_and_a_settled_row_is_ignored() {
+    fn terminal_boot_rows_keep_their_generation_so_the_next_start_is_newer() {
+        let terminal = |n: u32, generation: u64, status: RowStatus| JournalRow {
+            key: rex_key(n),
+            generation,
+            attempts: 0,
+            status,
+            lease_expired: false,
+        };
+        let (mut sim, _) = booted_with(vec![
+            terminal(1, 4, RowStatus::Succeeded),
+            terminal(2, 6, RowStatus::Cancelled),
+        ]);
+        assert_eq!(sim.ws(&rex_key(1)).generation, 4);
+        assert_eq!(sim.ws(&rex_key(2)).generation, 6);
+        let effects = sim.send(500, rex_snapshot(&[1, 2]));
+        let started: Vec<(WsKey, u64)> = spawns(&effects)
+            .iter()
+            .map(|s| (s.key.clone(), s.generation))
+            .collect();
+        assert!(started.contains(&(rex_key(1), 5)), "{effects:?}");
+        assert!(started.contains(&(rex_key(2), 7)), "{effects:?}");
+    }
+
+    #[test]
+    fn a_dead_letter_row_stays_parked_and_a_settled_row_keeps_only_its_generation() {
         let dead = JournalRow {
             key: rex_key(1),
             generation: 9,
@@ -1613,7 +1637,7 @@ mod owner_core {
         };
         let (mut sim, _) = booted_with(vec![dead, done]);
         assert_eq!(sim.state(&rex_key(1)), WsState::Parked);
-        assert!(!sim.m.workspaces.contains_key(&rex_key(2)));
+        assert_eq!(sim.state(&rex_key(2)), WsState::Retired);
         let effects = sim.send(500, rex_snapshot(&[1]));
         assert!(spawns(&effects).is_empty(), "{effects:?}");
     }

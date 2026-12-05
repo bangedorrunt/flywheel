@@ -78,8 +78,6 @@ pub enum Admission {
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
 struct IndexEntry {
-    /// Bumped when the core restarts a generation count over a terminal row.
-    epoch: u32,
     last: u64,
 }
 
@@ -91,10 +89,6 @@ pub struct RunIndex {
 }
 
 impl RunIndex {
-    pub fn in_memory() -> Self {
-        Self::default()
-    }
-
     pub fn load(path: &Path) -> Result<Self, StoreError> {
         let entries = match std::fs::read(path) {
             Ok(bytes) => serde_json::from_slice(&bytes)
@@ -149,12 +143,8 @@ pub fn parse_run_key(run_key: &str) -> Option<WsKey> {
     Some(WsKey::new(plane, id))
 }
 
-fn step_in(run_key: &str, epoch: u32, generation: u64) -> String {
-    let label = match epoch {
-        0 => step_label(generation),
-        n => format!("e{n}-{}", step_label(generation)),
-    };
-    step_key(run_key, &label)
+fn step_in(run_key: &str, generation: u64) -> String {
+    step_key(run_key, &step_label(generation))
 }
 
 pub struct OwnerStore<S: EngineStorage, J: JournalStore> {
@@ -211,7 +201,7 @@ impl<S: EngineStorage, J: JournalStore> OwnerStore<S, J> {
                 continue;
             };
             for generation in (1..=entry.last).rev() {
-                let step = step_in(&run_key, entry.epoch, generation);
+                let step = step_in(&run_key, generation);
                 let Some(row) = self.row(&step)? else {
                     continue;
                 };
@@ -347,19 +337,15 @@ impl<S: EngineStorage, J: JournalStore> OwnerStore<S, J> {
             .get(&run_key)
             .copied()
             .unwrap_or_default();
-        let mut step = step_in(&run_key, entry.epoch, generation);
+        let step = step_in(&run_key, generation);
         match self.row(&step)? {
             Some(row) if row.state == EffectState::Prepared => {}
-            Some(row) if row.state.is_terminal() => {
-                entry.epoch += 1;
-                step = step_in(&run_key, entry.epoch, generation);
-            }
             Some(_) => return Err(StoreError::AlreadyStarted { step }),
             None => {}
         }
         let previous = match generation.checked_sub(1).filter(|g| *g > 0) {
             Some(g) => {
-                let step = step_in(&run_key, entry.epoch, g);
+                let step = step_in(&run_key, g);
                 self.row(&step)?.map(|row| (step, row))
             }
             None => None,
@@ -395,10 +381,10 @@ impl<S: EngineStorage, J: JournalStore> OwnerStore<S, J> {
         act: impl FnOnce(&mut Self, &str, &Row) -> Result<Applied, StoreError>,
     ) -> Result<Applied, StoreError> {
         let run_key = key.run_key();
-        let Some(entry) = self.index.entries.get(&run_key).copied() else {
+        if !self.index.entries.contains_key(&run_key) {
             return Ok(Applied::Stale);
-        };
-        let step = step_in(&run_key, entry.epoch, generation);
+        }
+        let step = step_in(&run_key, generation);
         match self.row(&step)? {
             Some(row) if !row.state.is_terminal() => act(self, &step, &row),
             _ => Ok(Applied::Stale),
@@ -575,8 +561,7 @@ mod owner_store_tests {
         key: &WsKey,
         generation: u64,
     ) -> Row {
-        let entry = store.index.entries[&key.run_key()];
-        let step = step_in(&key.run_key(), entry.epoch, generation);
+        let step = step_in(&key.run_key(), generation);
         store.row(&step).expect("read").expect("row")
     }
 
@@ -751,27 +736,20 @@ mod owner_store_tests {
     }
 
     #[test]
-    fn a_core_that_restarts_its_count_over_a_terminal_row_still_starts() {
+    fn a_start_over_a_terminal_generation_is_refused() {
         let fx = Fixture::new();
         let k = ws("session:a");
-        {
-            let mut store = fx.open();
-            done(&mut store, start(&k, 1), T);
-            done(&mut store, settle(&k, 1, Settle::Succeeded), T + 1_000);
-        }
         let mut store = fx.open();
-        done(&mut store, start(&k, 1), T + 2_000);
-        let row = head(&mut store, T + 3_000);
-        assert_eq!((row.generation, row.status), (1, RowStatus::InFlight));
-        done(&mut store, retry(&k, 1, 1, T + 9_000), T + 3_000);
+        done(&mut store, start(&k, 1), T);
+        done(&mut store, settle(&k, 1, Settle::Succeeded), T + 1_000);
         drop(store);
         let mut store = fx.open();
-        assert_eq!(
-            head(&mut store, T + 4_000).status,
-            RowStatus::RetryParked {
-                until_ms: T + 9_000
-            }
-        );
+        assert!(matches!(
+            store.apply(&start(&k, 1), T + 2_000),
+            Err(StoreError::AlreadyStarted { .. })
+        ));
+        assert_eq!(head(&mut store, T + 3_000).status, RowStatus::Succeeded);
+        done(&mut store, start(&k, 2), T + 4_000);
     }
 
     #[test]
