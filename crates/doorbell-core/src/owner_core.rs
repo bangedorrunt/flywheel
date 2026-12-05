@@ -1802,8 +1802,13 @@ fn decide_workspaces(m: &mut Model, out: &mut Vec<Effect>) {
         .map(|p| (p, live_per_plane(p, &m.workspaces) == 1))
         .collect();
     let both = keys_on_both_planes(&m.seats);
+    let hosts = project_hosts(&m.workspaces);
     let mut finished: Vec<WsKey> = Vec::new();
     for (key, ws) in m.workspaces.iter_mut() {
+        let hosts_project = ws
+            .project
+            .as_ref()
+            .is_none_or(|p| hosts.get(p) == Some(key));
         let Some(plane) = m.planes.get(&key.plane) else {
             continue;
         };
@@ -1881,7 +1886,9 @@ fn decide_workspaces(m: &mut Model, out: &mut Vec<Effect>) {
                     }
                 }
             }
-            WsState::Discovered => start(key, ws, healthy, now, &m.owner.exe, &m.policy, out),
+            WsState::Discovered if hosts_project => {
+                start(key, ws, healthy, now, &m.owner.exe, &m.policy, out)
+            }
             WsState::Backoff if ws.until_ms.is_some_and(|t| t <= now) => {
                 if let Some(reason) = ws_refusal(m.no_ensure, key, ws, &both) {
                     ws.state = WsState::Refused(reason);
@@ -1890,7 +1897,7 @@ fn decide_workspaces(m: &mut Model, out: &mut Vec<Effect>) {
                         key.run_key(),
                         format!("{reason:?}"),
                     ));
-                } else {
+                } else if hosts_project {
                     start(key, ws, healthy, now, &m.owner.exe, &m.policy, out)
                 }
             }
@@ -1910,6 +1917,44 @@ fn decide_workspaces(m: &mut Model, out: &mut Vec<Effect>) {
     for key in finished {
         finalize_retire(m, &key, out);
     }
+}
+
+/// The one workspace that hosts each project. A host child watches every pin
+/// of its project whatever session the pane lives in, so a second child for
+/// the same project would ring every wake twice. A workspace that already
+/// runs, backs off or awaits adoption keeps the role; otherwise the lowest key
+/// takes it.
+fn project_hosts(workspaces: &BTreeMap<WsKey, Ws>) -> BTreeMap<String, WsKey> {
+    let mut hosts: BTreeMap<String, (u8, WsKey)> = BTreeMap::new();
+    for (key, ws) in workspaces {
+        let Some(project) = &ws.project else {
+            continue;
+        };
+        if !ws.has_seat
+            || matches!(
+                ws.state,
+                WsState::Retired | WsState::Retiring | WsState::Refused(_)
+            )
+        {
+            continue;
+        }
+        let rank = u8::from(!matches!(
+            ws.state,
+            WsState::Starting
+                | WsState::Running
+                | WsState::Backoff
+                | WsState::Unknown
+                | WsState::Parked
+        ));
+        let candidate = (rank, key.clone());
+        match hosts.get(project) {
+            Some(held) if *held <= candidate => {}
+            _ => {
+                hosts.insert(project.clone(), candidate);
+            }
+        }
+    }
+    hosts.into_iter().map(|(p, (_, k))| (p, k)).collect()
 }
 
 fn start(

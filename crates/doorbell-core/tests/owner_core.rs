@@ -453,6 +453,59 @@ mod owner_core {
     }
 
     #[test]
+    fn one_project_gets_one_host_however_many_sessions_hold_its_seats() {
+        let mut sim = Sim::new();
+        sim.send(0, boot_body(vec![]));
+        sim.send(0, MsgBody::OwnerLease(OwnerLease::Held { epoch: 1 }));
+        sim.send(0, MsgBody::StreamOpened { plane: REX });
+        sim.send(0, MsgBody::RegistrySnapshot(world_registry()));
+        let effects = sim.send(1_000, rex_snapshot(&[1, 4]));
+        let started = spawns(&effects);
+        assert_eq!(
+            started.len(),
+            1,
+            "two sessions of project alpha: {effects:?}"
+        );
+        assert_eq!(started[0].key, rex_key(1));
+        sim.ack_spawn(1_500, &rex_key(1), 1, 101);
+        let later = sim.send(60_000, rex_snapshot(&[1, 4]));
+        assert!(spawns(&later).is_empty(), "{later:?}");
+        assert_eq!(sim.state(&rex_key(4)), WsState::Discovered);
+    }
+
+    #[test]
+    fn the_second_session_hosts_the_project_once_the_first_session_is_gone() {
+        let mut sim = Sim::new();
+        sim.send(0, boot_body(vec![]));
+        sim.send(0, MsgBody::OwnerLease(OwnerLease::Held { epoch: 1 }));
+        sim.send(0, MsgBody::StreamOpened { plane: REX });
+        sim.send(0, MsgBody::RegistrySnapshot(world_registry()));
+        sim.send(1_000, rex_snapshot(&[1, 4]));
+        sim.ack_spawn(1_500, &rex_key(1), 1, 101);
+        let mut at = 1_500;
+        let mut started = Vec::new();
+        for _ in 0..40 {
+            at += 15_000;
+            let effects = sim.send(at, rex_snapshot(&[4]));
+            if effects
+                .iter()
+                .any(|e| matches!(e, Effect::StopChild { .. }))
+            {
+                started.extend(
+                    spawns(&sim.exit(at + 1, &rex_key(1), 1, Some(0)))
+                        .into_iter()
+                        .map(|s| s.key.clone()),
+                );
+            }
+            started.extend(spawns(&effects).into_iter().map(|s| s.key.clone()));
+            if !started.is_empty() {
+                break;
+            }
+        }
+        assert_eq!(started, vec![rex_key(4)]);
+    }
+
+    #[test]
     fn a_pin_in_two_projects_stays_unjoined() {
         let mut reg = world_registry();
         reg.pins
