@@ -74,9 +74,23 @@ const BRIEF_OPEN_WAIT: Duration = Duration::from_secs(60);
 /// pin goes unresolvable after its first throwaway project. Minted fresh
 /// from attested words (valid CamelCase Adjective+Noun), pid-indexed.
 fn fresh_pin(salt: usize) -> String {
-    const ADJS: &[&str] = &["Amber", "Gray", "Ivory", "Coral", "Topaz", "Blue"];
-    const NOUNS: &[&str] = &["Harbor", "Bluff", "Ridge", "Gorge", "Dune", "Knoll"];
-    let pid = std::process::id() as usize + salt;
+    let seed = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as usize)
+        .unwrap_or(0);
+    fresh_pin_from(seed.wrapping_add(std::process::id() as usize), salt)
+}
+
+fn fresh_pin_from(seed: usize, salt: usize) -> String {
+    const ADJS: &[&str] = &[
+        "Amber", "Gray", "Ivory", "Coral", "Topaz", "Blue", "Russet", "Slate", "Ochre", "Teal",
+        "Umber", "Sable", "Cobalt", "Saffron", "Indigo", "Bronze",
+    ];
+    const NOUNS: &[&str] = &[
+        "Harbor", "Bluff", "Ridge", "Gorge", "Dune", "Knoll", "Fjord", "Mesa", "Delta", "Cove",
+        "Butte", "Moor", "Heath", "Cairn", "Atoll", "Glen",
+    ];
+    let pid = seed.wrapping_mul(31).wrapping_add(salt);
     format!(
         "{}{}",
         ADJS[pid % ADJS.len()],
