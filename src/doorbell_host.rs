@@ -5197,10 +5197,13 @@ mod events_lost_tests {
             (0, 0),
             "not a drop, not a delivery"
         );
-        assert!(
-            rx.try_recv().is_err(),
-            "no death, nothing forwarded to the brain"
-        );
+        for _ in 0..2 {
+            assert!(
+                matches!(rx.try_recv(), Ok(doorbell_rt::BrainMsg::Sweep { .. })),
+                "each loss asks the brain for a catch-up sweep, nothing else"
+            );
+        }
+        assert!(rx.try_recv().is_err(), "no death, no forwarded watch line");
     }
 }
 
