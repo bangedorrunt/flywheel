@@ -3796,12 +3796,7 @@ mod tests {
                     now: 1_000_000 + step * 3,
                 })
                 .await;
-            brain
-                .dispatch(BrainMsg::InboxFetched {
-                    pin: "PinA".into(),
-                    rows: Vec::new(),
-                })
-                .await;
+            brain.fetch_inflight.clear();
         }
         assert_eq!(
             brain
