@@ -60,6 +60,45 @@ struct PendingExpiryRead {
 /// One wake per expiry decision. An id-less wake must NOT collapse onto the
 /// generic line core: two mails render the same line, so mail2 after mail1's
 /// read verdict would be swallowed by the empty-key dedupe (bd-2l90d live).
+/// Mail older than a seat's pane cannot be addressed to that seat's work: a
+/// reused pin keeps its old unread inbox, and the 24 h redelivery floor would
+/// wake the new pane for it. Panes created by rex carry a UUIDv7 block id, so
+/// the id holds the creation time.
+const PANE_BIRTH_MARGIN_SECS: i64 = 300;
+
+pub(crate) fn pane_birth_ms(pane_id: &str) -> Option<i64> {
+    let uuid = pane_id.rsplit(':').next()?;
+    let hex: String = uuid.chars().filter(|c| *c != '-').collect();
+    if hex.len() != 32 || !hex.chars().all(|c| c.is_ascii_hexdigit()) || hex.as_bytes()[12] != b'7'
+    {
+        return None;
+    }
+    i64::from_str_radix(&hex[..12], 16).ok()
+}
+
+/// `since`, raised to just before the newest pane of `pin` was born.
+pub(crate) fn since_after_pane_birth(since: &str, newest_birth_ms: Option<i64>) -> String {
+    let Some(birth_ms) = newest_birth_ms else {
+        return since.to_string();
+    };
+    let floor = birth_ms / 1000 - PANE_BIRTH_MARGIN_SECS;
+    let current = chrono::DateTime::parse_from_rfc3339(since).map(|t| t.timestamp());
+    match (current, chrono::DateTime::from_timestamp(floor, 0)) {
+        (Ok(at), Some(floor_dt)) if at < floor => {
+            floor_dt.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+        }
+        _ => since.to_string(),
+    }
+}
+
+fn newest_pane_birth_ms(project: &str, pin: &str) -> Option<i64> {
+    state::load_spawn_registry(project)
+        .iter()
+        .filter(|e| e.mail_identity.as_deref() == Some(pin))
+        .filter_map(|e| pane_birth_ms(&e.pane_id))
+        .max()
+}
+
 /// Every identity one mail can carry: the bus event id, the mail id the watch
 /// tag names and the inbox row key. The inbox row and a bus event for the same
 /// mail differ in event id, so expiry must remember all of them.
@@ -1815,6 +1854,15 @@ impl RtHost {
             if self.pending_expiry_reads.contains_key(pin) {
                 continue;
             }
+            let busy = self
+                .model
+                .doorbell
+                .statuses
+                .get(pin)
+                .is_some_and(|status| status != "idle" && status != "done");
+            if busy {
+                continue;
+            }
             let mut keep = Vec::new();
             for wake in wakes.drain(..) {
                 let key = expiry_key(pin, &wake);
@@ -2547,6 +2595,7 @@ impl Host for RtHost {
     /// tick via InboxRows — the bd-9hco pipe, unchanged semantics).
     /// F6: shared borrow (no mutation; enables future off-loop pipe).
     fn fetch_inbox(&self, pin: &str, since: &str) -> Vec<serde_json::Value> {
+        let since = &since_after_pane_birth(since, newest_pane_birth_ms(&self.project, pin));
         if let Some(rows) = self.fetch_inbox_process(pin, since) {
             return rows;
         }
@@ -2584,6 +2633,7 @@ impl Host for RtHost {
         let workspace = self.workspace.clone();
         handle.spawn_blocking(move || {
             for (pin, since) in pins {
+                let since = since_after_pane_birth(&since, newest_pane_birth_ms(&project, &pin));
                 let rows = fetch_inbox_owned(&cfg, &toron_bin, &project, &workspace, &pin, &since);
                 if tx.try_send(BrainMsg::InboxFetched { pin, rows }).is_err() {
                     break;
@@ -8157,6 +8207,101 @@ mod events_pump_arming_tests {
                 .any(|effect| matches!(effect, doorbell_rt::Effect::Prompt { .. })),
             "a pulled mail must never ring: {decided:?}"
         );
+    }
+
+    #[test]
+    fn a_busy_pane_holds_its_expiry_ring_until_it_is_idle() {
+        use crate::authority::Clock;
+        use doorbell_core::EVENTS_ACK_BOUND_US;
+
+        let (mut host, _tmp) = ack_host();
+        let clock = std::sync::Arc::new(MovingClock::new(1_700_000_000_000_000));
+        host = host.with_clock(clock.clone());
+        host = host.with_live_pins(&["SunnyDune"]);
+        host.model
+            .doorbell
+            .events_door_pins
+            .insert("SunnyDune".into());
+        host.model
+            .doorbell
+            .statuses
+            .insert("SunnyDune".into(), "working".into());
+        let mid = "e".repeat(64);
+        doorbell_rt::Host::tick(
+            &mut host,
+            &doorbell_rt::BrainMsg::InboxFetched {
+                pin: "SunnyDune".into(),
+                rows: vec![serde_json::json!({
+                    "id": mid, "created_ts_us": clock.now_micros(),
+                    "tags": [["mid", mid]], "importance": "normal", "subject": "done"
+                })],
+            },
+        );
+        clock.advance(EVENTS_ACK_BOUND_US as i64 + 1);
+        let held = doorbell_rt::Host::tick(
+            &mut host,
+            &doorbell_rt::BrainMsg::EventsAckDeadline {
+                now_us: clock.now_unix(),
+            },
+        );
+        assert!(
+            !held.iter().any(|e| matches!(
+                e,
+                doorbell_rt::Effect::ReadToronCursor { .. } | doorbell_rt::Effect::Prompt { .. }
+            )),
+            "a busy captain's wake is held, not asked about or rung: {held:?}"
+        );
+        assert_eq!(
+            host.model.doorbell.queues["SunnyDune"].len(),
+            1,
+            "still queued"
+        );
+
+        host.model
+            .doorbell
+            .statuses
+            .insert("SunnyDune".into(), "idle".into());
+        let due = doorbell_rt::Host::tick(
+            &mut host,
+            &doorbell_rt::BrainMsg::EventsAckDeadline {
+                now_us: clock.now_unix(),
+            },
+        );
+        assert!(
+            due.iter().any(|e| matches!(
+                e,
+                doorbell_rt::Effect::ReadToronCursor { pin } if pin == "SunnyDune"
+            )),
+            "once idle the expiry asks: {due:?}"
+        );
+    }
+
+    #[test]
+    fn a_new_pane_ignores_mail_older_than_itself() {
+        // Live row: a reused pin held a 19.5 h old unread mail; its pane was born 03:01:47Z.
+        let pane = "block:01a24426-8f03-7119-9c62-38e381653761";
+        let born = crate::doorbell_host::pane_birth_ms(pane).expect("uuid v7 block id");
+        assert_eq!(born, 1_796_439_707_395);
+        let floor24h = "2026-12-04T03:03:00Z";
+        assert_eq!(
+            crate::doorbell_host::since_after_pane_birth(floor24h, Some(born)),
+            "2026-12-05T02:56:47Z",
+            "the 24 h floor rises to five minutes before the pane"
+        );
+        let recent = "2026-12-05T03:02:00Z";
+        assert_eq!(
+            crate::doorbell_host::since_after_pane_birth(recent, Some(born)),
+            recent
+        );
+        assert_eq!(
+            crate::doorbell_host::since_after_pane_birth(floor24h, None),
+            floor24h
+        );
+        assert_eq!(
+            crate::doorbell_host::pane_birth_ms("block:not-a-uuid"),
+            None
+        );
+        assert_eq!(crate::doorbell_host::pane_birth_ms("%12"), None);
     }
 
     /// Live S2 rows: the inbox row rang under the mail id; a bus event for the
