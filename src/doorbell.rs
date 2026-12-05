@@ -336,6 +336,39 @@ pub fn owner_enabled(state_dir: &Path) -> bool {
 pub struct OwnerHint {
     pub project: String,
     pub dir: String,
+    /// The identity and routing variables the old path's child inherited.
+    #[serde(default)]
+    pub env: std::collections::BTreeMap<String, String>,
+}
+
+/// Whether the doorbell child reads variable `name` from its spawner:
+/// flywheel, toron, doorbell, rex and hc settings, the acting pin and the XDG
+/// state roots. Anything that names a secret never qualifies; the child reads
+/// those from their files.
+pub fn owner_env_allowed(name: &str) -> bool {
+    const SECRET_MARKS: [&str; 6] = [
+        "PASSPHRASE",
+        "NSEC",
+        "SECRET",
+        "TOKEN",
+        "PASSWORD",
+        "PRIVATE",
+    ];
+    const PREFIXES: [&str; 6] = ["FLYWHEEL_", "TORON_", "DOORBELL_", "REX_", "HC_", "HERDR_"];
+    if SECRET_MARKS.iter().any(|mark| name.contains(mark)) {
+        return false;
+    }
+    name == "AGENT_NAME"
+        || name.starts_with("XDG_")
+        || PREFIXES.iter().any(|prefix| name.starts_with(prefix))
+}
+
+pub fn owner_child_env(
+    vars: impl IntoIterator<Item = (String, String)>,
+) -> std::collections::BTreeMap<String, String> {
+    vars.into_iter()
+        .filter(|(name, _)| owner_env_allowed(name))
+        .collect()
 }
 
 pub fn owner_hint_file(state_dir: &Path, registry_key: &str) -> PathBuf {
@@ -349,6 +382,7 @@ pub fn write_owner_hint(
     registry_key: &str,
     project: &str,
     dir: &Path,
+    env: &std::collections::BTreeMap<String, String>,
 ) -> Result<()> {
     let path = owner_hint_file(state_dir, registry_key);
     if let Some(parent) = path.parent() {
@@ -357,9 +391,31 @@ pub fn write_owner_hint(
     let hint = OwnerHint {
         project: project.to_string(),
         dir: dir.to_string_lossy().into_owned(),
+        env: env.clone(),
     };
     fs::write(&path, serde_json::to_vec(&hint)?)
-        .with_context(|| format!("write owner hint {}", path.display()))
+        .with_context(|| format!("write owner hint {}", path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(())
+}
+
+/// The newest hint that names `project`: the one spawn wrote last.
+pub fn read_owner_hint_for_project(state_dir: &Path, project: &str) -> Option<OwnerHint> {
+    fs::read_dir(state_dir.join("owner-hints"))
+        .ok()?
+        .flatten()
+        .filter_map(|entry| {
+            let modified = entry.metadata().ok()?.modified().ok()?;
+            let hint: OwnerHint =
+                serde_json::from_str(&fs::read_to_string(entry.path()).ok()?).ok()?;
+            (hint.project == project).then_some((modified, hint))
+        })
+        .max_by_key(|(modified, _)| *modified)
+        .map(|(_, hint)| hint)
 }
 
 pub fn read_owner_hint(state_dir: &Path, registry_key: &str) -> Option<OwnerHint> {
@@ -1939,7 +1995,14 @@ pub(crate) fn spawn_child_in(
     workspace: &str,
     cwd: &Path,
 ) -> Result<()> {
-    let child = spawn_child_handle(exe, state_dir, project, workspace, cwd)?;
+    let child = spawn_child_handle(
+        exe,
+        state_dir,
+        project,
+        workspace,
+        cwd,
+        &std::collections::BTreeMap::new(),
+    )?;
     reap_detached(workspace, child);
     Ok(())
 }
@@ -1952,10 +2015,19 @@ pub(crate) fn spawn_child_handle(
     project: &str,
     workspace: &str,
     cwd: &Path,
+    env: &std::collections::BTreeMap<String, String>,
 ) -> Result<std::process::Child> {
     let state_path = state_file(state_dir, workspace);
     let project = canonical_project(project);
     let mut cmd = Command::new(exe);
+    if !env.is_empty() {
+        for (name, _) in std::env::vars() {
+            if owner_env_allowed(&name) && !env.contains_key(&name) {
+                cmd.env_remove(name);
+            }
+        }
+        cmd.envs(env);
+    }
     cmd.args([
         "__doorbell",
         "--project",
@@ -2052,7 +2124,13 @@ pub fn ensure_running(
         ));
     }
     if owner_enabled(state_dir) {
-        write_owner_hint(state_dir, &registry_key, project, &child_cwd)?;
+        write_owner_hint(
+            state_dir,
+            &registry_key,
+            project,
+            &child_cwd,
+            &owner_child_env(std::env::vars()),
+        )?;
         if owner_lease_live(state_dir, unix_now()) {
             write_owner_nudge(state_dir)?;
             return Ok(LockAction::Attach { pid: 0 });
@@ -5178,11 +5256,43 @@ mod tests {
         let key = doorbell_core::registry_key(&arg);
         let hint = read_owner_hint(&dir, &key).expect("hint under the registry key");
         assert_eq!(hint.project, "proj-dir");
+        assert_eq!(hint.env.get("PATH"), None, "only identity vars are carried");
         assert_eq!(
             PathBuf::from(&hint.dir),
             project_dir.canonicalize().expect("canonical")
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_child_env_keeps_flywheel_identity_vars_and_drops_secrets() {
+        let vars = [
+            ("AGENT_NAME", "GateCaptain"),
+            ("FLYWHEEL_ROOT", "/r"),
+            ("FLYWHEEL_TORON_URL", "http://127.0.0.1:1"),
+            ("TORON_MCP_URL", "http://127.0.0.1:2"),
+            ("REX_BLOCK", "block:1"),
+            ("XDG_STATE_HOME", "/x"),
+            ("TORON_PASSPHRASE", "hunter2"),
+            ("FLYWHEEL_OPERATOR_NSEC", "nsec1abc"),
+            ("FLYWHEEL_API_TOKEN", "t"),
+            ("PATH", "/bin"),
+            ("HOME", "/h"),
+        ]
+        .map(|(k, v)| (k.to_string(), v.to_string()));
+        let kept = owner_child_env(vars);
+        let names: Vec<&str> = kept.keys().map(String::as_str).collect();
+        assert_eq!(
+            names,
+            [
+                "AGENT_NAME",
+                "FLYWHEEL_ROOT",
+                "FLYWHEEL_TORON_URL",
+                "REX_BLOCK",
+                "TORON_MCP_URL",
+                "XDG_STATE_HOME"
+            ]
+        );
     }
 
     #[test]

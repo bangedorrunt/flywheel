@@ -891,12 +891,16 @@ pub struct LiveChildren {
 impl Children for LiveChildren {
     fn spawn(&self, spec: &SpawnSpec) -> Result<Child, String> {
         let cwd = Path::new(&spec.cwd);
+        let env = doorbell::read_owner_hint_for_project(&self.state_dir, &spec.project)
+            .map(|hint| hint.env)
+            .unwrap_or_default();
         doorbell::spawn_child_handle(
             Path::new(&spec.exe),
             &self.state_dir,
-            &spec.cwd,
+            &spec.project,
             &spec.state_key,
             cwd,
+            &env,
         )
         .map_err(|e| format!("{e:#}"))
     }
@@ -1210,7 +1214,14 @@ mod tests {
         .expect("hashed registry");
         let elsewhere = dir.join("elsewhere/proj");
         std::fs::create_dir_all(&elsewhere).expect("project dir outside the owner root");
-        doorbell::write_owner_hint(&state, "proj-ab12cd34", "proj", &elsewhere).expect("hint");
+        doorbell::write_owner_hint(
+            &state,
+            "proj-ab12cd34",
+            "proj",
+            &elsewhere,
+            &BTreeMap::new(),
+        )
+        .expect("hint");
         let children = FakeChildren::running("sleep 30");
         let stop = Arc::new(AtomicBool::new(false));
         let host = start(&dir, env(&dir), children.clone(), stop.clone());
@@ -1226,6 +1237,58 @@ mod tests {
         stop.store(true, Ordering::SeqCst);
         assert_eq!(host.join().expect("host"), 0);
         children.reap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn live_children_run_the_project_name_with_the_spawn_env_and_the_hint_cwd() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = scratch("live-children");
+        let state = dir.join("state");
+        let out = dir.join("argv.txt");
+        let exe = dir.join("fake-flywheel");
+        std::fs::write(
+            &exe,
+            format!(
+                "#!/bin/sh\necho \"$@\" > {0}\necho \"as=$AGENT_NAME root=$FLYWHEEL_ROOT leak=$SECRET_THING pwd=$(pwd -P)\" >> {0}\n",
+                out.display()
+            ),
+        )
+        .expect("fake exe");
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        let project_dir = dir.join("ws/proj").canonicalize().expect("project dir");
+        let env = BTreeMap::from([
+            ("AGENT_NAME".to_string(), "GateCaptain".to_string()),
+            ("FLYWHEEL_ROOT".to_string(), "/gate/root".to_string()),
+        ]);
+        doorbell::write_owner_hint(&state, "slug-ab12cd34", "slug", &project_dir, &env)
+            .expect("hint");
+        let spec = SpawnSpec {
+            key: WsKey::new(core::Plane::Rex, SESSION),
+            state_key: SESSION.into(),
+            project: "slug".into(),
+            cwd: project_dir.to_string_lossy().into_owned(),
+            generation: 1,
+            exe: exe.to_string_lossy().into_owned(),
+        };
+        let mut child = LiveChildren {
+            state_dir: state.clone(),
+        }
+        .spawn(&spec)
+        .expect("spawn");
+        child.wait().expect("child exits");
+        let seen = std::fs::read_to_string(&out).expect("argv");
+        assert!(
+            seen.starts_with(&format!("__doorbell --project slug --workspace {SESSION}")),
+            "the child gets the project name, not its cwd: {seen}"
+        );
+        assert!(seen.contains("as=GateCaptain root=/gate/root"), "{seen}");
+        assert!(
+            seen.contains(&format!("pwd={}", project_dir.display())),
+            "{seen}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

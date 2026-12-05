@@ -470,6 +470,11 @@ const SERVICE_LEAVE_WAIT_MS: u64 = 15_000;
 const SERVICE_LEAVE_STEP_MS: u64 = 250;
 #[cfg(target_os = "macos")]
 const BOOTSTRAP_RETRY_PAUSE_MS: u64 = 1_000;
+#[cfg(target_os = "macos")]
+const BOOTSTRAP_RETRIES: u32 = 2;
+
+#[cfg(target_os = "macos")]
+const BOOTOUT_REISSUE_MS: u64 = 2_000;
 
 #[cfg(target_os = "macos")]
 fn wait_until_gone(port: &dyn UnitBootPort, label: &str) {
@@ -477,25 +482,37 @@ fn wait_until_gone(port: &dyn UnitBootPort, label: &str) {
     while waited < SERVICE_LEAVE_WAIT_MS && port.loaded(label) {
         port.pause(SERVICE_LEAVE_STEP_MS);
         waited += SERVICE_LEAVE_STEP_MS;
+        if waited % BOOTOUT_REISSUE_MS == 0 {
+            port.bootout(label);
+        }
     }
 }
 
 /// Boot the old service out, wait up to 15 s for it to leave the domain, then
 /// bootstrap. A still-exiting service answers `Bootstrap failed: 5`; that
-/// error gets one more wait and one retry. An already loaded unit counts as
+/// error gets up to two more waits and retries; a loaded service then counts as installed. An already loaded unit counts as
 /// installed.
 #[cfg(target_os = "macos")]
 fn replace_unit(port: &dyn UnitBootPort, label: &str) -> anyhow::Result<()> {
     port.bootout(label);
     wait_until_gone(port, label);
+    let busy = |result: &Result<(), String>| {
+        result
+            .as_ref()
+            .is_err_and(|e| e.contains("Bootstrap failed: 5"))
+    };
     let mut result = port.bootstrap();
-    if result
-        .as_ref()
-        .is_err_and(|e| e.contains("Bootstrap failed: 5"))
-    {
+    for _ in 0..BOOTSTRAP_RETRIES {
+        if !busy(&result) {
+            break;
+        }
         wait_until_gone(port, label);
         port.pause(BOOTSTRAP_RETRY_PAUSE_MS);
         result = port.bootstrap();
+    }
+    if busy(&result) && port.loaded(label) {
+        eprintln!("flywheel: {label} bootstrap answered error 5 but the service is loaded");
+        return Ok(());
     }
     match result {
         Ok(()) => Ok(()),
@@ -1912,15 +1929,39 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[test]
-    fn replace_unit_gives_up_after_one_retry() {
-        let port = FakeBoot::new(0, vec![Err(BOOTSTRAP_5.into()), Err(BOOTSTRAP_5.into())]);
-        let err = replace_unit(&port, "dev.x").expect_err("second error 5 fails");
+    fn replace_unit_gives_up_after_two_retries() {
+        let errs = || vec![Err(BOOTSTRAP_5.to_string()); 3];
+        let port = FakeBoot::new(0, errs());
+        let err = replace_unit(&port, "dev.x").expect_err("a third error 5 fails");
         assert!(err.to_string().contains("Bootstrap failed: 5"), "{err:#}");
         let events = port.events();
         assert_eq!(
             events.iter().filter(|e| *e == "bootstrap").count(),
-            2,
+            3,
             "{events:?}"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn replace_unit_accepts_error_5_when_the_service_is_loaded_anyway() {
+        let port = FakeBoot::new(u32::MAX, vec![Err(BOOTSTRAP_5.to_string()); 3]);
+        replace_unit(&port, "dev.x").expect("loaded service counts as installed");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn replace_unit_boots_out_again_while_the_old_service_lingers() {
+        let port = FakeBoot::new(u32::MAX, vec![Ok(())]);
+        replace_unit(&port, "dev.x").expect("bootstraps anyway");
+        let bootouts = port
+            .events()
+            .iter()
+            .filter(|e| e.starts_with("bootout"))
+            .count();
+        assert!(
+            bootouts >= 4,
+            "a rejected first bootout is retried, got {bootouts}"
         );
     }
 
