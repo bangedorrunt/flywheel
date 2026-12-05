@@ -142,8 +142,10 @@ pub struct Policy {
     pub boot_grace_ms: Ms,
     /// Time between the stop request and the kill.
     pub stop_grace_ms: Ms,
-    /// A working directory under one of these roots is a scratch project.
-    pub temp_roots: Vec<String>,
+    /// Registry rescan period while a recently seen seat has no project.
+    pub unjoined_rescan_ms: Ms,
+    /// How long after first sight an unjoined seat keeps the fast rescan.
+    pub unjoined_window_ms: Ms,
 }
 
 impl Default for Policy {
@@ -166,14 +168,8 @@ impl Default for Policy {
             probe_interval_ms: 5_000,
             boot_grace_ms: 30_000,
             stop_grace_ms: 10_000,
-            temp_roots: [
-                "/tmp",
-                "/private/tmp",
-                "/var/folders",
-                "/private/var/folders",
-            ]
-            .map(String::from)
-            .to_vec(),
+            unjoined_rescan_ms: 5_000,
+            unjoined_window_ms: 60_000,
         }
     }
 }
@@ -200,8 +196,6 @@ pub fn backoff_ms(policy: &Policy, attempts: u32) -> Ms {
 pub enum Refusal {
     EmptySlug,
     NumericSlug,
-    ScratchSlug,
-    TempDir,
     EnvOptOut,
     /// Joined seats of one workspace name different projects.
     AmbiguousProject,
@@ -209,16 +203,11 @@ pub enum Refusal {
     KeyOnBothPlanes,
 }
 
-const SCRATCH_SLUG_PREFIXES: [&str; 3] = ["e2e-", "pumpscratch", "scratch"];
-
-/// The refusal predicate: slug rule, temp-root working directory, and the
-/// `FLYWHEEL_NO_DOORBELL_ENSURE` opt-out. `None` means the project may run.
-pub fn refusal(
-    project: &str,
-    cwd: Option<&str>,
-    no_ensure: bool,
-    policy: &Policy,
-) -> Option<Refusal> {
+/// The refusal predicate: slug shape and the `FLYWHEEL_NO_DOORBELL_ENSURE`
+/// opt-out. `None` means the project may run. Scratch names and temp
+/// directories are not refused: a child is a process that retires with its
+/// session, not a unit that outlives the run.
+pub fn refusal(project: &str, no_ensure: bool) -> Option<Refusal> {
     if no_ensure {
         return Some(Refusal::EnvOptOut);
     }
@@ -228,19 +217,7 @@ pub fn refusal(
     if project.bytes().all(|b| b.is_ascii_digit()) {
         return Some(Refusal::NumericSlug);
     }
-    if SCRATCH_SLUG_PREFIXES.iter().any(|p| project.starts_with(p)) {
-        return Some(Refusal::ScratchSlug);
-    }
-    let under_temp = |dir: &str| {
-        policy.temp_roots.iter().any(|root| {
-            let root = root.trim_end_matches('/');
-            dir == root
-                || dir
-                    .strip_prefix(root)
-                    .is_some_and(|rest| rest.starts_with('/'))
-        })
-    };
-    cwd.filter(|dir| under_temp(dir)).map(|_| Refusal::TempDir)
+    None
 }
 
 /// What a child exit code means.
@@ -408,6 +385,8 @@ pub struct Seat {
     /// Project after the join; `None` is an unjoined seat.
     pub joined: Option<String>,
     pub unjoined_noted: bool,
+    /// When the owner first saw this seat.
+    pub first_seen_ms: Ms,
 }
 
 /// Workspace state. See the module docs for the edges.
@@ -909,13 +888,7 @@ pub fn wanted_set(model: &Model) -> BTreeSet<WsKey> {
                 .get(&key.plane)
                 .is_some_and(|p| group.sessions.iter().any(|s| p.known_sessions.contains(s)));
             let refused = match group.single_project() {
-                Some(project) => refusal(
-                    project,
-                    model.registry.dirs.get(project).map(String::as_str),
-                    model.no_ensure,
-                    &model.policy,
-                )
-                .is_some(),
+                Some(project) => refusal(project, model.no_ensure).is_some(),
                 None => true,
             };
             listed && !refused && !both.contains(&key.id)
@@ -1244,20 +1217,33 @@ fn replace_seats(m: &mut Model, plane: Plane, scanned: &[String], rows: &[SeatRo
         .filter(|(k, s)| k.plane == plane && scanned.contains(&k.session) && s.unjoined_noted)
         .map(|(k, _)| k.clone())
         .collect();
+    let first_seen: BTreeMap<SeatKey, Ms> = m
+        .seats
+        .iter()
+        .filter(|(k, _)| k.plane == plane && scanned.contains(&k.session))
+        .map(|(k, s)| (k.clone(), s.first_seen_ms))
+        .collect();
     m.seats
         .retain(|k, _| !(k.plane == plane && scanned.contains(&k.session)));
     for row in rows {
-        insert_seat(m, plane, row, &noted);
+        insert_seat(m, plane, row, &noted, &first_seen);
     }
 }
 
-fn insert_seat(m: &mut Model, plane: Plane, row: &SeatRow, noted: &BTreeSet<SeatKey>) {
+fn insert_seat(
+    m: &mut Model,
+    plane: Plane,
+    row: &SeatRow,
+    noted: &BTreeSet<SeatKey>,
+    first_seen: &BTreeMap<SeatKey, Ms>,
+) {
     let key = SeatKey {
         plane,
         session: row.session.clone(),
         block: row.block.clone(),
     };
     let unjoined_noted = noted.contains(&key);
+    let first_seen_ms = first_seen.get(&key).copied().unwrap_or(m.now_ms);
     m.seats.insert(
         key,
         Seat {
@@ -1266,6 +1252,7 @@ fn insert_seat(m: &mut Model, plane: Plane, row: &SeatRow, noted: &BTreeSet<Seat
             ws: row.ws.clone(),
             joined: None,
             unjoined_noted,
+            first_seen_ms,
         },
     );
 }
@@ -1557,13 +1544,7 @@ fn keys_on_both_planes(seats: &BTreeMap<SeatKey, Seat>) -> BTreeSet<String> {
         .collect()
 }
 
-fn ws_refusal(
-    policy: &Policy,
-    no_ensure: bool,
-    key: &WsKey,
-    ws: &Ws,
-    both: &BTreeSet<String>,
-) -> Option<Refusal> {
+fn ws_refusal(no_ensure: bool, key: &WsKey, ws: &Ws, both: &BTreeSet<String>) -> Option<Refusal> {
     if ws.conflict {
         return Some(Refusal::AmbiguousProject);
     }
@@ -1571,7 +1552,7 @@ fn ws_refusal(
         return Some(Refusal::KeyOnBothPlanes);
     }
     let project = ws.project.as_deref()?;
-    refusal(project, ws.cwd.as_deref(), no_ensure, policy)
+    refusal(project, no_ensure)
 }
 
 fn reconcile(m: &mut Model, out: &mut Vec<Effect>) {
@@ -1627,7 +1608,7 @@ fn reconcile(m: &mut Model, out: &mut Vec<Effect>) {
         if !ws.has_seat {
             continue;
         }
-        let verdict = ws_refusal(&m.policy, m.no_ensure, key, ws, &both);
+        let verdict = ws_refusal(m.no_ensure, key, ws, &both);
         match (ws.state, verdict) {
             (WsState::Discovered | WsState::Backoff, Some(reason)) => {
                 ws.state = WsState::Refused(reason);
@@ -1720,7 +1701,15 @@ fn decide(m: &mut Model, out: &mut Vec<Effect>) {
     decide_planes(m, out);
     if m.next_registry_scan_ms.is_some_and(|t| t <= now) {
         out.push(Effect::ScanRegistries);
-        m.next_registry_scan_ms = Some(now.saturating_add(m.policy.resync_ms));
+        let fresh_unjoined = m.seats.values().any(|s| {
+            s.joined.is_none() && now.saturating_sub(s.first_seen_ms) < m.policy.unjoined_window_ms
+        });
+        let period = if fresh_unjoined {
+            m.policy.unjoined_rescan_ms
+        } else {
+            m.policy.resync_ms
+        };
+        m.next_registry_scan_ms = Some(now.saturating_add(period));
     }
     loop {
         let emitted = out.len();
@@ -1889,7 +1878,7 @@ fn decide_workspaces(m: &mut Model, out: &mut Vec<Effect>) {
             }
             WsState::Discovered => start(key, ws, healthy, now, &m.owner.exe, &m.policy, out),
             WsState::Backoff if ws.until_ms.is_some_and(|t| t <= now) => {
-                if let Some(reason) = ws_refusal(&m.policy, m.no_ensure, key, ws, &both) {
+                if let Some(reason) = ws_refusal(m.no_ensure, key, ws, &both) {
                     ws.state = WsState::Refused(reason);
                     out.push(audit(
                         AuditKind::Refused,

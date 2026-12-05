@@ -3,6 +3,7 @@
 //! build record is treated as health. `--fix` re-registers jobs from their
 //! plists, the one repair that is safe without the operator's install door.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::process::Command;
 
@@ -11,6 +12,8 @@ use serde::Serialize;
 
 use super::stack::{bin_dir, toron_addr, toron_reachable};
 use crate::config::Config;
+use crate::doorbell_owner_host::{LivePlanes, Planes};
+use crate::doorbell_owner_obs as obs;
 use crate::output::print_json;
 
 #[derive(Clone, Serialize)]
@@ -216,35 +219,131 @@ fn jobs_probe() -> (Probe, Vec<String>) {
     (probe, failed)
 }
 
-fn doorbell_probe(cfg: &Config) -> Probe {
-    let state_dir = crate::config::state_dir();
-    let live = live_workspaces(cfg);
-    let mut detail = Vec::new();
-    let mut stale = Vec::new();
-    let mut down = Vec::new();
+/// Dispatcher token of every workspace that has a state file.
+fn dispatcher_states(state_dir: &std::path::Path) -> BTreeMap<String, &'static str> {
+    let mut states = BTreeMap::new();
     if let Ok(entries) = std::fs::read_dir(state_dir.join("doorbell")) {
         for entry in entries.flatten() {
             let path = entry.path();
             let name = path.file_name().and_then(|x| x.to_str()).unwrap_or("");
-            let Some(workspace) = name.strip_suffix(".state.json").map(str::to_string) else {
-                continue;
-            };
-            if !live.contains(&workspace) {
-                stale.push(workspace);
-                continue;
-            }
-            let state = crate::doorbell::dispatcher_token(&state_dir, &workspace);
-            detail.push(format!("{workspace}={state}"));
-            if state != "up" {
-                down.push(workspace);
+            if let Some(workspace) = name.strip_suffix(".state.json") {
+                states.insert(
+                    workspace.to_string(),
+                    crate::doorbell::dispatcher_token(state_dir, workspace),
+                );
             }
         }
     }
+    states
+}
+
+/// Workspace keys the owner should host: a joined seat, one project, and a
+/// project the owner's refusal rule accepts. A key on both planes is refused.
+fn owner_expected_from_seats(seats: &[obs::SeatRow], no_ensure: bool) -> BTreeSet<String> {
+    let mut by_ws: BTreeMap<(obs::Plane, &str), BTreeSet<&str>> = BTreeMap::new();
+    let mut unjoined: BTreeSet<(obs::Plane, &str)> = BTreeSet::new();
+    for seat in seats {
+        match &seat.join {
+            obs::Join::Joined(project) => {
+                by_ws
+                    .entry((seat.plane, seat.ws_key.as_str()))
+                    .or_default()
+                    .insert(project.key.as_str());
+            }
+            obs::Join::Unjoined(_) => {
+                unjoined.insert((seat.plane, seat.ws_key.as_str()));
+            }
+        }
+    }
+    let on_both = |ws: &str| {
+        by_ws.contains_key(&(obs::Plane::Rex, ws)) && by_ws.contains_key(&(obs::Plane::Hc, ws))
+    };
+    by_ws
+        .iter()
+        .filter(|((_, ws), projects)| {
+            projects.len() == 1
+                && !on_both(ws)
+                && projects
+                    .iter()
+                    .all(|p| doorbell_core::owner_core::refusal(p, no_ensure).is_none())
+        })
+        .map(|((_, ws), _)| ws.to_string())
+        .collect()
+}
+
+fn owner_expected_workspaces(state_dir: &std::path::Path) -> BTreeSet<String> {
+    let scan = obs::scan_registries(state_dir, &BTreeMap::new());
+    let index = obs::registry_index(&scan);
+    let planes = LivePlanes;
+    let mut seats = Vec::new();
+    for plane in [obs::Plane::Rex, obs::Plane::Hc] {
+        let obs::PlaneObservation::Authoritative {
+            sessions,
+            seats: listed,
+            ..
+        } = planes.sessions(plane, &index)
+        else {
+            continue;
+        };
+        seats.extend(listed);
+        if plane == obs::Plane::Rex {
+            for session in sessions {
+                if let Ok(blocks) = planes.blocks(&session.session, &index) {
+                    seats.extend(blocks);
+                }
+            }
+        }
+    }
+    let no_ensure = std::env::var("FLYWHEEL_NO_DOORBELL_ENSURE").as_deref() == Ok("1");
+    owner_expected_from_seats(&seats, no_ensure)
+}
+
+fn doorbell_probe(cfg: &Config) -> Probe {
+    let state_dir = crate::config::state_dir();
+    let expected =
+        crate::doorbell::owner_enabled(&state_dir).then(|| owner_expected_workspaces(&state_dir));
+    doorbell_probe_from(
+        &live_workspaces(cfg),
+        &dispatcher_states(&state_dir),
+        expected.as_ref(),
+    )
+}
+
+/// The per-workspace dispatcher probe. With the owner on (`expected` is
+/// `Some`) it defers to the owner: only workspaces the owner should host
+/// count, and a missing or dead dispatcher among them fails.
+fn doorbell_probe_from(
+    live: &BTreeSet<String>,
+    states: &BTreeMap<String, &'static str>,
+    expected: Option<&BTreeSet<String>>,
+) -> Probe {
+    let mut detail = Vec::new();
+    let mut stale = Vec::new();
+    let mut down = Vec::new();
+    for (workspace, state) in states {
+        if !live.contains(workspace) {
+            stale.push(workspace.clone());
+            continue;
+        }
+        if expected.is_some_and(|wanted| !wanted.contains(workspace)) {
+            continue;
+        }
+        detail.push(format!("{workspace}={state}"));
+        if *state != "up" {
+            down.push(workspace.clone());
+        }
+    }
+    for workspace in expected.into_iter().flatten() {
+        if live.contains(workspace) && !states.contains_key(workspace) {
+            detail.push(format!("{workspace}=absent"));
+            down.push(workspace.clone());
+        }
+    }
     if detail.is_empty() {
-        detail.push(format!(
-            "{} live session(s) without a dispatcher",
-            live.len()
-        ));
+        detail.push(match expected {
+            Some(_) => "no joined seat needs a dispatcher".to_string(),
+            None => format!("{} live session(s) without a dispatcher", live.len()),
+        });
     }
     let warn = (!stale.is_empty()).then(|| {
         format!(
@@ -568,6 +667,84 @@ mod tests {
         let legacy = owner_probe_from(true, true, Some(1), true, 3);
         assert!(legacy.ok);
         assert!(legacy.warn.is_some_and(|w| w.starts_with("3 per-project")));
+    }
+
+    fn seat(plane: obs::Plane, ws: &str, join: obs::Join) -> obs::SeatRow {
+        obs::SeatRow {
+            plane,
+            session: ws.into(),
+            block: "block:b".into(),
+            pin: "BlueRidge".into(),
+            ws_key: ws.into(),
+            join,
+        }
+    }
+
+    fn joined(project: &str) -> obs::Join {
+        obs::Join::Joined(obs::ProjectRef {
+            key: project.into(),
+            dir: None,
+        })
+    }
+
+    fn set(items: &[&str]) -> BTreeSet<String> {
+        items.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn the_owner_expects_only_joined_single_project_workspaces() {
+        let seats = vec![
+            seat(obs::Plane::Rex, "session:a", joined("alpha")),
+            seat(
+                obs::Plane::Rex,
+                "session:b",
+                obs::Join::Unjoined(obs::Unjoined::NoRegistryEntry),
+            ),
+            seat(obs::Plane::Rex, "session:c", joined("12345")),
+            seat(obs::Plane::Rex, "session:d", joined("e2e-live-five")),
+        ];
+        assert_eq!(
+            owner_expected_from_seats(&seats, false),
+            set(&["session:a", "session:d"])
+        );
+        assert!(owner_expected_from_seats(&seats, true).is_empty());
+    }
+
+    #[test]
+    fn with_the_owner_on_a_session_without_joined_seats_is_not_a_failure() {
+        let live = set(&["session:a", "session:b"]);
+        let states = BTreeMap::from([("session:b".to_string(), "down")]);
+        let legacy = doorbell_probe_from(&live, &states, None);
+        assert!(!legacy.ok, "{}", legacy.detail);
+        let owner = doorbell_probe_from(&live, &states, Some(&set(&[])));
+        assert!(owner.ok, "{}", owner.detail);
+        assert!(owner.detail.contains("no joined seat"));
+    }
+
+    #[test]
+    fn with_the_owner_on_a_joined_workspace_without_a_live_dispatcher_fails() {
+        let live = set(&["session:a", "session:b", "session:c"]);
+        let states = BTreeMap::from([
+            ("session:a".to_string(), "down"),
+            ("session:b".to_string(), "up"),
+        ]);
+        let wanted = set(&["session:a", "session:b", "session:c"]);
+        let probe = doorbell_probe_from(&live, &states, Some(&wanted));
+        assert!(!probe.ok);
+        assert!(probe.detail.contains("session:a=down"));
+        assert!(probe.detail.contains("session:b=up"));
+        assert!(
+            probe.detail.contains("session:c=absent"),
+            "{}",
+            probe.detail
+        );
+    }
+
+    #[test]
+    fn a_state_file_of_a_dead_session_only_warns() {
+        let states = BTreeMap::from([("session:gone".to_string(), "down")]);
+        let probe = doorbell_probe_from(&set(&[]), &states, Some(&set(&[])));
+        assert!(probe.ok && probe.warn.is_some());
     }
 
     #[test]

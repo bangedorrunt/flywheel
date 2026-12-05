@@ -393,22 +393,13 @@ fn install_unit(state: &Path, spec: &UnitSpec<'_>) -> anyhow::Result<()> {
                 spec.abandon_process_group,
             ),
         )?;
-        let _ = Command::new("launchctl")
-            .args(["bootout", &format!("gui/{uid}/{label}")])
-            .output();
-        let out = Command::new("launchctl")
-            .args([
-                "bootstrap",
-                &format!("gui/{uid}"),
-                plist.to_str().unwrap_or_default(),
-            ])
-            .output()?;
-        if !out.status.success() {
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            if !stderr.contains("already") && !stderr.contains("Bootstrap failed: 17") {
-                anyhow::bail!("launchctl bootstrap failed: {stderr}");
-            }
-        }
+        replace_unit(
+            &LaunchctlBoot {
+                uid,
+                plist: plist.clone(),
+            },
+            label,
+        )?;
         println!("installed + started {label} (plist {})", plist.display());
         Ok(())
     }
@@ -458,6 +449,112 @@ fn install_unit(state: &Path, spec: &UnitSpec<'_>) -> anyhow::Result<()> {
         anyhow::bail!(
             "daemon install: unsupported host — use `flywheel daemon start` (pidfile mode)"
         )
+    }
+}
+
+/// The launchctl steps of a unit replacement, behind a port so the wait and
+/// retry logic is tested with a fake.
+#[cfg(target_os = "macos")]
+trait UnitBootPort {
+    fn bootout(&self, label: &str);
+    /// Whether the service is still in the launchd domain.
+    fn loaded(&self, label: &str) -> bool;
+    /// `Err` carries launchctl's stderr.
+    fn bootstrap(&self) -> Result<(), String>;
+    fn pause(&self, ms: u64);
+}
+
+#[cfg(target_os = "macos")]
+const SERVICE_LEAVE_WAIT_MS: u64 = 15_000;
+#[cfg(target_os = "macos")]
+const SERVICE_LEAVE_STEP_MS: u64 = 250;
+#[cfg(target_os = "macos")]
+const BOOTSTRAP_RETRY_PAUSE_MS: u64 = 1_000;
+
+#[cfg(target_os = "macos")]
+fn wait_until_gone(port: &dyn UnitBootPort, label: &str) {
+    let mut waited = 0;
+    while waited < SERVICE_LEAVE_WAIT_MS && port.loaded(label) {
+        port.pause(SERVICE_LEAVE_STEP_MS);
+        waited += SERVICE_LEAVE_STEP_MS;
+    }
+}
+
+/// Boot the old service out, wait up to 15 s for it to leave the domain, then
+/// bootstrap. A still-exiting service answers `Bootstrap failed: 5`; that
+/// error gets one more wait and one retry. An already loaded unit counts as
+/// installed.
+#[cfg(target_os = "macos")]
+fn replace_unit(port: &dyn UnitBootPort, label: &str) -> anyhow::Result<()> {
+    port.bootout(label);
+    wait_until_gone(port, label);
+    let mut result = port.bootstrap();
+    if result
+        .as_ref()
+        .is_err_and(|e| e.contains("Bootstrap failed: 5"))
+    {
+        wait_until_gone(port, label);
+        port.pause(BOOTSTRAP_RETRY_PAUSE_MS);
+        result = port.bootstrap();
+    }
+    match result {
+        Ok(()) => Ok(()),
+        Err(stderr) if stderr.contains("already") || stderr.contains("Bootstrap failed: 17") => {
+            Ok(())
+        }
+        Err(stderr) => anyhow::bail!("launchctl bootstrap failed: {stderr}"),
+    }
+}
+
+#[cfg(target_os = "macos")]
+struct LaunchctlBoot {
+    uid: String,
+    plist: PathBuf,
+}
+
+#[cfg(target_os = "macos")]
+impl UnitBootPort for LaunchctlBoot {
+    fn bootout(&self, label: &str) {
+        let _ = Command::new("launchctl")
+            .args(["bootout", &format!("gui/{}/{label}", self.uid)])
+            .output();
+    }
+
+    fn loaded(&self, label: &str) -> bool {
+        match Command::new("launchctl")
+            .args(["print", &format!("gui/{}/{label}", self.uid)])
+            .output()
+        {
+            Ok(out) => {
+                let text = format!(
+                    "{}{}",
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                out.status.success() && !text.contains("Could not find service")
+            }
+            Err(_) => false,
+        }
+    }
+
+    fn bootstrap(&self) -> Result<(), String> {
+        let out = Command::new("launchctl")
+            .args([
+                "bootstrap",
+                &format!("gui/{}", self.uid),
+                self.plist.to_str().unwrap_or_default(),
+            ])
+            .output()
+            .map_err(|e| e.to_string())?;
+        if out.status.success() {
+            Ok(())
+        } else {
+            Err(String::from_utf8_lossy(&out.stderr).into_owned())
+        }
+    }
+
+    fn pause(&self, ms: u64) {
+        std::thread::sleep(Duration::from_millis(ms));
     }
 }
 
@@ -1732,6 +1829,127 @@ mod tests {
         )
         .expect("a real HOME installs");
         assert_eq!(installs.get(), 1);
+    }
+
+    #[cfg(target_os = "macos")]
+    struct FakeBoot {
+        log: std::cell::RefCell<Vec<String>>,
+        polls_until_gone: std::cell::Cell<u32>,
+        bootstraps: std::cell::RefCell<Vec<Result<(), String>>>,
+    }
+
+    #[cfg(target_os = "macos")]
+    impl FakeBoot {
+        fn new(polls_until_gone: u32, bootstraps: Vec<Result<(), String>>) -> Self {
+            Self {
+                log: Default::default(),
+                polls_until_gone: std::cell::Cell::new(polls_until_gone),
+                bootstraps: std::cell::RefCell::new(bootstraps),
+            }
+        }
+        fn events(&self) -> Vec<String> {
+            self.log.borrow().clone()
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    impl UnitBootPort for FakeBoot {
+        fn bootout(&self, label: &str) {
+            self.log.borrow_mut().push(format!("bootout {label}"));
+        }
+        fn loaded(&self, _label: &str) -> bool {
+            let left = self.polls_until_gone.get();
+            self.log.borrow_mut().push("print".into());
+            if left == 0 {
+                return false;
+            }
+            self.polls_until_gone.set(left - 1);
+            true
+        }
+        fn bootstrap(&self) -> Result<(), String> {
+            self.log.borrow_mut().push("bootstrap".into());
+            self.bootstraps.borrow_mut().remove(0)
+        }
+        fn pause(&self, ms: u64) {
+            self.log.borrow_mut().push(format!("pause {ms}"));
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    const BOOTSTRAP_5: &str = "Bootstrap failed: 5: Input/output error";
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn replace_unit_bootstraps_only_after_the_old_service_left_the_domain() {
+        let port = FakeBoot::new(3, vec![Ok(())]);
+        replace_unit(&port, "dev.x").expect("replaced");
+        let events = port.events();
+        let boot = events
+            .iter()
+            .position(|e| e == "bootstrap")
+            .expect("bootstrap");
+        assert_eq!(
+            events[..boot].iter().filter(|e| *e == "print").count(),
+            4,
+            "{events:?}"
+        );
+        assert_eq!(events[0], "bootout dev.x");
+        assert_eq!(events.iter().filter(|e| *e == "bootstrap").count(), 1);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn replace_unit_retries_one_bootstrap_error_5() {
+        let port = FakeBoot::new(0, vec![Err(BOOTSTRAP_5.into()), Ok(())]);
+        replace_unit(&port, "dev.x").expect("retry succeeds");
+        let events = port.events();
+        assert_eq!(
+            events.iter().filter(|e| *e == "bootstrap").count(),
+            2,
+            "{events:?}"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn replace_unit_gives_up_after_one_retry() {
+        let port = FakeBoot::new(0, vec![Err(BOOTSTRAP_5.into()), Err(BOOTSTRAP_5.into())]);
+        let err = replace_unit(&port, "dev.x").expect_err("second error 5 fails");
+        assert!(err.to_string().contains("Bootstrap failed: 5"), "{err:#}");
+        let events = port.events();
+        assert_eq!(
+            events.iter().filter(|e| *e == "bootstrap").count(),
+            2,
+            "{events:?}"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn replace_unit_does_not_retry_other_errors_and_accepts_already_loaded() {
+        let port = FakeBoot::new(0, vec![Err("Bootstrap failed: 17: File exists".into())]);
+        replace_unit(&port, "dev.x").expect("already loaded is fine");
+        let port = FakeBoot::new(0, vec![Err("Bootstrap failed: 113: no".into())]);
+        replace_unit(&port, "dev.x").expect_err("other error fails");
+        let events = port.events();
+        assert_eq!(
+            events.iter().filter(|e| *e == "bootstrap").count(),
+            1,
+            "{events:?}"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn replace_unit_waits_at_most_fifteen_seconds_for_the_old_service() {
+        let port = FakeBoot::new(u32::MAX, vec![Ok(())]);
+        replace_unit(&port, "dev.x").expect("bootstraps anyway");
+        let paused: u64 = port
+            .events()
+            .iter()
+            .filter_map(|e| e.strip_prefix("pause ")?.parse::<u64>().ok())
+            .sum();
+        assert!((15_000..=15_250).contains(&paused), "paused {paused} ms");
     }
 
     #[test]

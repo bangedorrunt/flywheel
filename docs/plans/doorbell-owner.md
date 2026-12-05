@@ -45,7 +45,7 @@ An empty plane list is `Unreadable`, as today (doorbell.rs:886). The last worksp
 SubscribeRex / SubscribeHc / Unsubscribe; ListPlane{plane, scope: Sessions | Blocks(session)}; ProbeSession; ScanRegistries; ReadLeases; SpawnChild{key, state_key, project, cwd, generation, exe}; StopChild{pid, how}; Journal{op}; ArmTimer{at_ms} (one timer, the earliest deadline in the Model); AcquireOwnerLease / HeartbeatOwnerLease; ExitOwner{code}; Audit{row}; MoveUnitToTrash / BootoutUnit (migration only).
 
 ### Statechart per workspace
-Discovered (a seat joined a project, not yet decided) -> Refused{reason} (scratch, numeric, e2e, temp dir; terminal until the seat changes) or Starting{gen} -> Running{gen, pid} -> Backoff{until} (crash) -> Starting{gen+1}. Running or Backoff -> Retiring (absent per section 2 rule, or no joined seat for 3 authoritative snapshots) -> Retired (state files dropped via `retire_workspace`, doorbell.rs:768). Backoff past `max_attempts` -> Parked (dead-letter, one captain fact, no more starts until a Nudge or seat change).
+Discovered (a seat joined a project, not yet decided) -> Refused{reason} (empty or numeric slug, `FLYWHEEL_NO_DOORBELL_ENSURE`, ambiguous project, key on both planes; terminal until the seat changes) or Starting{gen} -> Running{gen, pid} -> Backoff{until} (crash) -> Starting{gen+1}. Running or Backoff -> Retiring (absent per section 2 rule, or no joined seat for 3 authoritative snapshots) -> Retired (state files dropped via `retire_workspace`, doorbell.rs:768). Backoff past `max_attempts` -> Parked (dead-letter, one captain fact, no more starts until a Nudge or seat change).
 
 ### Statechart per plane (parallel regions)
 Absent (no CLI or socket) -> Connecting -> Streaming (subscribed, then a snapshot taken after the subscribe, so no gap) -> Polling (stream ended; snapshot every 15 s; resubscribe with backoff) -> Streaming. Any state -> Degraded after 3 Unreadable snapshots: no starts, no retires, children untouched. Degraded -> Polling on the next authoritative snapshot. Hc has the same states; its `missed` notice is an in-stream fresh snapshot.
@@ -79,7 +79,7 @@ Exactly one child per workspace, three fences: (1) one owner lease, `acquire_lea
 3. Hc: `terminal.list` labels give pin, project and `flywheel_workspace` directly. Group by root as `workspace_list` does (hc.rs:1574).
 4. A new project needs no config: the first spawn writes its registry; the next hint or nudge triggers the scan; the seat joins; a loop starts. Worst case 60 s with no event.
 5. Workspace key: the same string spawn uses, `dispatcher_workspace` (spawn.rs:332): `session:<id>` for rex, the hc workspace id or label for hc. Reuse that function so state files match. If one key appears on both planes, refuse both and audit.
-6. Refusal is a pure predicate in the core (slug rule from daemon.rs:735, temp-root cwd, `FLYWHEEL_NO_DOORBELL_ENSURE`). The owner also refuses to run under a temp HOME (daemon.rs:754).
+6. Refusal is a pure predicate in the core (empty or numeric slug, `FLYWHEEL_NO_DOORBELL_ENSURE`). Scratch slug prefixes and temp-dir projects get a child, as the spawn path always gave one: the prefix rule (`daemon::supervisor_slug_refused`) guards launchd units that outlive a run, and a child retires with its session. The owner also refuses to run under a temp HOME (daemon.rs:754).
 
 ## 5. Process model
 

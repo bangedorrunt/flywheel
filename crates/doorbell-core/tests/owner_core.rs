@@ -396,6 +396,45 @@ mod owner_core {
         );
     }
 
+    fn scans(effects: &[Effect]) -> usize {
+        effects
+            .iter()
+            .filter(|e| matches!(e, Effect::ScanRegistries))
+            .count()
+    }
+
+    #[test]
+    fn a_fresh_unjoined_seat_rescans_the_registry_every_few_seconds_then_gives_up() {
+        let mut sim = Sim::new();
+        sim.send(0, boot_body(vec![]));
+        sim.send(0, MsgBody::OwnerLease(OwnerLease::Held { epoch: 1 }));
+        sim.send(0, MsgBody::RegistrySnapshot(Registry::default()));
+        sim.send(500, rex_snapshot(&[1]));
+        let soon = sim.send(5_600, MsgBody::Tick);
+        assert_eq!(scans(&soon), 1, "{soon:?}");
+        let joined = sim.send(5_700, MsgBody::RegistrySnapshot(world_registry()));
+        assert_eq!(spawns(&joined).len(), 1, "{joined:?}");
+
+        let mut stuck = Sim::new();
+        stuck.send(0, boot_body(vec![]));
+        stuck.send(0, MsgBody::OwnerLease(OwnerLease::Held { epoch: 1 }));
+        stuck.send(0, MsgBody::RegistrySnapshot(Registry::default()));
+        stuck.send(500, rex_snapshot(&[1]));
+        let mut at = 500;
+        let mut total = 0;
+        while at < 300_000 {
+            at += 1_000;
+            let n = scans(&stuck.send(at, MsgBody::Tick));
+            if at > 70_000 {
+                total += n;
+            }
+        }
+        assert!(
+            total <= 4,
+            "one scan a minute after the window, got {total}"
+        );
+    }
+
     #[test]
     fn a_pin_in_two_projects_stays_unjoined() {
         let mut reg = world_registry();
@@ -457,73 +496,39 @@ mod owner_core {
 
     #[test]
     fn refusal_predicate_table() {
-        let p = Policy::default();
-        let cases: &[(&str, Option<&str>, bool, Option<Refusal>)] = &[
-            ("alpha", Some("/work/alpha"), false, None),
-            ("alpha", None, false, None),
-            ("", Some("/work/x"), false, Some(Refusal::EmptySlug)),
-            ("12345", Some("/work/x"), false, Some(Refusal::NumericSlug)),
-            (
-                "e2e-run",
-                Some("/work/x"),
-                false,
-                Some(Refusal::ScratchSlug),
-            ),
-            (
-                "pumpscratch9",
-                Some("/work/x"),
-                false,
-                Some(Refusal::ScratchSlug),
-            ),
-            (
-                "scratchy",
-                Some("/work/x"),
-                false,
-                Some(Refusal::ScratchSlug),
-            ),
-            ("alpha", Some("/tmp/proj"), false, Some(Refusal::TempDir)),
-            ("alpha", Some("/tmp"), false, Some(Refusal::TempDir)),
-            (
-                "alpha",
-                Some("/private/var/folders/ab/c"),
-                false,
-                Some(Refusal::TempDir),
-            ),
-            ("alpha", Some("/tmpfoo/proj"), false, None),
-            ("alpha", Some("/work/alpha"), true, Some(Refusal::EnvOptOut)),
-            ("a1", Some("/work/a1"), false, None),
+        let cases: &[(&str, bool, Option<Refusal>)] = &[
+            ("alpha", false, None),
+            ("", false, Some(Refusal::EmptySlug)),
+            ("12345", false, Some(Refusal::NumericSlug)),
+            ("e2e-live-five", false, None),
+            ("pumpscratch9", false, None),
+            ("scratchy", false, None),
+            ("alpha", true, Some(Refusal::EnvOptOut)),
+            ("a1", false, None),
         ];
-        for (project, cwd, no_ensure, want) in cases {
-            assert_eq!(
-                refusal(project, *cwd, *no_ensure, &p),
-                *want,
-                "{project} {cwd:?} {no_ensure}"
-            );
+        for (project, no_ensure, want) in cases {
+            assert_eq!(refusal(project, *no_ensure), *want, "{project} {no_ensure}");
         }
     }
 
     #[test]
-    fn a_scratch_project_is_refused_audited_and_never_started() {
+    fn a_scratch_named_project_in_a_temp_dir_gets_a_child() {
         let mut reg = world_registry();
         reg.pins.insert(
             "BlueRidge".into(),
-            BTreeSet::from(["scratch-x".to_string()]),
+            BTreeSet::from(["e2e-live-five-matrix".to_string()]),
         );
-        reg.dirs
-            .insert("scratch-x".into(), "/work/scratch-x".into());
+        reg.dirs.insert(
+            "e2e-live-five-matrix".into(),
+            "/tmp/e2e-sandbox.x/proj".into(),
+        );
         let mut sim = Sim::new();
         sim.send(0, boot_body(vec![]));
         sim.send(0, MsgBody::OwnerLease(OwnerLease::Held { epoch: 1 }));
         sim.send(0, MsgBody::RegistrySnapshot(reg));
         let effects = sim.send(500, rex_snapshot(&[1]));
-        assert!(spawns(&effects).is_empty(), "{effects:?}");
-        assert_eq!(audits(&effects, AuditKind::Refused), 1);
-        assert_eq!(
-            sim.state(&rex_key(1)),
-            WsState::Refused(Refusal::ScratchSlug)
-        );
-        let later = sim.send(900_000, MsgBody::Tick);
-        assert!(spawns(&later).is_empty());
+        assert_eq!(spawns(&effects).len(), 1, "{effects:?}");
+        assert_eq!(audits(&effects, AuditKind::Refused), 0);
     }
 
     #[test]
