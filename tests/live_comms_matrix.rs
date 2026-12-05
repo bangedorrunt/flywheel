@@ -946,8 +946,21 @@ fn provision(env: MatrixEnv) -> MatrixWorld {
     }
 }
 
-/// Dispatch a brief to a crew pin; returns the brief id from the open inbox.
-fn crew_prompt(env: &MatrixEnv, sender: &str, pin: &str, prompt: &str) -> String {
+/// A dispatched brief, found by its marker whether or not the seat already
+/// closed it.
+struct Dispatched {
+    id: String,
+    closed_by_seat: bool,
+}
+
+/// Dispatch a brief to a crew pin and find it in the inbox by its marker.
+/// The brief asks the seat to leave it open, because the matrix sends the
+/// `crew done` itself; a seat that closes it anyway is reported, not missed.
+fn crew_prompt(env: &MatrixEnv, sender: &str, pin: &str, marker: &str) -> Dispatched {
+    let prompt = format!(
+        "{marker} — read-only matrix probe: reply \"seen {marker}\" in your pane and stop. \
+         Do not run flywheel crew done for this brief; the captain closes it."
+    );
     run_ok(
         Command::new(&env.flywheel_bin).args([
             "crew",
@@ -957,7 +970,7 @@ fn crew_prompt(env: &MatrixEnv, sender: &str, pin: &str, prompt: &str) -> String
             "--as",
             sender,
             pin,
-            prompt,
+            &prompt,
         ]),
         "flywheel crew prompt",
     );
@@ -969,32 +982,55 @@ fn crew_prompt(env: &MatrixEnv, sender: &str, pin: &str, prompt: &str) -> String
                 "inbox",
                 "--project",
                 &env.project,
-                "--open",
                 "--pin",
                 pin,
                 "--json",
             ]),
-            "flywheel crew inbox --open --json",
+            "flywheel crew inbox --json",
         );
         let doc: serde_json::Value = serde_json::from_slice(&out).expect("parse crew inbox JSON");
-        if let Some(id) = doc
+        let found = doc
             .get("briefs")
             .and_then(serde_json::Value::as_array)
-            .and_then(|rows| rows.first())
-            .and_then(|row| row.get("id"))
-            .and_then(serde_json::Value::as_str)
-        {
-            return id.to_string();
+            .and_then(|rows| {
+                rows.iter().rev().find(|row| {
+                    row.get("subject")
+                        .and_then(serde_json::Value::as_str)
+                        .is_some_and(|s| s.starts_with(marker))
+                })
+            })
+            .and_then(|row| {
+                let id = row.get("id")?.as_str()?.to_string();
+                let closed = row
+                    .get("closed")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false);
+                Some(Dispatched {
+                    id,
+                    closed_by_seat: closed,
+                })
+            });
+        if let Some(brief) = found {
+            return brief;
         }
         if Instant::now() >= deadline {
-            panic!("no open brief for {pin} within {BRIEF_OPEN_WAIT:?} of crew prompt");
+            panic!("no brief for {pin} marked {marker} within {BRIEF_OPEN_WAIT:?} of crew prompt");
         }
         std::thread::sleep(Duration::from_secs(2));
     }
 }
 
-/// crew done with its output kept: the caller needs to see whether the wake
-/// typed directly or deferred as busy.
+/// The open brief id for a step that must send `crew done` itself.
+fn crew_prompt_open(env: &MatrixEnv, sender: &str, pin: &str, marker: &str, step: &str) -> String {
+    let brief = crew_prompt(env, sender, pin, marker);
+    assert!(
+        !brief.closed_by_seat,
+        "{step}: seat {pin} closed brief {} itself despite the leave-open instruction",
+        brief.id
+    );
+    brief.id
+}
+
 fn crew_done_logged(env: &MatrixEnv, brief: &str, pin: &str, receipt: &str) -> String {
     let out = run_ok_logged(
         Command::new(&env.flywheel_bin).args([
@@ -1090,7 +1126,7 @@ fn s2_crew_done_wakes_captain_once(world: &MatrixWorld) {
         std::thread::sleep(Duration::from_secs(2));
     }
     let marker = format!("matrix-s2-{}", std::process::id());
-    let brief = crew_prompt(env, capt, &world.crew_a_pin, &marker);
+    let brief = crew_prompt_open(env, capt, &world.crew_a_pin, &marker, "S2");
     let start = journal_lines_checked(&world.capt_journal, capt).len();
     let done_out = crew_done_logged(env, &brief, &world.crew_a_pin, &format!("{marker} proof"));
     assert!(
@@ -1134,10 +1170,17 @@ fn s2_background_job_still_rings_once(world: &MatrixWorld) {
         "S2b: captain with a background job must read idle|done, got {status}"
     );
     let marker = format!("matrix-s2b-{}", std::process::id());
-    let brief = crew_prompt(env, capt, &world.crew_a_pin, &marker);
     let screen_before = pane_screen(&world.capt_session_label, &world.capt_block);
     let start = journal_lines_checked(&world.capt_journal, capt).len();
-    crew_done_logged(env, &brief, &world.crew_a_pin, &format!("{marker} proof"));
+    let brief = crew_prompt(env, capt, &world.crew_a_pin, &marker);
+    if !brief.closed_by_seat {
+        crew_done_logged(
+            env,
+            &brief.id,
+            &world.crew_a_pin,
+            &format!("{marker} proof"),
+        );
+    }
     let deadline = Instant::now() + Duration::from_secs(90);
     let rings = loop {
         let rings = slice_rings_for_pin(
@@ -2135,7 +2178,7 @@ fn s18_respawn_keeps_arrive_binding_and_crew_done_still_wakes(world: &MatrixWorl
     // Crew done must still reach the captain: no fallen-back mail line, and
     // the wake lands exactly once (journal ring) or types directly (screen).
     let marker = format!("matrix-s18-{}", std::process::id());
-    let brief = crew_prompt(env, capt, &world.crew_a_pin, &marker);
+    let brief = crew_prompt_open(env, capt, &world.crew_a_pin, &marker, "S18");
     let screen_before = pane_screen(&world.capt_session_label, &world.capt_block);
     let start = journal_lines_checked(&world.capt_journal, capt).len();
     let done_out = crew_done_logged(env, &brief, &world.crew_a_pin, &format!("{marker} proof"));
