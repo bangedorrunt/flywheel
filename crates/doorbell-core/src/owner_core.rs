@@ -451,6 +451,8 @@ pub struct Ws {
     /// Sessions of its joined seats.
     pub sessions: BTreeSet<String>,
     pub conflict: bool,
+    /// The missing-directory audit went out for this workspace.
+    pub dir_noted: bool,
 }
 
 impl Ws {
@@ -478,6 +480,7 @@ impl Ws {
             has_seat: false,
             sessions: BTreeSet::new(),
             conflict: false,
+            dir_noted: false,
         }
     }
 
@@ -804,6 +807,8 @@ pub struct SpawnSpec {
 pub enum AuditKind {
     Refused,
     UnjoinedSeat,
+    /// A joined project has no known directory, so no child can start.
+    NoProjectDir,
     StaleChildMessage,
     PlaneDegraded,
     Retiring,
@@ -1919,9 +1924,21 @@ fn start(
     if !healthy || !ws.has_seat {
         return;
     }
-    let (Some(project), Some(cwd)) = (ws.project.clone(), ws.cwd.clone()) else {
+    let Some(project) = ws.project.clone() else {
         return;
     };
+    let Some(cwd) = ws.cwd.clone() else {
+        if !ws.dir_noted {
+            ws.dir_noted = true;
+            out.push(audit(
+                AuditKind::NoProjectDir,
+                key.run_key(),
+                format!("project {project} has no known directory"),
+            ));
+        }
+        return;
+    };
+    ws.dir_noted = false;
     let generation = ws.generation + 1;
     out.push(Effect::Journal(JournalOp::Start {
         key: key.clone(),

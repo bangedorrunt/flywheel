@@ -282,6 +282,17 @@ fn binary_stamp(path: &Path) -> Option<(u64, std::time::SystemTime)> {
 /// Project directories the registry scan needs: the leases name some, a
 /// claim file or the workspace root name the rest. A retired project gets no
 /// directory, so the core never starts it.
+/// Spawn names the project and directory behind each hashed registry key.
+fn apply_hints(env: &HostEnv, scan: &mut obs::RegistryScan) {
+    for entry in &mut scan.projects {
+        let Some(hint) = doorbell::read_owner_hint(&env.state_dir, &entry.project.key) else {
+            continue;
+        };
+        entry.project.key = hint.project;
+        entry.project.dir = Some(hint.dir).filter(|dir| Path::new(dir).is_dir());
+    }
+}
+
 fn resolve_dirs(env: &HostEnv, scan: &mut obs::RegistryScan) {
     for entry in &mut scan.projects {
         let key = entry.project.key.clone();
@@ -308,6 +319,7 @@ fn resolve_dirs(env: &HostEnv, scan: &mut obs::RegistryScan) {
 pub fn scan_files(env: &HostEnv) -> (obs::RegistryScan, obs::LeaseScan) {
     let leases = obs::scan_leases(&env.state_dir, &env.workspace_root, doorbell::pid_alive);
     let mut scan = obs::scan_registries(&env.state_dir, &leases.project_dirs);
+    apply_hints(env, &mut scan);
     resolve_dirs(env, &mut scan);
     (scan, leases)
 }
@@ -456,12 +468,28 @@ impl<S: EngineStorage, J: JournalStore> Host<S, J> {
                 _ => {}
             },
             Effect::SpawnChild(spec) => match self.store.admit(&effect, now) {
-                Admission::SpawnAllowed => self.spawn(spec),
-                _ => self.sink.send(MsgBody::SpawnFailed {
-                    ws: spec.key.clone(),
-                    generation: spec.generation,
-                    reason: "no journaled start".into(),
-                }),
+                Admission::SpawnAllowed => {
+                    eprintln!(
+                        "doorbell owner: start admitted {} project {} gen {} cwd {}",
+                        spec.key.run_key(),
+                        spec.project,
+                        spec.generation,
+                        spec.cwd
+                    );
+                    self.spawn(spec);
+                }
+                _ => {
+                    eprintln!(
+                        "doorbell owner: start refused {} gen {}: no journaled start",
+                        spec.key.run_key(),
+                        spec.generation
+                    );
+                    self.sink.send(MsgBody::SpawnFailed {
+                        ws: spec.key.clone(),
+                        generation: spec.generation,
+                        reason: "no journaled start".into(),
+                    });
+                }
             },
             Effect::Subscribe { plane } => self.subscribe(*plane),
             Effect::Unsubscribe { plane } => {
@@ -497,6 +525,13 @@ impl<S: EngineStorage, J: JournalStore> Host<S, J> {
         match self.children.spawn(spec) {
             Ok(mut child) => {
                 let (ws, generation) = (spec.key.clone(), spec.generation);
+                eprintln!(
+                    "doorbell owner: child spawned {} gen {} pid {} cwd {}",
+                    ws.run_key(),
+                    generation,
+                    child.id(),
+                    spec.cwd
+                );
                 self.sink.send(MsgBody::ChildSpawned {
                     ws: ws.clone(),
                     generation,
@@ -505,6 +540,13 @@ impl<S: EngineStorage, J: JournalStore> Host<S, J> {
                 let sink = self.sink.clone();
                 std::thread::spawn(move || {
                     let code = child.wait().ok().and_then(|status| status.code());
+                    eprintln!(
+                        "doorbell owner: child exit {} gen {} code {:?} class {:?}",
+                        ws.run_key(),
+                        generation,
+                        code,
+                        core::ExitClass::of(code)
+                    );
                     sink.send(MsgBody::ChildExited {
                         ws,
                         generation,
@@ -512,11 +554,18 @@ impl<S: EngineStorage, J: JournalStore> Host<S, J> {
                     });
                 });
             }
-            Err(reason) => self.sink.send(MsgBody::SpawnFailed {
-                ws: spec.key.clone(),
-                generation: spec.generation,
-                reason,
-            }),
+            Err(reason) => {
+                eprintln!(
+                    "doorbell owner: spawn failed {} gen {}: {reason}",
+                    spec.key.run_key(),
+                    spec.generation
+                );
+                self.sink.send(MsgBody::SpawnFailed {
+                    ws: spec.key.clone(),
+                    generation: spec.generation,
+                    reason,
+                });
+            }
         }
     }
 
@@ -1145,6 +1194,37 @@ mod tests {
             doorbell_rt::lease::read_lease(&state, OWNER_LEASE_WORKSPACE).is_none(),
             "a clean exit releases the lease"
         );
+        children.reap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn doorbell_owner_starts_a_hashed_registry_project_from_the_spawn_hint() {
+        let dir = scratch("hinted");
+        let state = dir.join("state");
+        std::fs::remove_file(state.join("agents/proj.json")).expect("drop plain registry");
+        std::fs::write(
+            state.join("agents/proj-ab12cd34.json"),
+            format!(r#"[{{"mail_identity":"{PIN}"}}]"#),
+        )
+        .expect("hashed registry");
+        let elsewhere = dir.join("elsewhere/proj");
+        std::fs::create_dir_all(&elsewhere).expect("project dir outside the owner root");
+        doorbell::write_owner_hint(&state, "proj-ab12cd34", "proj", &elsewhere).expect("hint");
+        let children = FakeChildren::running("sleep 30");
+        let stop = Arc::new(AtomicBool::new(false));
+        let host = start(&dir, env(&dir), children.clone(), stop.clone());
+        wait_for("the child of the hinted project", 20, || {
+            !children.spawned().is_empty()
+        });
+        let spec = children.spawned().remove(0);
+        assert_eq!(
+            spec.project, "proj",
+            "the child gets the project name, not the registry key"
+        );
+        assert_eq!(Path::new(&spec.cwd), elsewhere);
+        stop.store(true, Ordering::SeqCst);
+        assert_eq!(host.join().expect("host"), 0);
         children.reap();
         let _ = std::fs::remove_dir_all(&dir);
     }

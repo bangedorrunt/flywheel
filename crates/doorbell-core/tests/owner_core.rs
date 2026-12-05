@@ -436,6 +436,23 @@ mod owner_core {
     }
 
     #[test]
+    fn a_joined_project_without_a_directory_says_why_it_does_not_start() {
+        let mut reg = world_registry();
+        reg.dirs.clear();
+        let mut sim = Sim::new();
+        sim.send(0, boot_body(vec![]));
+        sim.send(0, MsgBody::OwnerLease(OwnerLease::Held { epoch: 1 }));
+        sim.send(0, MsgBody::RegistrySnapshot(reg));
+        let effects = sim.send(500, rex_snapshot(&[1]));
+        assert!(spawns(&effects).is_empty());
+        assert_eq!(audits(&effects, AuditKind::NoProjectDir), 1, "{effects:?}");
+        let again = sim.send(600, MsgBody::Tick);
+        assert_eq!(audits(&again, AuditKind::NoProjectDir), 0, "noted once");
+        let fixed = sim.send(700, MsgBody::RegistrySnapshot(world_registry()));
+        assert_eq!(spawns(&fixed).len(), 1, "{fixed:?}");
+    }
+
+    #[test]
     fn a_pin_in_two_projects_stays_unjoined() {
         let mut reg = world_registry();
         reg.pins

@@ -329,6 +329,44 @@ pub fn owner_enabled(state_dir: &Path) -> bool {
     )
 }
 
+/// What spawn tells the owner about one registry file: the project name the
+/// child must get and the directory it runs in. The registry key hashes the
+/// project path, so neither can be read back from the key.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct OwnerHint {
+    pub project: String,
+    pub dir: String,
+}
+
+pub fn owner_hint_file(state_dir: &Path, registry_key: &str) -> PathBuf {
+    state_dir
+        .join("owner-hints")
+        .join(format!("{registry_key}.json"))
+}
+
+pub fn write_owner_hint(
+    state_dir: &Path,
+    registry_key: &str,
+    project: &str,
+    dir: &Path,
+) -> Result<()> {
+    let path = owner_hint_file(state_dir, registry_key);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).with_context(|| format!("hint dir {}", parent.display()))?;
+    }
+    let hint = OwnerHint {
+        project: project.to_string(),
+        dir: dir.to_string_lossy().into_owned(),
+    };
+    fs::write(&path, serde_json::to_vec(&hint)?)
+        .with_context(|| format!("write owner hint {}", path.display()))
+}
+
+pub fn read_owner_hint(state_dir: &Path, registry_key: &str) -> Option<OwnerHint> {
+    let raw = fs::read_to_string(owner_hint_file(state_dir, registry_key)).ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
 /// File a caller drops to ask the owner for a fresh look. The owner removes
 /// it when it reads it.
 pub fn owner_nudge_file(state_dir: &Path) -> PathBuf {
@@ -1998,6 +2036,7 @@ pub fn ensure_running(
         .canonicalize()
         .ok()
         .filter(|dir| dir.is_dir() && project.contains('/'));
+    let registry_key = crate::state::spawn_registry_key(project);
     let project = &canonical_project_in(state_dir, project);
     if let Some(dir) = &project_dir {
         let _ = claim_project_dir(state_dir, project, dir);
@@ -2012,9 +2051,12 @@ pub fn ensure_running(
             "doorbell: project {project} is retired — no dispatcher will be started"
         ));
     }
-    if owner_enabled(state_dir) && owner_lease_live(state_dir, unix_now()) {
-        write_owner_nudge(state_dir)?;
-        return Ok(LockAction::Attach { pid: 0 });
+    if owner_enabled(state_dir) {
+        write_owner_hint(state_dir, &registry_key, project, &child_cwd)?;
+        if owner_lease_live(state_dir, unix_now()) {
+            write_owner_nudge(state_dir)?;
+            return Ok(LockAction::Attach { pid: 0 });
+        }
     }
     let _ = cleanup_legacy_sidecars(state_dir);
     let loaded = crate::config::Config::load().ok();
@@ -5118,6 +5160,28 @@ mod tests {
         assert!(take_owner_nudge(&dir), "the caller left a nudge");
         assert!(!take_owner_nudge(&dir), "a nudge is read once");
         stop(&dir, "w1");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ensure_running_leaves_the_owner_a_hint_naming_the_project_and_its_dir() {
+        let dir = scratch("owner-hint");
+        let exe = dir.join("fake-doorbell");
+        doorbell_rt::lease::acquire_lease(&dir, OWNER_LEASE_WORKSPACE, unix_now())
+            .expect("owner lease");
+        let project_dir = dir.join("proj-dir");
+        fs::create_dir_all(&project_dir).expect("project dir");
+        let arg = project_dir.to_string_lossy().into_owned();
+
+        ensure_running(&exe, &dir, "w1", &arg).expect("ensure");
+
+        let key = doorbell_core::registry_key(&arg);
+        let hint = read_owner_hint(&dir, &key).expect("hint under the registry key");
+        assert_eq!(hint.project, "proj-dir");
+        assert_eq!(
+            PathBuf::from(&hint.dir),
+            project_dir.canonicalize().expect("canonical")
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
