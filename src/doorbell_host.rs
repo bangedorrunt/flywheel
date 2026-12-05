@@ -57,9 +57,29 @@ struct PendingExpiryRead {
     has_pane: bool,
 }
 
-/// One wake per expiry decision. An id-less wake must NOT collapse onto the
-/// generic line core: two mails render the same line, so mail2 after mail1's
-/// read verdict would be swallowed by the empty-key dedupe (bd-2l90d live).
+/// `toron inbox cursor` for one pin, bounded; no answer is "unknown".
+fn read_toron_cursor_via(toron_bin: &str, project: &str, pin: &str) -> (Option<i64>, Vec<String>) {
+    let output = output_within(
+        std::process::Command::new(toron_bin).args([
+            "inbox",
+            "cursor",
+            "--project",
+            project,
+            "--as",
+            pin,
+            "--json",
+        ]),
+        PROVIDER_CALL_LIMIT,
+    );
+    let Some(output) = output else {
+        return (None, Vec::new());
+    };
+    if !output.status.success() {
+        return (None, Vec::new());
+    }
+    parse_toron_cursor(&output.stdout)
+}
+
 /// Longest the brain waits on one provider call that runs inline. The caller
 /// treats no answer as "unknown" and fails toward delivery.
 const PROVIDER_CALL_LIMIT: Duration = Duration::from_secs(5);
@@ -161,6 +181,9 @@ fn wake_already_expired(
         || wake_identities(wake).iter().any(|id| expired.contains(id))
 }
 
+/// One wake per expiry decision. An id-less wake must NOT collapse onto the
+/// generic line core: two mails render the same line, so mail2 after mail1's
+/// read verdict would be swallowed by the empty-key dedupe (bd-2l90d live).
 fn expiry_key(pin: &str, wake: &doorbell_core::QueuedWake) -> String {
     if let Some(id) = wake.event_id.as_deref().filter(|id| !id.is_empty()) {
         return id.to_string();
@@ -497,6 +520,11 @@ pub struct RtHost {
     /// PlaneStatus here instead of the mail lane, so a status cannot queue
     /// behind a mail-bound dispatch (live: 76-155s).
     status_tx: Option<mpsc::Sender<BrainMsg>>,
+    /// Pins with a detached toron cursor read in flight.
+    cursor_reads: Arc<Mutex<std::collections::BTreeSet<String>>>,
+    /// Run cursor reads on a blocking worker (the live loop). Scripted runs
+    /// keep them inline so their journals stay ordered.
+    detach_cursor: bool,
     /// Panes with an active multiplexed events.subscribe forwarder.
     /// Shared with the reader thread so stream death can clear coverage and
     /// the next sweep re-arms (hc/tuios: stream death must not leave a
@@ -834,6 +862,8 @@ impl RtHost {
             toron_bin: "toron".to_string(),
             brain_tx,
             status_tx: None,
+            cursor_reads: Arc::new(Mutex::new(std::collections::BTreeSet::new())),
+            detach_cursor: false,
             covered_panes: Arc::new(Mutex::new(HashSet::new())),
             presence_armed: false,
             conflict_seen: std::collections::BTreeSet::new(),
@@ -1011,6 +1041,10 @@ impl RtHost {
     /// Pane ids the registry cannot map to a pin are audited loudly once —
     /// a covered pane is never silently skipped.
     /// bd-0uzrq.17: point the plane poll at the status lane.
+    pub(crate) fn detach_cursor_reads(&mut self) {
+        self.detach_cursor = true;
+    }
+
     pub(crate) fn set_status_tx(&mut self, tx: mpsc::Sender<BrainMsg>) {
         self.status_tx = Some(tx);
     }
@@ -2614,26 +2648,49 @@ impl Host for RtHost {
     /// any spawn, exit, or shape failure — the fold rings anyway and audits
     /// the miss, so a broken read degrades to the old behavior, never to
     /// a dropped wake.
-    fn read_toron_cursor(&self, pin: &str) -> (Option<i64>, Vec<String>) {
-        let output = output_within(
-            std::process::Command::new(&self.toron_bin).args([
-                "inbox",
-                "cursor",
-                "--project",
-                &self.project,
-                "--as",
-                pin,
-                "--json",
-            ]),
-            PROVIDER_CALL_LIMIT,
-        );
-        let Some(output) = output else {
-            return (None, Vec::new());
-        };
-        if !output.status.success() {
-            return (None, Vec::new());
+    /// The cursor read runs on a blocking worker and answers through the
+    /// priority lane as a `ToronCursor` message, so the brain's loop never
+    /// waits on the toron process. One read per pin is in flight at a time;
+    /// a read that fails or times out answers "unknown".
+    fn read_toron_cursor_detached(&mut self, pin: &str) -> bool {
+        if !self.detach_cursor {
+            return false;
         }
-        parse_toron_cursor(&output.stdout)
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return false;
+        };
+        let fresh = self
+            .cursor_reads
+            .lock()
+            .map(|mut set| set.insert(pin.to_string()))
+            .unwrap_or(false);
+        if !fresh {
+            return true;
+        }
+        let (lane, inflight, pin) = (
+            self.watch_sender(),
+            self.cursor_reads.clone(),
+            pin.to_string(),
+        );
+        let (toron_bin, project) = (self.toron_bin.clone(), self.project.clone());
+        let now = self.now_unix();
+        handle.spawn_blocking(move || {
+            let (cursor_us, cursor_ids) = read_toron_cursor_via(&toron_bin, &project, &pin);
+            if let Ok(mut set) = inflight.lock() {
+                set.remove(&pin);
+            }
+            let _ = lane.blocking_send(BrainMsg::ToronCursor {
+                pin,
+                cursor_us,
+                cursor_ids,
+                read_at_secs: now,
+            });
+        });
+        true
+    }
+
+    fn read_toron_cursor(&self, pin: &str) -> (Option<i64>, Vec<String>) {
+        read_toron_cursor_via(&self.toron_bin, &self.project, pin)
     }
 
     /// Fetch-only slice of the old sweep arm (classify + prompt moved to
@@ -3552,6 +3609,7 @@ async fn run_embedded_async(
     // bd-0uzrq.17: plane statuses ride their own lane, polled by the brain
     // before mail, so a status cannot queue behind a mail-bound dispatch.
     host.set_status_tx(runner.status_sender());
+    host.detach_cursor_reads();
     host.set_generation(generation.clone());
     let mut sinks = SinkManager::new(tx.clone());
     let mut _inbox_guard: Option<crate::inbox_host::InboxHost> = None;
@@ -8417,6 +8475,52 @@ mod events_pump_arming_tests {
             "the watch line is on the priority lane"
         );
         assert!(mail_rx.try_recv().is_err(), "and not queued behind mail");
+    }
+
+    /// The detached cursor read returns at once and the answer comes back
+    /// through the lane as a message.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_detached_cursor_read_answers_through_the_lane() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (mut host, tmp) = ack_host();
+        let script = tmp.path().join("fake-toron");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\nsleep 1\necho '{\"cursor_us\":5,\"cursor_ids\":[\"x\"]}'\n",
+        )
+        .expect("script");
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        let (lane_tx, mut lane_rx) = tokio::sync::mpsc::channel(4);
+        host = host.with_toron_bin(script.to_str().expect("path"));
+        host.set_status_tx(lane_tx);
+        host.detach_cursor_reads();
+        let started = std::time::Instant::now();
+        assert!(doorbell_rt::Host::read_toron_cursor_detached(
+            &mut host, "PinA"
+        ));
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(500),
+            "the request returns before the toron call finishes"
+        );
+        let answer = tokio::time::timeout(std::time::Duration::from_secs(10), lane_rx.recv())
+            .await
+            .expect("answer in time")
+            .expect("lane open");
+        match answer {
+            doorbell_rt::BrainMsg::ToronCursor {
+                pin,
+                cursor_us,
+                cursor_ids,
+                ..
+            } => {
+                assert_eq!(pin, "PinA");
+                assert_eq!(cursor_us, Some(5));
+                assert_eq!(cursor_ids, ["x"]);
+            }
+            other => panic!("expected the cursor answer, got {other:?}"),
+        }
     }
 
     #[test]

@@ -88,6 +88,13 @@ pub trait Host: Send {
     fn read_toron_cursor(&self, _pin: &str) -> (Option<i64>, Vec<String>) {
         (None, Vec::new())
     }
+    /// Ask for the cursor read off the brain's loop. `true` means the host
+    /// took the request and the answer arrives later as a
+    /// [`BrainMsg::ToronCursor`](crate::msg::BrainMsg::ToronCursor); `false`
+    /// (the default) leaves the read to the caller, inline.
+    fn read_toron_cursor_detached(&mut self, _pin: &str) -> bool {
+        false
+    }
     fn scan_ack_sla(&mut self) -> Vec<String>;
     /// Fetch the inbox rows for `pins` and hand them to the brain.
     ///
@@ -224,6 +231,11 @@ pub struct MockHost {
     pub toron_cursor: Option<i64>,
     /// Ids consumed at `toron_cursor`, for the bd-686h exact rule.
     pub toron_cursor_ids: Vec<String>,
+    /// When set, cursor reads are detached: the host records the request and
+    /// the answer is dispatched later as a `ToronCursor` message.
+    pub detach_cursor_reads: bool,
+    /// Pins whose cursor read was handed to the detached lane.
+    pub detached_reads: Vec<String>,
     /// Event ids whose claim is lost, so a test can prove the gate drops the
     /// Prompt before the budget and journal.
     pub lost_claims: std::collections::BTreeSet<String>,
@@ -255,6 +267,8 @@ impl MockHost {
             npubs: Default::default(),
             toron_cursor: None,
             toron_cursor_ids: Vec::new(),
+            detach_cursor_reads: false,
+            detached_reads: Vec::new(),
             lost_claims: std::collections::BTreeSet::new(),
             wake_owners: BTreeMap::new(),
             fetch_calls: std::sync::atomic::AtomicUsize::new(0),
@@ -327,7 +341,17 @@ impl Host for MockHost {
     }
 
     fn read_toron_cursor(&self, _pin: &str) -> (Option<i64>, Vec<String>) {
+        if self.detach_cursor_reads {
+            panic!("a detached host must not be read inline");
+        }
         (self.toron_cursor, self.toron_cursor_ids.clone())
+    }
+
+    fn read_toron_cursor_detached(&mut self, pin: &str) -> bool {
+        if self.detach_cursor_reads {
+            self.detached_reads.push(pin.to_string());
+        }
+        self.detach_cursor_reads
     }
 
     fn pins(&self) -> Vec<String> {

@@ -2410,9 +2410,14 @@ fn route_or_queue(
                 detail: agent_text::blocked_notice(&pin, &kind),
             });
         }
-        let queue = next.queues.entry(pin.to_string()).or_default();
-        queue_line(queue, key, thread, line.clone(), event_id.clone());
-        tag_source(queue, &pin, &project, created_us);
+        let blocked_queue = next.queues.entry(pin.to_string()).or_default();
+        let held = queue_line(blocked_queue, key, thread, line.clone(), event_id.clone());
+        tag_source(blocked_queue, &pin, &project, created_us);
+        actions.push(DoorbellAction::Audit {
+            kind: "queued_blocked".into(),
+            pin: pin.to_string(),
+            detail: format!("{line} ({held:?}; pane blocked, held until it can take a prompt)"),
+        });
     } else if next.unroutable.contains(&pin) {
         actions.push(DoorbellAction::Digest {
             pin: pin.to_string(),
@@ -2474,6 +2479,68 @@ mod tests {
         m.index.insert_pin(pin.to_string(), None);
         m.statuses.insert(pin.to_string(), "idle".into());
         m
+    }
+
+    /// A wake held for a blocked pane is journaled every time, not only for
+    /// the first of an episode: a decision with targets and no row cannot be
+    /// told from a lost line.
+    #[test]
+    fn a_wake_held_for_a_blocked_pane_always_leaves_a_row() {
+        let mut m = model_with("RussetHeath");
+        m.statuses.insert("RussetHeath".into(), "blocked".into());
+        let line = |id: &str, ts: u64| {
+            serde_json::json!({
+                "kind": 43001, "id": id, "pubkey": "b".repeat(64), "content": "",
+                "tags": [["p", "RussetHeath"]], "created_at": ts,
+            })
+            .to_string()
+        };
+        let (m, first) = tick(
+            &m,
+            &DoorbellMsg::WatchNdjson {
+                line: line(&"1".repeat(64), 10),
+            },
+        );
+        assert!(
+            first.iter().any(
+                |a| matches!(a, DoorbellAction::Audit { kind, .. } if kind == "blocked_notice")
+            )
+        );
+        let (_m, second) = tick(
+            &m,
+            &DoorbellMsg::WatchNdjson {
+                line: line(&"2".repeat(64), 20),
+            },
+        );
+        assert!(
+            second.iter().any(
+                |a| matches!(a, DoorbellAction::Audit { kind, .. } if kind == "queued_blocked")
+            ),
+            "the second held wake is journaled too: {second:?}"
+        );
+    }
+
+    /// Live S4: a job assigned to the captain's idle pin must ring (the
+    /// decision row showed class Job, targets 1, no action, no audit).
+    #[test]
+    fn a_job_for_an_idle_pin_rings_it() {
+        let m = model_with("RussetHeath");
+        let line = serde_json::json!({
+            "kind": 43001,
+            "id": "21811fcb".repeat(8),
+            "pubkey": "b".repeat(64),
+            "content": "",
+            "tags": [["p", "RussetHeath"]],
+            "created_at": 1_796_458_653,
+        })
+        .to_string();
+        let (_next, actions) = tick(&m, &DoorbellMsg::WatchNdjson { line });
+        assert!(
+            actions
+                .iter()
+                .any(|a| matches!(a, DoorbellAction::Prompt { pin, .. } if pin == "RussetHeath")),
+            "an idle assignee is prompted: {actions:?}"
+        );
     }
 
     #[test]

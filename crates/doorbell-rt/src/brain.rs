@@ -282,6 +282,8 @@ pub struct Brain<H: Host> {
     /// Pins handed to the off-loop fetch whose `InboxFetched` has not been
     /// dispatched yet, with the unix second they were handed out.
     fetch_inflight: std::collections::BTreeMap<String, u64>,
+    /// Fetched batches waiting for their detached cursor read to answer.
+    pending_fetch: std::collections::BTreeMap<String, Vec<serde_json::Value>>,
     /// bd-adms: the last ack-SLA expiry set `toron ack-sla` reported. A corr
     /// past SLA is re-reported on EVERY scan (live: the same 89 ids every
     /// 60s, forever), so only a CHANGE is news — a steady backlog is one
@@ -472,6 +474,7 @@ impl<H: Host> Brain<H> {
             watch_seen,
             watch_seen_set,
             fetch_inflight: std::collections::BTreeMap::new(),
+            pending_fetch: std::collections::BTreeMap::new(),
             sla_seen: BTreeSet::new(),
             liveness: std::sync::Arc::new(BrainLiveness::new()),
             died_bell: None,
@@ -721,8 +724,11 @@ impl<H: Host> Brain<H> {
                 cursor_ids,
                 read_at_secs,
             } => {
-                self.on_toron_cursor(pin, cursor_us, cursor_ids, read_at_secs)
+                self.on_toron_cursor(pin.clone(), cursor_us, cursor_ids, read_at_secs)
                     .await;
+                if let Some(rows) = self.pending_fetch.remove(&pin) {
+                    self.fold_fetched(pin, rows).await;
+                }
             }
             BrainMsg::InboxFetched { pin, rows } => self.on_inbox_fetched(pin, rows).await,
             BrainMsg::SlaFired { posts } => self.on_sla_fired(posts).await,
@@ -854,24 +860,29 @@ impl<H: Host> Brain<H> {
     /// cursor never awaits, so answering can never recurse the dispatch
     /// loop. Used by the watch hook and by on_toron_cursor's bounded re-ask
     /// loop; a third re-ask is cut off loud, never silently dropped.
-    fn answer_cursor_reads(&self, effects: &[Effect]) -> Vec<BrainMsg> {
-        effects
+    fn answer_cursor_reads(&mut self, effects: &[Effect]) -> Vec<BrainMsg> {
+        let pins: Vec<String> = effects
             .iter()
             .filter_map(|e| match e {
                 Effect::ReadToronCursor { pin } => Some(pin.clone()),
                 _ => None,
             })
-            .map(|pin| {
-                let (cursor_us, cursor_ids) = self.host.read_toron_cursor(&pin);
-                let read_at_secs = self.host.now_unix();
-                BrainMsg::ToronCursor {
-                    pin,
-                    cursor_us,
-                    cursor_ids,
-                    read_at_secs,
-                }
-            })
-            .collect()
+            .collect();
+        let mut answers = Vec::new();
+        for pin in pins {
+            if self.host.read_toron_cursor_detached(&pin) {
+                continue;
+            }
+            let (cursor_us, cursor_ids) = self.host.read_toron_cursor(&pin);
+            let read_at_secs = self.host.now_unix();
+            answers.push(BrainMsg::ToronCursor {
+                pin,
+                cursor_us,
+                cursor_ids,
+                read_at_secs,
+            });
+        }
+        answers
     }
 
     async fn on_watch(&mut self, line: String) {
@@ -1352,11 +1363,20 @@ impl<H: Host> Brain<H> {
         // as a toron-cursor row, so `why` can see what the fold decided on.
         // Skipped when there is nothing to decide.
         if !rows.is_empty() {
+            if self.host.read_toron_cursor_detached(&pin) {
+                self.pending_fetch.insert(pin, rows);
+                return;
+            }
             let (cursor_us, cursor_ids) = self.host.read_toron_cursor(&pin);
             let read_at_secs = self.host.now_unix();
             self.on_toron_cursor(pin.clone(), cursor_us, cursor_ids, read_at_secs)
                 .await;
         }
+        self.fold_fetched(pin, rows).await;
+    }
+
+    /// The fold of one fetched batch, after its cursor read has been answered.
+    async fn fold_fetched(&mut self, pin: String, rows: Vec<serde_json::Value>) {
         // bd-jhz8x.2 arm (c): an explicit fork is a mail SUBJECT of
         // `[fork] <bead>: <question>`. Parks until the next sweep so the
         // episode rule and the captain address live in one place.
@@ -3492,6 +3512,56 @@ mod tests {
         brain.dispatch(BrainMsg::Sweep { now: 100 }).await;
         assert_eq!(count(), 3, "a fetch that never reports back is retried");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Effect law: the brain does not wait on the toron cursor. A fetched
+    /// batch asks a detached read and parks; a Watch line dispatched while the
+    /// read is out folds at once; the answer message then releases the batch.
+    #[tokio::test]
+    async fn a_detached_cursor_read_does_not_hold_the_brain() {
+        let name = "detached-cursor";
+        let (mut brain, _rx, _tx) = test_brain(name, vec![vec![], vec![], vec![], vec![]]);
+        brain.host.detach_cursor_reads = true;
+        let row = serde_json::json!({
+            "id": "m1", "subject": "done", "importance": "normal",
+            "created_ts_us": 1_700_000_000_000_000_i64, "tags": [["mid", "m1"]],
+        });
+        brain
+            .dispatch(BrainMsg::InboxFetched {
+                pin: "PinA".into(),
+                rows: vec![row],
+            })
+            .await;
+        assert_eq!(
+            brain.host.detached_reads,
+            ["PinA"],
+            "the read was handed off"
+        );
+        assert!(
+            !journal_kinds(name).iter().any(|k| k == "InboxFetched"),
+            "the batch waits for the answer instead of reading inline"
+        );
+        brain
+            .dispatch(BrainMsg::Watch(job_line(1_796_447_306)))
+            .await;
+        assert!(
+            journal_kinds(name).iter().any(|k| k == "Watch"),
+            "a watch line folds while the read is out"
+        );
+        brain
+            .dispatch(BrainMsg::ToronCursor {
+                pin: "PinA".into(),
+                cursor_us: None,
+                cursor_ids: Vec::new(),
+                read_at_secs: 1,
+            })
+            .await;
+        let kinds = journal_kinds(name);
+        assert!(kinds.iter().any(|k| k == "ToronCursor"), "{kinds:?}");
+        assert!(
+            kinds.iter().any(|k| k == "InboxFetched"),
+            "the answer releases the parked batch: {kinds:?}"
+        );
     }
 
     struct BellOrderHost {
