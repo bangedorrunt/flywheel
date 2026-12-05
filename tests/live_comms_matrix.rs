@@ -261,7 +261,18 @@ fn slice_rings_for_pin(
                         == Some(wanted)
                 })
             });
+            // A Watch row whose prompts were all gated by the budget
+            // (`allowed 0, gated > 0`) journals the Prompt but delivers
+            // nothing: it is not a ring.
+            let effect = doc.pointer("/executed/effect");
+            let gated_out = effect.is_some_and(|e| {
+                e.get("allowed").and_then(serde_json::Value::as_u64) == Some(0)
+                    && e.get("gated")
+                        .and_then(serde_json::Value::as_u64)
+                        .is_some_and(|g| g > 0)
+            });
             let rang = claimed
+                && !gated_out
                 && actions.iter().any(|action| {
                     action
                         .get("Prompt")

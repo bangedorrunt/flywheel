@@ -1605,8 +1605,14 @@ impl<H: Host> Brain<H> {
     /// journaled as a budget row (D4.5) so crash-resume refolds exact state.
     fn gated(&mut self, raw: Vec<(String, String)>, now: u64) -> Vec<(String, String)> {
         let b = self.cfg.budget;
-        let allowed =
+        // A direct address is never dropped by the budget: urgent wakes and
+        // job-assignment wakes (only @mentioned jobs reach a pane) pass.
+        let (direct, raw): (Vec<_>, Vec<_>) = raw.into_iter().partition(|(_, line)| {
+            doorbell_core::is_urgent_line(line) || doorbell_core::is_job_wake(line)
+        });
+        let mut allowed =
             take_allowed_like(raw, &mut self.budgets, now, b.window_minutes, b.max_prompts);
+        allowed.extend(direct);
         if !allowed.is_empty() {
             let grants: Vec<String> = allowed.iter().map(|(p, _)| p.clone()).collect();
             self.journal(
@@ -5161,6 +5167,51 @@ mod tests {
         }
         .await;
         assert_eq!(sent_n, 3);
+    }
+
+    /// Live S4/S16: the per-pin prompt budget (3 per 30 min) dropped a board
+    /// @mention job (`gated: 1`) after the captain's earlier rings, so a direct
+    /// address was lost. Urgent wakes and job-assignment wakes (a plain
+    /// assignment never reaches here: edge triage digests it) bypass the budget;
+    /// ordinary wakes stay capped.
+    #[tokio::test]
+    async fn the_budget_never_drops_an_urgent_or_mention_wake() {
+        let line = |class, hint: &str| doorbell_core::doorbell_line_for(class, hint, "proj", "p");
+        let mut prompts: Vec<Effect> = (0..3)
+            .map(|i| Effect::Prompt {
+                event_id: None,
+                pin: "p".into(),
+                line: format!("m{i}"),
+            })
+            .collect();
+        prompts.push(Effect::Prompt {
+            event_id: None,
+            pin: "p".into(),
+            line: "m-capped".into(),
+        });
+        prompts.push(Effect::Prompt {
+            event_id: None,
+            pin: "p".into(),
+            line: line(doorbell_core::EventClass::PlanePUrgent, "toron next"),
+        });
+        prompts.push(Effect::Prompt {
+            event_id: None,
+            pin: "p".into(),
+            line: line(doorbell_core::EventClass::Job, "toron job list"),
+        });
+        let (mut brain, _rx, _tx) = test_brain("budget-bypass", vec![prompts]);
+        let (sink, _sent) = MockSink::new();
+        brain.sinks.add_sink("hc", Box::new(sink));
+        brain
+            .dispatch(BrainMsg::Fact {
+                summary: "x".into(),
+            })
+            .await;
+        assert_eq!(brain.stats.drops, 1, "only the ordinary fourth is capped");
+        assert_eq!(
+            brain.stats.injects, 5,
+            "three budgeted plus urgent plus job"
+        );
     }
 
     /// S4 parity gate at the rt level: the same Msg log through two Brains

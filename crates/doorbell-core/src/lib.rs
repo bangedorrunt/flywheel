@@ -76,6 +76,13 @@ pub fn classify(ev: &RingInput) -> Option<EventClass> {
     if ev.addressed_to_self && ev.kind == 9 && ev.toron_kind_ack_sla {
         return Some(EventClass::PlanePUrgent);
     }
+    if ev.addressed_to_self
+        && ev.kind == 9
+        && ev.toron_kind_mail_delivered
+        && ev.importance_high_or_urgent
+    {
+        return Some(EventClass::PlanePUrgent);
+    }
     if ev.addressed_to_self && ev.kind == 9 && ev.toron_kind_mail_delivered {
         return Some(EventClass::PlanePMail);
     }
@@ -406,7 +413,12 @@ pub fn parse_watch_ndjson(line: &str, index: &SelfIndex) -> Option<(EventClass, 
         toron_kind_request_release,
         toron_kind_mail_delivered,
         toron_kind_ack_sla,
-        importance_high_or_urgent: false,
+        importance_high_or_urgent: tags.iter().any(|t| {
+            t.as_array().is_some_and(|a| {
+                a.first().and_then(|x| x.as_str()) == Some("importance")
+                    && matches!(a.get(1).and_then(|x| x.as_str()), Some("urgent" | "high"))
+            })
+        }),
         reservation_conflicts_self: kind == 30031 && addressed_to_self,
         is_presence: kind == 20001,
         is_ack_only: false,
@@ -1543,6 +1555,13 @@ pub fn job_mentioned_pins(line: &str) -> BTreeSet<String> {
     out
 }
 
+/// A job assignment wake. Only a job whose text @mentions its target reaches
+/// a pane (edge triage digests plain assignments), so a pane-bound one is a
+/// direct address.
+pub fn is_job_wake(line: &str) -> bool {
+    line.contains("a new job assignment")
+}
+
 /// May this line PREEMPT a pane that is already occupied? Only an explicit
 /// act-now does: the captain's urgent mail and an urgent steer.
 ///
@@ -1668,6 +1687,10 @@ pub fn tick(model: &DoorbellModel, msg: &DoorbellMsg) -> (DoorbellModel, Vec<Doo
                 (String::new(), None)
             } else if mail {
                 (message_id.unwrap_or_else(|| event_id.clone()), thread)
+            } else if class == EventClass::PlanePUrgent && message_id.is_some() {
+                // An urgent mail-delivered watch keys on the mail id, so the
+                // inbox row of the same mail is already rung.
+                (message_id.unwrap_or_default(), None)
             } else {
                 (event_id.clone(), None)
             };
@@ -2587,6 +2610,68 @@ mod tests {
         let channel =
             serde_json::json!({"kind": 9, "id": "c", "content": "@BlueBluff hi"}).to_string();
         assert!(job_mentioned_pins(&channel).is_empty(), "only jobs");
+    }
+
+    /// Live S16: toron stamps `importance` on the mail-delivered watch event,
+    /// but the watch fold ignored it, so an urgent mail looked normal and was
+    /// held behind a busy pane until the slow inbox fetch could prove it
+    /// urgent. The tag decides: urgent mail preempts a working pane, normal
+    /// mail stays held.
+    #[test]
+    fn an_urgent_mail_watch_preempts_a_busy_pane_and_a_normal_one_is_held() {
+        let mut m = model_with("SaffronRidge");
+        m.statuses.insert("SaffronRidge".into(), "working".into());
+        let mail = |id: &str, mid: &str, importance: &str| {
+            serde_json::json!({
+                "kind": 9, "id": id, "pubkey": "b".repeat(64), "content": "",
+                "tags": [
+                    ["p", "SaffronRidge"], ["toron-kind", "mail-delivered"],
+                    ["importance", importance], ["mid", mid], ["ts_ms", "1796464054604"],
+                ],
+                "created_at": 1_796_464_054,
+            })
+            .to_string()
+        };
+        let (m, normal) = tick(
+            &m,
+            &DoorbellMsg::WatchNdjson {
+                line: mail(&"1".repeat(64), &"a".repeat(64), "normal"),
+            },
+        );
+        assert!(
+            !normal
+                .iter()
+                .any(|a| matches!(a, DoorbellAction::Prompt { .. })),
+            "a normal mail is held for a working pane: {normal:?}"
+        );
+        let (m, urgent) = tick(
+            &m,
+            &DoorbellMsg::WatchNdjson {
+                line: mail(&"2".repeat(64), &"b".repeat(64), "urgent"),
+            },
+        );
+        assert!(
+            urgent
+                .iter()
+                .any(|a| matches!(a, DoorbellAction::Prompt { pin, .. } if pin == "SaffronRidge")),
+            "an urgent mail preempts: {urgent:?}"
+        );
+        let (_m, again) = tick(
+            &m,
+            &DoorbellMsg::InboxRows {
+                pin: "SaffronRidge".into(),
+                rows: vec![serde_json::json!({
+                    "id": "b".repeat(64), "importance": "urgent", "subject": "s",
+                    "created_ts_us": 1_796_464_054_604_000_i64, "tags": [["mid", "b".repeat(64)]],
+                })],
+            },
+        );
+        assert!(
+            !again
+                .iter()
+                .any(|a| matches!(a, DoorbellAction::Prompt { .. })),
+            "the inbox row of the same mail does not ring again: {again:?}"
+        );
     }
 
     /// Live S4: a job assigned to the captain's idle pin must ring (the
