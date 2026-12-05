@@ -1332,7 +1332,33 @@ mod owner_core {
     }
 
     #[test]
-    fn a_new_session_in_a_snapshot_gets_one_block_listing_on_the_next_round() {
+    fn a_new_session_in_a_snapshot_gets_one_block_listing_at_once() {
+        let mut sim = started(&[1]);
+        let snapshot = sim.send(
+            30_000,
+            MsgBody::PlaneSnapshot {
+                plane: REX,
+                result: Snapshot::Authoritative {
+                    sessions: vec!["s1".into(), "s7".into()],
+                    seats: vec![],
+                    scanned: vec![],
+                },
+            },
+        );
+        assert_eq!(
+            lists(&snapshot, REX, ListScope::Blocks),
+            vec![Some("s7")],
+            "{snapshot:?}"
+        );
+        let round = sim.send(60_000, MsgBody::Tick);
+        assert!(
+            lists(&round, REX, ListScope::Blocks).is_empty(),
+            "one listing per new session: {round:?}"
+        );
+    }
+
+    #[test]
+    fn a_failed_first_listing_is_retried_on_the_next_round() {
         let mut sim = started(&[1]);
         sim.send(
             30_000,
@@ -1342,6 +1368,16 @@ mod owner_core {
                     sessions: vec!["s1".into(), "s7".into()],
                     seats: vec![],
                     scanned: vec![],
+                },
+            },
+        );
+        sim.send(
+            30_100,
+            MsgBody::BlocksListed {
+                plane: REX,
+                session: "s7".into(),
+                result: Blocks::Unreadable {
+                    reason: "rex down".into(),
                 },
             },
         );

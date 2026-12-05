@@ -1179,9 +1179,15 @@ fn on_authoritative(
             PlaneState::Polling
         };
     }
-    for session in listed.difference(&p.known_sessions) {
-        p.needs_blocks.insert(session.clone());
-    }
+    let fresh: Vec<String> = if plane == Plane::Rex {
+        listed
+            .difference(&p.known_sessions)
+            .filter(|s| !scanned.contains(s))
+            .cloned()
+            .collect()
+    } else {
+        Vec::new()
+    };
     p.known_sessions = listed.clone();
     p.destroyed_sessions.retain(|s| !listed.contains(s));
     for session in scanned {
@@ -1219,7 +1225,15 @@ fn on_authoritative(
         m.next_registry_scan_ms = Some(m.next_registry_scan_ms.map_or(now, |t| t.min(now)));
     }
     if let Some(p) = m.planes.get_mut(&plane) {
-        p.needs_blocks.extend(unjoined);
+        p.needs_blocks
+            .extend(unjoined.into_iter().filter(|s| !fresh.contains(s)));
+    }
+    for session in fresh {
+        out.push(Effect::ListPlane {
+            plane,
+            scope: ListScope::Blocks,
+            session: Some(session),
+        });
     }
 }
 
@@ -1265,7 +1279,11 @@ fn on_blocks(m: &mut Model, plane: Plane, session: &str, result: &Blocks, out: &
             replace_seats(m, plane, &[session.to_string()], rows);
             reconcile(m, out);
         }
-        Blocks::Unreadable { .. } => {}
+        Blocks::Unreadable { .. } => {
+            if let Some(p) = m.planes.get_mut(&plane) {
+                p.needs_blocks.insert(session.to_string());
+            }
+        }
     }
 }
 
