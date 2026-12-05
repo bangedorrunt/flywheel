@@ -64,6 +64,10 @@ impl BrainConfig {
     }
 }
 
+/// A fetch handed to the off-loop lane that never reports back is retried
+/// after this long.
+const FETCH_INFLIGHT_SECS: u64 = 30;
+
 /// The event id of a watch line, when it carries one. Local to the brain:
 /// the pure core keeps the time helpers, and the id-based dedup needs both
 /// halves in one place to decide "same event, or merely same second".
@@ -275,6 +279,9 @@ pub struct Brain<H: Host> {
     /// forgotten id can only allow a duplicate ring, never hide a new one.
     watch_seen: std::collections::VecDeque<String>,
     watch_seen_set: BTreeSet<String>,
+    /// Pins handed to the off-loop fetch whose `InboxFetched` has not been
+    /// dispatched yet, with the unix second they were handed out.
+    fetch_inflight: std::collections::BTreeMap<String, u64>,
     /// bd-adms: the last ack-SLA expiry set `toron ack-sla` reported. A corr
     /// past SLA is re-reported on EVERY scan (live: the same 89 ids every
     /// 60s, forever), so only a CHANGE is news — a steady backlog is one
@@ -464,6 +471,7 @@ impl<H: Host> Brain<H> {
             dedup_high_us,
             watch_seen,
             watch_seen_set,
+            fetch_inflight: std::collections::BTreeMap::new(),
             sla_seen: BTreeSet::new(),
             liveness: std::sync::Arc::new(BrainLiveness::new()),
             died_bell: None,
@@ -1335,6 +1343,7 @@ impl<H: Host> Brain<H> {
     }
 
     async fn on_inbox_fetched(&mut self, pin: String, rows: Vec<serde_json::Value>) {
+        self.fetch_inflight.remove(&pin);
         // brief AmberGorge-1796301091737137: gate the fold on the same pull
         // cursor toron next uses (peek semantics). A fetched mail the seat
         // already pulled has read_ts null — toron next moves only the cursor
@@ -1460,12 +1469,20 @@ impl<H: Host> Brain<H> {
                 // cannot put this pin back on the every-sweep path.
                 self.unroutable_park.insert(pin.clone(), now_unix);
             }
+            if self
+                .fetch_inflight
+                .get(&pin)
+                .is_some_and(|at| now_unix.saturating_sub(*at) < FETCH_INFLIGHT_SECS)
+            {
+                continue;
+            }
             let pin_since = self
                 .wake
                 .since_by_pin
                 .get(&pin)
                 .cloned()
                 .unwrap_or_else(|| floor.clone());
+            self.fetch_inflight.insert(pin.clone(), now_unix);
             targets.push((pin, pin_since));
         }
         targets
@@ -3405,6 +3422,78 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Live S4 (child 8d26): every sweep handed every pin to the off-loop
+    /// fetch again before the last result had been dispatched. A pin with
+    /// unread mail returns rows each time, and each InboxFetched costs a
+    /// blocking toron cursor read, so results queued faster than the brain
+    /// drained them and the wake lines behind them (the S4 mention) sat in
+    /// the channel for minutes. One fetch per pin at a time.
+    #[tokio::test]
+    async fn a_pin_is_not_fetched_again_before_its_last_fetch_is_dispatched() {
+        struct FetchHost {
+            handed: std::sync::Arc<std::sync::Mutex<Vec<(String, String)>>>,
+        }
+        impl Host for FetchHost {
+            fn tick(&mut self, _msg: &BrainMsg) -> Vec<crate::host::Effect> {
+                vec![crate::host::Effect::FetchInbox]
+            }
+            fn now_unix(&self) -> u64 {
+                1
+            }
+            fn fetch_inbox(&self, _: &str, _: &str) -> Vec<serde_json::Value> {
+                Vec::new()
+            }
+            fn scan_ack_sla(&mut self) -> Vec<String> {
+                Vec::new()
+            }
+            fn fetch_inbox_detached(
+                &mut self,
+                pins: Vec<(String, String)>,
+            ) -> Vec<(String, Vec<serde_json::Value>)> {
+                self.handed.lock().expect("handed").extend(pins);
+                Vec::new()
+            }
+            fn scan_ack_sla_detached(&mut self) -> Vec<String> {
+                Vec::new()
+            }
+            fn restart_wake(&mut self) -> bool {
+                false
+            }
+            fn pins(&self) -> Vec<String> {
+                vec!["AmberOwl".to_string()]
+            }
+        }
+        let handed = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let dir = std::env::temp_dir().join(format!("dbrt-inflight-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (tx, _rx) = tokio::sync::mpsc::channel(4);
+        let mut brain = Brain::new(
+            BrainConfig::new("dbrt-inflight"),
+            FetchHost {
+                handed: handed.clone(),
+            },
+            crate::store::FileStore::new(&dir),
+            crate::sinks::SinkManager::new(tx),
+        );
+        let count = || handed.lock().expect("handed").len();
+        brain.dispatch(BrainMsg::Sweep { now: 1 }).await;
+        brain.dispatch(BrainMsg::Sweep { now: 4 }).await;
+        brain.dispatch(BrainMsg::Sweep { now: 7 }).await;
+        assert_eq!(count(), 1, "no second fetch while the first is in flight");
+        brain
+            .dispatch(BrainMsg::InboxFetched {
+                pin: "AmberOwl".into(),
+                rows: Vec::new(),
+            })
+            .await;
+        brain.dispatch(BrainMsg::Sweep { now: 10 }).await;
+        assert_eq!(count(), 2, "the result frees the pin for the next fetch");
+        brain.dispatch(BrainMsg::Sweep { now: 100 }).await;
+        assert_eq!(count(), 3, "a fetch that never reports back is retried");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     struct BellOrderHost {
         order: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
     }
@@ -3707,6 +3796,12 @@ mod tests {
                     now: 1_000_000 + step * 3,
                 })
                 .await;
+            brain
+                .dispatch(BrainMsg::InboxFetched {
+                    pin: "PinA".into(),
+                    rows: Vec::new(),
+                })
+                .await;
         }
         assert_eq!(
             brain
@@ -3714,7 +3809,7 @@ mod tests {
                 .fetch_calls
                 .load(std::sync::atomic::Ordering::Relaxed),
             10,
-            "a routable pin is polled every sweep, backoff or not"
+            "a routable pin is polled every sweep its last result has landed, backoff or not"
         );
     }
 
