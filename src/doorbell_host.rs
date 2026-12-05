@@ -7796,6 +7796,10 @@ mod events_pump_arming_tests {
         {
             wake.created_us = Some(old);
         }
+        host.model
+            .doorbell
+            .statuses
+            .insert("TanDune".into(), "idle".into());
         let effects = expire_and_answer(&mut host, Some(vec!["TanDune".into()]));
         assert!(
             effects.iter().any(|effect| matches!(
