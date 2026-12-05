@@ -66,6 +66,11 @@ struct PendingExpiryRead {
 /// the id holds the creation time.
 const PANE_BIRTH_MARGIN_SECS: i64 = 300;
 
+/// A pane that is not idle holds its due wake this long. A pane whose status
+/// never reaches idle or done (a shell with no program signal) then expires
+/// like any other, toward delivery.
+const BUSY_HOLD_CAP_US: i64 = 10 * 60 * 1_000_000;
+
 pub(crate) fn pane_birth_ms(pane_id: &str) -> Option<i64> {
     let uuid = pane_id.rsplit(':').next()?;
     let hex: String = uuid.chars().filter(|c| *c != '-').collect();
@@ -1860,9 +1865,6 @@ impl RtHost {
                 .statuses
                 .get(pin)
                 .is_some_and(|status| status != "idle" && status != "done");
-            if busy {
-                continue;
-            }
             let mut keep = Vec::new();
             for wake in wakes.drain(..) {
                 let key = expiry_key(pin, &wake);
@@ -1900,6 +1902,10 @@ impl RtHost {
                     }
                 };
                 if age_us < EVENTS_ACK_BOUND_US as i64 {
+                    keep.push(wake);
+                    continue;
+                }
+                if busy && age_us < BUSY_HOLD_CAP_US {
                     keep.push(wake);
                     continue;
                 }
@@ -8277,6 +8283,53 @@ mod events_pump_arming_tests {
                 doorbell_rt::Effect::ReadToronCursor { pin } if pin == "SunnyDune"
             )),
             "once idle the expiry asks: {due:?}"
+        );
+    }
+
+    #[test]
+    fn a_pane_that_stays_busy_cannot_hold_a_wake_past_the_cap() {
+        use crate::authority::Clock;
+        use doorbell_core::EVENTS_ACK_BOUND_US;
+
+        let (mut host, _tmp) = ack_host();
+        let clock = std::sync::Arc::new(MovingClock::new(1_700_000_000_000_000));
+        host = host.with_clock(clock.clone());
+        host = host.with_live_pins(&["SunnyDune"]);
+        host.model
+            .doorbell
+            .events_door_pins
+            .insert("SunnyDune".into());
+        host.model
+            .doorbell
+            .statuses
+            .insert("SunnyDune".into(), "unknown".into());
+        let mid = "f".repeat(64);
+        doorbell_rt::Host::tick(
+            &mut host,
+            &doorbell_rt::BrainMsg::InboxFetched {
+                pin: "SunnyDune".into(),
+                rows: vec![serde_json::json!({
+                    "id": mid, "created_ts_us": clock.now_micros(),
+                    "tags": [["mid", mid]], "importance": "normal", "subject": "done"
+                })],
+            },
+        );
+        let asks = |host: &mut _, clock: &MovingClock| {
+            doorbell_rt::Host::tick(
+                host,
+                &doorbell_rt::BrainMsg::EventsAckDeadline {
+                    now_us: clock.now_unix(),
+                },
+            )
+            .iter()
+            .any(|e| matches!(e, doorbell_rt::Effect::ReadToronCursor { .. }))
+        };
+        clock.advance(EVENTS_ACK_BOUND_US as i64 + 1);
+        assert!(!asks(&mut host, &clock), "inside the cap the hold stands");
+        clock.advance(11 * 60 * 1_000_000);
+        assert!(
+            asks(&mut host, &clock),
+            "a pane that never reports idle must not hold a wake forever"
         );
     }
 
