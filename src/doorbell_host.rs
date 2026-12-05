@@ -60,6 +60,38 @@ struct PendingExpiryRead {
 /// One wake per expiry decision. An id-less wake must NOT collapse onto the
 /// generic line core: two mails render the same line, so mail2 after mail1's
 /// read verdict would be swallowed by the empty-key dedupe (bd-2l90d live).
+/// Longest the brain waits on one provider call that runs inline. The caller
+/// treats no answer as "unknown" and fails toward delivery.
+const PROVIDER_CALL_LIMIT: Duration = Duration::from_secs(5);
+
+/// Run `cmd` and return its output, or `None` when it fails to start or
+/// outlives `limit` (then it is killed).
+pub(crate) fn output_within(
+    cmd: &mut std::process::Command,
+    limit: Duration,
+) -> Option<std::process::Output> {
+    let child = cmd
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .ok()?;
+    let pid = child.id();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(child.wait_with_output());
+    });
+    match rx.recv_timeout(limit) {
+        Ok(out) => out.ok(),
+        Err(_) => {
+            let _ = std::process::Command::new("kill")
+                .args(["-9", &pid.to_string()])
+                .output();
+            None
+        }
+    }
+}
+
 /// Mail older than a seat's pane cannot be addressed to that seat's work: a
 /// reused pin keeps its old unread inbox, and the 24 h redelivery floor would
 /// wake the new pane for it. Panes created by rex carry a UUIDv7 block id, so
@@ -990,6 +1022,13 @@ impl RtHost {
             Some(tx) => tx.clone(),
             None => self.brain_tx.clone(),
         }
+    }
+
+    /// Where wake lines go. Watch lines share the priority lane with plane
+    /// statuses: the brain polls it before mail, so a ring candidate is folded
+    /// between dispatches, not behind a queue of fetch results.
+    pub(crate) fn watch_sender(&self) -> mpsc::Sender<BrainMsg> {
+        self.status_lane()
     }
 
     fn cover_rex_panes(&mut self) {
@@ -2576,8 +2615,8 @@ impl Host for RtHost {
     /// the miss, so a broken read degrades to the old behavior, never to
     /// a dropped wake.
     fn read_toron_cursor(&self, pin: &str) -> (Option<i64>, Vec<String>) {
-        let output = std::process::Command::new(&self.toron_bin)
-            .args([
+        let output = output_within(
+            std::process::Command::new(&self.toron_bin).args([
                 "inbox",
                 "cursor",
                 "--project",
@@ -2585,9 +2624,9 @@ impl Host for RtHost {
                 "--as",
                 pin,
                 "--json",
-            ])
-            .output()
-            .ok();
+            ]),
+            PROVIDER_CALL_LIMIT,
+        );
         let Some(output) = output else {
             return (None, Vec::new());
         };
@@ -2773,7 +2812,7 @@ impl Host for RtHost {
     /// which does coalesce (bd-watch-restart-metric-8dvf).
     fn restart_wake(&mut self) -> bool {
         let backoff = self.retry.lock().map(|mut r| r.record_fail()).unwrap_or(16);
-        let tx = self.brain_tx.clone();
+        let tx = self.watch_sender();
         let project = self.project.clone();
         let workspace = self.workspace.clone();
         let slot = self.wake_task.clone();
@@ -3566,7 +3605,7 @@ async fn run_embedded_async(
     spawn_events_pumps(&cfg, project, &tx);
     let watch_slot = host.wake_task.clone();
     let bus_fw = wake_forwarder(
-        &tx,
+        &host.watch_sender(),
         workspace,
         host.wake_counters.clone(),
         host.wake_resume.clone(),
@@ -3601,7 +3640,7 @@ async fn run_embedded_async(
         let beat_workspace = workspace.to_string();
         let retry_w = host.retry.clone();
         let fw = wake_forwarder(
-            &tx,
+            &host.watch_sender(),
             workspace,
             host.wake_counters.clone(),
             host.wake_resume.clone(),
@@ -8334,6 +8373,50 @@ mod events_pump_arming_tests {
             asks(&mut host, &clock),
             "a pane that never reports idle must not hold a wake forever"
         );
+    }
+
+    /// Live S4 (child eac3): `toron inbox cursor` took 30-90 s per call under
+    /// load, and the brain made one inline per fetched pin, so a mention
+    /// queued behind them never folded inside S4's 120 s. A provider call is
+    /// bounded and fails open.
+    #[test]
+    fn a_provider_call_is_bounded_and_fails_open() {
+        let started = std::time::Instant::now();
+        let slow = crate::doorbell_host::output_within(
+            std::process::Command::new("sleep").arg("30"),
+            std::time::Duration::from_millis(300),
+        );
+        assert!(slow.is_none(), "a hung provider yields no answer");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "the hung call was cut off, took {:?}",
+            started.elapsed()
+        );
+        let fast = crate::doorbell_host::output_within(
+            std::process::Command::new("echo").arg("hi"),
+            std::time::Duration::from_secs(5),
+        )
+        .expect("a quick call answers");
+        assert_eq!(String::from_utf8_lossy(&fast.stdout).trim(), "hi");
+    }
+
+    /// Watch lines ride the priority lane the brain polls before mail, so a
+    /// ring candidate is folded between dispatches, not behind them.
+    #[tokio::test]
+    async fn watch_lines_take_the_priority_lane() {
+        let (lane_tx, mut lane_rx) = tokio::sync::mpsc::channel(4);
+        let (mail_tx, mut mail_rx) = tokio::sync::mpsc::channel(4);
+        let (mut host, _tmp) = ack_host();
+        host.brain_tx = mail_tx;
+        host.set_status_tx(lane_tx);
+        host.watch_sender()
+            .try_send(doorbell_rt::BrainMsg::Watch("{}".into()))
+            .expect("lane has room");
+        assert!(
+            matches!(lane_rx.try_recv(), Ok(doorbell_rt::BrainMsg::Watch(_))),
+            "the watch line is on the priority lane"
+        );
+        assert!(mail_rx.try_recv().is_err(), "and not queued behind mail");
     }
 
     #[test]
