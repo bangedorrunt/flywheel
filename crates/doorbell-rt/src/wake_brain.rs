@@ -76,6 +76,8 @@ pub fn start_cursor(persisted: Option<String>, now_unix: u64) -> String {
 pub const AUDIT_WAKE_BRAIN_FULL: &str = crate::file_host::AUDIT_BRAIN_FULL;
 /// Audit kind for a line that never reached the brain (sampled rows).
 pub const AUDIT_WAKE_BRAIN_DROPPED: &str = "wake_brain_dropped";
+/// Audit kind for the catch-up sweep an `events_lost` frame requests.
+pub const AUDIT_WAKE_GAP_CATCH_UP: &str = "wake_gap_catch_up";
 /// Audit kind for a consumer re-armed from a recorded cursor.
 pub const AUDIT_WAKE_RESUMED: &str = "wake_resumed_from_cursor";
 
@@ -365,6 +367,20 @@ impl WatchForwarder {
             .store((self.unix_now)(), Ordering::SeqCst);
         self.counters.dirty.store(true, Ordering::SeqCst);
         self.persist();
+        let asked = self
+            .tx
+            .try_send(BrainMsg::Sweep {
+                now: (self.unix_now)(),
+            })
+            .is_ok();
+        self.audit_row(
+            AUDIT_WAKE_GAP_CATCH_UP,
+            if asked {
+                "events_lost: sweep requested for inbox catch-up"
+            } else {
+                "events_lost: brain channel full; the next sweep tick catches up"
+            },
+        );
     }
 
     /// Offer one watch line to the brain under the module policy.
@@ -490,6 +506,21 @@ mod tests {
         write_cursor(&dir, "ws", "");
         assert_eq!(read_cursor(&dir, "ws"), None);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An `events_lost` frame asks the brain for an immediate sweep: the inbox
+    /// catch-up for every pin it serves, from the high-water it last trusted,
+    /// through the normal dedupe. A lost frame never waits for the next tick.
+    #[test]
+    fn an_events_lost_frame_asks_the_brain_for_a_catch_up_sweep() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        let fw = WatchForwarder::new(tx, fresh_counters(), Arc::new(Mutex::new(None)));
+        assert!(rx.try_recv().is_err(), "nothing asked before a loss");
+        fw.note_events_lost();
+        match rx.try_recv() {
+            Ok(BrainMsg::Sweep { .. }) => {}
+            other => panic!("a loss must request a sweep, got {other:?}"),
+        }
     }
 
     /// toron#17: every `events_lost` frame is counted exactly, persisted at
