@@ -76,6 +76,9 @@ pub fn start_cursor(persisted: Option<String>, now_unix: u64) -> String {
 pub const AUDIT_WAKE_BRAIN_FULL: &str = crate::file_host::AUDIT_BRAIN_FULL;
 /// Audit kind for a line that never reached the brain (sampled rows).
 pub const AUDIT_WAKE_BRAIN_DROPPED: &str = "wake_brain_dropped";
+/// Audit kind written for every non-presence line the forwarder hands the
+/// brain, so an accepted line the brain never journals is visible.
+pub const AUDIT_WAKE_LINE_FORWARDED: &str = "wake_line_forwarded";
 /// Audit kind for the catch-up sweep an `events_lost` frame requests.
 pub const AUDIT_WAKE_GAP_CATCH_UP: &str = "wake_gap_catch_up";
 /// Audit kind for a consumer re-armed from a recorded cursor.
@@ -254,6 +257,21 @@ pub fn watch_line_cursor(line: &str) -> Option<String> {
         .then(|| format!("{}:{}", f.created_at, f.id.to_ascii_lowercase()))
 }
 
+/// What the forwarder records about a line it hands the brain: kind, id and
+/// event time. Presence (20001) is high-volume chatter that never rings.
+fn forwarded_meta(line: &str) -> Option<serde_json::Value> {
+    let v: serde_json::Value = serde_json::from_str(line).ok()?;
+    let kind = v.get("kind")?.as_u64()?;
+    if kind == 20001 {
+        return None;
+    }
+    Some(serde_json::json!({
+        "kind": kind,
+        "id": v.get("id").cloned().unwrap_or(serde_json::Value::Null),
+        "created_at": v.get("created_at").cloned().unwrap_or(serde_json::Value::Null),
+    }))
+}
+
 /// Clock + park port, so the interpreter test drives the wait with a fake
 /// clock instead of real sleep.
 pub trait Park: Send + Sync {
@@ -389,15 +407,20 @@ impl WatchForwarder {
             return self.drop_line(false, false);
         }
         let cursor = watch_line_cursor(&line);
+        let meta = forwarded_meta(&line);
         let mut msg = BrainMsg::Watch(line);
         let mut parked = false;
         loop {
             match self.tx.try_send(msg) {
                 Ok(()) if parked => {
                     self.counters.backpressured.fetch_add(1, Ordering::SeqCst);
+                    self.audit_forwarded(meta);
                     return self.landed(cursor, Forwarded::Backpressured);
                 }
-                Ok(()) => return self.landed(cursor, Forwarded::Delivered),
+                Ok(()) => {
+                    self.audit_forwarded(meta);
+                    return self.landed(cursor, Forwarded::Delivered);
+                }
                 Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
                     return self.condemn_and_drop(true);
                 }
@@ -416,6 +439,12 @@ impl WatchForwarder {
                 parked = true;
             }
             self.park.park(BACKPRESSURE_POLL);
+        }
+    }
+
+    fn audit_forwarded(&self, meta: Option<serde_json::Value>) {
+        if let (Some(audit), Some(detail)) = (&self.audit, meta) {
+            audit(AUDIT_WAKE_LINE_FORWARDED, detail);
         }
     }
 
@@ -506,6 +535,59 @@ mod tests {
         write_cursor(&dir, "ws", "");
         assert_eq!(read_cursor(&dir, "ws"), None);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The live S4 frame (job 5a4bc6ae…, BlueBluff) as the sidecar sends it: it
+    /// reaches the brain channel as a Watch line with its id and kind intact,
+    /// and the forwarder leaves one audit row naming it, so a line that is
+    /// accepted but never journaled by the brain can be told apart from one
+    /// that never arrived.
+    #[test]
+    fn a_forwarded_job_line_reaches_the_brain_and_leaves_an_audit_row() {
+        let id = "5a4bc6aefea7e1daff29387e8848f52d51f4e1cea65c2272deb5d503ee794917";
+        let frame = format!(
+            r#"{{"event":{{"kind":43001,"id":"{id}","pubkey":"{}","content":"","tags":[["p","{}"]],"created_at":1796449940}}}}"#,
+            "57ec4023f4bd3783910e007725a5d76cb563925b7faa1a65f58919800683e5c2",
+            "a".repeat(64)
+        );
+        let line = match crate::wake_sock::frame_action(&frame) {
+            Ok(crate::wake_sock::FrameAction::Watch(line)) => line,
+            other => panic!("an event frame is a watch line: {other:?}"),
+        };
+        let rows: Arc<Mutex<Vec<(String, serde_json::Value)>>> = Arc::default();
+        let sink = rows.clone();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        let fw = WatchForwarder::new(tx, fresh_counters(), Arc::new(Mutex::new(None))).with_audit(
+            Arc::new(move |kind, detail| {
+                sink.lock().expect("rows").push((kind.to_string(), detail));
+            }),
+        );
+        assert_eq!(fw.forward(line), Forwarded::Delivered);
+        match rx.try_recv() {
+            Ok(BrainMsg::Watch(l)) => assert!(l.contains(id) && l.contains("43001"), "{l}"),
+            other => panic!("the brain must receive the line, got {other:?}"),
+        }
+        let rows = rows.lock().expect("rows");
+        let row = rows
+            .iter()
+            .find(|(k, _)| k == AUDIT_WAKE_LINE_FORWARDED)
+            .expect("a forwarded job line is audited");
+        assert_eq!(row.1["id"], id);
+        assert_eq!(row.1["kind"], 43001);
+    }
+
+    /// Presence heartbeats are high-volume and never ring: no audit row.
+    #[test]
+    fn a_forwarded_presence_line_is_not_audited() {
+        let rows: Arc<Mutex<Vec<String>>> = Arc::default();
+        let sink = rows.clone();
+        let (tx, _rx) = tokio::sync::mpsc::channel(4);
+        let fw = WatchForwarder::new(tx, fresh_counters(), Arc::new(Mutex::new(None))).with_audit(
+            Arc::new(move |kind, _| sink.lock().expect("rows").push(kind.to_string())),
+        );
+        let presence = crate::wake_sock::format_watch_line(20001, &hex(9), "pk", "", &[], 5);
+        assert_eq!(fw.forward(presence), Forwarded::Delivered);
+        assert!(rows.lock().expect("rows").is_empty());
     }
 
     /// An `events_lost` frame asks the brain for an immediate sweep: the inbox
