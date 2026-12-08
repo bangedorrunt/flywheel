@@ -2059,13 +2059,14 @@ fn seat_resume_after_kill(
     ) {
         return;
     }
-    let tail = seat_session_block(env, pin)
+    let full = seat_session_block(env, pin)
         .map(|(session, block)| pane_screen(&session, &block))
         .unwrap_or_else(|| "(no pane in robot-status for this pin)".to_string());
-    let tail: Vec<&str> = tail.lines().rev().take(15).collect();
+    let tail: Vec<&str> = full.lines().rev().take(15).collect();
     panic!(
-        "S15: crew control relaunch for {pin} produced no live plugin (pane screen tail:\n{})",
+        "S15: crew control relaunch for {pin} produced no live plugin (pane screen tail:\n{}\n--- full seat scrollback (the resumed harness's own error, if any, prints above its quit banner) ---\n{})",
         tail.into_iter().rev().collect::<Vec<_>>().join("\n"),
+        full,
     );
 }
 

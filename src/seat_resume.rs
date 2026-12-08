@@ -16,7 +16,7 @@ fn bare_id(recorded: &str) -> &str {
 /// The argv that reopens a seat's session, from what the registry recorded.
 pub fn resume_args(harness: &str, recorded: Option<&str>) -> Result<Vec<String>> {
     let recorded = recorded.map(str::trim).filter(|s| !s.is_empty());
-    match session_resume(harness) {
+    let mut args = match session_resume(harness) {
         SessionResume::ChosenId { resume, .. } | SessionResume::RecordedId { resume } => {
             let id = recorded.ok_or_else(|| {
                 anyhow!(
@@ -24,13 +24,20 @@ pub fn resume_args(harness: &str, recorded: Option<&str>) -> Result<Vec<String>>
                      (seats spawned before resume support, or an agy seat whose hook never ran)"
                 )
             })?;
-            Ok(vec![resume.to_string(), bare_id(id).to_string()])
+            vec![resume.to_string(), bare_id(id).to_string()]
         }
-        SessionResume::SeatDirContinue { flag } => Ok(vec![flag.to_string()]),
+        SessionResume::SeatDirContinue { flag } => vec![flag.to_string()],
         SessionResume::Unsupported => {
             bail!("resume: harness {harness} cannot reopen a seat session")
         }
+    };
+    // Gate 39: the resume must rebuild the private-server launch spawn uses.
+    // Without it the TUI attaches to the background service — no session, no
+    // seat plugin — and exits at once with the quit banner.
+    if let Some(flag) = crate::harness_registry::standalone_arg(harness) {
+        args.insert(0, flag.to_string());
     }
+    Ok(args)
 }
 
 /// The full resume argv with an explicitly supplied crew-card path.
@@ -265,7 +272,8 @@ mod tests {
         );
         assert_eq!(
             resume_args("opencode", Some("ses-1-2-3")).unwrap(),
-            ["--session", "ses-1-2-3"]
+            ["--standalone", "--session", "ses-1-2-3"],
+            "gate 39: the resume must rebuild the private server, like spawn"
         );
         assert_eq!(resume_args("pi", None).unwrap(), ["--continue"]);
         assert_eq!(
@@ -293,8 +301,29 @@ mod tests {
         assert_eq!(pi[0], "--continue", "{pi:?}");
         assert_eq!(
             resume_launch_args("opencode", Some("ses")).unwrap(),
-            ["--session", "ses"]
+            ["--standalone", "--session", "ses"],
+            "gate 39: without its own server the resumed TUI attaches to the background service and exits"
         );
+    }
+
+    /// Gate 39: spawn gives every opencode seat a private server
+    /// (`--standalone`); the resume must rebuild the same topology, not
+    /// attach the TUI to the background service (which has neither the
+    /// session nor the seat's plugin config, so the TUI exits at once with
+    /// the quit banner).
+    #[test]
+    fn opencode_resume_rebuilds_its_private_server() {
+        for harness in ["opencode", "oc"] {
+            let args = resume_args(harness, Some("ses-9")).unwrap();
+            assert_eq!(
+                args[0], "--standalone",
+                "{harness} resume needs its own server"
+            );
+            assert_eq!(&args[1..], ["--session", "ses-9"]);
+        }
+        // Other harnesses are untouched: no invented server flag.
+        assert_eq!(resume_args("claude", Some("sid")).unwrap()[0], "--resume");
+        assert_eq!(resume_args("pi", None).unwrap()[0], "--continue");
     }
 
     #[test]
@@ -321,7 +350,8 @@ mod tests {
         );
         assert_eq!(
             resume_launch_args_with_card("opencode", Some("ses"), Some(card)).unwrap(),
-            ["--session", "ses"]
+            ["--standalone", "--session", "ses"],
+            "gate 39: the full launch rebuilds the private server too"
         );
     }
 

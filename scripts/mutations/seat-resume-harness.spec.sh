@@ -11,13 +11,14 @@ TEST_FILTER=(
     prune_keeps_dropped_pinned_rows_newest_per_pin
     a_pruned_seat_restores_into_the_live_registry_and_retire_forgets_it
     resume_all_brings_back_only_seats_that_can_reopen
+    opencode_resume_rebuilds_its_private_server
 )
 
 mutation "R1  agy resume keeps the hook's harness prefix" \
     file=src/seat_resume.rs \
     expect=each_supported_harness_reopens_its_own_way \
-    find='            Ok(vec![resume.to_string(), bare_id(id).to_string()])' \
-    replace='            Ok(vec![resume.to_string(), id.to_string()])'
+    find='            vec![resume.to_string(), bare_id(id).to_string()]' \
+    replace='            vec![resume.to_string(), id.to_string()]'
 
 mutation "R2  pi continues nothing" \
     file=src/harness_registry.rs \
@@ -66,3 +67,10 @@ mutation "R9  resume --all launches seats that cannot reopen" \
     expect=resume_all_brings_back_only_seats_that_can_reopen \
     find='            Err(e) => skipped.push((pin, format!("{e:#}"))),' \
     replace='            Err(_) => ready.push(pin),'
+
+mutation "R10  resume drops the private server" \
+    file=src/seat_resume.rs \
+    expect=opencode_resume_rebuilds_its_private_server \
+    find='        args.insert(0, flag.to_string());' \
+    replace='        let _ = flag;'
+

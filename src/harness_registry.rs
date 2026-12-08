@@ -196,6 +196,18 @@ pub fn session_resume(harness: &str) -> SessionResume {
     spec(&canonical(harness)).map_or(SessionResume::Unsupported, |s| s.session)
 }
 
+/// The server-ownership flag a harness launch must carry so the seat talks
+/// to its own server, never a shared background service. Gate 39: opencode
+/// loads plugins from the server env, so a resumed TUI without `--standalone`
+/// attaches to the background service — which has neither the session nor
+/// the seat's plugin config — and exits at once with the quit banner.
+/// Spawn and resume both launch through this: the drift that dropped the
+/// flag on resume is what gate 39 caught.
+#[must_use]
+pub fn standalone_arg(harness: &str) -> Option<&'static str> {
+    (canonical(harness) == "opencode").then_some("--standalone")
+}
+
 #[must_use]
 pub fn deprecated_for(harness: &str) -> Option<&'static str> {
     spec(&canonical(harness)).and_then(|s| s.deprecated_for)

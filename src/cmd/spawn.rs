@@ -2358,10 +2358,10 @@ pub(crate) fn mint_harness_session(kind: &str, args: &mut Vec<String>) -> Option
     else {
         return None;
     };
-    if crate::harness_registry::canonical(kind) == "opencode"
-        && !args.iter().any(|arg| arg == "--standalone")
+    if let Some(flag) = crate::harness_registry::standalone_arg(kind)
+        && !args.iter().any(|arg| arg == flag)
     {
-        args.insert(0, "--standalone".to_string());
+        args.insert(0, flag.to_string());
     }
     let id = if crate::harness_registry::canonical(kind) == "opencode" {
         opencode_session_id()
