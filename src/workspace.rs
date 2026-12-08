@@ -1465,7 +1465,10 @@ fn filter_prompts(model: &WorkspaceModel, cmds: Vec<Cmd>) -> (Vec<Cmd>, Vec<Held
             } => {
                 if prompt_allowed(model, &pin)
                     || (is_act_now_line(&line)
-                        && matches!(model.presence.get(&pin), Some(Presence::Busy { .. })))
+                        && matches!(
+                            model.presence.get(&pin),
+                            Some(Presence::Busy { .. }) | Some(Presence::Unknown) | None
+                        ))
                 {
                     keep.push(Cmd::Prompt {
                         pin,
@@ -4555,15 +4558,19 @@ mod presence_model_tests {
             },
         ];
         let (keep, held) = filter_prompts(&m, cmds);
-        assert_eq!(keep.len(), 2, "typed now: {keep:?}");
+        assert_eq!(keep.len(), 3, "typed now: {keep:?}");
         assert!(matches!(&keep[0], Cmd::Prompt { pin, .. } if pin == "I"));
         assert!(
             matches!(&keep[1], Cmd::Prompt { pin, .. } if pin == "B"),
             "busy+act-now breaks through: {keep:?}"
         );
+        assert!(
+            matches!(&keep[2], Cmd::Prompt { pin, .. } if pin == "Ghost"),
+            "unknown+act-now breaks through like busy (live S16 bd-0jaqn): {keep:?}"
+        );
         assert_eq!(
             held.len(),
-            3,
+            2,
             "held, never dropped: a filtered prompt used to become an audit row \
              and vanish (bd-0uzrq.8)"
         );
@@ -4572,7 +4579,6 @@ mod presence_model_tests {
             "a peer request waits for the prompt — it is not act-now (bd-0uzrq.13)"
         );
         assert_eq!(held[1].0, "B", "busy+routine is held for the queue");
-        assert_eq!(held[2].0, "Ghost", "unknown never prompts, even urgent");
     }
 
     #[test]

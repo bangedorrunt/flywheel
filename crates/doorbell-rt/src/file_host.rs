@@ -3057,8 +3057,10 @@ mod tests {
         );
     }
 
+    /// Live S16 (bd-0jaqn): an urgent wake for an unobserved (unknown
+    /// presence) pane rings now instead of digesting, like a busy pane.
     #[test]
-    fn unknown_presence_urgent_actually_digests() {
+    fn unknown_presence_urgent_rings_now() {
         let (mut host, _dir) = host_with_registry("t-unk", entries());
         host.refresh_index();
         host.tick(&BrainMsg::PlaneStatus {
@@ -3073,14 +3075,13 @@ mod tests {
         });
         assert!(
             fx.iter()
-                .any(|e| matches!(e, Effect::Audit { kind, .. } if kind == "prompt_filtered")),
-            "held wake stays audited: {fx:?}"
+                .any(|e| matches!(e, Effect::Prompt { pin, .. } if pin == "PinA")),
+            "an urgent wake preempts unknown presence: {fx:?}"
         );
         assert!(
-            fx.iter().any(
-                |e| matches!(e, Effect::Digest { pin, why, .. } if pin == "PinA" && !why.is_empty())
-            ),
-            "held wake must actually digest: {fx:?}"
+            !fx.iter()
+                .any(|e| matches!(e, Effect::Digest { pin, .. } if pin == "PinA")),
+            "it rings now instead of digesting: {fx:?}"
         );
         let _ = std::fs::remove_dir_all(_dir);
     }

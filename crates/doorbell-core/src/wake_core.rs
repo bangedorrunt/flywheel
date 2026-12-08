@@ -62,7 +62,9 @@ pub enum InjectGate {
 }
 
 /// Verdict + urgency -> decision. Idle always injects; Busy breaks through
-/// only for urgent lines; Dead/Unknown always digest with a reason.
+/// only for urgent lines, as does Unknown (an unobserved pane reads unknown
+/// while busy; live S16 seq 62/67 queued an urgent wake there instead of
+/// ringing it). Blocked never types; Dead always digests.
 // governed-by: bd-zawk
 pub fn inject_gate(verdict: PresenceVerdict, urgent: bool) -> InjectGate {
     match (verdict, urgent) {
@@ -78,7 +80,8 @@ pub fn inject_gate(verdict: PresenceVerdict, urgent: bool) -> InjectGate {
             InjectGate::Digest("blocked pane has no typing target; mail held for digest")
         }
         (PresenceVerdict::Dead, _) => InjectGate::Digest("dead presence held wake for digest"),
-        (PresenceVerdict::Unknown, _) => {
+        (PresenceVerdict::Unknown, true) => InjectGate::Inject,
+        (PresenceVerdict::Unknown, false) => {
             InjectGate::Digest("unknown presence held wake for digest")
         }
     }

@@ -2674,6 +2674,68 @@ mod tests {
         );
     }
 
+    /// Live S16 replay (bd-0jaqn): the host saw the busy seat as `unknown`
+    /// (seq 62), held the normal wake (seq 64-65, no ring), then queued the
+    /// urgent watch (seq 67) instead of ringing it. An urgent mail must
+    /// preempt an unknown pane exactly like a busy one: ring now, once,
+    /// with the same-mail inbox row staying silent.
+    #[test]
+    fn an_urgent_mail_watch_preempts_an_unknown_pane_with_a_held_normal_wake() {
+        let mut m = model_with("SaffronRidge");
+        m.statuses.insert("SaffronRidge".into(), "unknown".into());
+        let mail = |id: &str, mid: &str, importance: &str| {
+            serde_json::json!({
+                "kind": 9, "id": id, "pubkey": "b".repeat(64), "content": "",
+                "tags": [
+                    ["p", "SaffronRidge"], ["toron-kind", "mail-delivered"],
+                    ["importance", importance], ["mid", mid], ["ts_ms", "1796464054604"],
+                ],
+                "created_at": 1_796_464_054,
+            })
+            .to_string()
+        };
+        let (m, normal) = tick(
+            &m,
+            &DoorbellMsg::WatchNdjson {
+                line: mail(&"1".repeat(64), &"a".repeat(64), "normal"),
+            },
+        );
+        assert!(
+            !normal
+                .iter()
+                .any(|a| matches!(a, DoorbellAction::Prompt { .. })),
+            "a normal mail is held for an unknown pane: {normal:?}"
+        );
+        let (m, urgent) = tick(
+            &m,
+            &DoorbellMsg::WatchNdjson {
+                line: mail(&"2".repeat(64), &"b".repeat(64), "urgent"),
+            },
+        );
+        assert!(
+            urgent
+                .iter()
+                .any(|a| matches!(a, DoorbellAction::Prompt { pin, .. } if pin == "SaffronRidge")),
+            "an urgent mail preempts an unknown pane: {urgent:?}"
+        );
+        let (_m, again) = tick(
+            &m,
+            &DoorbellMsg::InboxRows {
+                pin: "SaffronRidge".into(),
+                rows: vec![serde_json::json!({
+                    "id": "b".repeat(64), "importance": "urgent", "subject": "s",
+                    "created_ts_us": 1_796_464_054_604_000_i64, "tags": [["mid", "b".repeat(64)]],
+                })],
+            },
+        );
+        assert!(
+            !again
+                .iter()
+                .any(|a| matches!(a, DoorbellAction::Prompt { .. })),
+            "the inbox row of the same mail does not ring again: {again:?}"
+        );
+    }
+
     /// Live S4: a job assigned to the captain's idle pin must ring (the
     /// decision row showed class Job, targets 1, no action, no audit).
     #[test]
@@ -3937,8 +3999,9 @@ mod tests {
             inject_gate_for_plane("working", false),
             InjectGate::Digest(_)
         ));
+        assert_eq!(inject_gate_for_plane("unknown", true), InjectGate::Inject);
         assert!(matches!(
-            inject_gate_for_plane("unknown", true),
+            inject_gate_for_plane("unknown", false),
             InjectGate::Digest(_)
         ));
         assert_eq!(inject_gate(PresenceVerdict::Busy, true), InjectGate::Inject);
