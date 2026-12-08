@@ -3692,6 +3692,10 @@ the panes may still be live in hc; `--no-verify` skips this check in scripts"
         Ok(m) => (Some(m), String::new()),
         Err(e) => (None, format!("{e:#}")),
     };
+    let launched: HashSet<String> = booted
+        .iter()
+        .map(|(pane_id, _, _)| pane_id.clone())
+        .collect();
     publish_presence_for_registry(
         presence_mail.as_ref(),
         &presence_mail_err,
@@ -3699,6 +3703,7 @@ the panes may still be live in hc; `--no-verify` skips this check in scripts"
         project,
         &registry,
         live.as_ref(),
+        &launched,
     );
 
     if !opts.join_channels.is_empty() {
@@ -4581,6 +4586,10 @@ pub(crate) fn cmd_spawn_rex(
         Ok(m) => (Some(m), String::new()),
         Err(e) => (None, format!("{e:#}")),
     };
+    let launched: HashSet<String> = booted
+        .iter()
+        .map(|(pane_id, _, _)| pane_id.clone())
+        .collect();
     publish_presence_for_registry(
         presence_mail.as_ref(),
         &presence_mail_err,
@@ -4588,6 +4597,7 @@ pub(crate) fn cmd_spawn_rex(
         project,
         &registry,
         live.as_ref(),
+        &launched,
     );
 
     if !opts.join_channels.is_empty() {

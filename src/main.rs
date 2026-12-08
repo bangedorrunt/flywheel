@@ -12367,20 +12367,24 @@ fn arrival_triple(cfg: &Config, project: &str, pin: &str) {
 }
 
 /// Pins that may be published `working`: registry entries with a mail
-/// identity whose pane is in the live set (bd-qb3yw). The live set is the
-/// plane's current pane list; entries for dead panes are skipped, never
-/// marked — toron presence has no offline state (only
-/// idle|working|blocked|done), and stale rows expire via the 60s read TTL.
-/// When the plane is unreadable (`None`), fail open and publish for all,
-/// matching the registry merge philosophy (bd-8hyom).
+/// identity for a pane this spawn launched or adopted, or — when the plane
+/// is readable — for a pane confirmed live (bd-qb3yw). Entries for dead
+/// panes are skipped, never marked — toron presence has no offline state
+/// (only idle|working|blocked|done), and stale rows expire via the 60s read
+/// TTL. When the plane is unreadable (`None`), only launched/adopted panes
+/// publish; older rows lapse on their TTL instead of being marked working.
 fn presence_working_set<'a>(
     registry: &'a [state::SpawnEntry],
     live: Option<&std::collections::HashSet<String>>,
+    launched: &std::collections::HashSet<String>,
 ) -> Vec<&'a state::SpawnEntry> {
     registry
         .iter()
         .filter(|e| e.mail_identity.is_some())
-        .filter(|e| live.as_ref().is_none_or(|set| set.contains(&e.pane_id)))
+        .filter(|e| {
+            launched.contains(&e.pane_id)
+                || live.as_ref().is_some_and(|set| set.contains(&e.pane_id))
+        })
         .collect()
 }
 
@@ -12392,6 +12396,10 @@ mod presence_working_set_tests {
         state::SpawnEntry::with_mail_identity(pane, pin, pin)
     }
 
+    fn launched(panes: &[&str]) -> std::collections::HashSet<String> {
+        panes.iter().map(|p| p.to_string()).collect()
+    }
+
     /// bd-qb3yw: a roster holding gone pins must not mark them working —
     /// only the pin in a live pane gets presence.
     #[test]
@@ -12399,23 +12407,43 @@ mod presence_working_set_tests {
         let registry = vec![entry("pane-live", "LivePin"), entry("pane-gone", "DeadPin")];
         let live: std::collections::HashSet<String> =
             ["pane-live".to_string()].into_iter().collect();
-        let pins: Vec<&str> = presence_working_set(&registry, Some(&live))
-            .iter()
-            .filter_map(|e| e.mail_identity.as_deref())
-            .collect();
+        let pins: Vec<&str> =
+            presence_working_set(&registry, Some(&live), &launched(&["pane-live"]))
+                .iter()
+                .filter_map(|e| e.mail_identity.as_deref())
+                .collect();
         assert_eq!(pins, vec!["LivePin"], "dead panes get no working presence");
     }
 
-    /// Fail open: an unreadable plane keeps the old behavior (publish all)
-    /// instead of silently dropping the fresh fleet's heartbeats.
+    /// Fail closed on an unreadable plane: only launched seats publish.
+    /// Older registry pins get nothing and lapse on their TTL (bd-qb3yw
+    /// follow-up — fail-open marked every dead pin working).
     #[test]
-    fn unreadable_plane_publishes_for_all() {
-        let registry = vec![entry("pane-a", "PinA"), entry("pane-b", "PinB")];
-        let pins: Vec<&str> = presence_working_set(&registry, None)
+    fn unreadable_plane_publishes_only_launched() {
+        let registry = vec![
+            entry("pane-fresh", "FreshPin"),
+            entry("pane-stale", "StalePin"),
+        ];
+        let pins: Vec<&str> = presence_working_set(&registry, None, &launched(&["pane-fresh"]))
             .iter()
             .filter_map(|e| e.mail_identity.as_deref())
             .collect();
-        assert_eq!(pins, vec!["PinA", "PinB"]);
+        assert_eq!(pins, vec!["FreshPin"]);
+    }
+
+    /// Adopted live seats publish without being relaunched: a pin whose pane
+    /// is confirmed live gets working even when this spawn did not launch it.
+    #[test]
+    fn adopted_live_pins_publish_without_relaunch() {
+        let registry = vec![entry("pane-adopted", "AdoptedPin")];
+        let live: std::collections::HashSet<String> =
+            ["pane-adopted".to_string()].into_iter().collect();
+        let pins: Vec<&str> =
+            presence_working_set(&registry, Some(&live), &launched(&["pane-other"]))
+                .iter()
+                .filter_map(|e| e.mail_identity.as_deref())
+                .collect();
+        assert_eq!(pins, vec!["AdoptedPin"]);
     }
 
     /// Unpinned rows never publish, live pane or not.
@@ -12425,10 +12453,11 @@ mod presence_working_set_tests {
         registry.push(state::SpawnEntry::legacy("pane-live", "legacy"));
         let live: std::collections::HashSet<String> =
             ["pane-live".to_string()].into_iter().collect();
-        let pins: Vec<&str> = presence_working_set(&registry, Some(&live))
-            .iter()
-            .filter_map(|e| e.mail_identity.as_deref())
-            .collect();
+        let pins: Vec<&str> =
+            presence_working_set(&registry, Some(&live), &launched(&["pane-live"]))
+                .iter()
+                .filter_map(|e| e.mail_identity.as_deref())
+                .collect();
         assert_eq!(pins, vec!["LivePin"]);
     }
 }
@@ -12438,10 +12467,12 @@ mod presence_working_set_tests {
 /// `toron presence publish` subprocess (retry-3 on unknown-agent while a
 /// concurrent registration lands, warn-and-record otherwise). A mail-build
 /// failure reads like the old spawn failure, per pin.
-/// Only pins in `live` panes get `working` (bd-qb3yw) — stale rows the merge
-/// kept fail-open are skipped, never marked, and their 60s-TTL heartbeats
-/// age out on their own. `None` (unreadable plane) fails open: publish for
-/// all, matching the merge philosophy.
+/// Only launched/adopted panes, or live-confirmed older pins, get `working`
+/// (bd-qb3yw) — stale rows the merge kept fail-open are skipped, never
+/// marked, and their 60s-TTL heartbeats age out on their own. There is no
+/// offline state to mark them with, and `None` (unreadable plane) no longer
+/// publishes the whole roster: launched panes still publish, older pins wait
+/// out their TTL.
 fn publish_presence_for_registry(
     mail: Option<&crate::mail::Mail>,
     mail_err: &str,
@@ -12449,8 +12480,9 @@ fn publish_presence_for_registry(
     project: &str,
     registry: &[state::SpawnEntry],
     live: Option<&std::collections::HashSet<String>>,
+    launched: &std::collections::HashSet<String>,
 ) {
-    let targets = presence_working_set(registry, live);
+    let targets = presence_working_set(registry, live, launched);
     let skipped = registry
         .iter()
         .filter(|e| e.mail_identity.is_some())
