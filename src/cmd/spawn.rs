@@ -2216,6 +2216,11 @@ fn uses_pi_settings(kind: &str) -> bool {
 /// pinned plugin's name. Claude keys plugins by name, so an enabled marketplace
 /// copy plus `--plugin-dir` can shadow the pinned copy or double-deliver. Read
 /// only; the operator removes the entry, flywheel never edits global config.
+///
+/// Exception: our own global registration (`mcp-events@flywheel` backed by
+/// our marketplace at the install root) never clashes — but only once the
+/// global-plugins flag is on, since step 3 removes per-seat injection at the
+/// same time. With the flag off, an ours-looking entry is still refused.
 fn claude_plugin_clash_for_kind(kind: &str) -> Result<(), String> {
     use crate::harness_registry::{EventsClient, EventsPlugin};
     if !matches!(
@@ -2244,8 +2249,23 @@ fn claude_plugin_clash_for_kind(kind: &str) -> Result<(), String> {
     else {
         return Ok(());
     };
+    let data_home = std::env::var("XDG_DATA_HOME")
+        .ok()
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| {
+            std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".local/share")
+        });
+    let install_root = crate::harness_registry::claude_plugin_path(&data_home);
+    let global_on = std::env::var("FLYWHEEL_MCP_GLOBAL_PLUGINS").is_ok_and(|v| v == "1");
     for name in enabled.keys() {
         if name == "mcp-events" || name.starts_with("mcp-events@") {
+            if global_on
+                && name == crate::cmd::integration_all::CLAUDE_PLUGIN_ID
+                && own_marketplace_points_at(&doc, &install_root)
+            {
+                continue;
+            }
             return Err(format!(
                 "claude seat: enabled plugin {name} in {} clashes with the pinned mcp-events plugin; remove it from enabledPlugins (or disable it) before spawning",
                 settings_path.display()
@@ -2253,6 +2273,17 @@ fn claude_plugin_clash_for_kind(kind: &str) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// True when settings.json declares our marketplace pointing at our install
+/// root: the entry is ours, not a foreign copy squatting the name.
+fn own_marketplace_points_at(doc: &serde_json::Value, install_root: &std::path::Path) -> bool {
+    doc.get("extraKnownMarketplaces")
+        .and_then(|v| v.get(crate::cmd::integration_all::CLAUDE_MARKETPLACE))
+        .and_then(|v| v.get("source"))
+        .and_then(|v| v.get("path"))
+        .and_then(|v| v.as_str())
+        .is_some_and(|p| std::path::Path::new(p.trim_end_matches('/')) == install_root)
 }
 
 /// One preparation step for BOTH spawn paths: mint the per-pin token, then
@@ -10860,7 +10891,7 @@ mod prepare_seat_events_tests {
             state_dir: state_dir.to_path_buf(),
             data_home: PathBuf::from("/data"),
             toron_mcp_url: "http://127.0.0.1:18080/mcp".to_string(),
-            opencode_plugin_package: "/data/flywheel/plugins/opencode-mcp-events".to_string(),
+            opencode_plugin_package: "/data/mcp-events/opencode".to_string(),
             pi_operator_settings: Some(Ok(serde_json::json!({
                 "model": "seat-model",
                 "packages": ["npm:@sanity-labs/pi-mcp-events"],
@@ -10962,6 +10993,47 @@ mod prepare_seat_events_tests {
     }
 
     #[test]
+    fn claude_seat_accepts_our_global_registration_but_still_refuses_strangers() {
+        let _g = crate::config::lock_env();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path().join("home");
+        std::fs::create_dir_all(home.join(".claude")).expect("claude dir");
+        // Our global registration: same marketplace name the installer writes,
+        // pointed at this test's data home. A foreign entry with our prefix
+        // but a different marketplace is still a clash.
+        let ours = |path: &str| {
+            format!(
+                r#"{{"enabledPlugins":{{"mcp-events@flywheel":true}},"extraKnownMarketplaces":{{"flywheel":{{"source":{{"source":"directory","path":"{path}"}}}}}}}}"#
+            )
+        };
+        let install = format!("{}/.local/share/mcp-events/claude", home.display());
+        std::fs::create_dir_all(&install).expect("install root");
+        unsafe {
+            std::env::set_var("HOME", &home);
+            std::env::remove_var("CLAUDE_CONFIG_DIR");
+            std::env::set_var("XDG_DATA_HOME", home.join(".local/share"));
+            std::env::set_var("FLYWHEEL_MCP_GLOBAL_PLUGINS", "1");
+        }
+        std::fs::write(home.join(".claude/settings.json"), ours(&install)).expect("settings");
+        assert!(
+            super::claude_plugin_clash_for_kind("claude").is_ok(),
+            "our own global registration is not a clash"
+        );
+        std::fs::write(
+            home.join(".claude/settings.json"),
+            ours("/data/elsewhere/mcp-events/claude"),
+        )
+        .expect("settings");
+        assert!(
+            super::claude_plugin_clash_for_kind("claude").is_err(),
+            "a foreign marketplace squatting our name still clashes"
+        );
+        unsafe {
+            std::env::remove_var("FLYWHEEL_MCP_GLOBAL_PLUGINS");
+        }
+    }
+
+    #[test]
     fn prepare_seat_events_plans_all_four_plugin_shapes_pure() {
         let state = PathBuf::from("/state");
         let expected_token = crate::events_tokens::token_path(&state, "proj", "SeatOne");
@@ -10996,8 +11068,12 @@ mod prepare_seat_events_tests {
             },
             "the seat pin rides along for channel hints: {oc:?}"
         );
-        assert_eq!(package, "/data/flywheel/plugins/opencode-mcp-events");
+        assert_eq!(package, "/data/mcp-events/opencode");
         assert_eq!(options["payload"], "full");
+        assert_eq!(
+            options["stateDir"], "/state/mcp-events/proj/SeatOne/state",
+            "the opencode seat always pins an explicit per-seat state dir, so an operator session in the same repo never resumes seat watches from the cwd-keyed default dir"
+        );
         assert_eq!(options["servers"]["toron"]["transport"], "http");
         assert_eq!(
             options["servers"]["toron"]["url"],
@@ -11070,7 +11146,7 @@ mod prepare_seat_events_tests {
             &state,
             "SeatOne",
             EventsClient::Plugin(EventsPlugin::ClaudePlugin {
-                plugin_rel_dir: "flywheel/plugins/claude-mcp-events",
+                plugin_rel_dir: "mcp-events/claude",
             }),
         ));
         assert!(cc.contains(&SeatEventsEffect::SetEnv {
@@ -11140,7 +11216,7 @@ mod prepare_seat_events_tests {
             pi.iter().any(|e| matches!(
                 e,
                 SeatEventsEffect::WritePiSeatSettings { plugin, .. }
-                    if plugin == &PathBuf::from("/data/flywheel/extensions/pi-mcp-events")
+                    if plugin == &PathBuf::from("/data/mcp-events/pi")
             )),
             "pi seat settings must name the pinned install: {pi:?}"
         );
@@ -11266,7 +11342,7 @@ mod prepare_seat_events_tests {
                 &state,
                 "CcSeat",
                 EventsClient::Plugin(EventsPlugin::ClaudePlugin {
-                    plugin_rel_dir: "flywheel/plugins/claude-mcp-events",
+                    plugin_rel_dir: "mcp-events/claude",
                 }),
             ),
             now_us,
@@ -11545,7 +11621,7 @@ mod prepare_seat_events_tests {
             .find(|p| {
                 p["package"]
                     .as_str()
-                    .is_some_and(|s| s.ends_with("opencode-mcp-events"))
+                    .is_some_and(|s| s.ends_with("mcp-events/opencode"))
             })
             .expect("opencode-mcp-events plugin entry");
         // bd-34y2b: opencode resolves a bare path as an npm spec and silently

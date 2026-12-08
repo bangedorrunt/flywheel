@@ -105,8 +105,8 @@ set -e
 [ ! -e "$T2_HOME/.gemini" ] \
   || fail "T2: build reached the sentinel HOME: $(find "$T2_HOME" -mindepth 1)"
 [ "$(cat "$T2_HOME/canary.txt")" = "live canary" ] || fail "T2: canary disturbed"
-for rel in flywheel/plugins/claude-mcp-events flywheel/extensions/pi-mcp-events \
-           flywheel/plugins/opencode-mcp-events flywheel/plugins/agy-mcp-events; do
+for rel in mcp-events/claude mcp-events/pi \
+           mcp-events/opencode mcp-events/agy; do
   [ "$(cat "$T2_DATA/$rel/dist/REVISION")" = "$PIN" ] \
     || fail "T2: $rel not stamped @ $PIN"
 done
@@ -129,10 +129,10 @@ printf '// tokenFile MCP_EVENTS_DELIVERY_LOG hooks old\n' \
 printf 'stale-rev\n' >"$T4_HOME/.gemini/config/plugins/mcp-events/dist/REVISION"
 mkdir -p "$T4_HOME/.gemini/config/plugins/mcp-events.backup.20200101000000/dist"
 printf 'junk\n' >"$T4_HOME/.gemini/config/plugins/mcp-events.backup.20200101000000/dist/junk.js"
-mkdir -p "$T4_DATA/flywheel/plugins/agy-mcp-events/dist"
+mkdir -p "$T4_DATA/mcp-events/agy/dist"
 printf '// tokenFile MCP_EVENTS_DELIVERY_LOG hooks new\n' \
-  >"$T4_DATA/flywheel/plugins/agy-mcp-events/dist/bundle.js"
-printf '%s\n' "$PIN" >"$T4_DATA/flywheel/plugins/agy-mcp-events/dist/REVISION"
+  >"$T4_DATA/mcp-events/agy/dist/bundle.js"
+printf '%s\n' "$PIN" >"$T4_DATA/mcp-events/agy/dist/REVISION"
 SYNC_OUT="$(env HOME="$T4_HOME" XDG_STATE_HOME="$T4_STATE" PATH="$SHIM_PATH" \
   bash "$PINS" sync-home "$T4_DATA" 2>&1)" \
   || fail "T4: sync-home failed: $SYNC_OUT"
@@ -148,11 +148,15 @@ pass "T4: sync-home replaces the live copy and keeps the old one"
 
 make_good_prebuilt() { # dest — canonical layout with both hooks
   local dest="$1" rel
-  for rel in flywheel/plugins/claude-mcp-events flywheel/extensions/pi-mcp-events \
-             flywheel/plugins/opencode-mcp-events flywheel/plugins/agy-mcp-events; do
+  for rel in mcp-events/claude mcp-events/pi \
+             mcp-events/opencode mcp-events/agy; do
     mkdir -p "$dest/$rel/dist"
     printf '// tokenFile MCP_EVENTS_DELIVERY_LOG hooks\n' >"$dest/$rel/dist/index.js"
   done
+  # The installer owns the marketplace manifest next to the pinned build.
+  mkdir -p "$dest/mcp-events/claude/.claude-plugin"
+  printf '%s' '{"name":"flywheel","owner":{"name":"flywheel"},"plugins":[{"name":"mcp-events","source":"."}]}' \
+    >"$dest/mcp-events/claude/.claude-plugin/marketplace.json"
   make_layout_probes "$dest" good
 }
 
@@ -163,10 +167,10 @@ make_good_prebuilt() { # dest — canonical layout with both hooks
 make_layout_probes() { # dest mode — good|bad
   local dest="$1" mode="$2" sub
   sub="$([ "$mode" = good ] && printf '' || printf '/state')"
-  mkdir -p "$dest/flywheel/extensions/pi-mcp-events/dist"
+  mkdir -p "$dest/mcp-events/pi/dist"
   # Stub of the bundled extension entry: default export wires session_start,
   # which boots the store the way the real extension does.
-  cat >"$dest/flywheel/extensions/pi-mcp-events/dist/extension.js" <<STUB
+  cat >"$dest/mcp-events/pi/dist/extension.js" <<STUB
 import {mkdirSync, writeFileSync} from 'node:fs';
 import {dirname, join, resolve} from 'node:path';
 export default function stubPiExtension(pi) {
@@ -183,8 +187,8 @@ export default function stubPiExtension(pi) {
   pi.on('session_shutdown', async () => {});
 }
 STUB
-  mkdir -p "$dest/flywheel/plugins/claude-mcp-events/dist"
-  cat >"$dest/flywheel/plugins/claude-mcp-events/dist/state-probe.mjs" <<STUB
+  mkdir -p "$dest/mcp-events/claude/dist"
+  cat >"$dest/mcp-events/claude/dist/state-probe.mjs" <<STUB
 import {dirname, resolve} from 'node:path';
 import {mkdirSync, writeFileSync} from 'node:fs';
 import {join} from 'node:path';
@@ -206,8 +210,8 @@ export class SessionState {
   }
 }
 STUB
-  mkdir -p "$dest/flywheel/plugins/opencode-mcp-events/dist"
-  cat >"$dest/flywheel/plugins/opencode-mcp-events/dist/testing.js" <<STUB
+  mkdir -p "$dest/mcp-events/opencode/dist"
+  cat >"$dest/mcp-events/opencode/dist/testing.js" <<STUB
 import {dirname, resolve} from 'node:path';
 import {mkdirSync, writeFileSync} from 'node:fs';
 import {join} from 'node:path';
@@ -228,9 +232,9 @@ export class WatchManager {
   }
 }
 STUB
-  mkdir -p "$dest/flywheel/plugins/agy-mcp-events/dist"
-  printf '// tokenFile MCP_EVENTS_DELIVERY_LOG hooks\n' >"$dest/flywheel/plugins/agy-mcp-events/dist/bundle.js"
-  cat >"$dest/flywheel/plugins/agy-mcp-events/dist/bridge.mjs" <<STUB
+  mkdir -p "$dest/mcp-events/agy/dist"
+  printf '// tokenFile MCP_EVENTS_DELIVERY_LOG hooks\n' >"$dest/mcp-events/agy/dist/bundle.js"
+  cat >"$dest/mcp-events/agy/dist/bridge.mjs" <<STUB
 import {mkdirSync, writeFileSync} from 'node:fs';
 import {join} from 'node:path';
 let buf = '';
@@ -274,7 +278,7 @@ case "$T5_OUT" in
 esac
 [ -f "$T5_HOME/.gemini/config/plugins/mcp-events/dist/index.js" ] \
   || fail "T5: live agy copy not synced"
-[ "$(cat "$T5_DATA/flywheel/plugins/agy-mcp-events/dist/REVISION")" = "$PIN" ] \
+[ "$(cat "$T5_DATA/mcp-events/agy/dist/REVISION")" = "$PIN" ] \
   || fail "T5: data-home agy not stamped"
 pass "T5: sandboxed install syncs the live copy and stays in the sandbox"
 
@@ -286,6 +290,9 @@ make_install_env() { # home data state tag — fake cargo + deny-shims + stub so
   local home="$1" data="$2" state="$3" tag="$4"
   mkdir -p "$home" "$data" "$state" "$TMP/$tag-fakeshim" "$TMP/$tag-src"
   printf '[package]\nname = "stub"\nversion = "0.0.0"\n' >"$TMP/$tag-src/Cargo.toml"
+  mkdir -p "$TMP/$tag-src/scripts"
+  printf '#!/bin/sh\nexit 0\n' >"$TMP/$tag-src/scripts/flywheel-captain-guard"
+  chmod +x "$TMP/$tag-src/scripts/flywheel-captain-guard"
   cat >"$TMP/$tag-fakeshim/cargo" <<STUB
 #!/bin/sh
 printf 'cargo %s\n' "\$*" >>"$TMP/$tag-cargo.log"
@@ -356,7 +363,7 @@ T8_HOME="$TMP/t8-home"; T8_DATA="$TMP/t8-data"; T8_STATE="$TMP/t8-state"
 make_install_env "$T8_HOME" "$T8_DATA" "$T8_STATE" t8
 make_good_prebuilt "$TMP/t8-prebuilt"
 printf '// tokenFile only, no delivery hook\n' \
-  >"$TMP/t8-prebuilt/flywheel/plugins/opencode-mcp-events/dist/index.js"
+  >"$TMP/t8-prebuilt/mcp-events/opencode/dist/index.js"
 T8_OUT="$(run_install "$T8_HOME" "$T8_DATA" "$T8_STATE" t8 "$TMP/t8-prebuilt")"
 T8_RC="$(printf '%s\n' "$T8_OUT" | sed -n 's/^rc=//p')"
 [ "$T8_RC" != "0" ] || fail "T8: broken plugins installed rc 0"
@@ -369,8 +376,8 @@ pass "T8: broken plugins fail the install with the live stack untouched"
 # store): the check fails naming the mismatch instead of passing silently.
 stamp_pin() { # data — REVISION at the pin for every adapter (as install would)
   local data="$1" rel
-  for rel in flywheel/plugins/claude-mcp-events flywheel/extensions/pi-mcp-events \
-             flywheel/plugins/opencode-mcp-events flywheel/plugins/agy-mcp-events; do
+  for rel in mcp-events/claude mcp-events/pi \
+             mcp-events/opencode mcp-events/agy; do
     printf '%s\n' "$PIN" >"$data/$rel/dist/REVISION"
   done
 }

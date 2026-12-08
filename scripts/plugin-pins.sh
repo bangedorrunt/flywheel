@@ -29,6 +29,17 @@ adapter_build_src() { # name -> subdir inside the archive
 
 ADAPTER_NAMES="claude-mcp-events pi-mcp-events opencode-mcp-events agy-mcp-events"
 
+# Adapter name -> short install dir name under the mcp-events root.
+adapter_short() { # name -> dirname
+  case "$1" in
+    claude-mcp-events) printf 'claude\n' ;;
+    pi-mcp-events) printf 'pi\n' ;;
+    opencode-mcp-events) printf 'opencode\n' ;;
+    agy-mcp-events) printf 'agy\n' ;;
+    *) echo "plugin-pins: unknown adapter $1" >&2; return 2 ;;
+  esac
+}
+
 require_lockfile() { # archive dir — npm ci needs the committed lockfile
   [ -f "$1/package-lock.json" ] || {
     echo "plugin-pins: archive has no package-lock.json: $1" >&2
@@ -53,21 +64,33 @@ plugin_pin() { # name -> rev (all adapters share monorepo rev)
 }
 
 plugin_install_path() { # root name -> absolute-ish path
-  local root="$1" name="$2"
-  case "$name" in
-    claude-mcp-events) printf '%s/flywheel/plugins/claude-mcp-events\n' "$root" ;;
-    pi-mcp-events) printf '%s/flywheel/extensions/pi-mcp-events\n' "$root" ;;
-    opencode-mcp-events) printf '%s/flywheel/plugins/opencode-mcp-events\n' "$root" ;;
-    # A plain data-home path like the other three adapters (never a dotdir,
-    # never HOME): a sandboxed build stays inside the data home. stack.sh
-    # install syncs this copy to the live ~/.gemini load path (sync_agy_to_home).
-    agy-mcp-events) printf '%s/flywheel/plugins/agy-mcp-events\n' "$root" ;;
-    *) echo "plugin-pins: unknown plugin $name" >&2; return 2 ;;
-  esac
+  local root="$1" name="$2" short
+  short="$(adapter_short "$name")" || return 2
+  printf '%s/mcp-events/%s\n' "$root" "$short"
 }
 
 backup_root() { # one place for agy backups and retired legacy installs
   printf '%s/flywheel/plugin-backups' "${XDG_STATE_HOME:-$HOME/.local/state}"
+}
+
+# bd-k6cfk: the install root moved from flywheel/plugins|extensions to a
+# single mcp-events/ root owned by mcp-events. Move the old copies aside
+# (never delete): a stale loadable copy would shadow the new install or
+# double-deliver behind the events door.
+relocate_old_installs() { # root — move pre-unification installs out of the load paths; never delete
+  local root="$1" old dest stamp
+  for old in \
+    "$root/flywheel/plugins/claude-mcp-events" \
+    "$root/flywheel/plugins/opencode-mcp-events" \
+    "$root/flywheel/plugins/agy-mcp-events" \
+    "$root/flywheel/extensions/pi-mcp-events"; do
+    [ -d "$old" ] || continue
+    stamp="$(date +%Y%m%d%H%M%S)-$$"
+    dest="$(backup_root)/mcp-events/$stamp/$(basename "$old")"
+    mkdir -p "${dest%/*}"
+    mv "$old" "$dest"
+    echo "plugin-pins: moved stale pre-unification install $old to $dest"
+  done
 }
 
 relocate_agy_backups() { # root — move stale copies OUT of the data-home plugins dir; never delete
@@ -104,6 +127,19 @@ move_agy_plugin_aside() { # one backup path for BOTH install paths
   mkdir -p "${backup%/*}"
   mv "$dest" "$backup"
   echo "plugin-pins: moved aside $dest to $backup"
+}
+
+# The install root doubles as the local Claude marketplace: this manifest
+# names the bundled plugin so `claude` resolves mcp-events from the pinned
+# copy. Installer-owned metadata like the REVISION stamp (the adapter build
+# itself never carries it).
+write_claude_marketplace() { # dest — install root of the claude adapter
+  local dest="$1" dir
+  dir="$dest/.claude-plugin"
+  mkdir -p "$dir"
+  cat > "$dir/marketplace.json" <<'EOF'
+{"name":"flywheel","owner":{"name":"flywheel"},"plugins":[{"name":"mcp-events","source":"."}]}
+EOF
 }
 
 stamp_plugin_revision() { # dest rev — the installer owns the rev stamp for all paths
@@ -150,6 +186,7 @@ install_prebuilt_plugins() { # src-root -> install-root (no git, no npm)
   mkdir -p "$root"
   relocate_legacy "$root"
   relocate_agy_backups "$root"
+  relocate_old_installs "$root"
   if [ "$src" != "$root" ]; then
     move_agy_plugin_aside "$(plugin_install_path "$root" agy-mcp-events)"
     cp -R "$src/." "$root/"
@@ -163,6 +200,7 @@ install_prebuilt_plugins() { # src-root -> install-root (no git, no npm)
       rmdir -p "$root/.gemini/config/plugins" 2>/dev/null || true
     fi
   fi
+  write_claude_marketplace "$(plugin_install_path "$root" claude-mcp-events)"
   stamp_installed_revisions "$root"
   check_plugin_pins_data "$root"
 }
@@ -173,6 +211,7 @@ build_plugin_pins() { # root
   mkdir -p "$root"
   relocate_legacy "$root"
   relocate_agy_backups "$root"
+  relocate_old_installs "$root"
   rev="$(mcp_events_pin)"
   repo="$REAL_ROOT/../mcp-events"
   git -C "$repo" cat-file -e "$rev^{commit}" 2>/dev/null || {
@@ -208,6 +247,7 @@ build_plugin_pins() { # root
     rm -rf "$dest"
     cp -R "$src" "$dest"
   done
+  write_claude_marketplace "$(plugin_install_path "$root" claude-mcp-events)"
   stamp_installed_revisions "$root"
   # Data-home only: the live ~/.gemini comparison runs after sync-home in
   # do_plugins, never inside build, so a stale live copy cannot fail the
@@ -216,7 +256,7 @@ build_plugin_pins() { # root
 }
 
 check_plugin_pins_data() { # root — every data-home copy must have both hooks in its bundle
-  local root="$1" name dest plugins backup legacy rev pin loaded
+  local root="$1" name dest plugins backup legacy rev pin loaded old
   rev="$(mcp_events_pin)"
   for name in $ADAPTER_NAMES; do
     pin="$rev"
@@ -237,6 +277,12 @@ check_plugin_pins_data() { # root — every data-home copy must have both hooks 
     fi
     echo "plugin-pins: $name loads from $dest @ $pin"
   done
+  # The claude install doubles as a local marketplace; the manifest names the
+  # bundled plugin so `claude` resolves it from the pinned copy.
+  if [ ! -f "$root/mcp-events/claude/.claude-plugin/marketplace.json" ]; then
+    echo "plugin-pins: claude install has no marketplace manifest (reinstall)" >&2
+    return 1
+  fi
   plugins="$root/flywheel/plugins"
   for backup in "$plugins"/agy-mcp-events.backup.*; do
     [ -e "$backup" ] || continue
@@ -247,6 +293,14 @@ check_plugin_pins_data() { # root — every data-home copy must have both hooks 
                 "$root/flywheel/extensions/pi-flywheel-events"; do
     [ -d "$legacy" ] || continue
     echo "plugin-pins: stale legacy install still loadable: $legacy" >&2
+    return 1
+  done
+  for old in "$root/flywheel/plugins/claude-mcp-events" \
+             "$root/flywheel/plugins/opencode-mcp-events" \
+             "$root/flywheel/plugins/agy-mcp-events" \
+             "$root/flywheel/extensions/pi-mcp-events"; do
+    [ -d "$old" ] || continue
+    echo "plugin-pins: stale pre-unification install still loadable: $old (run relocate)" >&2
     return 1
   done
   echo "plugin-pins: backups and retired installs live outside the load paths"
@@ -298,7 +352,7 @@ if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
     check) shift; check_plugin_pins "${1:?usage: plugin-pins.sh check <data-home>}" ;;
     lockfile) shift; require_lockfile "${1:?usage: plugin-pins.sh lockfile <archive-dir>}" ;;
     prebuilt-install) shift; install_prebuilt_plugins "$1" "${2:?usage: plugin-pins.sh prebuilt-install <src> <root>}" ;;
-    relocate) shift; relocate_legacy "${1:?usage: plugin-pins.sh relocate <data-home>}"; relocate_agy_backups "$1" ;;
+    relocate) shift; relocate_legacy "${1:?usage: plugin-pins.sh relocate <data-home>}"; relocate_agy_backups "$1"; relocate_old_installs "$1" ;;
     aside) shift; move_agy_plugin_aside "${1:?usage: plugin-pins.sh aside <dest>}" ;;
     stamp) shift; stamp_installed_revisions "${1:?usage: plugin-pins.sh stamp <data-home>}" ;;
     sync-home) shift; sync_agy_to_home "${1:?usage: plugin-pins.sh sync-home <data-home>}" ;;

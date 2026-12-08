@@ -351,10 +351,10 @@ async function checkAgy(dest) {
 }
 
 const installs = {
-  'pi-mcp-events': join(root, 'flywheel', 'extensions', 'pi-mcp-events'),
-  'claude-mcp-events': join(root, 'flywheel', 'plugins', 'claude-mcp-events'),
-  'opencode-mcp-events': join(root, 'flywheel', 'plugins', 'opencode-mcp-events'),
-  'agy-mcp-events': join(root, 'flywheel', 'plugins', 'agy-mcp-events'),
+  'pi-mcp-events': join(root, 'mcp-events', 'pi'),
+  'claude-mcp-events': join(root, 'mcp-events', 'claude'),
+  'opencode-mcp-events': join(root, 'mcp-events', 'opencode'),
+  'agy-mcp-events': join(root, 'mcp-events', 'agy'),
 };
 
 for (const [name, dest] of Object.entries(installs)) {

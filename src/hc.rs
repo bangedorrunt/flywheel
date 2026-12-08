@@ -2996,11 +2996,9 @@ mod pi_plugin_pin_tests {
                 "path:/global/other",
             ],
         });
-        let settings = super::pi_seat_settings(
-            &operator,
-            std::path::Path::new("/data/flywheel/extensions/pi-mcp-events"),
-        )
-        .expect("settings");
+        let settings =
+            super::pi_seat_settings(&operator, std::path::Path::new("/data/mcp-events/pi"))
+                .expect("settings");
         assert_eq!(settings["model"], "keep-me");
         let packages = settings["packages"].as_array().expect("packages array");
         let text: Vec<&str> = packages.iter().filter_map(|p| p.as_str()).collect();
@@ -3010,9 +3008,9 @@ mod pi_plugin_pin_tests {
                 .any(|p| p.starts_with("npm:@sanity-labs/pi-mcp-events")),
             "the seat copy must not inherit the npm package: {text:?}"
         );
-        assert!(text.contains(&"/data/flywheel/extensions/pi-mcp-events"));
+        assert!(text.contains(&"/data/mcp-events/pi"));
         assert!(
-            !text.contains(&"path:/data/flywheel/extensions/pi-mcp-events"),
+            !text.contains(&"path:/data/mcp-events/pi"),
             "pi must load the pinned package from a plain path: {text:?}"
         );
         assert!(

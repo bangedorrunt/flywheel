@@ -458,7 +458,9 @@ pub fn is_pi_style_events(name: &str) -> bool {
 }
 
 /// The one Claude events plugin rel dir: registry row and resolver share it.
-pub const CLAUDE_EVENTS_PLUGIN_REL: &str = "flywheel/plugins/claude-mcp-events";
+/// This is the marketplace root (it carries .claude-plugin/marketplace.json);
+/// seats load the nested plugin copy under plugins/mcp-events.
+pub const CLAUDE_EVENTS_PLUGIN_REL: &str = "mcp-events/claude";
 
 /// Installed, pinned plugin copy for Claude, resolved against the data home.
 #[must_use]
@@ -466,16 +468,31 @@ pub fn claude_plugin_path(data_home: &std::path::Path) -> std::path::PathBuf {
     data_home.join(CLAUDE_EVENTS_PLUGIN_REL)
 }
 
+/// Seat --plugin-dir for the Claude copy: the nested plugin dir itself, which
+/// keeps the exact shape seats always loaded (plugin.json at .claude-plugin/).
+#[must_use]
+pub fn claude_seat_plugin_path(data_home: &std::path::Path) -> std::path::PathBuf {
+    claude_plugin_path(data_home)
+        .join("plugins")
+        .join("mcp-events")
+}
+
 /// Installed, pinned Pi package, resolved against the data home.
 #[must_use]
 pub fn pi_plugin_path(data_home: &std::path::Path) -> std::path::PathBuf {
-    data_home.join("flywheel/extensions/pi-mcp-events")
+    data_home.join("mcp-events/pi")
 }
 
 /// Installed, pinned OpenCode package, resolved against the data home.
 #[must_use]
 pub fn opencode_plugin_path(data_home: &std::path::Path) -> std::path::PathBuf {
-    data_home.join("flywheel/plugins/opencode-mcp-events")
+    data_home.join("mcp-events/opencode")
+}
+
+/// Installed, pinned agy bridge copy, resolved against the data home.
+#[must_use]
+pub fn agy_plugin_path(data_home: &std::path::Path) -> std::path::PathBuf {
+    data_home.join("mcp-events/agy")
 }
 
 /// `--plugin-dir` launch args for `name`, resolved against `data_home`.
@@ -488,7 +505,7 @@ pub fn plugin_dir_args_with_data_home(name: &str, data_home: &str) -> Vec<String
         events_client(name),
         EventsClient::Plugin(EventsPlugin::ClaudePlugin { .. })
     ) {
-        claude_plugin_path(std::path::Path::new(data_home))
+        claude_seat_plugin_path(std::path::Path::new(data_home))
             .display()
             .to_string()
     } else {
@@ -537,15 +554,19 @@ mod tests {
         let data = std::path::Path::new("/data");
         assert_eq!(
             super::claude_plugin_path(data),
-            std::path::Path::new("/data/flywheel/plugins/claude-mcp-events")
+            std::path::Path::new("/data/mcp-events/claude")
         );
         assert_eq!(
             super::pi_plugin_path(data),
-            std::path::Path::new("/data/flywheel/extensions/pi-mcp-events")
+            std::path::Path::new("/data/mcp-events/pi")
         );
         assert_eq!(
             super::opencode_plugin_path(data),
-            std::path::Path::new("/data/flywheel/plugins/opencode-mcp-events")
+            std::path::Path::new("/data/mcp-events/opencode")
+        );
+        assert_eq!(
+            super::agy_plugin_path(data),
+            std::path::Path::new("/data/mcp-events/agy")
         );
     }
 
@@ -971,7 +992,7 @@ mod tests {
             if plugin_dir {
                 assert_eq!(
                     args,
-                    vec!["--plugin-dir", "/data/flywheel/plugins/claude-mcp-events"]
+                    vec!["--plugin-dir", "/data/mcp-events/claude/plugins/mcp-events"]
                 );
             }
         }
@@ -984,7 +1005,7 @@ mod tests {
         assert!(!is_events_only("antigravity"));
         assert_eq!(
             plugin_dir_args_with_data_home("cc", "/data"),
-            vec!["--plugin-dir", "/data/flywheel/plugins/claude-mcp-events"]
+            vec!["--plugin-dir", "/data/mcp-events/claude/plugins/mcp-events"]
         );
         assert!(!has_events_door("unknown-harness"));
         assert!(!is_events_only("unknown-harness"));

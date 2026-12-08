@@ -16,18 +16,9 @@ fn plugin_check_fails_on_a_stale_installed_revision() {
     let data = sandbox.root().join("data");
     let script = std::path::Path::new(root()).join("scripts/plugin-pins.sh");
     for (rel, name) in [
-        (
-            "flywheel/plugins/claude-mcp-events/dist/bridge.mjs",
-            "claude-mcp-events",
-        ),
-        (
-            "flywheel/extensions/pi-mcp-events/dist/index.js",
-            "pi-mcp-events",
-        ),
-        (
-            "flywheel/plugins/opencode-mcp-events/dist/index.js",
-            "opencode-mcp-events",
-        ),
+        ("mcp-events/claude/dist/bridge.mjs", "claude-mcp-events"),
+        ("mcp-events/pi/dist/index.js", "pi-mcp-events"),
+        ("mcp-events/opencode/dist/index.js", "opencode-mcp-events"),
     ] {
         let file = data.join(rel);
         std::fs::create_dir_all(file.parent().unwrap()).unwrap();
@@ -38,12 +29,26 @@ fn plugin_check_fails_on_a_stale_installed_revision() {
         )
         .unwrap();
     }
-    let agy = data.join("flywheel/plugins/agy-mcp-events/dist/bridge.mjs");
+    let agy = data.join("mcp-events/agy/dist/bridge.mjs");
     std::fs::create_dir_all(agy.parent().unwrap()).unwrap();
     std::fs::write(&agy, "// tokenFile MCP_EVENTS_DELIVERY_LOG\n").unwrap();
     std::fs::write(
         agy.parent().unwrap().join("REVISION"),
         format!("{}\n", pinned_rev("agy-mcp-events")),
+    )
+    .unwrap();
+    std::fs::create_dir_all(data.join("mcp-events/claude/.claude-plugin")).unwrap();
+    std::fs::write(
+        data.join("mcp-events/claude/.claude-plugin/marketplace.json"),
+        r#"{"name":"flywheel","owner":{"name":"flywheel"},"plugins":[{"name":"mcp-events","source":"."}]}"#,
+    )
+    .unwrap();
+    write_layout_probes(&data);
+    // The agy probe overwrites bridge.mjs with the runnable bridge; the
+    // hook markers live beside it, as in the installer output.
+    std::fs::write(
+        data.join("mcp-events/agy/dist/index.js"),
+        "// tokenFile MCP_EVENTS_DELIVERY_LOG\n",
     )
     .unwrap();
 
@@ -59,7 +64,7 @@ fn plugin_check_fails_on_a_stale_installed_revision() {
     };
     assert!(check().status.success(), "all pinned copies present");
     std::fs::write(
-        data.join("flywheel/plugins/opencode-mcp-events/dist/REVISION"),
+        data.join("mcp-events/opencode/dist/REVISION"),
         "stale-rev\n",
     )
     .unwrap();
@@ -137,6 +142,32 @@ fn pinned_rev(name: &str) -> String {
         }
     }
     panic!("no ../mcp-events pin (queried for {name})")
+}
+
+/// The state-layout gate boots each built adapter (same probes as
+/// test-plugin-pins.sh make_layout_probes, good mode): without a runnable
+/// bundle the final check cannot go green.
+fn write_layout_probes(data: &std::path::Path) {
+    std::fs::write(
+        data.join("mcp-events/pi/dist/extension.js"),
+        "import {mkdirSync, writeFileSync} from 'node:fs';\nimport {dirname, join, resolve} from 'node:path';\nexport default function stubPiExtension(pi) {\n  pi.on('session_start', async (event, ctx) => {\n    const configPath = process.env.PI_MCP_EVENTS_CONFIG ?? join(ctx.cwd, '.pi', 'mcp-events.json');\n    const {readFileSync} = await import('node:fs');\n    const config = JSON.parse(readFileSync(configPath, 'utf8'));\n    const dir = resolve(dirname(configPath), config.stateDir ?? 'state');\n    mkdirSync(dir, {recursive: true});\n    writeFileSync(join(dir, 'load-marker.json'), JSON.stringify({v: 1, stateDir: dir, pid: 1, ppid: 1, startedAt: new Date().toISOString()}));\n    writeFileSync(join(dir, 'layout.json'), JSON.stringify({v: 1}));\n  });\n  pi.on('session_shutdown', async () => {});\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        data.join("mcp-events/claude/dist/state-probe.mjs"),
+        "import {dirname, resolve} from 'node:path';\nimport {mkdirSync, writeFileSync} from 'node:fs';\nimport {join} from 'node:path';\nexport function resolveSessionStateDir(configStateDir, configPath, defaultDir) {\n  if (configStateDir !== undefined && configStateDir !== '') return resolve(dirname(configPath), configStateDir);\n  return defaultDir;\n}\nexport class SessionState {\n  constructor(dir) { this.dir = dir; }\n  async initialize() {\n    mkdirSync(this.dir, {recursive: true});\n    writeFileSync(join(this.dir, 'load-marker.json'), JSON.stringify({v: 1, stateDir: this.dir, pid: 1, ppid: 1, startedAt: new Date().toISOString()}));\n    writeFileSync(join(this.dir, 'layout.json'), JSON.stringify({v: 1}));\n  }\n  async setCursor(k, c) {\n    writeFileSync(join(this.dir, 'cursors.json'), JSON.stringify({cursors: {[k]: {cursor: c, seq: 1}}}));\n  }\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        data.join("mcp-events/opencode/dist/testing.js"),
+        "import {dirname, resolve} from 'node:path';\nimport {mkdirSync, writeFileSync} from 'node:fs';\nimport {join} from 'node:path';\nexport function defaultStateDir(directory, configured) {\n  if (configured) return resolve(directory, configured);\n  return directory;\n}\nexport function writeLoadMarker(dir, marker) {\n  mkdirSync(dir, {recursive: true});\n  writeFileSync(join(dir, 'load-marker.json'), JSON.stringify({v: 1, stateDir: dir, pid: 1, ppid: 1, startedAt: new Date().toISOString(), ...marker}));\n}\nexport class WatchManager {\n  constructor(options, directory) { this.dir = defaultStateDir(directory, options.stateDir); }\n  async start() {\n    mkdirSync(this.dir, {recursive: true});\n    writeFileSync(join(this.dir, 'layout.json'), JSON.stringify({v: 1}));\n  }\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        data.join("mcp-events/agy/dist/bridge.mjs"),
+        "import {mkdirSync, writeFileSync} from 'node:fs';\nimport {join} from 'node:path';\nlet buf = '';\nprocess.stdin.on('data', chunk => {\n  buf += chunk.toString();\n  let idx;\n  while ((idx = buf.indexOf('\\n')) !== -1) {\n    const line = buf.slice(0, idx).trim();\n    buf = buf.slice(idx + 1);\n    if (!line) continue;\n    const msg = JSON.parse(line);\n    if (msg.method === 'initialize') {\n      process.stdout.write(JSON.stringify({jsonrpc: '2.0', id: msg.id, result: {protocolVersion: '2024-11-05', capabilities: {}, serverInfo: {name: 'stub', version: '0'}}}) + '\\n');\n    } else if (msg.method === 'tools/call') {\n      const root = process.env.MCP_EVENTS_STATE_DIR;\n      const target = join(root, '');\n      mkdirSync(target, {recursive: true});\n      writeFileSync(join(target, 'load-marker.json'), JSON.stringify({v: 1, stateDir: root, pid: 1, ppid: 1, startedAt: new Date().toISOString()}));\n      process.stdout.write(JSON.stringify({jsonrpc: '2.0', id: msg.id, result: {content: [{type: 'text', text: '{}'}]}}) + '\\n');\n    }\n  }\n});\n",
+    )
+    .unwrap();
 }
 
 /// bd-b3j7x: every script witness runs under TestSandbox. A fake `toron`
@@ -572,23 +603,35 @@ fn plugin_installs_report_and_relocate_same_name_copies() {
         std::fs::write(dist.join("REVISION"), format!("{}\n", pinned_rev(name))).expect("rev");
     };
     for (rel, name) in [
-        ("flywheel/plugins/claude-mcp-events", "claude-mcp-events"),
-        ("flywheel/extensions/pi-mcp-events", "pi-mcp-events"),
-        (
-            "flywheel/plugins/opencode-mcp-events",
-            "opencode-mcp-events",
-        ),
+        ("mcp-events/claude", "claude-mcp-events"),
+        ("mcp-events/pi", "pi-mcp-events"),
+        ("mcp-events/opencode", "opencode-mcp-events"),
     ] {
         write_bundle(&data.join(rel), name);
     }
-    let agy = data.join("flywheel/plugins/agy-mcp-events");
+    // The claude install doubles as a local marketplace; the installer owns
+    // the manifest next to the pinned build.
+    std::fs::create_dir_all(data.join("mcp-events/claude/.claude-plugin")).unwrap();
+    std::fs::write(
+        data.join("mcp-events/claude/.claude-plugin/marketplace.json"),
+        r#"{"name":"flywheel","owner":{"name":"flywheel"},"plugins":[{"name":"mcp-events","source":"."}]}"#,
+    )
+    .unwrap();
+    let agy = data.join("mcp-events/agy");
     write_bundle(&agy, "agy-mcp-events");
     let backup = data.join("flywheel/plugins/agy-mcp-events.backup.20261127120000");
     write_bundle(&backup, "agy-mcp-events");
+    // Pre-unification installs are still loadable until relocated: the check
+    // must name them, and relocate must move them to the backup area intact.
+    let stale_old = data.join("flywheel/plugins/opencode-mcp-events");
+    write_bundle(&stale_old, "opencode-mcp-events");
     let legacy_claude = data.join("flywheel/plugins/claude-flywheel");
     write_bundle(&legacy_claude, "claude-mcp-events");
     let legacy_pi = data.join("flywheel/extensions/pi-flywheel-events");
     write_bundle(&legacy_pi, "pi-mcp-events");
+    // The state-layout gate boots each built adapter: without a runnable
+    // bundle the final check cannot go green.
+    write_layout_probes(&data);
 
     let run = |verb: &str| {
         Command::new("bash")
@@ -628,8 +671,16 @@ fn plugin_installs_report_and_relocate_same_name_copies() {
         "the legacy pi extension left the load path"
     );
     assert!(
+        !stale_old.exists(),
+        "the pre-unification install left the load path"
+    );
+    assert!(
         state.join("flywheel/plugin-backups/agy").is_dir(),
         "the agy backup is kept in the backup area"
+    );
+    assert!(
+        state.join("flywheel/plugin-backups/mcp-events").is_dir(),
+        "the pre-unification install is kept in the backup area, not deleted"
     );
 
     let good = run("check");
@@ -650,6 +701,19 @@ fn plugin_installs_report_and_relocate_same_name_copies() {
             "check reports the loaded copy {name}: {out}"
         );
     }
+    // A stale pre-unification install that shows up later still fails closed
+    // with its own message (not the generic backup clash).
+    write_bundle(&stale_old, "opencode-mcp-events");
+    let stale = run("check");
+    assert!(
+        !stale.status.success(),
+        "a stale pre-unification install fails the check"
+    );
+    assert!(
+        String::from_utf8_lossy(&stale.stderr).contains("stale pre-unification install"),
+        "the failure names the old layout: {:?}",
+        String::from_utf8_lossy(&stale.stderr)
+    );
 }
 
 /// bd-events-plugin-pins-5h110: the install check fails closed when a bundle
@@ -690,12 +754,9 @@ fn plugin_pins_stamp_the_pinned_revision_in_both_install_paths() {
         String::from_utf8_lossy(&built.stderr)
     );
     for (rel, name) in [
-        ("flywheel/plugins/claude-mcp-events", "claude-mcp-events"),
-        ("flywheel/extensions/pi-mcp-events", "pi-mcp-events"),
-        (
-            "flywheel/plugins/opencode-mcp-events",
-            "opencode-mcp-events",
-        ),
+        ("mcp-events/claude", "claude-mcp-events"),
+        ("mcp-events/pi", "pi-mcp-events"),
+        ("mcp-events/opencode", "opencode-mcp-events"),
     ] {
         let stamped = std::fs::read_to_string(data.join(rel).join("dist/REVISION"))
             .expect("build-path REVISION");
@@ -706,19 +767,15 @@ fn plugin_pins_stamp_the_pinned_revision_in_both_install_paths() {
         );
     }
     let agy_revision =
-        std::fs::read_to_string(data.join("flywheel/plugins/agy-mcp-events/dist/REVISION"))
-            .expect("agy REVISION");
+        std::fs::read_to_string(data.join("mcp-events/agy/dist/REVISION")).expect("agy REVISION");
     assert_eq!(agy_revision.trim(), pinned_rev("agy-mcp-events"));
 
     let src = sandbox.root().join("prebuilt-src");
     let pre_data = sandbox.root().join("prebuilt-data");
     for (rel, _name) in [
-        ("flywheel/plugins/claude-mcp-events", "claude-mcp-events"),
-        ("flywheel/extensions/pi-mcp-events", "pi-mcp-events"),
-        (
-            "flywheel/plugins/opencode-mcp-events",
-            "opencode-mcp-events",
-        ),
+        ("mcp-events/claude", "claude-mcp-events"),
+        ("mcp-events/pi", "pi-mcp-events"),
+        ("mcp-events/opencode", "opencode-mcp-events"),
     ] {
         let dist = src.join(rel).join("dist");
         std::fs::create_dir_all(&dist).expect("prebuilt bundle");
@@ -751,12 +808,9 @@ fn plugin_pins_stamp_the_pinned_revision_in_both_install_paths() {
         String::from_utf8_lossy(&installed.stderr)
     );
     for (rel, name) in [
-        ("flywheel/plugins/claude-mcp-events", "claude-mcp-events"),
-        ("flywheel/extensions/pi-mcp-events", "pi-mcp-events"),
-        (
-            "flywheel/plugins/opencode-mcp-events",
-            "opencode-mcp-events",
-        ),
+        ("mcp-events/claude", "claude-mcp-events"),
+        ("mcp-events/pi", "pi-mcp-events"),
+        ("mcp-events/opencode", "opencode-mcp-events"),
     ] {
         let stamped = std::fs::read_to_string(pre_data.join(rel).join("dist/REVISION"))
             .expect("prebuilt-path REVISION");
@@ -764,9 +818,8 @@ fn plugin_pins_stamp_the_pinned_revision_in_both_install_paths() {
     }
     // The old prebuilt layout carries agy under .gemini; the installer folds
     // it into the canonical data-home path and stamps it there.
-    let agy_prebuilt =
-        std::fs::read_to_string(pre_data.join("flywheel/plugins/agy-mcp-events/dist/REVISION"))
-            .expect("prebuilt-path agy REVISION");
+    let agy_prebuilt = std::fs::read_to_string(pre_data.join("mcp-events/agy/dist/REVISION"))
+        .expect("prebuilt-path agy REVISION");
     assert_eq!(
         agy_prebuilt.trim(),
         pinned_rev("agy-mcp-events"),
@@ -880,18 +933,9 @@ fn proof_plugin_installs_fail_fast_on_a_missing_bundle() {
         String::from_utf8_lossy(&missing.stderr)
     );
     for (rel, name) in [
-        (
-            "flywheel/plugins/claude-mcp-events/dist/bridge.mjs",
-            "claude-mcp-events",
-        ),
-        (
-            "flywheel/extensions/pi-mcp-events/dist/index.js",
-            "pi-mcp-events",
-        ),
-        (
-            "flywheel/plugins/opencode-mcp-events/dist/index.js",
-            "opencode-mcp-events",
-        ),
+        ("mcp-events/claude/dist/bridge.mjs", "claude-mcp-events"),
+        ("mcp-events/pi/dist/index.js", "pi-mcp-events"),
+        ("mcp-events/opencode/dist/index.js", "opencode-mcp-events"),
     ] {
         let file = data.join(rel);
         std::fs::create_dir_all(file.parent().unwrap()).unwrap();
@@ -902,7 +946,7 @@ fn proof_plugin_installs_fail_fast_on_a_missing_bundle() {
         )
         .unwrap();
     }
-    let agy = data.join("flywheel/plugins/agy-mcp-events/dist/bridge.mjs");
+    let agy = data.join("mcp-events/agy/dist/bridge.mjs");
     assert!(
         !check().status.success(),
         "no agy bundle under the data home still fails"
@@ -914,6 +958,20 @@ fn proof_plugin_installs_fail_fast_on_a_missing_bundle() {
         format!("{}\n", pinned_rev("agy-mcp-events")),
     )
     .unwrap();
+    std::fs::create_dir_all(data.join("mcp-events/claude/.claude-plugin")).unwrap();
+    std::fs::write(
+        data.join("mcp-events/claude/.claude-plugin/marketplace.json"),
+        r#"{"name":"flywheel","owner":{"name":"flywheel"},"plugins":[{"name":"mcp-events","source":"."}]}"#,
+    )
+    .unwrap();
+    write_layout_probes(&data);
+    // The agy probe overwrites bridge.mjs with the runnable bridge; the
+    // hook markers live beside it, as in the installer output.
+    std::fs::write(
+        data.join("mcp-events/agy/dist/index.js"),
+        "// tokenFile MCP_EVENTS_DELIVERY_LOG\n",
+    )
+    .unwrap();
     assert!(check().status.success(), "all pinned copies present");
     for (name, marker) in [
         ("claude", "MCP_EVENTS_DELIVERY_LOG"),
@@ -922,10 +980,10 @@ fn proof_plugin_installs_fail_fast_on_a_missing_bundle() {
         ("agy", "tokenFile"),
     ] {
         let file = match name {
-            "claude" => data.join("flywheel/plugins/claude-mcp-events/dist/bridge.mjs"),
-            "pi" => data.join("flywheel/extensions/pi-mcp-events/dist/index.js"),
-            "opencode" => data.join("flywheel/plugins/opencode-mcp-events/dist/index.js"),
-            _ => agy.clone(),
+            "claude" => data.join("mcp-events/claude/dist/bridge.mjs"),
+            "pi" => data.join("mcp-events/pi/dist/index.js"),
+            "opencode" => data.join("mcp-events/opencode/dist/index.js"),
+            _ => data.join("mcp-events/agy/dist/index.js"),
         };
         assert!(
             file.is_file(),

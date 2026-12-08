@@ -10,23 +10,23 @@ TEST_FILTER=(
     plugin_pins_stamp_the_pinned_revision_in_both_install_paths
 )
 
-mutation "C1  claude resolves back to the old wake plugin" \
+mutation "C1  claude resolves back to the old pre-unification path" \
     file=src/harness_registry.rs \
     expect=pins_resolve_to_installed_plugin_copies \
-    find='pub const CLAUDE_EVENTS_PLUGIN_REL: &str = "flywheel/plugins/claude-mcp-events";' \
-    replace='pub const CLAUDE_EVENTS_PLUGIN_REL: &str = "flywheel/plugins/claude-flywheel";'
+    find='pub const CLAUDE_EVENTS_PLUGIN_REL: &str = "mcp-events/claude";' \
+    replace='pub const CLAUDE_EVENTS_PLUGIN_REL: &str = "flywheel/plugins/claude-mcp-events";'
 
-mutation "C2  pi resolves back to the first-party extension path" \
+mutation "C2  pi resolves back to the pre-unification extension path" \
     file=src/harness_registry.rs \
     expect=pins_resolve_to_installed_plugin_copies \
-    find='    data_home.join("flywheel/extensions/pi-mcp-events")' \
-    replace='    data_home.join("flywheel/extensions/pi-flywheel-events")'
+    find='    data_home.join("mcp-events/pi")' \
+    replace='    data_home.join("flywheel/extensions/pi-mcp-events")'
 
-mutation "C3  opencode resolves to an unpinned package" \
+mutation "C3  opencode resolves to the pre-unification path" \
     file=src/harness_registry.rs \
     expect=pins_resolve_to_installed_plugin_copies \
-    find='    data_home.join("flywheel/plugins/opencode-mcp-events")' \
-    replace='    data_home.join("flywheel/plugins/opencode-mcp-events-old")'
+    find='    data_home.join("mcp-events/opencode")' \
+    replace='    data_home.join("flywheel/plugins/opencode-mcp-events")'
 
 mutation "C5  the inherited npm pi package is kept in seat settings" \
     file=src/hc.rs \
