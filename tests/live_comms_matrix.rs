@@ -2016,11 +2016,12 @@ fn find_seat_pane(robot_status: &str, pin: &str) -> Option<(String, String)> {
 }
 
 /// Bring a kill -KILLed opencode seat back through the product path:
-/// `flywheel seat resume <pin>`, typed into its own (surviving shell) pane,
-/// re-binds the seat and reopens its recorded session, which is exactly the
-/// re-adopt S17 means to test. Falls back to retyping the launch command
-/// from `seat resume --dry-run`. Panics with the exact error (including the
-/// pane screen tail) when resume cannot do it on rex.
+/// `flywheel crew control <project> <pin> relaunch` runs outside the seat
+/// pane, so it works when the stale harness TUI still owns the seat's
+/// foreground (typing `seat resume` into that TUI box would never execute:
+/// the relaunch door exits the TUI with its own quit key first, then runs
+/// the recorded session launch in the same pane). Panics with the exact
+/// error (including the pane screen tail) when relaunch cannot do it.
 fn seat_resume_after_kill(
     env: &MatrixEnv,
     plugin_kind: &str,
@@ -2028,54 +2029,16 @@ fn seat_resume_after_kill(
     pin: &str,
     killed_pid: u64,
 ) {
-    let (session, block) = seat_session_block(env, pin).unwrap_or_else(|| {
-        panic!("S15: cannot resume {pin}: no pane in robot-status for this pin")
-    });
-    // Validate the product path locally first: this resolves the seat record
-    // and prints the exact launch command the fallback retypes.
-    let dry = Command::new(&env.flywheel_bin)
-        .args(["seat", "resume", pin, "--dry-run"])
-        .env("REX_BLOCK", &block)
-        .output();
-    let (launch_cmd, dry_err) = match dry {
-        Ok(out) if out.status.success() => {
-            let text = String::from_utf8_lossy(&out.stdout).into_owned();
-            match text.lines().find_map(|line| line.strip_prefix("command: ")) {
-                Some(cmd) => (Some(cmd.to_string()), String::new()),
-                None => (None, format!("dry-run printed no command: {text}")),
-            }
-        }
-        Ok(out) => (None, output_text(&out)),
-        Err(e) => (
-            None,
-            format!("failed to execute seat resume --dry-run: {e}"),
-        ),
-    };
-    // Absolute binary: seat panes may not have flywheel on PATH.
-    pane_type(
-        &session,
-        &block,
-        &format!("{} seat resume {pin}", env.flywheel_bin),
-    );
-    if wait_fresh_plugin(
-        env,
-        plugin_kind,
-        seat_dir,
-        killed_pid,
-        Duration::from_secs(180),
-    ) {
-        return;
-    }
-    let screen = pane_screen(&session, &block);
-    let tail: Vec<&str> = screen.lines().rev().take(15).collect();
-    let Some(launch) = launch_cmd else {
+    let out = Command::new(&env.flywheel_bin)
+        .args(["crew", "control", &env.project, pin, "relaunch"])
+        .output()
+        .unwrap_or_else(|e| panic!("S15: crew control relaunch for {pin} failed to run: {e}"));
+    if !out.status.success() {
         panic!(
-            "S15: seat resume cannot do it on rex for {pin} (dry-run: {dry_err}; pane screen tail:\n{})",
-            tail.into_iter().rev().collect::<Vec<_>>().join("\n"),
+            "S15: crew control relaunch cannot do it on rex for {pin} ({}).",
+            output_text(&out),
         );
-    };
-    // Fallback: retype the launch command the dry run printed.
-    pane_type(&session, &block, &launch);
+    }
     if wait_fresh_plugin(
         env,
         plugin_kind,
@@ -2085,12 +2048,13 @@ fn seat_resume_after_kill(
     ) {
         return;
     }
-    let screen2 = pane_screen(&session, &block);
-    let tail2: Vec<&str> = screen2.lines().rev().take(15).collect();
+    let tail = seat_session_block(env, pin)
+        .map(|(session, block)| pane_screen(&session, &block))
+        .unwrap_or_else(|| "(no pane in robot-status for this pin)".to_string());
+    let tail: Vec<&str> = tail.lines().rev().take(15).collect();
     panic!(
-        "S15: seat resume cannot do it on rex for {pin} (pane screen tail:\n{}); fallback launch also produced no live plugin (screen tail:\n{})",
+        "S15: crew control relaunch for {pin} produced no live plugin (pane screen tail:\n{})",
         tail.into_iter().rev().collect::<Vec<_>>().join("\n"),
-        tail2.into_iter().rev().collect::<Vec<_>>().join("\n"),
     );
 }
 

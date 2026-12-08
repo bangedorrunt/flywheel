@@ -45,6 +45,40 @@ pub fn resume_launch_args_with_card(
     Ok(args)
 }
 
+/// What the relaunch door sees in the seat pane before running the
+/// recorded session again (bd-0jaqn S15).
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub enum RelaunchForeground {
+    /// A shell prompt (or anything unrecognised): typing the resume
+    /// launch command runs it, same as always.
+    Shell,
+    /// The harness's own TUI owns the keystrokes: typing the resume
+    /// command would land in the TUI's input box and never execute.
+    HarnessTui,
+}
+
+/// Classify the seat pane's foreground from a screen capture. A recognised
+/// harness input box means the TUI is in front — including the stale,
+/// reconnecting opencode TUI whose server is dead. Anything else reads as
+/// a shell, which is today's behaviour (type and run).
+pub fn relaunch_foreground(harness: &str, screen_tail: &str) -> RelaunchForeground {
+    if crate::pane_screen::input_box_content(harness, screen_tail).is_some() {
+        RelaunchForeground::HarnessTui
+    } else {
+        RelaunchForeground::Shell
+    }
+}
+
+/// The harness's own TUI exit key sequence for a relaunch (bd-0jaqn S15):
+/// opencode binds Ctrl+C to quit. Anything else is a loud refusal, never
+/// a guessed keypress and never a kill of a process the test did not start.
+pub fn harness_exit_keys(harness: &str) -> Option<&'static [&'static str]> {
+    match crate::harness_registry::canonical(harness).as_str() {
+        "opencode" => Some(&["ctrl+c"]),
+        _ => None,
+    }
+}
+
 /// The full resume argv: the session flag plus what every seat of that harness
 /// carries (Claude's plugin dir and optional crew-card).
 pub fn resume_launch_args(harness: &str, recorded: Option<&str>) -> Result<Vec<String>> {
@@ -325,5 +359,51 @@ mod tests {
             crate::harness_registry::retired_harness("gemini"),
             Some("agy")
         );
+    }
+
+    /// bd-0jaqn S15: a killed plugin host leaves the opencode TUI showing
+    /// "Connection lost… Reconnecting…". The pane foreground is still the
+    /// harness (not a shell), so typing the resume command lands in the
+    /// TUI's input box and never executes. The relaunch door must exit
+    /// the TUI first instead of typing into it.
+    #[test]
+    fn relaunch_detects_a_stale_tui_in_front() {
+        let tail = std::fs::read_to_string(format!(
+            "{}/tests/fixtures/pane-screens/opencode/reconnecting-stale-tui.txt",
+            env!("CARGO_MANIFEST_DIR")
+        ))
+        .expect("reconnecting fixture");
+        assert_eq!(
+            relaunch_foreground("opencode", &tail),
+            RelaunchForeground::HarnessTui,
+            "a TUI box plus reconnect banner means the harness owns the pane"
+        );
+        assert_eq!(
+            relaunch_foreground("opencode", "home $ opencode --session x\n"),
+            RelaunchForeground::Shell,
+            "a bare shell has no TUI chrome: relaunch straight into it"
+        );
+    }
+
+    #[test]
+    fn relaunch_foreground_is_unknown_harness_blind_but_shell_shaped() {
+        // Unknown harness: no frame to recognise, so the door proceeds as
+        // for a shell (same as today) instead of guessing exit keys.
+        assert_eq!(
+            relaunch_foreground("mystery-harness", "home $ ok\n"),
+            RelaunchForeground::Shell
+        );
+    }
+
+    /// bd-0jaqn: opencode's own TUI binds Ctrl+C to quit. Anything else
+    /// (notably a kill of the TUI process) is out of scope for relaunch:
+    /// unknown harnesses fail loud instead of guessing.
+    #[test]
+    fn harness_exit_keys_opencode_is_ctrl_c() {
+        assert_eq!(harness_exit_keys("opencode"), Some(&["ctrl+c"][..]));
+        assert_eq!(harness_exit_keys("oc"), Some(&["ctrl+c"][..]));
+        assert_eq!(harness_exit_keys("pi"), None);
+        assert_eq!(harness_exit_keys("claude"), None);
+        assert_eq!(harness_exit_keys("mystery"), None);
     }
 }

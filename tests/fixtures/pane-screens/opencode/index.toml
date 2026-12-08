@@ -93,3 +93,12 @@ expect = "operator-text"
 [[screen]]
 file = "gapped-typed-text.txt"
 expect = "operator-text"
+
+# bd-0jaqn S15: the opencode TUI stays in front after its server is killed
+# ("Connection lost… Reconnecting to the server automatically"). Transcribed
+# (trailing padding stripped) from the gate-37 live tail; the TUI frame and
+# typed line are verbatim. The box holds previously typed text, so it reads
+# as operator text — keystrokes typed here never reach a shell.
+[[screen]]
+file = "reconnecting-stale-tui.txt"
+expect = "operator-text"

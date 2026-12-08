@@ -240,11 +240,139 @@ fn cmd_crew_control_rex(
             pane = a.pane_id,
             name = name
         ),
-        ControlVerbCmd::Relaunch => bail!(
-            "crew control relaunch is hc-only today; on rex use `flywheel recover {project}` to              respawn the same pin after a pane is gone, then `flywheel send` to re-prime"
-        ),
+        ControlVerbCmd::Relaunch => relaunch_seat_on_rex(cfg, project, pin, &a.pane_id, &name)?,
     }
     Ok(())
+}
+
+/// How many times relaunch sends the harness quit key before giving up: the
+/// first press quits a clean TUI, the second covers confirm dialogs and
+/// non-empty-box variants. Anything still showing TUI chrome afterwards is
+/// a typed failure, never a blind type.
+const RELAUNCH_EXIT_ATTEMPTS: u32 = 2;
+/// Settle time after each quit keypress so the TUI teardown (or dialog)
+/// renders before the next screen read.
+const RELAUNCH_EXIT_SETTLE: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// bd-0jaqn S15: relaunch on rex when the seat pane's foreground may be a
+/// stale harness TUI instead of a shell. Typing the resume launch into a
+/// TUI box never executes, so detect the TUI frame first, exit it with the
+/// harness's own quit key, wait for the shell to come back, then run the
+/// recorded session launch in the same pane (same construction as `seat
+/// resume`). A pane that is already a shell skips the exit and relaunches
+/// straight away. Never kills: a TUI we cannot exit stays a loud typed
+/// failure with the screen tail attached.
+#[allow(clippy::too_many_lines)]
+fn relaunch_seat_on_rex(
+    cfg: &Config,
+    project: &str,
+    pin: &str,
+    pane: &str,
+    name: &str,
+) -> Result<()> {
+    let backend = crate::backend::factory::multiplexer_backend(cfg)?;
+    // Same seat record lookup as `seat resume`: live seats first, then the
+    // resumable shelf (a kill -KILLed seat keeps its row; only the client
+    // process is gone).
+    let (seat_project, seat, archived) = match crate::state::find_seat_by_pin(pin) {
+        Some((project, seat)) => (project, seat, false),
+        None => crate::state::find_resumable_by_pin(pin)
+            .map(|(project, seat)| (project, seat, true))
+            .ok_or_else(|| anyhow!("relaunch: no live or resumable seat for {pin}"))?,
+    };
+    let harness = seat
+        .harness
+        .clone()
+        .ok_or_else(|| anyhow!("relaunch: seat {pin} recorded no harness"))?;
+    let mut screen = capture_pane_text(&*backend, pane).map_err(|e| {
+        anyhow!("relaunch: cannot read pane {pane} for {pin}; refusing to type blind ({e:#})")
+    })?;
+    if crate::seat_resume::relaunch_foreground(&harness, &screen)
+        == crate::seat_resume::RelaunchForeground::HarnessTui
+    {
+        let keys = crate::seat_resume::harness_exit_keys(&harness).ok_or_else(|| {
+            anyhow!(
+                "relaunch: a {harness} TUI owns pane {pane} for {pin} and I know no exit key for {harness}; refusing to type the resume into it (exit the TUI first)"
+            )
+        })?;
+        // Send the quit key, then re-capture: a second press covers the
+        // confirm-dialog and non-empty-box variants. Anything still showing
+        // TUI chrome afterwards is a typed failure, never a blind type.
+        // Attempts are bounded: a failing loop must surface loudly instead
+        // of hammering keys into a stuck pane.
+        for _ in 0..RELAUNCH_EXIT_ATTEMPTS {
+            backend.agent_send_keys(pane, keys).map_err(|e| {
+                anyhow!("relaunch: cannot send exit keys to pane {pane} for {pin}: {e:#}")
+            })?;
+            std::thread::sleep(RELAUNCH_EXIT_SETTLE);
+            screen = capture_pane_text(&*backend, pane).map_err(|e| {
+                anyhow!("relaunch: lost pane {pane} for {pin} after sending exit keys ({e:#})")
+            })?;
+            if crate::seat_resume::relaunch_foreground(&harness, &screen)
+                == crate::seat_resume::RelaunchForeground::Shell
+            {
+                break;
+            }
+            eprintln!(
+                "relaunch: {harness} TUI still in front of {pin} after exit keys; trying once more before giving up"
+            );
+        }
+        if crate::seat_resume::relaunch_foreground(&harness, &screen)
+            == crate::seat_resume::RelaunchForeground::HarnessTui
+        {
+            bail!(
+                "relaunch: {harness} TUI still owns pane {pane} for {pin} after its own exit keys; refusing to type into it (screen tail:\n{screen})"
+            );
+        }
+        println!("relaunched {name}: exited stale {harness} TUI first");
+    }
+    if archived {
+        crate::state::restore_resumable(&seat_project, pin)?;
+    }
+    crate::cmd::swarm::seat_adopt(&seat_project, Some(pin), pane, None)?;
+    // Same launch construction as `seat resume`: recorded session id, the
+    // seat's env, the pinned plugin, the optional crew card.
+    let args = crate::seat_resume::resume_launch_args(&harness, seat.harness_session.as_deref())?;
+    let mut env = crate::pane::pane_env_for_launch(cfg, seat.mail_identity.as_deref(), None)?;
+    let cli = crate::events_tokens::ToronTokenCli {
+        bin: std::env::var("TORON_BIN").unwrap_or_else(|_| "toron".to_string()),
+    };
+    crate::cmd::spawn::prepare_seat_events_before_launch(
+        &cli,
+        &crate::config::state_dir(),
+        &harness,
+        &seat_project,
+        seat.mail_identity.as_deref(),
+        &mut env,
+    );
+    let command = crate::pane::rex_env_command(&env, &harness, &args);
+    backend
+        .pane_run(pane, &command)
+        .with_context(|| format!("relaunch: pane_run failed for {name} ({pane})"))?;
+    println!("relaunched {name} ({pane}) with its recorded {harness} session");
+    crate::log(
+        project,
+        EventKind::Respawn,
+        json!({ "op": "crew-control relaunch", "name": name, "pane_id": pane, "harness": harness }),
+    );
+    Ok(())
+}
+
+/// Read one screen tail from the plane; `None`/error text never counts as a
+/// shell, so a failed capture fails the relaunch closed instead of typing
+/// into an unseen pane.
+fn capture_pane_text(
+    backend: &dyn crate::backend::MultiplexerBackend,
+    pane: &str,
+) -> Result<String> {
+    let reply = backend
+        .agent_read(pane, "screen", 120)
+        .map_err(|e| anyhow!("{e:#}"))?;
+    reply
+        .get("text")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_string)
+        .ok_or_else(|| anyhow!("capture returned no screen text"))
 }
 
 /// Marker-prefixed relaunch prime: the worker's handler template tells
