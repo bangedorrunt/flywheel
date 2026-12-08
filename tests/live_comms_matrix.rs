@@ -1824,15 +1824,90 @@ fn s9_rings_have_mail_and_receipts_silent(world: &MatrixWorld) {
 /// Delivery-log event ids for one seat (MCP_EVENTS_DELIVERY_LOG JSONL,
 // written because provision exports FLYWHEEL_TEST_DELIVERY_LOG_DIR).
 fn read_event_ids(path: &Path) -> Vec<String> {
+    read_delivery_rows(path)
+        .into_iter()
+        .map(|row| row.event_id)
+        .collect()
+}
+
+/// One test delivery-log row: the observation id the seat recorded plus
+/// the cursor it carried (None when the source gave none). Rows without
+/// an id read as absent, never as delivered.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DeliveryRow {
+    event_id: String,
+    cursor: Option<String>,
+}
+
+fn read_delivery_rows(path: &Path) -> Vec<DeliveryRow> {
     journal_lines(path)
         .iter()
         .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
         .filter_map(|doc| {
-            doc.get("event_id")
+            let event_id = doc
+                .get("event_id")
                 .and_then(serde_json::Value::as_str)
-                .map(str::to_string)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)?;
+            let cursor = doc
+                .get("cursor")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_string);
+            Some(DeliveryRow { event_id, cursor })
         })
         .collect()
+}
+
+/// Pure S17 count verdict over the rows appended after `before`: no new
+/// row means the reloaded watcher delivered nothing; more than one new
+/// row for one mail means a repeat. Pure so unit tests pin the messages.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum S17CountVerdict {
+    NotDelivered { before: usize, after: usize },
+    DeliveredTwice { new_rows: Vec<DeliveryRow> },
+    DeliveredOnce { row: DeliveryRow },
+}
+
+fn s17_count_verdict(before: usize, rows: &[DeliveryRow]) -> S17CountVerdict {
+    let new_rows: Vec<DeliveryRow> = rows.iter().skip(before).cloned().collect();
+    match new_rows.len() {
+        0 => S17CountVerdict::NotDelivered {
+            before,
+            after: rows.len(),
+        },
+        1 => S17CountVerdict::DeliveredOnce {
+            row: new_rows.into_iter().next().expect("one new row"),
+        },
+        _ => S17CountVerdict::DeliveredTwice { new_rows },
+    }
+}
+
+/// Wait until the seat's delivery log grows past `before` rows (this
+/// mail's own delivery landing after the send), or panic naming it not
+/// delivered. A bare positive receipt cannot do this: it matches any
+/// older delivery (bd-0jaqn: it matched an S15 receipt while the S17
+/// mail never arrived).
+fn wait_delivery_growth(
+    log: &Path,
+    before: usize,
+    timeout: Duration,
+    label: &str,
+) -> Vec<DeliveryRow> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let rows = read_delivery_rows(log);
+        if rows.len() > before {
+            return rows;
+        }
+        if Instant::now() >= deadline {
+            panic!(
+                "{label}: the reloaded watcher recorded no new delivery within {timeout:?} (not delivered: before={before} rows, still {after})",
+                after = rows.len(),
+            );
+        }
+        std::thread::sleep(Duration::from_secs(2));
+    }
 }
 
 fn crew_plugin_seat_dir(env: &MatrixEnv, pin: &str) -> PathBuf {
@@ -2105,7 +2180,7 @@ fn s17_reload_reads_bound_session(world: &MatrixWorld) {
     let seat_dir = crew_plugin_seat_dir(env, &world.crew_b_pin);
     wait_plugin_connected(env, &plugin_kind, &seat_dir, &world.crew_b_pin);
     let log = crew_delivery_log(env, &world.crew_b_pin);
-    let before = read_event_ids(&log).len();
+    let before = read_delivery_rows(&log).len();
     assert!(
         before > 0,
         "S17: no delivery rows yet, so resumed delivery after reload would be vacuous (S15 must run first)"
@@ -2129,17 +2204,44 @@ fn s17_reload_reads_bound_session(world: &MatrixWorld) {
         ]),
         "flywheel mail send after the reload",
     );
-    let receipt = wait_positive_delivery(env, &plugin_kind, &seat_dir);
-    assert!(
-        receipt.cursor.is_some(),
-        "S17: the reloaded watcher delivered nothing (reconcile refused the bound session?)"
-    );
-    let delivered = read_event_ids(&log);
-    assert_eq!(
-        delivered.len(),
-        before + 1,
-        "S17: the reload must deliver the new mail exactly once: {delivered:?}"
-    );
+    // The marker mail must reach the inbox first: a missing inbox row is
+    // a send-side loss, not a watcher miss.
+    let inbox_deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        if mail_event_id(env, &world.crew_b_pin, &marker).is_some() {
+            break;
+        }
+        if Instant::now() >= inbox_deadline {
+            panic!(
+                "S17: the s17 mail {marker} never reached the recipient inbox (not delivered: send-side loss?)"
+            );
+        }
+        std::thread::sleep(Duration::from_secs(2));
+    }
+    // Wait for THIS mail's delivery (log growth past `before`), not for
+    // any positive receipt: the old wait matched an S15 receipt while the
+    // S17 mail never arrived (bd-0jaqn).
+    let delivered = wait_delivery_growth(&log, before, Duration::from_secs(90), "S17");
+    match s17_count_verdict(before, &delivered) {
+        S17CountVerdict::NotDelivered { before, after } => {
+            panic!(
+                "S17: the reloaded watcher recorded no new delivery (not delivered: before={before}, after={after})"
+            );
+        }
+        S17CountVerdict::DeliveredTwice { new_rows } => {
+            panic!(
+                "S17: the new mail was delivered {} times (delivered twice, want exactly once): {:?}",
+                new_rows.len(),
+                new_rows.iter().map(|row| &row.event_id).collect::<Vec<_>>(),
+            );
+        }
+        S17CountVerdict::DeliveredOnce { row } => {
+            assert!(
+                row.cursor.as_deref().is_some_and(|c| !c.is_empty()),
+                "S17: the reloaded watcher delivered without a cursor (reconcile refused the bound session?): {row:?}"
+            );
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2349,8 +2451,9 @@ fn live_comms_matrix_s2_through_s10() {
 #[cfg(test)]
 mod matrix_unit_tests {
     use super::{
-        find_journal_for_pin, parse_brief_id, remove_supervisor_unit, seat_summaries,
-        seats_all_idle, slice_rings_for_pin, swarm_rows,
+        DeliveryRow, S17CountVerdict, find_journal_for_pin, parse_brief_id, read_delivery_rows,
+        remove_supervisor_unit, s17_count_verdict, seat_summaries, seats_all_idle,
+        slice_rings_for_pin, swarm_rows, wait_delivery_growth,
     };
     use std::time::Duration;
 
@@ -2521,6 +2624,90 @@ mod matrix_unit_tests {
         assert!(
             actions.iter().any(|a| a.contains(label)),
             "the action log must name the unit: {actions:?}"
+        );
+    }
+
+    /// bd-0jaqn S17 honesty: the verdict names not-delivered vs
+    /// delivered-twice, and the helpers read the seat's own delivery rows
+    /// (a bare positive receipt matches any older delivery).
+    #[test]
+    fn s17_delivery_rows_read_event_id_and_cursor() {
+        let tmp = tempfile::tempdir().expect("temp dir");
+        let log = tmp.path().join("proj-pin.jsonl");
+        std::fs::write(
+            &log,
+            concat!(
+                "{\"ts\":\"2026-12-08T03:08:23.208Z\",\"watch\":\"mail-addressed-normal\",\"name\":\"mail.addressed\",\"event_id\":\"aabb\",\"cursor\":\"16240\"}\n",
+                "{\"ts\":\"2026-12-08T03:08:27.065Z\",\"watch\":\"mail-addressed-normal\",\"name\":\"mail.addressed\",\"event_id\":\"ccdd\",\"cursor\":null}\n",
+                "{\"no_id\":true}\n",
+                "not json\n",
+                "{\"event_id\":\"  \",\"cursor\":\"9\"}\n",
+            ),
+        )
+        .expect("write log");
+        assert_eq!(
+            read_delivery_rows(&log),
+            vec![
+                DeliveryRow {
+                    event_id: "aabb".to_string(),
+                    cursor: Some("16240".to_string()),
+                },
+                DeliveryRow {
+                    event_id: "ccdd".to_string(),
+                    cursor: None,
+                },
+            ]
+        );
+        assert!(
+            read_delivery_rows(&tmp.path().join("missing.jsonl")).is_empty(),
+            "a missing log reads as no deliveries, never as delivered"
+        );
+    }
+
+    #[test]
+    fn s17_verdict_names_not_delivered_vs_delivered_twice() {
+        let row = |id: &str| DeliveryRow {
+            event_id: id.to_string(),
+            cursor: Some("7".to_string()),
+        };
+        assert_eq!(
+            s17_count_verdict(2, &[row("a"), row("b")]),
+            S17CountVerdict::NotDelivered {
+                before: 2,
+                after: 2
+            }
+        );
+        assert_eq!(
+            s17_count_verdict(2, &[row("a"), row("b"), row("c")]),
+            S17CountVerdict::DeliveredOnce { row: row("c") }
+        );
+        assert_eq!(
+            s17_count_verdict(1, &[row("a"), row("b"), row("c")]),
+            S17CountVerdict::DeliveredTwice {
+                new_rows: vec![row("b"), row("c")]
+            }
+        );
+    }
+
+    #[test]
+    fn s17_wait_returns_on_growth_and_fails_fast_when_still() {
+        let tmp = tempfile::tempdir().expect("temp dir");
+        let log = tmp.path().join("grown.jsonl");
+        std::fs::write(&log, "{\"event_id\":\"a\",\"cursor\":\"1\"}\n").expect("write log");
+        let rows = wait_delivery_growth(&log, 0, Duration::from_secs(90), "S17");
+        assert_eq!(rows.len(), 1);
+        let result = std::panic::catch_unwind(|| {
+            wait_delivery_growth(&log, 5, Duration::from_millis(0), "S17")
+        });
+        let err = result.expect_err("no growth must panic, never pass vacuously");
+        let msg = err
+            .downcast_ref::<String>()
+            .cloned()
+            .or_else(|| err.downcast_ref::<&str>().map(|s| s.to_string()))
+            .unwrap_or_default();
+        assert!(
+            msg.contains("not delivered"),
+            "the timeout must say not delivered: {msg:?}"
         );
     }
 
