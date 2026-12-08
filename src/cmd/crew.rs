@@ -253,12 +253,12 @@ const RELAUNCH_EXIT_ATTEMPTS: u32 = 2;
 /// Settle time after each quit keypress so the TUI teardown (or dialog)
 /// renders before the next screen read.
 const RELAUNCH_EXIT_SETTLE: std::time::Duration = std::time::Duration::from_secs(2);
-/// How long relaunch waits for the shell to come back after the TUI exits
-/// before typing the resume: the quit banner reads Shell while the shell
-/// is not back yet (gate 38), so the resume typed then lands in the void.
-/// Bounded like the exit loop: a pane that never becomes shell-ready fails
-/// loud with its screen tail instead of absorbing keystrokes.
-const RELAUNCH_SHELL_ATTEMPTS: u32 = 5;
+/// Upper bound on decide-loop iterations: up to two exit-key sends, settle
+/// waits while the harness dies, then the terminal action (retype into a
+/// live shell, respawn into a fresh pane, or fail loud). Gate 40: a dead
+/// pane's quit banner reads Shell forever, so the loop must end in a fresh
+/// pane or a loud refusal — never in typing into the void.
+const RELAUNCH_DECIDE_ATTEMPTS: u32 = 8;
 
 /// bd-0jaqn S15: relaunch on rex when the seat pane's foreground may be a
 /// stale harness TUI instead of a shell. Typing the resume launch into a
@@ -293,73 +293,12 @@ fn relaunch_seat_on_rex(
     let mut screen = capture_pane_text(&*backend, pane).map_err(|e| {
         anyhow!("relaunch: cannot read pane {pane} for {pin}; refusing to type blind ({e:#})")
     })?;
-    if crate::seat_resume::relaunch_foreground(&harness, &screen)
-        == crate::seat_resume::RelaunchForeground::HarnessTui
-    {
-        let keys = crate::seat_resume::harness_exit_keys(&harness).ok_or_else(|| {
-            anyhow!(
-                "relaunch: a {harness} TUI owns pane {pane} for {pin} and I know no exit key for {harness}; refusing to type the resume into it (exit the TUI first)"
-            )
-        })?;
-        // Send the quit key, then re-capture: a second press covers the
-        // confirm-dialog and non-empty-box variants. Anything still showing
-        // TUI chrome afterwards is a typed failure, never a blind type.
-        // Attempts are bounded: a failing loop must surface loudly instead
-        // of hammering keys into a stuck pane.
-        for _ in 0..RELAUNCH_EXIT_ATTEMPTS {
-            backend.agent_send_keys(pane, keys).map_err(|e| {
-                anyhow!("relaunch: cannot send exit keys to pane {pane} for {pin}: {e:#}")
-            })?;
-            std::thread::sleep(RELAUNCH_EXIT_SETTLE);
-            screen = capture_pane_text(&*backend, pane).map_err(|e| {
-                anyhow!("relaunch: lost pane {pane} for {pin} after sending exit keys ({e:#})")
-            })?;
-            if crate::seat_resume::relaunch_foreground(&harness, &screen)
-                == crate::seat_resume::RelaunchForeground::Shell
-            {
-                break;
-            }
-            eprintln!(
-                "relaunch: {harness} TUI still in front of {pin} after exit keys; trying once more before giving up"
-            );
-        }
-        if crate::seat_resume::relaunch_foreground(&harness, &screen)
-            == crate::seat_resume::RelaunchForeground::HarnessTui
-        {
-            bail!(
-                "relaunch: {harness} TUI still owns pane {pane} for {pin} after its own exit keys; refusing to type into it (screen tail:\n{screen})"
-            );
-        }
-        println!("relaunched {name}: exited stale {harness} TUI first");
-    }
-    // Gate 38: the quit banner reads Shell while the shell is not back yet,
-    // and the resume typed then lands in the void — the pane sat on the
-    // banner forever with no plugin ever coming live. Never type until the
-    // plane confirms the harness released the pane (bounded: a pane that
-    // never becomes shell-ready fails loud with its tail, never blind).
-    for _ in 0..RELAUNCH_SHELL_ATTEMPTS {
-        if seat_shell_ready(&*backend, pane, &harness, &screen, pin) {
-            break;
-        }
-        eprintln!(
-            "relaunch: shell not back yet on pane {pane} for {pin}; waiting before typing the resume"
-        );
-        std::thread::sleep(RELAUNCH_EXIT_SETTLE);
-        screen = capture_pane_text(&*backend, pane).map_err(|e| {
-            anyhow!("relaunch: lost pane {pane} for {pin} while waiting for the shell ({e:#})")
-        })?;
-    }
-    if !seat_shell_ready(&*backend, pane, &harness, &screen, pin) {
-        bail!(
-            "relaunch: shell never came back on pane {pane} for {pin} after its {harness} TUI exited; refusing to type the resume into the void (screen tail:\n{screen})"
-        );
-    }
     if archived {
         crate::state::restore_resumable(&seat_project, pin)?;
     }
-    crate::cmd::swarm::seat_adopt(&seat_project, Some(pin), pane, None)?;
     // Same launch construction as `seat resume`: recorded session id, the
-    // seat's env, the pinned plugin, the optional crew card.
+    // seat's env, the pinned plugin, the optional crew card. Built once up
+    // front: both the retype and the fresh-pane paths run it verbatim.
     let args = crate::seat_resume::resume_launch_args(&harness, seat.harness_session.as_deref())?;
     let mut env = crate::pane::pane_env_for_launch(cfg, seat.mail_identity.as_deref(), None)?;
     let cli = crate::events_tokens::ToronTokenCli {
@@ -374,49 +313,200 @@ fn relaunch_seat_on_rex(
         &mut env,
     );
     let command = crate::pane::rex_env_command(&env, &harness, &args);
-    backend
-        .pane_run(pane, &command)
-        .with_context(|| format!("relaunch: pane_run failed for {name} ({pane})"))?;
-    println!("relaunched {name} ({pane}) with its recorded {harness} session");
-    crate::log(
-        project,
-        EventKind::Respawn,
-        json!({ "op": "crew-control relaunch", "name": name, "pane_id": pane, "harness": harness }),
+    // Decide loop (bd-0jaqn S15, gates 37-40): each iteration re-reads the
+    // screen frame plus the plane's foreground report and acts on the pair.
+    // A live shell takes the typed resume; a TUI takes its own quit key; a
+    // dead pane (gate 40: sh -c exits with opencode, leaving the quit banner
+    // as a dead frame) gets a fresh pane instead of keystrokes into the
+    // void. Bounded: no branch loops forever.
+    let mut keys_sent = 0u32;
+    for _ in 0..RELAUNCH_DECIDE_ATTEMPTS {
+        let foreground = crate::seat_resume::relaunch_foreground(&harness, &screen);
+        let liveness = probe_pane_liveness(&*backend, pane, &harness, pin);
+        match crate::seat_resume::relaunch_step(foreground, liveness) {
+            crate::seat_resume::RelaunchStep::Retype => {
+                if keys_sent > 0 {
+                    println!("relaunched {name}: exited stale {harness} TUI first");
+                }
+                crate::cmd::swarm::seat_adopt(&seat_project, Some(pin), pane, None)?;
+                backend
+                    .pane_run(pane, &command)
+                    .with_context(|| format!("relaunch: pane_run failed for {name} ({pane})"))?;
+                println!("relaunched {name} ({pane}) with its recorded {harness} session");
+                crate::log(
+                    project,
+                    EventKind::Respawn,
+                    json!({ "op": "crew-control relaunch", "name": name, "pane_id": pane, "harness": harness }),
+                );
+                return Ok(());
+            }
+            crate::seat_resume::RelaunchStep::Respawn => {
+                if keys_sent > 0 {
+                    println!("relaunched {name}: exited stale {harness} TUI first");
+                }
+                return respawn_seat_in_fresh_shell(
+                    &*backend,
+                    cfg,
+                    project,
+                    &seat_project,
+                    &seat,
+                    pin,
+                    pane,
+                    name,
+                    &command,
+                );
+            }
+            crate::seat_resume::RelaunchStep::ExitKeys => {
+                if keys_sent >= RELAUNCH_EXIT_ATTEMPTS {
+                    bail!(
+                        "relaunch: {harness} TUI still owns pane {pane} for {pin} after its own exit keys; refusing to type into it (screen tail:\n{screen})"
+                    );
+                }
+                let keys = crate::seat_resume::harness_exit_keys(&harness).ok_or_else(|| {
+                    anyhow!(
+                        "relaunch: a {harness} TUI owns pane {pane} for {pin} and I know no exit key for {harness}; refusing to type the resume into it (exit the TUI first)"
+                    )
+                })?;
+                backend.agent_send_keys(pane, keys).map_err(|e| {
+                    anyhow!("relaunch: cannot send exit keys to pane {pane} for {pin}: {e:#}")
+                })?;
+                keys_sent += 1;
+            }
+            crate::seat_resume::RelaunchStep::Wait => {
+                eprintln!(
+                    "relaunch: {pin} not ready on pane {pane} (screen {foreground:?}, plane {liveness:?}); settling before re-reading"
+                );
+            }
+        }
+        std::thread::sleep(RELAUNCH_EXIT_SETTLE);
+        screen = capture_pane_text(&*backend, pane)
+            .map_err(|e| anyhow!("relaunch: lost pane {pane} for {pin} while settling ({e:#})"))?;
+    }
+    bail!(
+        "relaunch: {pin} never became ready on pane {pane} (screen tail:\n{screen}); refusing to type blind"
     );
-    Ok(())
 }
 
-/// Whether the relaunch door may type into the pane now: the screen must
-/// read Shell AND the plane must not still report the harness alive there.
-/// Gate 38: the quit banner reads Shell while the shell is not back yet,
-/// and typing then lands in the void. An inconclusive or failed probe
-/// leaves the decision to the screen text, loudly.
-fn seat_shell_ready(
+/// Read the pane's foreground program through the plane (bd-0jaqn gate 40):
+/// a seat pane's root process is the seat command itself, so after Ctrl+C
+/// the pane is dead and keeps its last frame — typing there lands in the
+/// void. `Owned` means the harness is alive; `Released` means a shell (or
+/// another known program) owns the pane; `Unknown` means no recognised
+/// program in front (dead or foreign pane — never type blind); `Unprobed`
+/// means this backend has no liveness probe, so the screen decides.
+fn probe_pane_liveness(
     backend: &dyn crate::backend::MultiplexerBackend,
     pane: &str,
     harness: &str,
-    screen: &str,
     pin: &str,
-) -> bool {
-    let foreground = crate::seat_resume::relaunch_foreground(harness, screen);
-    if foreground != crate::seat_resume::RelaunchForeground::Shell {
-        return false;
-    }
-    let alive = match backend.agent_alive(pane, &crate::harness_registry::canonical(harness)) {
-        Ok(answer) => answer,
+) -> crate::seat_resume::PaneLiveness {
+    use crate::seat_resume::PaneLiveness;
+    match backend.agent_alive(pane, &crate::harness_registry::canonical(harness)) {
+        Ok(Some(true)) => PaneLiveness::Owned,
+        Ok(Some(false)) => PaneLiveness::Released,
+        Ok(None) => {
+            eprintln!(
+                "relaunch: liveness probe for {pin} found no known program in front of pane {pane}; treating the pane as dead rather than shell-ready"
+            );
+            PaneLiveness::Unknown
+        }
+        Err(e) if e.code() == &toron_plane::backend::error::BackendErrorCode::Unsupported => {
+            PaneLiveness::Unprobed
+        }
         Err(e) => {
             eprintln!(
-                "relaunch: liveness probe for {pin} failed ({e:#}); deciding from the screen text"
+                "relaunch: liveness probe for {pin} failed ({e:#}); treating the pane as dead rather than typing blind"
             );
-            None
+            PaneLiveness::Unknown
         }
-    };
-    if alive == Some(true) {
-        eprintln!(
-            "relaunch: plane still reports {harness} alive on pane {pane} for {pin}; not typing yet"
+    }
+}
+
+/// Start the seat's recorded launch in a fresh shell pane and rebind the pin
+/// to it (bd-0jaqn gate 40): the dead pane's root process is gone — its last
+/// frame is all that remains — so typing there lands in the void. The fresh
+/// pane is a real login shell (verified shell-ready before typing), so the
+/// same resume command runs there. The dead pane is renamed away (it may
+/// keep the seat's old label) and then closed.
+#[allow(clippy::too_many_arguments)]
+fn respawn_seat_in_fresh_shell(
+    backend: &dyn crate::backend::MultiplexerBackend,
+    cfg: &Config,
+    project: &str,
+    seat_project: &str,
+    seat: &crate::state::SpawnEntry,
+    pin: &str,
+    dead_pane: &str,
+    name: &str,
+    command: &str,
+) -> Result<()> {
+    let harness = seat.harness.as_deref().unwrap_or("unknown");
+    // Anchor the split to the dead pane so the replacement lands in place.
+    let dir = crate::utf8_path(&crate::project_dir(cfg, seat_project), "project dir")?;
+    let split = backend.pane_split(dead_pane, "down", Some(&dir)).map_err(|e| {
+        anyhow!("relaunch: cannot split a fresh pane off dead pane {dead_pane} for {pin} ({e:#}); refusing to type into the void")
+    })?;
+    crate::pane::wait_rex_shell_ready(
+        backend,
+        &split.pane_id,
+        name,
+        &split.pane_id,
+        std::time::Duration::from_secs(15),
+    )
+    .with_context(|| {
+        format!(
+            "relaunch: fresh pane {} for {pin} never became a shell; refusing to type blind",
+            split.pane_id
+        )
+    })?;
+    backend
+        .pane_run(&split.pane_id, command)
+        .with_context(|| format!("relaunch: pane_run failed for {name} ({})", split.pane_id))?;
+    crate::cmd::swarm::seat_adopt(seat_project, Some(pin), &split.pane_id, None)?;
+    // The dead pane may keep the seat's pin label: rename it away first so
+    // later `crew control <pin>` resolves to the fresh pane, then close it.
+    // Both renames are fail-closed (an ambiguous pane set must not stand);
+    // the close itself is best-effort hygiene after the rebind.
+    if let Err(e) = backend.agent_rename(dead_pane, Some(&format!("superseded-{pin}"))) {
+        bail!(
+            "relaunch: new seat for {pin} runs in {} but the dead pane {dead_pane} keeps its name ({e:#}); refusing to leave two panes for one pin",
+            split.pane_id
         );
     }
-    crate::seat_resume::relaunch_ready(foreground, alive)
+    if let Err(e) = backend.agent_rename(&split.pane_id, Some(pin)) {
+        bail!(
+            "relaunch: new seat for {pin} runs in {} but it cannot take the pin name ({e:#})",
+            split.pane_id
+        );
+    }
+    crate::bind_pane_mail_identity(
+        cfg,
+        seat_project,
+        name,
+        &split.pane_id,
+        seat.mail_identity.as_deref(),
+    );
+    if let Ok(mail) = crate::backend::mail_backend(cfg)
+        && let Some(key) = crate::project_dir(cfg, seat_project).to_str()
+        && let Err(e) = crate::backend::run_mail(mail.clear_pane_identity(key, dead_pane))
+    {
+        eprintln!("relaunch: warn: mail clear_pane_identity failed for {dead_pane}: {e}");
+    }
+    if let Err(e) = backend.pane_close(dead_pane) {
+        eprintln!(
+            "relaunch: warn: dead pane {dead_pane} for {pin} would not close ({e:#}); it no longer owns the pin"
+        );
+    }
+    println!(
+        "relaunched {name} in a fresh pane ({}) with its recorded {harness} session; retired dead pane {dead_pane}",
+        split.pane_id
+    );
+    crate::log(
+        project,
+        EventKind::Respawn,
+        json!({ "op": "crew-control relaunch", "name": name, "pane_id": split.pane_id, "harness": harness, "retired_pane": dead_pane }),
+    );
+    Ok(())
 }
 
 /// Read one screen tail from the plane; `None`/error text never counts as a
@@ -2829,5 +2919,43 @@ mod tests {
         .expect_err("the fold must name the normal line");
         assert!(err.contains("fold line differs"), "got: {err}");
         assert!(writes(&rec).is_empty(), "a refused ring types nothing");
+    }
+
+    /// Gate 40: the probe mapping the relaunch door decides on. A live
+    /// harness keeps the TUI path; a live shell means typing works; an
+    /// unrecognised foreground (or a failed probe) means the pane is dead,
+    /// never shell-ready; no probe at all leaves the call to the screen.
+    #[test]
+    fn probe_pane_liveness_maps_rex_facts_to_the_move_table() {
+        use crate::seat_resume::PaneLiveness;
+        use toron_plane::backend::error::BackendError;
+
+        struct ScriptedProbe(Result<Option<bool>, &'static str>);
+        impl crate::backend::MultiplexerBackend for ScriptedProbe {
+            fn name(&self) -> &'static str {
+                "scripted-probe"
+            }
+            fn agent_alive(
+                &self,
+                _pane_id: &str,
+                _kind: &str,
+            ) -> Result<Option<bool>, BackendError> {
+                match &self.0 {
+                    Ok(answer) => Ok(*answer),
+                    Err("unsupported") => Err(BackendError::unsupported("agent_alive")),
+                    Err(other) => Err(BackendError::timeout(other)),
+                }
+            }
+        }
+
+        let probe = |r: Result<Option<bool>, &'static str>| {
+            let backend = ScriptedProbe(r);
+            super::probe_pane_liveness(&backend, "block:1", "opencode", "TestPin")
+        };
+        assert_eq!(probe(Ok(Some(true))), PaneLiveness::Owned);
+        assert_eq!(probe(Ok(Some(false))), PaneLiveness::Released);
+        assert_eq!(probe(Ok(None)), PaneLiveness::Unknown);
+        assert_eq!(probe(Err("unsupported")), PaneLiveness::Unprobed);
+        assert_eq!(probe(Err("boom")), PaneLiveness::Unknown);
     }
 }

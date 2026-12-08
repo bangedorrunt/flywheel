@@ -86,16 +86,58 @@ pub fn harness_exit_keys(harness: &str) -> Option<&'static [&'static str]> {
     }
 }
 
-/// Whether the relaunch door may type the resume launch now.
-///
-/// Gate 38: the opencode quit banner has no input box, so the screen alone
-/// reads Shell while the shell is not back yet — the resume typed then
-/// lands in the void and the pane sits on the banner forever. Typing needs
-/// the plane to report the harness gone (`agent_alive` false) in addition
-/// to a shell-reading screen. `None` is an inconclusive probe (or a backend
-/// without one): the screen decides, as before.
-pub fn relaunch_ready(foreground: RelaunchForeground, harness_alive: Option<bool>) -> bool {
-    foreground == RelaunchForeground::Shell && harness_alive != Some(true)
+/// What the plane reports for the pane's foreground program (bd-0jaqn
+/// gate 40): a seat pane's root process is the seat command itself, so an
+/// unrecognised foreground means no live shell to type into — never a shell.
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub enum PaneLiveness {
+    /// The harness binary owns the foreground: the TUI is alive.
+    Owned,
+    /// A shell (or another known program) owns the foreground.
+    Released,
+    /// The probe ran but the foreground is unrecognised: the pane is dead
+    /// or foreign. Typing there lands in the void.
+    Unknown,
+    /// This backend has no liveness probe: the screen frame decides.
+    Unprobed,
+}
+
+/// The relaunch door's next move, from the screen frame plus the plane's
+/// foreground report — never from the screen text alone (gate 40: Ctrl+C
+/// ends the pane's only process, and the quit banner it leaves behind
+/// reads Shell while nothing can read keystrokes).
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub enum RelaunchStep {
+    /// Type the resume into the pane: a live shell owns it.
+    Retype,
+    /// The pane is dead or foreign: start the seat in a fresh pane.
+    Respawn,
+    /// TUI chrome in front (or legacy backend): the harness's own quit key.
+    ExitKeys,
+    /// The harness is dying under its banner: settle and re-read.
+    Wait,
+}
+
+/// The relaunch decision: screen frame plus the plane's foreground report.
+/// A live shell is the only state typing can reach; a dead frame that reads
+/// Shell (gate 40's quit banner) respawns instead of typing into the void.
+pub fn relaunch_step(foreground: RelaunchForeground, liveness: PaneLiveness) -> RelaunchStep {
+    use PaneLiveness::*;
+    use RelaunchForeground as Fg;
+    use RelaunchStep::*;
+    match (foreground, liveness) {
+        // A live shell owns the pane even if the pixels lag: typing executes.
+        (_, Released) => Retype,
+        // No probe on this backend: the screen frame decides, as before.
+        (Fg::Shell, Unprobed) => Retype,
+        (Fg::HarnessTui, Unprobed) => ExitKeys,
+        // No recognised program in front: the pane's root process is gone.
+        // Typing lands in the void — start fresh instead.
+        (_, Unknown) => Respawn,
+        // The harness process is still alive: quit it, or let the exit land.
+        (Fg::HarnessTui, Owned) => ExitKeys,
+        (Fg::Shell, Owned) => Wait,
+    }
 }
 
 /// The full resume argv: the session flag plus what every seat of that harness
@@ -455,7 +497,7 @@ mod tests {
     /// pane sat on the banner forever and no plugin ever came live. The
     /// banner reads Shell (no TUI chrome), which is exactly the trap: the
     /// screen alone cannot tell the shell is back. Typing additionally needs
-    /// the plane to report the harness gone (see relaunch_ready test).
+    /// the plane to report the harness gone (see relaunch_step test).
     #[test]
     fn relaunch_foreground_reads_the_quit_banner_as_shell() {
         let tail = std::fs::read_to_string(format!(
@@ -470,17 +512,37 @@ mod tests {
         );
     }
 
+    /// Gate 40: after Ctrl+C the pane's root process (sh -c opencode) is
+    /// gone, so the banner is a dead frame and typing lands in the void —
+    /// even though the screen reads Shell. The step decides from the
+    /// plane's foreground report, not pixels alone.
     #[test]
-    fn relaunch_ready_needs_the_plane_to_report_the_harness_gone() {
-        // Screen Shell + harness still alive (quit banner while the TUI
-        // dies): not ready — typing now is lost.
-        assert!(!relaunch_ready(RelaunchForeground::Shell, Some(true)));
-        // Screen Shell + plane confirms the harness is gone: ready.
-        assert!(relaunch_ready(RelaunchForeground::Shell, Some(false)));
-        // Inconclusive probe (or a backend without one): the screen decides.
-        assert!(relaunch_ready(RelaunchForeground::Shell, None));
-        // TUI chrome in front is never ready, whatever the probe says.
-        assert!(!relaunch_ready(RelaunchForeground::HarnessTui, Some(false)));
-        assert!(!relaunch_ready(RelaunchForeground::HarnessTui, None));
+    fn relaunch_step_decides_from_plane_facts_not_pixels() {
+        use PaneLiveness::*;
+        use RelaunchStep::*;
+        // A live shell owns the pane even if the pixels lag behind it.
+        assert_eq!(relaunch_step(RelaunchForeground::Shell, Released), Retype);
+        assert_eq!(
+            relaunch_step(RelaunchForeground::HarnessTui, Released),
+            Retype
+        );
+        // No probe on this backend: the screen frame decides, as before.
+        assert_eq!(relaunch_step(RelaunchForeground::Shell, Unprobed), Retype);
+        assert_eq!(
+            relaunch_step(RelaunchForeground::HarnessTui, Unprobed),
+            ExitKeys
+        );
+        // Dead or foreign pane (gate 40): never type into the void.
+        assert_eq!(relaunch_step(RelaunchForeground::Shell, Unknown), Respawn);
+        assert_eq!(
+            relaunch_step(RelaunchForeground::HarnessTui, Unknown),
+            Respawn
+        );
+        // Live harness: quit it first, or let the exit land.
+        assert_eq!(
+            relaunch_step(RelaunchForeground::HarnessTui, Owned),
+            ExitKeys
+        );
+        assert_eq!(relaunch_step(RelaunchForeground::Shell, Owned), Wait);
     }
 }

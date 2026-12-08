@@ -12,6 +12,7 @@ TEST_FILTER=(
     a_pruned_seat_restores_into_the_live_registry_and_retire_forgets_it
     resume_all_brings_back_only_seats_that_can_reopen
     opencode_resume_rebuilds_its_private_server
+    relaunch_step_decides_from_plane_facts_not_pixels
 )
 
 mutation "R1  agy resume keeps the hook's harness prefix" \
@@ -73,4 +74,10 @@ mutation "R10  resume drops the private server" \
     expect=opencode_resume_rebuilds_its_private_server \
     find='        args.insert(0, flag.to_string());' \
     replace='        let _ = flag;'
+
+mutation "R11  relaunch types into a dead pane" \
+    file=src/seat_resume.rs \
+    expect=relaunch_step_decides_from_plane_facts_not_pixels \
+    find='        (_, Unknown) => Respawn,' \
+    replace='        (_, Unknown) => Retype,'
 
