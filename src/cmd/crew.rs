@@ -299,6 +299,10 @@ fn relaunch_seat_on_rex(
     // Same launch construction as `seat resume`: recorded session id, the
     // seat's env, the pinned plugin, the optional crew card. Built once up
     // front: both the retype and the fresh-pane paths run it verbatim.
+    // `project` is the CLI slug — the spawn-time identity token/state/watch
+    // paths must use. `seat_project` is only the registry file stem (a
+    // path-hashed key, never a project) and must not stand in here: events
+    // paths built from it strand the seat on phantom dirs (bd-0jaqn S15).
     let args = crate::seat_resume::resume_launch_args(&harness, seat.harness_session.as_deref())?;
     let mut env = crate::pane::pane_env_for_launch(cfg, seat.mail_identity.as_deref(), None)?;
     let cli = crate::events_tokens::ToronTokenCli {
@@ -308,7 +312,7 @@ fn relaunch_seat_on_rex(
         &cli,
         &crate::config::state_dir(),
         &harness,
-        &seat_project,
+        project,
         seat.mail_identity.as_deref(),
         &mut env,
     );
@@ -442,7 +446,9 @@ fn respawn_seat_in_fresh_shell(
 ) -> Result<()> {
     let harness = seat.harness.as_deref().unwrap_or("unknown");
     // Anchor the split to the dead pane so the replacement lands in place.
-    let dir = crate::utf8_path(&crate::project_dir(cfg, seat_project), "project dir")?;
+    // `project` is the CLI slug (the real workspace dir); the registry stem
+    // is not a resolvable project path.
+    let dir = crate::utf8_path(&crate::project_dir(cfg, project), "project dir")?;
     let split = backend.pane_split(dead_pane, "down", Some(&dir)).map_err(|e| {
         anyhow!("relaunch: cannot split a fresh pane off dead pane {dead_pane} for {pin} ({e:#}); refusing to type into the void")
     })?;
@@ -481,13 +487,13 @@ fn respawn_seat_in_fresh_shell(
     }
     crate::bind_pane_mail_identity(
         cfg,
-        seat_project,
+        project,
         name,
         &split.pane_id,
         seat.mail_identity.as_deref(),
     );
     if let Ok(mail) = crate::backend::mail_backend(cfg)
-        && let Some(key) = crate::project_dir(cfg, seat_project).to_str()
+        && let Some(key) = crate::project_dir(cfg, project).to_str()
         && let Err(e) = crate::backend::run_mail(mail.clear_pane_identity(key, dead_pane))
     {
         eprintln!("relaunch: warn: mail clear_pane_identity failed for {dead_pane}: {e}");
@@ -2957,5 +2963,187 @@ mod tests {
         assert_eq!(probe(Ok(None)), PaneLiveness::Unknown);
         assert_eq!(probe(Err("unsupported")), PaneLiveness::Unprobed);
         assert_eq!(probe(Err("boom")), PaneLiveness::Unknown);
+    }
+
+    struct FakeMint;
+    impl crate::events_tokens::TokenCli for FakeMint {
+        fn mint(&self, pin: &str, _project: &str, _ttl: u64) -> Result<String, String> {
+            Ok(format!("tok-{pin}"))
+        }
+        fn revoke(&self, _hash: &str) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    /// Restores process env vars the test sets (the hermetic guard does not
+    /// track these three, and a leak would rewrite other tests' seat prep).
+    struct RestoreEnv {
+        key: &'static str,
+        prev: Option<std::ffi::OsString>,
+    }
+    impl RestoreEnv {
+        fn set(key: &'static str, value: &std::path::Path) -> Self {
+            let prev = std::env::var_os(key);
+            unsafe { std::env::set_var(key, value) };
+            Self { key, prev }
+        }
+    }
+    impl Drop for RestoreEnv {
+        fn drop(&mut self) {
+            match self.prev.take() {
+                Some(v) => unsafe { std::env::set_var(self.key, v) },
+                None => unsafe { std::env::remove_var(self.key) },
+            }
+        }
+    }
+
+    /// bd-0jaqn S15 gate 41: relaunching the second of two seats must rebuild
+    /// that seat's OWN events setup — token, stateDir, watch project and
+    /// delivery log all naming the relaunched pin under the spawn-time slug.
+    /// The registry lookup returns the FILE STEM (a path-hashed key, not the
+    /// slug); building the env from the stem strands the seat on phantom
+    /// dirs while the verifier looks under the slug.
+    #[test]
+    fn relaunch_rebuilds_the_relaunched_seats_own_events_setup() {
+        let _g = crate::config::lock_env();
+        let state = crate::config::state_dir();
+        // One workspace whose slug dir exists under the registry root, so the
+        // registry file takes the path-hashed stem — exactly the live shape.
+        let root = std::env::temp_dir().join(format!(
+            "flywheel-relaunch-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(root.join("seatproj")).expect("ws dir");
+        std::fs::create_dir_all(root.join("home")).expect("home dir");
+        let _override = crate::state::set_registry_root_override(root.clone());
+        let prev_home = std::env::var_os("HOME");
+        unsafe { std::env::set_var("HOME", root.join("home")) };
+        let _data = RestoreEnv::set("XDG_DATA_HOME", &root.join("data"));
+        let _url = RestoreEnv::set(
+            "TORON_MCP_URL",
+            std::path::Path::new("http://127.0.0.1:18080/mcp"),
+        );
+        let _logs = RestoreEnv::set("FLYWHEEL_TEST_DELIVERY_LOG_DIR", &root.join("logs"));
+
+        let mut row_a = crate::state::SpawnEntry::profiled(
+            "block:old-a",
+            "flywheel-seatproj-oc1",
+            "coder",
+            "opencode",
+            Some("PinA".to_string()),
+        );
+        row_a.harness_session = Some("ses-a-1".to_string());
+        let mut row_b = crate::state::SpawnEntry::profiled(
+            "block:old-b",
+            "flywheel-seatproj-oc2",
+            "coder",
+            "opencode",
+            Some("PinB".to_string()),
+        );
+        row_b.harness_session = Some("ses-b-1".to_string());
+        crate::state::save_spawn_registry("seatproj", &[row_a, row_b]).expect("seed registry");
+
+        // The lookup relaunch uses: the returned project is the file STEM.
+        let (stem, seat) = crate::state::find_seat_by_pin("PinB").expect("PinB row");
+        assert_ne!(
+            stem, "seatproj",
+            "the fixture must reproduce the stem/slug split"
+        );
+        assert_eq!(seat.mail_identity.as_deref(), Some("PinB"));
+
+        // The relaunch construction, verbatim: recorded session argv, the
+        // seat's env, the pinned plugin. `project` is the spawn-time slug
+        // the caller passes (never the registry stem from the lookup).
+        let args =
+            crate::seat_resume::resume_launch_args("opencode", seat.harness_session.as_deref())
+                .expect("resume argv");
+        let cfg = crate::config::Config::default();
+        let mut env = crate::pane::pane_env_for_launch(&cfg, seat.mail_identity.as_deref(), None)
+            .expect("env");
+        crate::cmd::spawn::prepare_seat_events_before_launch(
+            &FakeMint,
+            &state,
+            "opencode",
+            "seatproj",
+            seat.mail_identity.as_deref(),
+            &mut env,
+        );
+        let command = crate::pane::rex_env_command(&env, "opencode", &args);
+
+        // Every events value names the relaunched pin under the slug.
+        assert_eq!(
+            env.get("FLYWHEEL_MCP_PIN").map(String::as_str),
+            Some("PinB"),
+            "the pin rides the env: {env:?}"
+        );
+        assert_eq!(
+            env.get("AGENT_NAME").map(String::as_str),
+            Some("PinB"),
+            "the pane keeps its mail identity: {env:?}"
+        );
+        let doc: serde_json::Value =
+            serde_json::from_str(&env["OPENCODE_CONFIG_CONTENT"]).expect("valid plugin config");
+        let plugins = doc["plugins"].as_array().expect("plugins array");
+        assert_eq!(plugins.len(), 1, "one plugin entry: {doc}");
+        let options = &plugins[0]["options"];
+        let seat_state = state
+            .join("mcp-events")
+            .join("seatproj")
+            .join("PinB")
+            .join("state");
+        assert_eq!(
+            options["stateDir"].as_str(),
+            Some(seat_state.to_str().expect("utf8")),
+            "the plugin state dir is the seat's own: {options}"
+        );
+        assert_eq!(
+            options["servers"]["toron"]["tokenFile"].as_str(),
+            Some(
+                crate::events_tokens::token_path(&state, "seatproj", "PinB")
+                    .to_str()
+                    .expect("utf8")
+            ),
+            "the token file is the seat's own: {options}"
+        );
+        for watch in options["watches"].as_array().expect("watches") {
+            assert_eq!(
+                watch["arguments"]["project"].as_str(),
+                Some("seatproj"),
+                "watches subscribe to the spawn-time project: {watch}"
+            );
+        }
+        assert!(
+            crate::events_tokens::token_path(&state, "seatproj", "PinB").is_file(),
+            "the relaunched seat mints its own token file"
+        );
+        let log = env
+            .get("MCP_EVENTS_DELIVERY_LOG")
+            .expect("delivery log set");
+        assert!(
+            log.contains("seatproj-PinB.jsonl"),
+            "the delivery log names the relaunched seat: {log}"
+        );
+        assert!(
+            command.contains("seatproj"),
+            "the typed command names the slug"
+        );
+        assert!(
+            !command.contains(&stem),
+            "no stem leaks into the typed command"
+        );
+        assert!(
+            !command.contains("PinA"),
+            "no sibling pin leaks into the typed command"
+        );
+
+        match prev_home {
+            Some(v) => unsafe { std::env::set_var("HOME", v) },
+            None => unsafe { std::env::remove_var("HOME") },
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
