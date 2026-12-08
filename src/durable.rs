@@ -2602,8 +2602,17 @@ fn live_reservation_doc_with(
     serde_json::from_slice(&out.stdout).ok()
 }
 
+/// Budget for the rendered peer section: the live board is unbounded, so a
+/// crowded board truncates here — with a `+N more` disclosure — instead of
+/// pushing the whole brief over DISPATCH_PROMPT_CAP (bd-gl6xq). The outer
+/// [`build_brief_with`] cap check still applies on top.
+const PEER_SECTION_BUDGET: usize = 1024;
+
 /// Pure peer grouping + rendering. A test passes the reservation board JSON
 /// directly; no ambient toron or process env is touched (bd-pezon).
+/// The section is bounded: a crowded board truncates to PEER_SECTION_BUDGET
+/// with a `+N more` line that says so in the brief, instead of pushing the
+/// whole brief over DISPATCH_PROMPT_CAP (bd-gl6xq).
 fn render_peer_contacts(doc: Option<&Value>, me: &str) -> String {
     let mut by_holder: BTreeMap<String, Vec<String>> = BTreeMap::new();
     if let Some(rows) = doc
@@ -2627,10 +2636,32 @@ fn render_peer_contacts(doc: Option<&Value>, me: &str) -> String {
         }
     }
     let mut lines = vec!["COORDINATION: mail holder first; captain if silent.".to_string()];
-    for (holder, paths) in by_holder {
+    let mut used = lines[0].len();
+    let mut shown = 0usize;
+    let holder_lines: Vec<(String, usize)> = by_holder
+        .iter()
+        .map(|(holder, paths)| {
+            (
+                format!(
+                    "  {}",
+                    doorbell_core::agent_text::peer_contact_notice(holder, paths)
+                ),
+                paths.len(),
+            )
+        })
+        .collect();
+    for (line, _) in &holder_lines {
+        if used + 1 + line.len() > PEER_SECTION_BUDGET {
+            break;
+        }
+        used += 1 + line.len();
+        lines.push(line.clone());
+        shown += 1;
+    }
+    let omitted: usize = holder_lines[shown..].iter().map(|(_, n)| n).sum();
+    if omitted > 0 {
         lines.push(format!(
-            "  {}",
-            doorbell_core::agent_text::peer_contact_notice(&holder, &paths)
+            "+{omitted} more peer reservations omitted (board truncated for the dispatch cap)"
         ));
     }
     lines.join("\n")
@@ -11527,6 +11558,42 @@ mod tests {
         assert!(over.contains("OVER CAP"), "degraded to the pointer form");
     }
 
+    /// bd-gl6xq: a crowded reservation board truncates inside the peers
+    /// section — the full brief still fits the cap and discloses the cut,
+    /// instead of degrading to (or blowing past) the pointer form.
+    #[test]
+    fn brief_cap_truncates_crowded_board() {
+        let reservations: Vec<Value> = (0..300)
+            .map(|i| {
+                json!({
+                    "holder": format!("Peer{i:03}"),
+                    "path": format!("src/area{i:03}/mod.rs"),
+                })
+            })
+            .collect();
+        let board = json!({ "reservations": reservations });
+        let full =
+            build_brief_with("bd-1", "t", "proj", false, "ScarletCove", Some(&board)).unwrap();
+        assert!(
+            full.len() <= DISPATCH_PROMPT_CAP,
+            "truncated full brief {} bytes over the cap",
+            full.len()
+        );
+        assert!(!full.contains("OVER CAP"), "no degrade: {full}");
+        assert!(full.contains("GOAL Execute bd-1"), "{full}");
+        assert!(
+            full.contains("omitted (board truncated"),
+            "the brief discloses the cut: {full}"
+        );
+        let pointer = pointer_brief_with("bd-1", "proj", false, "ScarletCove", Some(&board));
+        assert!(
+            pointer.len() <= DISPATCH_PROMPT_CAP,
+            "truncated pointer {} bytes over the cap",
+            pointer.len()
+        );
+        assert!(!pointer.contains("{peers}"), "{pointer}");
+    }
+
     /// bd-dispatch-cap-conditioning-l7jh: the cap must size the WHOLE send —
     /// behavior preamble + skills prefix + brief — and degrade instead of
     /// killing the loop. The old template filled to ~3.2 KiB with a 38-char
@@ -11543,7 +11610,13 @@ mod tests {
             "brief {} bytes + worst preamble 1600 exceeds cap",
             full.len()
         );
-        let pointer = pointer_brief("bd-dispatch-cap-conditioning-l7jh", "proj", false);
+        let pointer = pointer_brief_with(
+            "bd-dispatch-cap-conditioning-l7jh",
+            "proj",
+            false,
+            "ScarletCove",
+            None,
+        );
         assert!(
             pointer.len() + 1600 <= DISPATCH_PROMPT_CAP,
             "pointer {} bytes + 1600 conditioning fits",

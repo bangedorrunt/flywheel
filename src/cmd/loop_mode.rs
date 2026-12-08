@@ -209,34 +209,9 @@ fn work_prompts(
     assigned: &mut Vec<String>,
     project: &str,
 ) -> Vec<String> {
-    let mut prompts = Vec::new();
-    let mut fresh: Vec<&durable::ReadyBead> = Vec::new();
-    for bead in inprog {
-        if !assigned.contains(&bead.id) {
-            prompts.push(durable::brief_for(
-                &bead.id,
-                &bead.title,
-                project,
-                true,
-                bead.assignee.as_deref().unwrap_or(""),
-            ));
-            fresh.push(bead);
-        }
-    }
-    for bead in ready {
-        if !assigned.contains(&bead.id) {
-            prompts.push(durable::brief_for(
-                &bead.id,
-                &bead.title,
-                project,
-                false,
-                bead.assignee.as_deref().unwrap_or(""),
-            ));
-            fresh.push(bead);
-        }
-    }
-    assigned.extend(fresh.into_iter().map(|b| b.id.clone()));
-    prompts
+    // Hermetic (bd-gl6xq): no board, never the live `toron reserve list`.
+    // Tests needing peers pass a fixed board to work_prompts_with.
+    work_prompts_with(inprog, ready, assigned, project, None)
 }
 
 /// Test seam for [`work_prompts`]: the reservation board is fixed by the
@@ -755,13 +730,18 @@ mod loop_tests {
             ..Default::default()
         }];
         let mut assigned = Vec::new();
-        let prompts = work_prompts(&inprog, &ready, &mut assigned, "flywheel");
+        // Fixed board (bd-gl6xq): ordering is decided by this code, never by
+        // the live `toron reserve list`.
+        let board = json!({"reservations": [
+            {"holder": "teammate", "path": "flywheel/src/a.rs"},
+        ]});
+        let prompts = work_prompts_with(&inprog, &ready, &mut assigned, "flywheel", Some(&board));
         assert_eq!(prompts.len(), 3);
         assert!(prompts[0].contains("GOAL Resume bd-r1"));
         assert!(prompts[1].contains("GOAL Resume bd-r2"));
         assert!(prompts[2].contains("GOAL Execute bd-f1"));
         assert_eq!(assigned, vec!["bd-r1", "bd-r2", "bd-f1"]);
-        let again = work_prompts(&inprog, &ready, &mut assigned, "flywheel");
+        let again = work_prompts_with(&inprog, &ready, &mut assigned, "flywheel", Some(&board));
         assert_eq!(again, [] as [String; 0]);
     }
 
@@ -821,6 +801,44 @@ mod loop_tests {
         assert!(p.contains("flywheel/.flywheel/standing-orders.md"));
         assert!(p.contains("teammate holds flywheel/src/a.rs"));
         assert!(!p.contains("br update"));
+    }
+
+    /// bd-gl6xq: a crowded reservation board must truncate to the dispatch
+    /// cap — the cap behavior is decided by this code, never by the live
+    /// toron board.
+    #[test]
+    fn work_prompts_crowded_board_truncates_to_cap() {
+        let reservations: Vec<Value> = (0..300)
+            .map(|i| {
+                json!({
+                    "holder": format!("Peer{i:03}"),
+                    "path": format!("src/area{i:03}/mod.rs"),
+                })
+            })
+            .collect();
+        let board = json!({ "reservations": reservations });
+        let ready = vec![durable::ReadyBead {
+            id: "bd-f1".into(),
+            title: "fresh".into(),
+            assignee: None,
+            verify: None,
+            labels: Vec::new(),
+            priority: 3,
+            principles: String::new(),
+            updated_at: None,
+            ..Default::default()
+        }];
+        let mut assigned = Vec::new();
+        let prompts = work_prompts_with(&[], &ready, &mut assigned, "flywheel", Some(&board));
+        assert_eq!(prompts.len(), 1);
+        let p = &prompts[0];
+        assert!(p.contains("GOAL Execute bd-f1"), "{p}");
+        assert!(
+            p.len() <= durable::DISPATCH_PROMPT_CAP,
+            "crowded board truncates, never overflows: {} bytes",
+            p.len()
+        );
+        assert!(p.contains("truncated"), "the brief says so: {p}");
     }
 
     /// bd-swarm-cockpit-pczs: `progress_waves` groups by `wave-N`, counts an
