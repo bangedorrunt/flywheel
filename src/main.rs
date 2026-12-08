@@ -12366,19 +12366,100 @@ fn arrival_triple(cfg: &Config, project: &str, pin: &str) {
     }
 }
 
-/// Publish `working` presence for every registry pin, in-process.
+/// Pins that may be published `working`: registry entries with a mail
+/// identity whose pane is in the live set (bd-qb3yw). The live set is the
+/// plane's current pane list; entries for dead panes are skipped, never
+/// marked — toron presence has no offline state (only
+/// idle|working|blocked|done), and stale rows expire via the 60s read TTL.
+/// When the plane is unreadable (`None`), fail open and publish for all,
+/// matching the registry merge philosophy (bd-8hyom).
+fn presence_working_set<'a>(
+    registry: &'a [state::SpawnEntry],
+    live: Option<&std::collections::HashSet<String>>,
+) -> Vec<&'a state::SpawnEntry> {
+    registry
+        .iter()
+        .filter(|e| e.mail_identity.is_some())
+        .filter(|e| live.as_ref().is_none_or(|set| set.contains(&e.pane_id)))
+        .collect()
+}
+
+#[cfg(test)]
+mod presence_working_set_tests {
+    use super::*;
+
+    fn entry(pane: &str, pin: &str) -> state::SpawnEntry {
+        state::SpawnEntry::with_mail_identity(pane, pin, pin)
+    }
+
+    /// bd-qb3yw: a roster holding gone pins must not mark them working —
+    /// only the pin in a live pane gets presence.
+    #[test]
+    fn gone_pins_are_excluded_from_working_presence() {
+        let registry = vec![entry("pane-live", "LivePin"), entry("pane-gone", "DeadPin")];
+        let live: std::collections::HashSet<String> =
+            ["pane-live".to_string()].into_iter().collect();
+        let pins: Vec<&str> = presence_working_set(&registry, Some(&live))
+            .iter()
+            .filter_map(|e| e.mail_identity.as_deref())
+            .collect();
+        assert_eq!(pins, vec!["LivePin"], "dead panes get no working presence");
+    }
+
+    /// Fail open: an unreadable plane keeps the old behavior (publish all)
+    /// instead of silently dropping the fresh fleet's heartbeats.
+    #[test]
+    fn unreadable_plane_publishes_for_all() {
+        let registry = vec![entry("pane-a", "PinA"), entry("pane-b", "PinB")];
+        let pins: Vec<&str> = presence_working_set(&registry, None)
+            .iter()
+            .filter_map(|e| e.mail_identity.as_deref())
+            .collect();
+        assert_eq!(pins, vec!["PinA", "PinB"]);
+    }
+
+    /// Unpinned rows never publish, live pane or not.
+    #[test]
+    fn unpinned_rows_never_publish() {
+        let mut registry = vec![entry("pane-live", "LivePin")];
+        registry.push(state::SpawnEntry::legacy("pane-live", "legacy"));
+        let live: std::collections::HashSet<String> =
+            ["pane-live".to_string()].into_iter().collect();
+        let pins: Vec<&str> = presence_working_set(&registry, Some(&live))
+            .iter()
+            .filter_map(|e| e.mail_identity.as_deref())
+            .collect();
+        assert_eq!(pins, vec!["LivePin"]);
+    }
+}
+
+/// Publish `working` presence for the registry's live pins, in-process.
 /// Shared by the hc/rex spawn arms: same retry contract as the retired
 /// `toron presence publish` subprocess (retry-3 on unknown-agent while a
 /// concurrent registration lands, warn-and-record otherwise). A mail-build
 /// failure reads like the old spawn failure, per pin.
+/// Only pins in `live` panes get `working` (bd-qb3yw) — stale rows the merge
+/// kept fail-open are skipped, never marked, and their 60s-TTL heartbeats
+/// age out on their own. `None` (unreadable plane) fails open: publish for
+/// all, matching the merge philosophy.
 fn publish_presence_for_registry(
     mail: Option<&crate::mail::Mail>,
     mail_err: &str,
     presence_project: &str,
     project: &str,
     registry: &[state::SpawnEntry],
+    live: Option<&std::collections::HashSet<String>>,
 ) {
-    for e in registry {
+    let targets = presence_working_set(registry, live);
+    let skipped = registry
+        .iter()
+        .filter(|e| e.mail_identity.is_some())
+        .count()
+        .saturating_sub(targets.len());
+    if skipped > 0 {
+        eprintln!("flywheel: skipping working presence for {skipped} pin(s) with no live pane");
+    }
+    for e in targets {
         if let Some(pin) = &e.mail_identity {
             let mut presence_effect = match agent_ref::AgentEffectGuard::begin(
                 project,

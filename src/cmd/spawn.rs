@@ -3698,6 +3698,7 @@ the panes may still be live in hc; `--no-verify` skips this check in scripts"
         &presence_project,
         project,
         &registry,
+        live.as_ref(),
     );
 
     if !opts.join_channels.is_empty() {
@@ -4586,6 +4587,7 @@ pub(crate) fn cmd_spawn_rex(
         &presence_project,
         project,
         &registry,
+        live.as_ref(),
     );
 
     if !opts.join_channels.is_empty() {
