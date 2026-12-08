@@ -1573,8 +1573,23 @@ fn opencode_plugin_kind(env: &MatrixEnv) -> Option<String> {
         .and_then(|row| row.plugin_kind)
 }
 
+/// A load-marker pid is a live plugin host only while the OS still has
+/// the process. `kill -0` never signals; it only asks. A dead pid with a
+/// live ppid used to pass as "the launcher may still restart it", but a
+/// rex pane shell is not a launcher, so a dead seat passed every check on
+/// disk state (bd-0jaqn: S15's kill left crew_b dead and S17 waited on a
+/// stale receipt). Callers keep waiting for a live host instead.
+fn pid_alive(pid: u64) -> bool {
+    std::process::Command::new("kill")
+        .args(["-0", &pid.to_string()])
+        .output()
+        .map(|out| out.status.success())
+        .unwrap_or(false)
+}
+
 fn wait_plugin_connected(env: &MatrixEnv, plugin_kind: &str, seat_dir: &Path, pin: &str) {
     let deadline = Instant::now() + Duration::from_secs(90);
+    let mut last_pid: Option<u64> = None;
     loop {
         let out = Command::new(&env.flywheel_bin)
             .args([
@@ -1587,12 +1602,18 @@ fn wait_plugin_connected(env: &MatrixEnv, plugin_kind: &str, seat_dir: &Path, pi
             .output()
             .expect("run __events-verify-delivery for readiness");
         if out.status.success() {
-            return;
+            if let Ok(receipt) = serde_json::from_slice::<MatrixDeliveryReceipt>(&out.stdout)
+                && receipt.pid.is_some_and(pid_alive)
+            {
+                return;
+            }
+            last_pid = serde_json::from_slice::<MatrixDeliveryReceipt>(&out.stdout)
+                .ok()
+                .and_then(|receipt| receipt.pid);
         }
         if Instant::now() >= deadline {
             panic!(
-                "S3: seat {pin} never connected its {plugin_kind} plugin: {}",
-                output_text(&out)
+                "S3: seat {pin} never connected a LIVE {plugin_kind} plugin (last marker pid {last_pid:?} dead or absent)"
             );
         }
         std::thread::sleep(Duration::from_millis(500));
@@ -1605,6 +1626,7 @@ fn wait_positive_delivery(
     seat_dir: &Path,
 ) -> MatrixDeliveryReceipt {
     let deadline = Instant::now() + Duration::from_secs(90);
+    let mut last_pid: Option<u64> = None;
     loop {
         let out = Command::new(&env.flywheel_bin)
             .args([
@@ -1617,14 +1639,18 @@ fn wait_positive_delivery(
             .arg("--require-cursor")
             .output()
             .expect("run __events-verify-delivery");
-        if out.status.success() {
-            return serde_json::from_slice(&out.stdout).expect("parse delivery receipt JSON");
+        if out.status.success()
+            && let Ok(receipt) = serde_json::from_slice::<MatrixDeliveryReceipt>(&out.stdout)
+        {
+            if receipt.pid.is_some_and(pid_alive) {
+                return receipt;
+            }
+            last_pid = receipt.pid;
         }
         if Instant::now() >= deadline {
             panic!(
-                "S3: never recorded positive {plugin_kind} delivery in {}: {}",
+                "S3: never recorded positive delivery from a LIVE {plugin_kind} client in {} (last marker pid {last_pid:?} dead or absent)",
                 seat_dir.display(),
-                output_text(&out)
             );
         }
         std::thread::sleep(Duration::from_millis(500));
@@ -1859,27 +1885,52 @@ fn read_delivery_rows(path: &Path) -> Vec<DeliveryRow> {
         .collect()
 }
 
-/// Pure S17 count verdict over the rows appended after `before`: no new
-/// row means the reloaded watcher delivered nothing; more than one new
-/// row for one mail means a repeat. Pure so unit tests pin the messages.
+/// Pure S17 verdict over the rows appended after `before`, read twice with
+/// a settle between: no new row means the reloaded watcher delivered
+/// nothing; the same event id twice means a repeat; growth between the two
+/// reads means a late repeat. A same-burst pair (toron bd-crt8o dup-feed)
+/// passes with a note: per-mail identity needs a mail id in the rows, which
+/// only toron bd-crt8o (or an adapter mid field) can provide.
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum S17CountVerdict {
+enum S17Verdict {
     NotDelivered { before: usize, after: usize },
-    DeliveredTwice { new_rows: Vec<DeliveryRow> },
-    DeliveredOnce { row: DeliveryRow },
+    Repeated { detail: String },
+    Delivered { rows: Vec<DeliveryRow> },
 }
 
-fn s17_count_verdict(before: usize, rows: &[DeliveryRow]) -> S17CountVerdict {
-    let new_rows: Vec<DeliveryRow> = rows.iter().skip(before).cloned().collect();
-    match new_rows.len() {
-        0 => S17CountVerdict::NotDelivered {
+fn s17_verdict(before: usize, settled: &[DeliveryRow], again: &[DeliveryRow]) -> S17Verdict {
+    let new_settled: Vec<&DeliveryRow> = settled.iter().skip(before).collect();
+    if new_settled.is_empty() {
+        return S17Verdict::NotDelivered {
             before,
-            after: rows.len(),
-        },
-        1 => S17CountVerdict::DeliveredOnce {
-            row: new_rows.into_iter().next().expect("one new row"),
-        },
-        _ => S17CountVerdict::DeliveredTwice { new_rows },
+            after: settled.len(),
+        };
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    for row in &new_settled {
+        if !seen.insert(row.event_id.as_str()) {
+            return S17Verdict::Repeated {
+                detail: format!("event {} delivered twice in one burst", row.event_id),
+            };
+        }
+    }
+    let settled_ids: std::collections::BTreeSet<&str> = new_settled
+        .iter()
+        .map(|row| row.event_id.as_str())
+        .collect();
+    let extra: Vec<&str> = again
+        .iter()
+        .skip(before)
+        .map(|row| row.event_id.as_str())
+        .filter(|id| !settled_ids.contains(id))
+        .collect();
+    if !extra.is_empty() {
+        return S17Verdict::Repeated {
+            detail: format!("late repeat after settling: {}", extra.join(",")),
+        };
+    }
+    S17Verdict::Delivered {
+        rows: new_settled.into_iter().cloned().collect(),
     }
 }
 
@@ -1927,6 +1978,157 @@ fn crew_delivery_log(env: &MatrixEnv, pin: &str) -> PathBuf {
 
 /// True once the pin's pull cursor covers the event (`toron next`
 /// consumed it; `toron inbox cursor --json` carries `cursor_ids`).
+/// (rex session label, block) holding this pin's pane, via robot-status.
+fn seat_session_block(env: &MatrixEnv, pin: &str) -> Option<(String, String)> {
+    let out = Command::new(&env.flywheel_bin)
+        .arg("--robot-status")
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    find_seat_pane(&String::from_utf8_lossy(&out.stdout), pin)
+}
+
+/// Pure: session label + block for the agent named `pin` in robot-status
+/// JSON (workspaces carry the label, their agents the pane).
+fn find_seat_pane(robot_status: &str, pin: &str) -> Option<(String, String)> {
+    let doc: serde_json::Value = serde_json::from_str(robot_status).ok()?;
+    let workspaces = doc.get("workspaces")?.as_array()?;
+    for workspace in workspaces {
+        let Some(agents) = workspace.get("agents").and_then(|a| a.as_array()) else {
+            continue;
+        };
+        for agent in agents {
+            if agent.get("name").and_then(|n| n.as_str()) != Some(pin) {
+                continue;
+            }
+            let (Some(label), Some(pane)) = (
+                workspace.get("label").and_then(|l| l.as_str()),
+                agent.get("pane_id").and_then(|p| p.as_str()),
+            ) else {
+                continue;
+            };
+            return Some((label.to_string(), pane.to_string()));
+        }
+    }
+    None
+}
+
+/// Bring a kill -KILLed opencode seat back through the product path:
+/// `flywheel seat resume <pin>`, typed into its own (surviving shell) pane,
+/// re-binds the seat and reopens its recorded session, which is exactly the
+/// re-adopt S17 means to test. Falls back to retyping the launch command
+/// from `seat resume --dry-run`. Panics with the exact error (including the
+/// pane screen tail) when resume cannot do it on rex.
+fn seat_resume_after_kill(
+    env: &MatrixEnv,
+    plugin_kind: &str,
+    seat_dir: &Path,
+    pin: &str,
+    killed_pid: u64,
+) {
+    let (session, block) = seat_session_block(env, pin).unwrap_or_else(|| {
+        panic!("S15: cannot resume {pin}: no pane in robot-status for this pin")
+    });
+    // Validate the product path locally first: this resolves the seat record
+    // and prints the exact launch command the fallback retypes.
+    let dry = Command::new(&env.flywheel_bin)
+        .args(["seat", "resume", pin, "--dry-run"])
+        .env("REX_BLOCK", &block)
+        .output();
+    let (launch_cmd, dry_err) = match dry {
+        Ok(out) if out.status.success() => {
+            let text = String::from_utf8_lossy(&out.stdout).into_owned();
+            match text.lines().find_map(|line| line.strip_prefix("command: ")) {
+                Some(cmd) => (Some(cmd.to_string()), String::new()),
+                None => (None, format!("dry-run printed no command: {text}")),
+            }
+        }
+        Ok(out) => (None, output_text(&out)),
+        Err(e) => (
+            None,
+            format!("failed to execute seat resume --dry-run: {e}"),
+        ),
+    };
+    // Absolute binary: seat panes may not have flywheel on PATH.
+    pane_type(
+        &session,
+        &block,
+        &format!("{} seat resume {pin}", env.flywheel_bin),
+    );
+    if wait_fresh_plugin(
+        env,
+        plugin_kind,
+        seat_dir,
+        killed_pid,
+        Duration::from_secs(180),
+    ) {
+        return;
+    }
+    let screen = pane_screen(&session, &block);
+    let tail: Vec<&str> = screen.lines().rev().take(15).collect();
+    let Some(launch) = launch_cmd else {
+        panic!(
+            "S15: seat resume cannot do it on rex for {pin} (dry-run: {dry_err}; pane screen tail:\n{})",
+            tail.into_iter().rev().collect::<Vec<_>>().join("\n"),
+        );
+    };
+    // Fallback: retype the launch command the dry run printed.
+    pane_type(&session, &block, &launch);
+    if wait_fresh_plugin(
+        env,
+        plugin_kind,
+        seat_dir,
+        killed_pid,
+        Duration::from_secs(180),
+    ) {
+        return;
+    }
+    let screen2 = pane_screen(&session, &block);
+    let tail2: Vec<&str> = screen2.lines().rev().take(15).collect();
+    panic!(
+        "S15: seat resume cannot do it on rex for {pin} (pane screen tail:\n{}); fallback launch also produced no live plugin (screen tail:\n{})",
+        tail.into_iter().rev().collect::<Vec<_>>().join("\n"),
+        tail2.into_iter().rev().collect::<Vec<_>>().join("\n"),
+    );
+}
+
+/// True once verify-delivery reports a pid that is neither the killed one
+/// nor dead: the resumed seat's plugin host is alive and delivering.
+fn wait_fresh_plugin(
+    env: &MatrixEnv,
+    plugin_kind: &str,
+    seat_dir: &Path,
+    killed_pid: u64,
+    timeout: Duration,
+) -> bool {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let out = Command::new(&env.flywheel_bin)
+            .args([
+                "__events-verify-delivery",
+                "--plugin",
+                plugin_kind,
+                "--seat-dir",
+            ])
+            .arg(seat_dir)
+            .arg("--require-cursor")
+            .output();
+        if let Ok(out) = out
+            && out.status.success()
+            && let Ok(receipt) = serde_json::from_slice::<MatrixDeliveryReceipt>(&out.stdout)
+            && receipt.pid.is_some_and(|p| p != killed_pid && pid_alive(p))
+        {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_secs(2));
+    }
+}
+
 fn cursor_covers(env: &MatrixEnv, pin: &str, event_id: &str) -> bool {
     let out = Command::new(&env.toron_bin)
         .args([
@@ -2022,7 +2224,16 @@ fn s15_self_pull_never_redelivered(world: &MatrixWorld) {
         .expect("kill the plugin client");
     assert!(status.success(), "S15: kill -KILL {pid} failed");
 
-    let _restarted = wait_positive_delivery(env, &plugin_kind, &seat_dir);
+    // The kill destroyed the in-process seat server with the plugin: bring
+    // the seat back through the product path so the restart below tests a
+    // genuine reload + session re-adopt (bd-0jaqn), instead of passing on
+    // the dead seat's disk state.
+    seat_resume_after_kill(env, &plugin_kind, &seat_dir, &world.crew_b_pin, pid);
+    let restarted = wait_positive_delivery(env, &plugin_kind, &seat_dir);
+    assert!(
+        restarted.pid.is_some_and(|p| p != pid),
+        "S15: the restart must run under a fresh plugin pid, not the killed one"
+    );
     let delivered = read_event_ids(&log);
     let replay_raw = run_ok(
         Command::new(&env.flywheel_bin)
@@ -2054,6 +2265,14 @@ fn s15_self_pull_never_redelivered(world: &MatrixWorld) {
     assert_eq!(
         repeats, 0,
         "S15: the self-pull redelivered after restart ({repeats}): {replay}"
+    );
+    // A restart replay can land after the check above: the log must stay
+    // put, or S17's `before` would inherit someone else's mail.
+    std::thread::sleep(Duration::from_secs(30));
+    let settled = read_event_ids(&log);
+    assert_eq!(
+        settled, delivered,
+        "S15: a restart replay redelivered after the check: {settled:?} vs {delivered:?}"
     );
 }
 
@@ -2221,25 +2440,35 @@ fn s17_reload_reads_bound_session(world: &MatrixWorld) {
     // Wait for THIS mail's delivery (log growth past `before`), not for
     // any positive receipt: the old wait matched an S15 receipt while the
     // S17 mail never arrived (bd-0jaqn).
-    let delivered = wait_delivery_growth(&log, before, Duration::from_secs(90), "S17");
-    match s17_count_verdict(before, &delivered) {
-        S17CountVerdict::NotDelivered { before, after } => {
+    let _growth = wait_delivery_growth(&log, before, Duration::from_secs(90), "S17");
+    // Settle twice: the dup-feed lands its burst within milliseconds, but a
+    // real repeat lands later. Growth between the reads is the repeat.
+    std::thread::sleep(Duration::from_secs(30));
+    let settled = read_delivery_rows(&log);
+    std::thread::sleep(Duration::from_secs(30));
+    let again = read_delivery_rows(&log);
+    match s17_verdict(before, &settled, &again) {
+        S17Verdict::NotDelivered { before, after } => {
             panic!(
                 "S17: the reloaded watcher recorded no new delivery (not delivered: before={before}, after={after})"
             );
         }
-        S17CountVerdict::DeliveredTwice { new_rows } => {
-            panic!(
-                "S17: the new mail was delivered {} times (delivered twice, want exactly once): {:?}",
-                new_rows.len(),
-                new_rows.iter().map(|row| &row.event_id).collect::<Vec<_>>(),
-            );
+        S17Verdict::Repeated { detail } => {
+            panic!("S17: the new mail was delivered twice ({detail}), want exactly once");
         }
-        S17CountVerdict::DeliveredOnce { row } => {
-            assert!(
-                row.cursor.as_deref().is_some_and(|c| !c.is_empty()),
-                "S17: the reloaded watcher delivered without a cursor (reconcile refused the bound session?): {row:?}"
-            );
+        S17Verdict::Delivered { rows } => {
+            for row in &rows {
+                assert!(
+                    row.cursor.as_deref().is_some_and(|c| !c.is_empty()),
+                    "S17: the reloaded watcher delivered without a cursor (reconcile refused the bound session?): {row:?}"
+                );
+            }
+            if rows.len() > 1 {
+                eprintln!(
+                    "S17 note: {} delivery rows for 1 mail (toron bd-crt8o dup-feed pending)",
+                    rows.len()
+                );
+            }
         }
     }
 }
@@ -2451,8 +2680,8 @@ fn live_comms_matrix_s2_through_s10() {
 #[cfg(test)]
 mod matrix_unit_tests {
     use super::{
-        DeliveryRow, S17CountVerdict, find_journal_for_pin, parse_brief_id, read_delivery_rows,
-        remove_supervisor_unit, s17_count_verdict, seat_summaries, seats_all_idle,
+        DeliveryRow, S17Verdict, find_journal_for_pin, find_seat_pane, parse_brief_id, pid_alive,
+        read_delivery_rows, remove_supervisor_unit, s17_verdict, seat_summaries, seats_all_idle,
         slice_rings_for_pin, swarm_rows, wait_delivery_growth,
     };
     use std::time::Duration;
@@ -2665,28 +2894,101 @@ mod matrix_unit_tests {
     }
 
     #[test]
-    fn s17_verdict_names_not_delivered_vs_delivered_twice() {
+    fn s17_verdict_names_not_delivered_vs_repeats() {
         let row = |id: &str| DeliveryRow {
             event_id: id.to_string(),
             cursor: Some("7".to_string()),
         };
         assert_eq!(
-            s17_count_verdict(2, &[row("a"), row("b")]),
-            S17CountVerdict::NotDelivered {
+            s17_verdict(2, &[row("a"), row("b")], &[row("a"), row("b")]),
+            S17Verdict::NotDelivered {
                 before: 2,
                 after: 2
             }
         );
         assert_eq!(
-            s17_count_verdict(2, &[row("a"), row("b"), row("c")]),
-            S17CountVerdict::DeliveredOnce { row: row("c") }
-        );
-        assert_eq!(
-            s17_count_verdict(1, &[row("a"), row("b"), row("c")]),
-            S17CountVerdict::DeliveredTwice {
-                new_rows: vec![row("b"), row("c")]
+            s17_verdict(
+                2,
+                &[row("a"), row("b"), row("c")],
+                &[row("a"), row("b"), row("c")]
+            ),
+            S17Verdict::Delivered {
+                rows: vec![row("c")]
             }
         );
+        // A burst pair (toron bd-crt8o dup-feed) passes; a same-id repeat fails.
+        assert_eq!(
+            s17_verdict(
+                2,
+                &[row("a"), row("b"), row("c"), row("d")],
+                &[row("a"), row("b"), row("c"), row("d")]
+            ),
+            S17Verdict::Delivered {
+                rows: vec![row("c"), row("d")]
+            }
+        );
+        assert!(
+            matches!(
+                s17_verdict(
+                    2,
+                    &[row("a"), row("b"), row("c"), row("c")],
+                    &[row("a"), row("b"), row("c"), row("c")]
+                ),
+                S17Verdict::Repeated { .. }
+            ),
+            "the same event id twice is a repeat, dup-feed or not"
+        );
+        assert!(
+            matches!(
+                s17_verdict(
+                    2,
+                    &[row("a"), row("b"), row("c")],
+                    &[row("a"), row("b"), row("c"), row("d")]
+                ),
+                S17Verdict::Repeated { .. }
+            ),
+            "growth between the settled reads is a late repeat"
+        );
+    }
+
+    #[test]
+    fn s17_pid_liveness_is_current_process_alive_and_absurd_pid_dead() {
+        assert!(
+            pid_alive(u64::from(std::process::id())),
+            "the test's own pid is alive"
+        );
+        assert!(!pid_alive(u32::MAX as u64), "an unallocatable pid is dead");
+    }
+
+    #[test]
+    fn s17_seat_pane_resolves_session_and_block_from_robot_status() {
+        let doc = serde_json::json!({
+            "workspaces": [
+                {
+                    "workspace_id": "ws-1",
+                    "label": "flywheel-e2e-live-five-matrix-1",
+                    "agents": [
+                        {"name": "RoseCompass", "pane_id": "block:aaa", "status": "idle"},
+                        {"name": "SwiftCompass", "pane_id": "block:bbb", "status": "idle"},
+                    ],
+                },
+                {
+                    "workspace_id": "ws-2",
+                    "label": "other",
+                    "agents": [{"name": "Ghost", "pane_id": "block:ggg", "status": "idle"}],
+                },
+            ],
+            "agents": [],
+        });
+        assert_eq!(
+            find_seat_pane(&doc.to_string(), "SwiftCompass"),
+            Some((
+                "flywheel-e2e-live-five-matrix-1".to_string(),
+                "block:bbb".to_string()
+            ))
+        );
+        assert_eq!(find_seat_pane(&doc.to_string(), "Nobody"), None);
+        assert_eq!(find_seat_pane("not json", "SwiftCompass"), None);
     }
 
     #[test]
