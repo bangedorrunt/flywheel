@@ -83,7 +83,12 @@ fn every_captured_screen_classifies() {
         );
         for row in &rows {
             let tail = fixture(harness, &row.file);
-            let got = crate::pane_screen::input_line_for(harness, &tail, row.last_typed.as_deref());
+            let got = crate::pane_screen::input_line_for_with(
+                harness,
+                &tail,
+                row.last_typed.as_deref(),
+                &[],
+            );
             assert_eq!(
                 got, row.expect,
                 "{harness}/{}: expected {:?}, detector said {:?}",
@@ -109,7 +114,7 @@ fn every_captured_screen_classifies() {
 #[test]
 fn an_uncaptured_harness_is_unknown_and_does_not_block() {
     assert_eq!(
-        crate::pane_screen::input_line_for("codex", "anything at all", None),
+        crate::pane_screen::input_line_for_with("codex", "anything at all", None, &[]),
         InputLine::Unknown
     );
     assert!(may_inject(InputLine::Unknown));

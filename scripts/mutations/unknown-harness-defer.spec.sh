@@ -10,5 +10,5 @@ TEST_FILTER=(an_unknown_harness_defers_when_the_box_holds_operator_text)
 mutation "E1  an unknown harness is treated as injectable again" \
     file=src/pane_read.rs \
     expect=an_unknown_harness_defers_when_the_box_holds_operator_text \
-    find='        input_line_for_unknown_harness(&tail, last_typed)' \
-    replace='        input_line_for("", &tail, last_typed)'
+    find='        input_line_for_unknown_harness(&tail, last_typed, &ours)' \
+    replace='        crate::pane_screen::InputLine::Unknown'

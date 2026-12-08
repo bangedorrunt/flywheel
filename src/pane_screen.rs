@@ -107,39 +107,47 @@ fn column_boundary(line: &str, col: usize) -> usize {
         .map_or(line.len(), |(byte, _)| byte)
 }
 
-/// The content line of a marker-prefixed input box, scanning up from the tail.
+/// The rows of the marker-prefixed box nearest the bottom, top to bottom,
+/// each trimmed to the input region. `None` when there is no such box.
 ///
-/// `skip` drops the footer lines the same box character draws under the input
-/// (opencode prints its model line there). `None` means there is no such box on
-/// screen at all.
-fn marker_box(tail: &str, marker: &str, skip: &dyn Fn(&str) -> bool) -> Option<String> {
+/// The whole box is returned, not one row: a long line wraps and the box
+/// scrolls, so any single row may be only a window into what the box holds.
+fn marker_box_rows(tail: &str, marker: &str) -> Option<Vec<String>> {
     let right = sidebar_column(tail, marker);
+    let mut rows: Vec<String> = Vec::new();
     let mut saw_box = false;
     for line in tail.lines().rev() {
         let Some(at) = marker_at(line, marker) else {
             // The box is the contiguous marker run nearest the bottom.
-            if saw_box && !line.trim().is_empty() {
+            if saw_box {
                 break;
             }
             continue;
         };
+        saw_box = true;
         let start = at + marker.len();
         let end = right.map_or(line.len(), |col| column_boundary(line, col));
         if start > end {
             continue;
         }
-        let text = trim_box_edge(line[start..end].trim());
-        if skip(text) {
-            continue;
-        }
-        saw_box = true;
-        // The block pads the content line with empty box lines on both sides,
-        // so an empty line is not yet the answer.
-        if !text.is_empty() {
-            return Some(text.to_string());
-        }
+        rows.push(trim_box_edge(line[start..end].trim()).to_string());
     }
-    saw_box.then(String::new)
+    rows.reverse();
+    saw_box.then_some(rows)
+}
+
+/// The content of the marker-prefixed input box, rows joined by spaces.
+///
+/// `skip` drops the footer lines the same box character draws under the input
+/// (opencode prints its model line there).
+fn marker_box(tail: &str, marker: &str, skip: &dyn Fn(&str) -> bool) -> Option<String> {
+    let rows = marker_box_rows(tail, marker)?;
+    let kept: Vec<&str> = rows
+        .iter()
+        .map(String::as_str)
+        .filter(|row| !row.is_empty() && !skip(row))
+        .collect();
+    Some(kept.join(" "))
 }
 
 /// pi draws a bare input line between two rules, above a footer carrying the
@@ -238,9 +246,13 @@ fn opencode_palette_open(tail: &str) -> bool {
 }
 
 /// Classifies a screen structurally when the registry recorded no harness.
-pub fn input_line_for_unknown_harness(tail: &str, last_typed: Option<&str>) -> InputLine {
+pub fn input_line_for_unknown_harness(
+    tail: &str,
+    last_typed: Option<&str>,
+    ours: &[String],
+) -> InputLine {
     for harness in ["opencode", "claude", "pi"] {
-        let line = input_line_for(harness, tail, last_typed);
+        let line = input_line_for_with(harness, tail, last_typed, ours);
         if line != InputLine::Unknown {
             return line;
         }
@@ -248,24 +260,73 @@ pub fn input_line_for_unknown_harness(tail: &str, last_typed: Option<&str>) -> I
     InputLine::Unknown
 }
 
-/// Classify the LAST captured screen (terminal tail) for `harness`.
-///
-/// `last_typed` is the line the wake path itself wrote: opencode and claude
-/// keep SUBMITTED text visible in the box, so a box holding exactly that line
-/// is not operator typing — measured in the corpus.
-pub fn input_line_for(harness: &str, tail: &str, last_typed: Option<&str>) -> InputLine {
+/// Whitespace-free form: wrapping and padding move spaces, never characters.
+fn squash(text: &str) -> String {
+    text.split_whitespace().collect()
+}
+
+/// The same line modulo terminal wrapping and padding.
+fn same_text(a: &str, b: &str) -> bool {
+    let b = b.trim();
+    !b.is_empty() && (a == b || squash(a) == squash(b))
+}
+
+/// Shortest visible fragment that may count as flywheel's own text. Below it a
+/// match is too weak to risk typing over an operator's line.
+const OWN_TEXT_MIN: usize = 24;
+
+/// Whether `content` is a visible window of `typed` (flywheel's own text): the
+/// box wraps and scrolls it, so either side may be the shorter one.
+pub fn is_own_text(content: &str, typed: &str) -> bool {
+    let content = squash(content);
+    let typed = squash(typed);
+    if content.chars().count() < OWN_TEXT_MIN || typed.is_empty() {
+        return false;
+    }
+    typed.contains(&content) || content.contains(&typed)
+}
+
+/// The input box's visible content, or `None` when a dialog owns the keys or
+/// the harness's frame is unknown.
+pub fn input_box_content(harness: &str, tail: &str) -> Option<String> {
+    let harness = canonical(harness);
+    if harness == "opencode" && opencode_palette_open(tail) {
+        return None;
+    }
+    raw_box_content(&harness, tail)
+}
+
+fn raw_box_content(harness: &str, tail: &str) -> Option<String> {
+    match harness {
+        "opencode" => marker_box(tail, "┃", &is_input_footer),
+        "claude" => marker_box(tail, "❯", &|_| false),
+        "pi" => pi_box(tail),
+        _ => None,
+    }
+}
+
+/// Like [`input_line_for`], with the lines flywheel itself typed into this
+/// pane (`ours`). A box holding one of them is not operator typing: the text
+/// is ours, so the wake may be written after it.
+pub fn input_line_for_with(
+    harness: &str,
+    tail: &str,
+    last_typed: Option<&str>,
+    ours: &[String],
+) -> InputLine {
     let harness = canonical(harness);
     if harness.as_str() == "opencode" && opencode_palette_open(tail) {
         return InputLine::OperatorText;
     }
-    let content: Option<String> = match harness.as_str() {
-        "opencode" => marker_box(tail, "┃", &is_input_footer),
-        "claude" => marker_box(tail, "❯", &|_| false),
-        "pi" => pi_box(tail),
-        _ => return InputLine::Unknown,
-    };
+    let content = raw_box_content(&harness, tail);
     let placeholders: &[&str] = match harness.as_str() {
-        "opencode" => &["Ask anything…", "Ask anything..."],
+        // v2.4.5 shows a different first-session placeholder than a session
+        // with history (read from the installed bundle).
+        "opencode" => &[
+            "Ask anything…",
+            "Ask anything...",
+            "Ask anything, / for commands, @ for context",
+        ],
         "claude" => &["Try \""],
         _ => &[],
     };
@@ -275,12 +336,15 @@ pub fn input_line_for(harness: &str, tail: &str, last_typed: Option<&str>) -> In
     let content = content.trim();
     if content.is_empty()
         || placeholders.iter().any(|p| content.starts_with(p))
-        || last_typed.is_some_and(|typed| !typed.is_empty() && content == typed.trim())
+        || last_typed.is_some_and(|typed| same_text(content, typed))
     {
         return InputLine::Empty;
     }
     if is_wake_line(content) || is_wake_continuation(content, tail) {
         return InputLine::WakeQueued;
+    }
+    if ours.iter().any(|typed| is_own_text(content, typed)) {
+        return InputLine::Empty;
     }
     InputLine::OperatorText
 }

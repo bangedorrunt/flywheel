@@ -581,11 +581,13 @@ pub(crate) fn cmd_add_rex(
             if settle_secs > 0 {
                 std::thread::sleep(Duration::from_secs(settle_secs));
             }
-            if let Err(e) = backend.pane_run(
-                &prev,
-                &crate::doorbell::identity_prime(&name, identity, project),
-            ) {
+            let prime = crate::doorbell::identity_prime(&name, identity, project);
+            if let Err(e) = backend.pane_run(&prev, &prime) {
                 eprintln!("flywheel: warn: rex prime for {name} ({prev}) failed: {e:#}");
+            } else if !crate::pane_read::submit_pending_prime(&*backend, &prev, &kind, &prime) {
+                eprintln!(
+                    "flywheel: warn: the prime stayed in {prev}'s input box after Enter retries; the next wake will submit it"
+                );
             }
             crate::bind_pane_mail_identity(cfg, project, &name, &prev, mail_identity.as_deref());
             record_added_seat(
@@ -4266,6 +4268,15 @@ pub(crate) fn cmd_spawn_rex(
             }
             if let Err(e) = backend.pane_run(&pane_id, &peer_args[0]) {
                 eprintln!("flywheel: warn: rex prime for {name} ({pane_id}) failed: {e:#}");
+            } else if !crate::pane_read::submit_pending_prime(
+                &*backend,
+                &pane_id,
+                &kind,
+                &peer_args[0],
+            ) {
+                eprintln!(
+                    "flywheel: warn: the prime stayed in {pane_id}'s input box after Enter retries; the next wake will submit it"
+                );
             }
             bind_pane_mail_identity(cfg, project, &name, &pane_id, mail_identity.as_deref());
             note_role_bind_result(

@@ -14,6 +14,14 @@ expect = "empty"
 file = "partial-input.txt"
 expect = "operator-text"
 
+# SYNTHETIC replay of opencode v2.4.5's first-session placeholder (read from
+# the installed bundle: "Ask anything, / for commands, @ for context…"), on the
+# idle-fresh capture's layout. The old placeholder check only knew
+# "Ask anything…", so this empty box read as operator typing.
+[[screen]]
+file = "first-session-placeholder.txt"
+expect = "empty"
+
 [[screen]]
 file = "idle-cleared.txt"
 expect = "empty"

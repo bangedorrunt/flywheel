@@ -328,6 +328,7 @@ impl FlywheelPorts {
                 &crate::pane_read::HcReader(&client),
                 harness,
                 pane_id,
+                &self.project,
                 None,
             );
         }
@@ -336,6 +337,7 @@ impl FlywheelPorts {
             &crate::pane_read::PlaneReader(&*backend),
             harness,
             pane_id,
+            &self.project,
             None,
         )
     }

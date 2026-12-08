@@ -16,7 +16,7 @@ mutation "G1  operator text reads as an empty box" \
 mutation "G2  the harness echo of our own line reads as operator text" \
     file=src/pane_screen.rs \
     expect=every_captured_screen_classifies \
-    find='        || last_typed.is_some_and(|typed| !typed.is_empty() && content == typed.trim())
+    find='        || last_typed.is_some_and(|typed| same_text(content, typed))
 ' \
     replace='        || false
 '
