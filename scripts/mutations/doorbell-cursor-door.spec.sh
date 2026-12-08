@@ -8,6 +8,7 @@ TEST_FILTER=(
     events_door_defers_silently_during_ack_window_even_when_idle
     events_door_cursor_read_still_rings_the_idle_pane
     events_pump_unarmed_falls_back_to_a_typed_wake
+    events_door_busy_pane_past_ack_window_still_asks_for_a_cursor
 )
 
 LIB=crates/doorbell-core/src/lib.rs
@@ -26,10 +27,12 @@ mutation "R1  events-door pin ignores fresh already-pulled toron cursor on arriv
     find='                    if mail_consumed(&next, &pin, Some(us), &mail_id) {' \
     replace='                    if false {'
 
-mutation "A1  idle events-door pin skips fresh cursor read after EVENTS_ACK_BOUND_US" \
+mutation "A1  events-door pin stops asking for a cursor read after EVENTS_ACK_BOUND_US" \
     file=$LIB \
-    expect=events_pump_unarmed_falls_back_to_a_typed_wake \
-    find='                    next.events_door_pins.contains(*pin)
-                        && next.statuses.get(*pin).map(String::as_str) == Some("idle")' \
-    replace='                    false
-                        && next.statuses.get(*pin).map(String::as_str) == Some("idle")'
+    expect=events_door_busy_pane_past_ack_window_still_asks_for_a_cursor \
+    find='                .filter(|(pin, wakes)| {
+                    next.events_door_pins.contains(*pin)
+                        && wakes.iter().any(|w| {' \
+    replace='                .filter(|(pin, wakes)| {
+                    false
+                        && wakes.iter().any(|w| {'

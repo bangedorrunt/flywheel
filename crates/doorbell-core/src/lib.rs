@@ -1065,6 +1065,15 @@ pub fn queue_line(
         Some(w) => {
             w.line = line;
             w.count = w.count.saturating_add(1);
+            // bd-444rr: the merged wake carries the NEW mail now. The
+            // drain-time cursor check judges this entry by key, so keeping
+            // the old mail id would drop the new mail as already-pulled
+            // when the old one was. Newest identity wins (like the line).
+            // Empty keys never overwrite: an id-less refold must not wipe
+            // the identity the entry already carries.
+            if !key.is_empty() {
+                w.key = key;
+            }
             Queued::Merged
         }
         None => {
@@ -2040,12 +2049,18 @@ pub fn tick(model: &DoorbellModel, msg: &DoorbellMsg) -> (DoorbellModel, Vec<Doo
             // idle events-door seat asks toron for a fresh cursor read instead
             // of ringing blindly; ToronCursor drops consumed wakes or emits the
             // typed fallback when unread or unreachable.
+            // bd-444rr: the bound fires without an idle edge. A pin stuck
+            // working (opencode need not emit idle, bd-0uzrq.10) that is then
+            // killed never reports idle, so gating expiry on idle leaves the
+            // seat silent past the bound — exactly what the fallback exists
+            // to prevent. A refused type requeues without a stamp and parks
+            // until the idle edge, so attempting the ring cannot hot-loop;
+            // a dead pane fails delivery instead, which is loud, not silent.
             let due: Vec<String> = next
                 .queues
                 .iter()
                 .filter(|(pin, wakes)| {
                     next.events_door_pins.contains(*pin)
-                        && next.statuses.get(*pin).map(String::as_str) == Some("idle")
                         && wakes.iter().any(|w| {
                             !matches!(w.kind, WakeKind::Notice)
                                 && w.created_us.is_some_and(|t| {
@@ -2218,34 +2233,32 @@ pub fn tick(model: &DoorbellModel, msg: &DoorbellMsg) -> (DoorbellModel, Vec<Doo
                     }
                 }
                 if !deliverable.is_empty() {
-                    if slot.events_fallback == EventsFallback::TimedOut
-                        && next.statuses.get(pin).map(String::as_str) != Some("idle")
-                    {
-                        next.queues
-                            .entry(pin.clone())
-                            .or_default()
-                            .extend(deliverable);
-                    } else {
-                        if cursor_us.is_none() && audit_cursor_failure(&mut next, pin) {
-                            actions.push(DoorbellAction::Audit {
-                                kind: "toron-cursor-unavailable".into(),
-                                pin: pin.clone(),
-                                detail: "toron could not answer; ringing toward delivery".into(),
-                            });
-                        }
-                        let fallback_event_id = deliverable.iter().find_map(|w| w.event_id.clone());
-                        ring_draining(&mut next, &mut actions, pin, deliverable, None);
-                        if slot.events_fallback == EventsFallback::TimedOut {
-                            actions.push(DoorbellAction::Audit {
-                                kind: "events-ack-timeout".into(),
-                                pin: pin.clone(),
-                                detail: serde_json::json!({
-                                    "reason": "events pump did not deliver; typed the wake",
-                                    "event_id": fallback_event_id,
-                                })
-                                .to_string(),
-                            });
-                        }
+                    // bd-444rr: ring even when the pin is not idle. The
+                    // status that gated this read can freeze (a stuck then
+                    // killed seat never idles), and the execution layer
+                    // already arbitrates busy panes: a mid-turn pane refuses
+                    // the type and the wake requeues without a stamp, while
+                    // a dead pane fails delivery loudly. Gating here as well
+                    // would re-park the fallback the sweep just expired.
+                    if cursor_us.is_none() && audit_cursor_failure(&mut next, pin) {
+                        actions.push(DoorbellAction::Audit {
+                            kind: "toron-cursor-unavailable".into(),
+                            pin: pin.clone(),
+                            detail: "toron could not answer; ringing toward delivery".into(),
+                        });
+                    }
+                    let fallback_event_id = deliverable.iter().find_map(|w| w.event_id.clone());
+                    ring_draining(&mut next, &mut actions, pin, deliverable, None);
+                    if slot.events_fallback == EventsFallback::TimedOut {
+                        actions.push(DoorbellAction::Audit {
+                            kind: "events-ack-timeout".into(),
+                            pin: pin.clone(),
+                            detail: serde_json::json!({
+                                "reason": "events pump did not deliver; typed the wake",
+                                "event_id": fallback_event_id,
+                            })
+                            .to_string(),
+                        });
                     }
                 }
             }
@@ -2967,8 +2980,12 @@ mod tests {
         );
     }
 
+    /// bd-444rr gate 35: a working pane past the ack bound still gets a
+    /// fresh cursor read. Gating expiry on idle leaves a stuck (then
+    /// killed) seat silent past the bound; the execution layer arbitrates
+    /// busy panes instead (refused types requeue without a stamp).
     #[test]
-    fn events_door_busy_pane_past_ack_window_does_not_ask_for_a_cursor() {
+    fn events_door_busy_pane_past_ack_window_still_asks_for_a_cursor() {
         let now_us = 1_700_000_031_000_000u64;
         let mut model = model_with("BlueRidge");
         model.statuses.insert("BlueRidge".into(), "working".into());
@@ -2989,12 +3006,15 @@ mod tests {
                 project: String::new(),
             }],
         );
+        // bd-444rr: the sweep backstop fires without an idle edge. A pin
+        // stuck working (then killed) never reports idle; the read still
+        // goes out, and a refused type requeues without a stamp.
         let (_, actions) = tick(&model, &DoorbellMsg::Sweep { now_us });
         assert!(
-            !actions
-                .iter()
-                .any(|a| matches!(a, DoorbellAction::ReadToronCursor { .. })),
-            "a working pane past the ack window keeps its wake queued without a read: {actions:?}"
+            actions.iter().any(
+                |a| matches!(a, DoorbellAction::ReadToronCursor { pin } if pin == "BlueRidge")
+            ),
+            "a working pane past the ack window still asks for a fresh cursor read: {actions:?}"
         );
     }
 
@@ -5840,29 +5860,67 @@ mod tests {
     #[test]
     fn events_door_after_ack_window_rings_when_idle_and_unread_or_cursor_unreachable() {
         let (model, watch, t0) = events_door_watch_setup();
-        let (mut after_watch, _) = tick(&model, &DoorbellMsg::WatchNdjson { line: watch });
+        let (after_watch, _) = tick(
+            &model,
+            &DoorbellMsg::WatchNdjson {
+                line: watch.clone(),
+            },
+        );
         let past_bound = (t0 as u64) + EVENTS_ACK_BOUND_US + 1;
 
-        // While working, Sweep past bound neither reads cursor nor rings.
-        after_watch
+        // While working, Sweep past bound still asks for a fresh cursor
+        // read (bd-444rr: a stuck then killed pin never idles, so gating
+        // expiry on idle leaves a dead pump silent). An unreachable cursor
+        // (None) fails open to Prompt even though working; a mid-turn pane
+        // refuses the type and the wake requeues without a stamp.
+        let mut working_model = model.clone();
+        working_model
             .statuses
             .insert("BlueRidge".into(), "working".into());
-        let (still_busy, busy_actions) =
-            tick(&after_watch, &DoorbellMsg::Sweep { now_us: past_bound });
+        let (after_watch_working, _) = tick(
+            &working_model,
+            &DoorbellMsg::WatchNdjson {
+                line: watch.clone(),
+            },
+        );
+        let (still_busy, busy_actions) = tick(
+            &after_watch_working,
+            &DoorbellMsg::Sweep { now_us: past_bound },
+        );
         assert!(
-            busy_actions.iter().all(|a| !matches!(
+            matches!(
+                &busy_actions[..],
+                [DoorbellAction::ReadToronCursor { pin }] if pin == "BlueRidge"
+            ),
+            "a working pane past ack bound must still ask for a fresh cursor read: {busy_actions:?}"
+        );
+        let (rung_working, working_actions) = tick(
+            &still_busy,
+            &DoorbellMsg::ToronCursor {
+                pin: "BlueRidge".into(),
+                cursor_us: None,
+                cursor_ids: Vec::new(),
+                read_at_secs: past_bound / 1_000_000,
+            },
+        );
+        assert!(
+            working_actions.iter().any(|a| matches!(
                 a,
-                DoorbellAction::Prompt { .. } | DoorbellAction::ReadToronCursor { .. }
+                DoorbellAction::Prompt { pin, line, .. } if pin == "BlueRidge" && line.contains("toron next")
             )),
-            "busy pane past ack bound must not ring or check cursor: {busy_actions:?}"
+            "unreachable cursor fails toward delivery even when working: {working_actions:?}"
+        );
+        assert!(
+            rung_working
+                .queues
+                .get("BlueRidge")
+                .is_none_or(Vec::is_empty)
         );
 
         // Once idle, Sweep asks fresh cursor; an unreachable cursor (None) fails open to Prompt.
-        let mut idle_again = still_busy;
-        idle_again
-            .statuses
-            .insert("BlueRidge".into(), "idle".into());
-        let (parked, sweep_actions) = tick(&idle_again, &DoorbellMsg::Sweep { now_us: past_bound });
+        // (A separate idle deferral: the working leg above already spent its entry.)
+        let (parked, sweep_actions) =
+            tick(&after_watch, &DoorbellMsg::Sweep { now_us: past_bound });
         assert!(matches!(
             &sweep_actions[..],
             [DoorbellAction::ReadToronCursor { pin }] if pin == "BlueRidge"
@@ -5918,6 +5976,163 @@ mod tests {
                 .rung
                 .contains(&rung_key("BlueRidge", "msg-fb-1"))
         );
+    }
+
+    /// bd-444rr gate 35: marker1 pulled, marker2 merged into marker1's
+    /// still-queued deferral, pin stuck working (then killed). The live
+    /// journal shows the merge (seq 14 "merged") and then silence: the
+    /// sweep never expired the deferral because the idle gate never
+    /// opened, and the entry still carries marker1's identity. The merged
+    /// entry must adopt the newest mail's identity.
+    #[test]
+    fn merged_events_deferral_carries_the_newest_mail_identity() {
+        let (model, watch, t0) = events_door_watch_setup();
+        let (after_first, first_actions) = tick(&model, &DoorbellMsg::WatchNdjson { line: watch });
+        assert!(
+            first_actions.iter().any(
+                |a| matches!(a, DoorbellAction::Audit { kind, .. } if kind == "events_deferred")
+            ),
+            "marker1 defers: {first_actions:?}"
+        );
+        // marker1 pulled: the cursor covers exactly marker1.
+        let t1 = t0 + 1_000_000;
+        let (after_pull, _) = tick(
+            &after_first,
+            &DoorbellMsg::ToronCursor {
+                pin: "BlueRidge".into(),
+                cursor_us: Some(t1),
+                cursor_ids: vec!["msg-fb-1".to_string()],
+                read_at_secs: (t1 / 1_000_000) as u64,
+            },
+        );
+        // marker2 on the same class, no thread tag (toron's projection
+        // leaves thread_id null): merges with the lingering entry.
+        let watch2 = r#"{"kind":9,"id":"wake-fallback-2","pubkey":"senderpk","created_at":1700000060,"tags":[["p","00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"],["t","flywheel"],["toron-kind","mail-delivered"],["importance","normal"],["from","SlateHarbor"],["mid","msg-fb-2"]],"content":"mail"}"#.to_string();
+        let (after_second, second_actions) =
+            tick(&after_pull, &DoorbellMsg::WatchNdjson { line: watch2 });
+        assert!(
+            second_actions
+                .iter()
+                .any(|a| matches!(a, DoorbellAction::Audit { kind, .. } if kind == "merged")),
+            "marker2 merges into the lingering deferral: {second_actions:?}"
+        );
+        let entry = &after_second.queues["BlueRidge"][0];
+        assert_eq!(entry.count, 2);
+        assert_eq!(
+            entry.key, "msg-fb-2",
+            "the merged deferral is owned by the newest mail: {entry:?}"
+        );
+        assert_eq!(
+            entry.mid.as_deref(),
+            Some("msg-fb-2"),
+            "the mail id follows the key: {entry:?}"
+        );
+    }
+
+    /// bd-444rr gate 35: NavyStone reported working from boot and never
+    /// idled (then the kill froze the status), so the idle-gated sweep
+    /// never expired its past-bound deferral and no fallback rang. The
+    /// sweep backstop must fire without an idle edge; a refused type
+    /// requeues without a stamp and parks until the idle edge, so
+    /// attempting the ring cannot hot-loop.
+    #[test]
+    fn events_door_sweep_expires_a_past_bound_deferral_without_idle() {
+        let (model, watch, t0) = events_door_watch_setup();
+        let mut model = model;
+        model.statuses.insert("BlueRidge".into(), "working".into());
+        let (after_watch, _) = tick(&model, &DoorbellMsg::WatchNdjson { line: watch });
+        let past_bound = (t0 as u64) + EVENTS_ACK_BOUND_US + 1;
+        let (after_sweep, sweep_actions) =
+            tick(&after_watch, &DoorbellMsg::Sweep { now_us: past_bound });
+        assert!(
+            matches!(
+                &sweep_actions[..],
+                [DoorbellAction::ReadToronCursor { pin }] if pin == "BlueRidge"
+            ),
+            "a working pane past EVENTS_ACK_BOUND_US must still ask for a fresh cursor read: {sweep_actions:?}"
+        );
+        // Unread cursor (older than the mail) rings even though working.
+        let (after_read, read_actions) = tick(
+            &after_sweep,
+            &DoorbellMsg::ToronCursor {
+                pin: "BlueRidge".into(),
+                cursor_us: Some(t0 - 1),
+                cursor_ids: Vec::new(),
+                read_at_secs: past_bound / 1_000_000,
+            },
+        );
+        assert!(
+            read_actions.iter().any(|a| matches!(
+                a,
+                DoorbellAction::Prompt { pin, line, .. } if pin == "BlueRidge" && line.contains("toron next")
+            )),
+            "unread mail past the bound rings even when the pin never idles: {read_actions:?}"
+        );
+        assert!(
+            read_actions.iter().any(
+                |a| matches!(a, DoorbellAction::Audit { kind, .. } if kind == "events-ack-timeout")
+            ),
+            "fallback ring emits events-ack-timeout audit: {read_actions:?}"
+        );
+        assert!(
+            after_read.queues.get("BlueRidge").is_none_or(Vec::is_empty),
+            "the rung deferral is spent"
+        );
+    }
+
+    /// bd-444rr gate 35, end to end at the model level: marker1 pulled,
+    /// marker2 merged, pin stuck working (then killed). The sweep must
+    /// expire the merged deferral and the fresh cursor read must judge
+    /// MARKER2 unread and ring.
+    #[test]
+    fn merged_deferral_on_a_working_pin_still_rings_for_the_new_mail() {
+        let (mut model, watch, t0) = events_door_watch_setup();
+        model.statuses.insert("BlueRidge".into(), "working".into());
+        let (after_first, _) = tick(&model, &DoorbellMsg::WatchNdjson { line: watch });
+        let t1 = t0 + 1_000_000;
+        let (after_pull, _) = tick(
+            &after_first,
+            &DoorbellMsg::ToronCursor {
+                pin: "BlueRidge".into(),
+                cursor_us: Some(t1),
+                cursor_ids: vec!["msg-fb-1".to_string()],
+                read_at_secs: (t1 / 1_000_000) as u64,
+            },
+        );
+        let t2 = t0 + 60_000_000;
+        let watch2 = r#"{"kind":9,"id":"wake-fallback-2","pubkey":"senderpk","created_at":1700000060,"tags":[["p","00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"],["t","flywheel"],["toron-kind","mail-delivered"],["importance","normal"],["from","SlateHarbor"],["mid","msg-fb-2"]],"content":"mail"}"#.to_string();
+        let (after_second, _) = tick(&after_pull, &DoorbellMsg::WatchNdjson { line: watch2 });
+        let past_bound = (t2 as u64) + EVENTS_ACK_BOUND_US + 1;
+        let (after_sweep, sweep_actions) =
+            tick(&after_second, &DoorbellMsg::Sweep { now_us: past_bound });
+        assert!(
+            matches!(
+                &sweep_actions[..],
+                [DoorbellAction::ReadToronCursor { pin }] if pin == "BlueRidge"
+            ),
+            "the merged deferral expires on a working pin: {sweep_actions:?}"
+        );
+        // Fresh read: mail1 consumed, mail2 not.
+        let (after_read, read_actions) = tick(
+            &after_sweep,
+            &DoorbellMsg::ToronCursor {
+                pin: "BlueRidge".into(),
+                cursor_us: Some(t1),
+                cursor_ids: vec!["msg-fb-1".to_string()],
+                read_at_secs: past_bound / 1_000_000,
+            },
+        );
+        assert!(
+            read_actions.iter().any(|a| matches!(
+                a,
+                DoorbellAction::Prompt { pin, line, .. } if pin == "BlueRidge" && line.contains("toron next")
+            )),
+            "the new mail is unread, so the fallback rings: {read_actions:?}"
+        );
+        assert!(read_actions.iter().any(
+            |a| matches!(a, DoorbellAction::Audit { kind, .. } if kind == "events-ack-timeout")
+        ));
+        assert!(after_read.queues.get("BlueRidge").is_none_or(Vec::is_empty));
     }
 
     #[test]

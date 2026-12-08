@@ -1,9 +1,11 @@
 # Sourced by scripts/verify-mutations.sh.
 # bd-doorbell-read-fallback-cnwtr: events-door pins defer silently during
 # EVENTS_ACK_BOUND_US (waking == 0 means never connected, not crashed), ask a
-# fresh toron cursor read when idle past the bound, drop mail passed by
+# fresh toron cursor read past the bound, drop mail passed by
 # inbox_cursor, fail toward delivery when cursor is unread or unreachable, and
 # never gate the fallback on foreign wake-rung claims.
+# bd-444rr: the bound fires without an idle edge, so expiry must not require
+# idle; a merged deferral carries the newest mail's identity.
 
 CARGO_ARGS=(-p doorbell-core -p doorbell-rt --lib)
 TEST_FILTER=(
@@ -20,9 +22,12 @@ TEST_FILTER=(
     cursor_ids_decide_same_second_consumption
     events_door_asks_for_a_cursor_once_over_many_sweeps
     ordinary_owed_with_foreign_owner_still_does_not_replay
-    events_door_busy_pane_past_ack_window_does_not_ask_for_a_cursor
+    events_door_busy_pane_past_ack_window_still_asks_for_a_cursor
     cursor_failure_audits_are_power_of_two_sampled
     cursor_failure_count_resets_after_a_successful_read
+    events_door_sweep_expires_a_past_bound_deferral_without_idle
+    merged_events_deferral_carries_the_newest_mail_identity
+    merged_deferral_on_a_working_pin_still_rings_for_the_new_mail
 )
 
 CORE=crates/doorbell-core/src/lib.rs
@@ -60,13 +65,16 @@ mutation "F4  InboxRows bypasses silent events deferral during EVENTS_ACK_BOUND_
     replace='    if false
         && let Some(us) = created_us'
 
-mutation "F5  Sweep fallback ignores whether the pane is idle" \
+mutation "F5  Sweep fallback expiry requires the pane to be idle again" \
     file=$CORE \
     expect=events_door_after_ack_window_rings_when_idle_and_unread_or_cursor_unreachable \
-    find='                    next.events_door_pins.contains(*pin)
-                        && next.statuses.get(*pin).map(String::as_str) == Some("idle")' \
-    replace='                    next.events_door_pins.contains(*pin)
-                        && true'
+    find='                .filter(|(pin, wakes)| {
+                    next.events_door_pins.contains(*pin)
+                        && wakes.iter().any(|w| {' \
+    replace='                .filter(|(pin, wakes)| {
+                    next.events_door_pins.contains(*pin)
+                        && next.statuses.get(*pin).map(String::as_str) == Some("idle")
+                        && wakes.iter().any(|w| {'
 
 mutation "F6  Sweep skips asking ReadToronCursor before fallback" \
     file=$CORE \
@@ -167,11 +175,22 @@ mutation "F16  replay ignores the journaled fallback flag" \
     find='                if ours || self.owed_fallback.contains(id) {' \
     replace='                if ours || false {'
 
-mutation "F17  sweep ignores the idle gate before a cursor read" \
+mutation "F17  merged deferral keeps the old mail's identity" \
     file=$CORE \
-    expect=events_door_busy_pane_past_ack_window_does_not_ask_for_a_cursor \
-    find='                        && next.statuses.get(*pin).map(String::as_str) == Some("idle")' \
-    replace='                        && true'
+    expect=merged_events_deferral_carries_the_newest_mail_identity \
+    find='            w.line = line;
+            w.count = w.count.saturating_add(1);
+            // bd-444rr: the merged wake carries the NEW mail now. The
+            // drain-time cursor check judges this entry by key, so keeping
+            // the old mail id would drop the new mail as already-pulled
+            // when the old one was. Newest identity wins (like the line).
+            // Empty keys never overwrite: an id-less refold must not wipe
+            // the identity the entry already carries.
+            if !key.is_empty() {
+                w.key = key;
+            }' \
+    replace='            w.line = line;
+            w.count = w.count.saturating_add(1);'
 
 mutation "F18  cursor failure audits are not power-of-two sampled" \
     file=$CORE \
