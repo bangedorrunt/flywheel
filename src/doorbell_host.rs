@@ -566,6 +566,9 @@ pub struct RtHost {
     /// Cursor answers held until a fresh status answers for their pin
     /// (bd-0jaqn). Replayed in order when the PlaneStatus folds.
     parked_cursor: std::collections::BTreeMap<String, Vec<ParkedCursor>>,
+    /// Pins whose parked answer is being folded right now: a re-fold never
+    /// parks twice, even under a skewed clock (bd-0jaqn).
+    replaying: std::collections::BTreeSet<String>,
     /// Pins with a detached toron cursor read in flight.
     cursor_reads: Arc<Mutex<std::collections::BTreeSet<String>>>,
     /// Run cursor reads on a blocking worker (the live loop). Scripted runs
@@ -918,6 +921,7 @@ impl RtHost {
             status_refresh: None,
             status_seen: std::collections::BTreeMap::new(),
             parked_cursor: std::collections::BTreeMap::new(),
+            replaying: std::collections::BTreeSet::new(),
             cursor_reads: Arc::new(Mutex::new(std::collections::BTreeSet::new())),
             detach_cursor: false,
             covered_panes: Arc::new(Mutex::new(HashSet::new())),
@@ -2332,7 +2336,8 @@ impl Host for RtHost {
         {
             let status = self.model.doorbell.statuses.get(pin).map(String::as_str);
             let seen = self.status_seen.get(pin).copied();
-            if cursor_answer_needs_fresh_status(status, seen, *read_at_secs)
+            if !self.replaying.contains(pin)
+                && cursor_answer_needs_fresh_status(status, seen, *read_at_secs)
                 && self
                     .status_refresh
                     .as_ref()
@@ -2346,7 +2351,16 @@ impl Host for RtHost {
                         cursor_ids: cursor_ids.clone(),
                         read_at_secs: *read_at_secs,
                     });
-                return Vec::new();
+                // The answer is held, not lost: say so, and it replays inside
+                // the next status fold for this pin.
+                return vec![Effect::Audit {
+                    kind: "cursor_answer_parked".into(),
+                    pin: pin.clone(),
+                    detail: serde_json::json!({
+                        "read_at_secs": read_at_secs,
+                        "why": "status predates the answer; one fresh observation asked",
+                    }),
+                }];
             }
         }
         if let BrainMsg::PlaneStatus { pin, now_us, .. } = msg {
@@ -2750,19 +2764,29 @@ impl Host for RtHost {
             && let Some(parked) = self.parked_cursor.remove(pin)
         {
             for parked in parked {
-                let parked = BrainMsg::ToronCursor {
+                let answer = BrainMsg::ToronCursor {
                     pin: pin.clone(),
                     cursor_us: parked.cursor_us,
                     cursor_ids: parked.cursor_ids,
                     read_at_secs: parked.read_at_secs,
                 };
-                if let Err(err) = self.brain_tx.try_send(parked) {
-                    let back = match err {
-                        tokio::sync::mpsc::error::TrySendError::Full(m)
-                        | tokio::sync::mpsc::error::TrySendError::Closed(m) => m,
-                    };
-                    effects.extend(self.tick(&back));
-                }
+                // Fold it here, in the same tick: the status is fresh now, and
+                // a hand-off through the brain lane can be lost behind a
+                // restart or a full channel (gate 36).
+                effects.push(Effect::Audit {
+                    kind: "cursor_answer_replayed".into(),
+                    pin: pin.clone(),
+                    detail: serde_json::json!({
+                        "read_at_secs": parked.read_at_secs,
+                        "status": self.model.doorbell.statuses.get(pin),
+                    }),
+                });
+                effects.extend({
+                    self.replaying.insert(pin.clone());
+                    let folded = self.tick(&answer);
+                    self.replaying.remove(pin);
+                    folded
+                });
             }
         }
         effects
@@ -7773,7 +7797,7 @@ mod bd_8uozb_rearm_tests {
     #[test]
     fn a_cursor_answer_on_a_stale_status_parks_for_one_observation() {
         let _home = crate::config::test_state_home();
-        let (tx, mut rx) = mpsc::channel(8);
+        let (tx, _rx) = mpsc::channel(8);
         let mut host =
             RtHost::new(Config::default(), "stale-status", "stale-status", tx).expect("host");
         let (refresh_tx, refresh_rx) = std::sync::mpsc::channel();
@@ -7789,22 +7813,117 @@ mod bd_8uozb_rearm_tests {
             cursor_ids: Vec::new(),
             read_at_secs: 100,
         };
-        assert!(host.tick(&answer).is_empty(), "the answer waits");
+        let parked = host.tick(&answer);
+        assert!(
+            parked
+                .iter()
+                .any(|e| matches!(e, Effect::Audit { kind, .. } if kind == "cursor_answer_parked")),
+            "the park is visible: {parked:?}"
+        );
         assert_eq!(refresh_rx.try_recv().expect("refresh asked"), "PinA");
-        host.tick(&BrainMsg::PlaneStatus {
+        let replayed = host.tick(&BrainMsg::PlaneStatus {
             pin: "PinA".into(),
             status: "unknown".into(),
             now_us: 200_000_000,
         });
-        let mut replayed = Vec::new();
-        while let Ok(msg) = rx.try_recv() {
-            replayed.push(msg);
-        }
         assert!(
-            replayed
-                .iter()
-                .any(|m| matches!(m, BrainMsg::ToronCursor { .. })),
+            replayed.iter().any(
+                |e| matches!(e, Effect::Audit { kind, .. } if kind == "cursor_answer_replayed")
+            ),
             "the answer replays after the fresh status: {replayed:?}"
+        );
+    }
+
+    /// bd-0jaqn gate 36 order: stale idle, mail watch, cursor answer parked,
+    /// refresh unknown. The parked answer must replay after the refresh, or
+    /// the core waits forever for an answer the host swallowed.
+    #[test]
+    fn a_parked_cursor_answer_replays_after_the_refresh() {
+        let _home = crate::config::test_state_home();
+        let (tx, _rx) = mpsc::channel(8);
+        let mut host = RtHost::new(Config::default(), "s8c", "s8c", tx).expect("host");
+        let (refresh_tx, refresh_rx) = std::sync::mpsc::channel();
+        host.status_refresh = Some(refresh_tx);
+        host.model
+            .doorbell
+            .index
+            .insert_pin("TopazCove".into(), None);
+        host.tick(&BrainMsg::PlaneStatus {
+            pin: "TopazCove".into(),
+            status: "idle".into(),
+            now_us: 1_000_000,
+        });
+        let line = serde_json::json!({
+            "kind": 9, "id": "1".repeat(64), "pubkey": "b".repeat(64), "content": "",
+            "tags": [
+                ["p", "TopazCove"], ["toron-kind", "mail-delivered"],
+                ["importance", "normal"], ["mid", "a".repeat(64)],
+                ["ts_ms", "1796464054604"],
+            ],
+            "created_at": 1_796_464_054,
+        })
+        .to_string();
+        let effects = host.tick(&BrainMsg::Watch(line));
+        assert!(
+            effects
+                .iter()
+                .any(|e| matches!(e, Effect::ReadToronCursor { .. })),
+            "the mail parks for its cursor read: {effects:?}"
+        );
+        let answer = BrainMsg::ToronCursor {
+            pin: "TopazCove".into(),
+            cursor_us: Some(0),
+            cursor_ids: Vec::new(),
+            read_at_secs: 1_796_464_060,
+        };
+        let parked = host.tick(&answer);
+        assert!(
+            parked
+                .iter()
+                .any(|e| matches!(e, Effect::Audit { kind, .. } if kind == "cursor_answer_parked")),
+            "the answer waits: {parked:?}"
+        );
+        assert_eq!(refresh_rx.try_recv().expect("refresh asked"), "TopazCove");
+        let replayed = host.tick(&BrainMsg::PlaneStatus {
+            pin: "TopazCove".into(),
+            status: "unknown".into(),
+            now_us: 1_796_464_061_000_000,
+        });
+        assert!(
+            replayed.iter().any(
+                |e| matches!(e, Effect::Audit { kind, .. } if kind == "cursor_answer_replayed")
+            ),
+            "the parked answer replays after the refresh: {replayed:?}"
+        );
+        assert!(
+            !replayed.iter().any(|e| matches!(e, Effect::Prompt { .. })),
+            "a busy seat holds the wake: {replayed:?}"
+        );
+        // The command ends: the idle edge drains the held wake and re-reads
+        // the cursor.
+        let idle = host.tick(&BrainMsg::PlaneStatus {
+            pin: "TopazCove".into(),
+            status: "idle".into(),
+            now_us: 1_796_464_200_000_000,
+        });
+        assert!(
+            idle.iter()
+                .any(|e| matches!(e, Effect::ReadToronCursor { .. })),
+            "the idle edge asks for the cursor: {idle:?}"
+        );
+        // Its answer decides the wake exactly once.
+        let rung = host.tick(&BrainMsg::ToronCursor {
+            pin: "TopazCove".into(),
+            cursor_us: Some(0),
+            cursor_ids: Vec::new(),
+            read_at_secs: 1_796_464_200,
+        });
+        assert_eq!(
+            rung.iter()
+                .filter(|e| matches!(e, Effect::Prompt { .. }))
+                .count(),
+            1,
+            "the held wake rings exactly once: {rung:?}"
         );
     }
 }
