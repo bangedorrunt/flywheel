@@ -209,6 +209,43 @@ pub(crate) fn presence_poll_secs(push_enabled: bool, push_alive: bool) -> u64 {
     if push_enabled && push_alive { 30 } else { 3 }
 }
 
+/// bd-0jaqn: a forced re-observation answers even when the status did not
+/// change - the brain is waiting on it to drain a held wake. A pin the plane
+/// no longer lists answers unknown, so the wait ends instead of hanging.
+fn merge_forced_statuses(
+    last: &mut HashMap<String, String>,
+    updates: &mut Vec<BrainMsg>,
+    forced: HashSet<String>,
+    now_us: u64,
+) {
+    for pin in forced {
+        last.remove(&pin);
+        if !updates
+            .iter()
+            .any(|u| matches!(u, BrainMsg::PlaneStatus { pin: p, .. } if *p == pin))
+        {
+            updates.push(BrainMsg::PlaneStatus {
+                pin,
+                status: "unknown".into(),
+                now_us,
+            });
+        }
+    }
+}
+
+/// Whether a cursor answer must wait for a fresh status: the status it will be
+/// judged against is injectable (so a wake could be typed now) but was
+/// observed before the answer. A stable idle status is naturally old, so the
+/// answer asks the plane once more instead of deciding on it (bd-0jaqn).
+fn cursor_answer_needs_fresh_status(
+    status: Option<&str>,
+    status_seen_us: Option<u64>,
+    read_at_secs: u64,
+) -> bool {
+    matches!(status, Some("idle" | "done"))
+        && status_seen_us.is_none_or(|seen| seen < read_at_secs.saturating_mul(1_000_000))
+}
+
 /// Drive one push subscription to its end, then re-arm with backoff. Everything
 /// touching the plane is injected so a test can hand out a finite stream and
 /// prove the re-arm. `on_event` returns false to end the loop (shutdown).
@@ -520,6 +557,15 @@ pub struct RtHost {
     /// PlaneStatus here instead of the mail lane, so a status cannot queue
     /// behind a mail-bound dispatch (live: 76-155s).
     status_tx: Option<mpsc::Sender<BrainMsg>>,
+    /// bd-0jaqn: the rex status poll's refresh door. A cursor answer held
+    /// behind a stale status sends its pin here; the poll observes now and
+    /// answers on the status lane. None until the poll thread is armed.
+    status_refresh: Option<std::sync::mpsc::Sender<String>>,
+    /// When each pin's status was last folded, in unix micros (bd-0jaqn).
+    status_seen: std::collections::BTreeMap<String, u64>,
+    /// Cursor answers held until a fresh status answers for their pin
+    /// (bd-0jaqn). Replayed in order when the PlaneStatus folds.
+    parked_cursor: std::collections::BTreeMap<String, Vec<ParkedCursor>>,
     /// Pins with a detached toron cursor read in flight.
     cursor_reads: Arc<Mutex<std::collections::BTreeSet<String>>>,
     /// Run cursor reads on a blocking worker (the live loop). Scripted runs
@@ -673,6 +719,13 @@ fn wake_forwarder(
             &config::state_dir(),
             workspace,
         ))
+}
+
+/// A cursor answer held until its pin's status is re-observed (bd-0jaqn).
+struct ParkedCursor {
+    cursor_us: Option<i64>,
+    cursor_ids: Vec<String>,
+    read_at_secs: u64,
 }
 
 impl RtHost {
@@ -862,6 +915,9 @@ impl RtHost {
             toron_bin: "toron".to_string(),
             brain_tx,
             status_tx: None,
+            status_refresh: None,
+            status_seen: std::collections::BTreeMap::new(),
+            parked_cursor: std::collections::BTreeMap::new(),
             cursor_reads: Arc::new(Mutex::new(std::collections::BTreeSet::new())),
             detach_cursor: false,
             covered_panes: Arc::new(Mutex::new(HashSet::new())),
@@ -1222,6 +1278,8 @@ impl RtHost {
                 run_push_with_rearm(subscribe, on_event, std::thread::sleep, &alive);
             });
         }
+        let (refresh_tx, refresh_rx) = std::sync::mpsc::channel::<String>();
+        self.status_refresh = Some(refresh_tx);
         std::thread::spawn(move || {
             // Transitions only: the brain channel is bounded and every repeated
             // row is one more stale status the fold must chew through. Live
@@ -1233,11 +1291,40 @@ impl RtHost {
                 // bd-8uozb: the slow 30 s cadence is only while push is alive.
                 // A dead push re-arms with backoff and we drop to 3 s meanwhile.
                 let alive = push_alive.load(std::sync::atomic::Ordering::Relaxed);
-                std::thread::sleep(Duration::from_secs(presence_poll_secs(push_enabled, alive)));
-                let Ok(backend) = crate::backend::factory::multiplexer_backend(&cfg) else {
-                    continue;
-                };
-                let Ok(agents) = backend.agent_list() else {
+                let interval = Duration::from_secs(presence_poll_secs(push_enabled, alive));
+                // bd-0jaqn: a wake held behind a stale status asks for one
+                // observation now. Every request queued behind it rides the
+                // same cycle, and its answer is sent even when unchanged -
+                // the brain is waiting on it to drain.
+                let mut forced: HashSet<String> = HashSet::new();
+                match refresh_rx.recv_timeout(interval) {
+                    Ok(pin) => {
+                        forced.insert(pin);
+                        while let Ok(pin) = refresh_rx.try_recv() {
+                            forced.insert(pin);
+                        }
+                    }
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
+                }
+                let observed = crate::backend::factory::multiplexer_backend(&cfg)
+                    .ok()
+                    .and_then(|backend| backend.agent_list().ok());
+                let Some(agents) = observed else {
+                    // A forced pin still gets an answer when the plane cannot
+                    // be read: unknown ends the wait instead of hanging it.
+                    for pin in forced {
+                        if tx
+                            .blocking_send(BrainMsg::PlaneStatus {
+                                pin,
+                                status: "unknown".into(),
+                                now_us: poll_clock.now_micros() as u64,
+                            })
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
                     continue;
                 };
                 // Re-read the registry every cycle: `flywheel add` panes are
@@ -1253,6 +1340,12 @@ impl RtHost {
                 let (mut updates, _) =
                     RtHost::presence_updates_for(&agents, &pin_by_pane, &poll_clock);
                 apply_hook_turn_state(&project, &mut updates, &poll_clock);
+                merge_forced_statuses(
+                    &mut last,
+                    &mut updates,
+                    forced,
+                    poll_clock.now_micros() as u64,
+                );
                 for msg in RtHost::changed_statuses(&mut last, updates) {
                     if tx.blocking_send(msg).is_err() {
                         return;
@@ -2226,6 +2319,39 @@ impl Host for RtHost {
             self.refresh_ack_deadline();
             return expired;
         }
+        // bd-0jaqn: a cursor answer decides a wake against the pane status.
+        // When the status we hold predates the answer, ask the plane for one
+        // fresh observation and fold the answer after it - never decide on a
+        // status older than the latest observation.
+        if let BrainMsg::ToronCursor {
+            pin,
+            cursor_us,
+            cursor_ids,
+            read_at_secs,
+        } = msg
+        {
+            let status = self.model.doorbell.statuses.get(pin).map(String::as_str);
+            let seen = self.status_seen.get(pin).copied();
+            if cursor_answer_needs_fresh_status(status, seen, *read_at_secs)
+                && self
+                    .status_refresh
+                    .as_ref()
+                    .is_some_and(|tx| tx.send(pin.clone()).is_ok())
+            {
+                self.parked_cursor
+                    .entry(pin.clone())
+                    .or_default()
+                    .push(ParkedCursor {
+                        cursor_us: *cursor_us,
+                        cursor_ids: cursor_ids.clone(),
+                        read_at_secs: *read_at_secs,
+                    });
+                return Vec::new();
+            }
+        }
+        if let BrainMsg::PlaneStatus { pin, now_us, .. } = msg {
+            self.status_seen.insert(pin.clone(), *now_us);
+        }
         // bd-yc6jf: feed the pure fold the one notion of consumed — each
         // hosted pin's plane-P pull cursor from WakeState.since_by_pin, in
         // micros. A mail watch at or below it is already pulled and must not
@@ -2617,6 +2743,28 @@ impl Host for RtHost {
             effects.extend(self.resolve_expiry_cursor(pin, *cursor_us, cursor_ids));
         }
         self.refresh_ack_deadline();
+        // bd-0jaqn: the fresh status is in the model now; fold the cursor
+        // answers that were waiting on it. A full lane folds them here
+        // instead of losing them.
+        if let BrainMsg::PlaneStatus { pin, .. } = msg
+            && let Some(parked) = self.parked_cursor.remove(pin)
+        {
+            for parked in parked {
+                let parked = BrainMsg::ToronCursor {
+                    pin: pin.clone(),
+                    cursor_us: parked.cursor_us,
+                    cursor_ids: parked.cursor_ids,
+                    read_at_secs: parked.read_at_secs,
+                };
+                if let Err(err) = self.brain_tx.try_send(parked) {
+                    let back = match err {
+                        tokio::sync::mpsc::error::TrySendError::Full(m)
+                        | tokio::sync::mpsc::error::TrySendError::Closed(m) => m,
+                    };
+                    effects.extend(self.tick(&back));
+                }
+            }
+        }
         effects
     }
 
@@ -7558,6 +7706,106 @@ mod bd_8uozb_rearm_tests {
         assert_eq!(push_rearm_backoff(0), Duration::from_secs(2));
         assert_eq!(push_rearm_backoff(3), Duration::from_secs(16));
         assert_eq!(push_rearm_backoff(99), Duration::from_secs(32));
+    }
+
+    /// bd-0jaqn: a forced re-observation answers even when the status did not
+    /// change, and a pin the plane no longer lists answers unknown.
+    #[test]
+    fn a_forced_status_answer_always_reaches_the_fold() {
+        let mut last: HashMap<String, String> =
+            HashMap::from([("PinA".to_string(), "idle".to_string())]);
+        let mut updates = vec![
+            BrainMsg::PlaneStatus {
+                pin: "PinA".into(),
+                status: "idle".into(),
+                now_us: 1,
+            },
+            BrainMsg::PlaneStatus {
+                pin: "PinB".into(),
+                status: "working".into(),
+                now_us: 1,
+            },
+        ];
+        merge_forced_statuses(
+            &mut last,
+            &mut updates,
+            HashSet::from(["PinA".to_string(), "Gone".to_string()]),
+            9,
+        );
+        let sent: Vec<(String, String)> = RtHost::changed_statuses(&mut last, updates)
+            .into_iter()
+            .filter_map(|m| match m {
+                BrainMsg::PlaneStatus { pin, status, .. } => Some((pin, status)),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            sent.contains(&("PinA".to_string(), "idle".to_string())),
+            "the unchanged answer still passes the transition filter: {sent:?}"
+        );
+        assert!(
+            sent.iter().any(|(p, s)| p == "Gone" && s == "unknown"),
+            "a pin the plane no longer lists answers unknown: {sent:?}"
+        );
+    }
+
+    /// bd-0jaqn: the staleness rule is only about an injectable status that
+    /// predates the answer; a busy/unknown status already holds the wake.
+    #[test]
+    fn only_an_old_injectable_status_parks_a_cursor_answer() {
+        assert!(!cursor_answer_needs_fresh_status(
+            Some("idle"),
+            Some(200_000_000),
+            100
+        ));
+        assert!(cursor_answer_needs_fresh_status(Some("idle"), Some(1), 100));
+        assert!(cursor_answer_needs_fresh_status(Some("done"), None, 100));
+        assert!(!cursor_answer_needs_fresh_status(
+            Some("working"),
+            Some(1),
+            100
+        ));
+        assert!(!cursor_answer_needs_fresh_status(None, Some(1), 100));
+    }
+
+    /// bd-0jaqn: a cursor answer that would decide a wake on a status older
+    /// than itself parks until the plane answers again, then replays.
+    #[test]
+    fn a_cursor_answer_on_a_stale_status_parks_for_one_observation() {
+        let _home = crate::config::test_state_home();
+        let (tx, mut rx) = mpsc::channel(8);
+        let mut host =
+            RtHost::new(Config::default(), "stale-status", "stale-status", tx).expect("host");
+        let (refresh_tx, refresh_rx) = std::sync::mpsc::channel();
+        host.status_refresh = Some(refresh_tx);
+        host.model
+            .doorbell
+            .statuses
+            .insert("PinA".into(), "idle".into());
+        host.status_seen.insert("PinA".into(), 1_000_000);
+        let answer = BrainMsg::ToronCursor {
+            pin: "PinA".into(),
+            cursor_us: Some(0),
+            cursor_ids: Vec::new(),
+            read_at_secs: 100,
+        };
+        assert!(host.tick(&answer).is_empty(), "the answer waits");
+        assert_eq!(refresh_rx.try_recv().expect("refresh asked"), "PinA");
+        host.tick(&BrainMsg::PlaneStatus {
+            pin: "PinA".into(),
+            status: "unknown".into(),
+            now_us: 200_000_000,
+        });
+        let mut replayed = Vec::new();
+        while let Ok(msg) = rx.try_recv() {
+            replayed.push(msg);
+        }
+        assert!(
+            replayed
+                .iter()
+                .any(|m| matches!(m, BrainMsg::ToronCursor { .. })),
+            "the answer replays after the fresh status: {replayed:?}"
+        );
     }
 }
 
