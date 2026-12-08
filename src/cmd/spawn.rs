@@ -2286,6 +2286,58 @@ fn own_marketplace_points_at(doc: &serde_json::Value, install_root: &std::path::
         .is_some_and(|p| std::path::Path::new(p.trim_end_matches('/')) == install_root)
 }
 
+/// Where a seat's delivery log path is recorded: `delivery-log-path` inside
+/// the seat root, holding the exact file path spawn wired (bd-0jaqn S17).
+fn seat_delivery_log_sidecar(
+    state_dir: &std::path::Path,
+    project: &str,
+    pin: &str,
+) -> std::path::PathBuf {
+    state_dir
+        .join("mcp-events")
+        .join(sanitize_seat_segment(project))
+        .join(sanitize_seat_segment(pin))
+        .join("delivery-log-path")
+}
+
+/// The seat's delivery-log file. `FLYWHEEL_TEST_DELIVERY_LOG_DIR` is
+/// live-proof-only: the gated test exports it on the spawn command, but a
+/// later `crew control relaunch` runs in a fresh process without it — and
+/// the reloaded watcher would then log nowhere while S17 watches the log.
+/// So the spawn-time path is recorded in the seat sidecar and recovered
+/// when the flag is absent. Fleet seats never set the flag, record nothing,
+/// and stay log-free.
+fn resolve_seat_delivery_log(
+    state_dir: &std::path::Path,
+    project: &str,
+    pin: &str,
+) -> Option<std::path::PathBuf> {
+    let sidecar = seat_delivery_log_sidecar(state_dir, project, pin);
+    if let Some(dir) = std::env::var("FLYWHEEL_TEST_DELIVERY_LOG_DIR")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+    {
+        let path = std::path::PathBuf::from(dir).join(format!(
+            "{}-{}.jsonl",
+            sanitize_seat_segment(project),
+            sanitize_seat_segment(pin)
+        ));
+        if let Some(parent) = sidecar.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::write(&sidecar, path.display().to_string());
+        return Some(path);
+    }
+    // No flag (relaunch/resume in a fresh process): recover the spawn-time
+    // path. The parent check keeps a stale sidecar from pointing the plugin
+    // at a deleted dir, where the first append would throw.
+    std::fs::read_to_string(&sidecar)
+        .ok()
+        .map(|s| std::path::PathBuf::from(s.trim()))
+        .filter(|p| !p.as_os_str().is_empty())
+        .filter(|p| p.parent().is_some_and(|d| d.is_dir()))
+}
+
 /// One preparation step for BOTH spawn paths: mint the per-pin token, then
 /// write the harness's per-seat events config pointing at that 0600 file.
 /// Fail-open: a mint/config failure warns; the seat still spawns on the
@@ -2318,16 +2370,10 @@ pub(crate) fn prepare_seat_events_before_launch<C: crate::events_tokens::TokenCl
     );
     // Live proof only: the gated test exports a directory; fleet seats never
     // see this flag, so no plugin writes a delivery log in normal operation.
-    let delivery_log = std::env::var("FLYWHEEL_TEST_DELIVERY_LOG_DIR")
-        .ok()
-        .filter(|v| !v.trim().is_empty())
-        .map(|dir| {
-            std::path::PathBuf::from(dir).join(format!(
-                "{}-{}.jsonl",
-                sanitize_seat_segment(project),
-                sanitize_seat_segment(pin)
-            ))
-        });
+    // A relaunch runs in a fresh process without the flag (bd-0jaqn S17):
+    // recover the seat's spawn-time log path from its sidecar instead of
+    // dropping observability.
+    let delivery_log = resolve_seat_delivery_log(state_dir, project, pin);
     let pi_operator_settings = uses_pi_settings(kind).then(|| {
         let path = std::path::Path::new(&home).join(".pi/agent/settings.json");
         match std::fs::read_to_string(&path) {
@@ -11784,6 +11830,75 @@ mod prepare_seat_events_tests {
         assert_ne!(
             agy_a_env["MCP_EVENTS_DATA_DIR"],
             agy_b_env["MCP_EVENTS_DATA_DIR"]
+        );
+    }
+
+    /// bd-0jaqn S17 gate 42 (RED): a relaunched seat must keep its
+    /// delivery-log wiring even though the relaunch process never sees the
+    /// live-proof flag. Spawn runs with FLYWHEEL_TEST_DELIVERY_LOG_DIR set;
+    /// a fresh `crew control relaunch` process does not, so prepare must
+    /// recover the seat's log path instead of dropping the effect — S17
+    /// observes deliveries only through that log.
+    #[test]
+    fn relaunch_without_the_flag_recovers_the_seats_delivery_log() {
+        let _home = crate::config::test_state_home();
+        let state = crate::config::state_dir();
+        // Hermetic HOME + toron URL for the prepare seam (HOME is restored
+        // by the guard; the other two are restored by hand below).
+        let prev_home = std::env::var_os("HOME");
+        unsafe { std::env::set_var("HOME", state.join("home")) };
+        let prev_url = std::env::var_os("TORON_MCP_URL");
+        unsafe { std::env::set_var("TORON_MCP_URL", "http://127.0.0.1:18080/mcp") };
+        let prev_flag = std::env::var_os("FLYWHEEL_TEST_DELIVERY_LOG_DIR");
+        let cli = FakeMint::ok();
+
+        // Spawn-time: the flag is set (what `flywheel spawn` sees).
+        let logs = state.join("delivery-logs");
+        std::fs::create_dir_all(&logs).expect("logs dir");
+        unsafe { std::env::set_var("FLYWHEEL_TEST_DELIVERY_LOG_DIR", &logs) };
+        let mut spawn_env = BTreeMap::new();
+        super::prepare_seat_events_before_launch(
+            &cli,
+            &state,
+            "opencode",
+            "proj",
+            Some("PinB"),
+            &mut spawn_env,
+        );
+        let logged = spawn_env
+            .get("MCP_EVENTS_DELIVERY_LOG")
+            .expect("the flag wires the seat log")
+            .clone();
+
+        // Relaunch-time: a fresh `crew control relaunch` process never sees
+        // the flag. The seat must still log to the same file.
+        match &prev_flag {
+            Some(v) => unsafe { std::env::set_var("FLYWHEEL_TEST_DELIVERY_LOG_DIR", v) },
+            None => unsafe { std::env::remove_var("FLYWHEEL_TEST_DELIVERY_LOG_DIR") },
+        }
+        let mut relaunch_env = BTreeMap::new();
+        super::prepare_seat_events_before_launch(
+            &cli,
+            &state,
+            "opencode",
+            "proj",
+            Some("PinB"),
+            &mut relaunch_env,
+        );
+
+        // No more process-env reads below: restore before asserting.
+        match prev_url {
+            Some(v) => unsafe { std::env::set_var("TORON_MCP_URL", v) },
+            None => unsafe { std::env::remove_var("TORON_MCP_URL") },
+        }
+        match prev_home {
+            Some(v) => unsafe { std::env::set_var("HOME", v) },
+            None => unsafe { std::env::remove_var("HOME") },
+        }
+        assert_eq!(
+            relaunch_env.get("MCP_EVENTS_DELIVERY_LOG"),
+            Some(&logged),
+            "the relaunched seat keeps its delivery log without the flag"
         );
     }
 }
