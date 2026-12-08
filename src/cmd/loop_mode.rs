@@ -209,8 +209,6 @@ fn work_prompts(
     assigned: &mut Vec<String>,
     project: &str,
 ) -> Vec<String> {
-    // Hermetic (bd-gl6xq): no board, never the live `toron reserve list`.
-    // Tests needing peers pass a fixed board to work_prompts_with.
     work_prompts_with(inprog, ready, assigned, project, None)
 }
 

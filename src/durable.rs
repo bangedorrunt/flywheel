@@ -11594,6 +11594,54 @@ mod tests {
         assert!(!pointer.contains("{peers}"), "{pointer}");
     }
 
+    /// bd-gl6xq: the production board reader still feeds production briefs —
+    /// proven with a fake `toron`, never the live fleet. A crowded board
+    /// truncates with disclosure instead of blowing the cap.
+    #[cfg(unix)]
+    #[test]
+    fn production_board_reader_feeds_production_briefs() {
+        let dir = std::env::temp_dir().join(format!("fw-live-board-{}-prod", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let reservations: Vec<Value> = (0..300)
+            .map(|i| {
+                json!({
+                    "holder": format!("Peer{i:03}"),
+                    "path": format!("src/area{i:03}/mod.rs"),
+                })
+            })
+            .collect();
+        let board = json!({ "reservations": reservations });
+        let fake = dir.join("toron");
+        std::fs::write(&fake, format!("#!/bin/sh\nprintf '%s' '{board}'\n")).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let doc = live_reservation_doc_with(
+            fake.to_str().unwrap(),
+            "proj",
+            std::time::Duration::from_secs(5),
+        );
+        assert!(doc.is_some(), "the fake toron yields a board");
+        let p = brief_for_with(
+            "bd-1",
+            "fix auth",
+            "proj",
+            false,
+            "ScarletCove",
+            doc.as_ref(),
+        );
+        assert!(p.contains("GOAL Execute bd-1"), "{p}");
+        assert!(
+            p.len() <= DISPATCH_PROMPT_CAP,
+            "production path truncates a crowded board: {} bytes",
+            p.len()
+        );
+        assert!(
+            p.contains("omitted (board truncated"),
+            "the production brief discloses the cut: {p}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// bd-dispatch-cap-conditioning-l7jh: the cap must size the WHOLE send —
     /// behavior preamble + skills prefix + brief — and degrade instead of
     /// killing the loop. The old template filled to ~3.2 KiB with a 38-char
