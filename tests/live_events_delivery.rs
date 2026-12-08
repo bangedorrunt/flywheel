@@ -737,21 +737,51 @@ fn verify_one_harness(env: &LiveEnv, row: &HarnessProofRow) {
         "{plugin_kind}: doorbell rang inside EVENTS_ACK_BOUND_US for {marker1}: {early_rings:?}"
     );
 
-    // 2. Drain via `toron next` -> wait past ack window + sweep -> STILL no ring.
+    // 2. Drain via `toron next` -> wait until the pull lands in the cursor
+    // (not just the CLI to exit) -> past ack window + sweep -> STILL no ring.
+    // The cursor wait is load-bearing: the sweep expiry read fires at the ack
+    // bound whether or not `toron next` committed yet (gate 33 rang 3s before
+    // the pull landed, with cursor_ids [] and cursor_us 0). Slicing from the
+    // pre-pull index counts that legitimately-unread-at-read-time ring; the
+    // step must slice post-pull, after coverage is proven.
     run_ok(
         Command::new(&env.toron_bin).args(["next", "--project", &env.project, "--as", &pin]),
         "toron next",
     );
+    let mut marker1_id = None;
+    for _ in 0..10 {
+        if let Some(id) = mail_event_id(env, &pin, &marker1) {
+            marker1_id = Some(id);
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    let marker1_id = marker1_id.unwrap_or_else(|| {
+        panic!("{plugin_kind}: marker1 mail {marker1} never landed in {pin} inbox")
+    });
+    let cover_deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        if recipient_pulled_marker(env, &pin, &marker1_id) {
+            break;
+        }
+        if Instant::now() >= cover_deadline {
+            panic!(
+                "{plugin_kind}: toron next did not land {marker1} in the pull cursor within 30s"
+            );
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    let post_pull = journal_lines_checked(&journal_path, &pin).len();
     std::thread::sleep(ack_window + SWEEP_MARGIN);
     let after_read_rings = slice_rings_for_pin(
         &journal_lines_checked(&journal_path, &pin),
-        before_mail1,
+        post_pull,
         &pin,
         None,
     );
     assert!(
         after_read_rings.is_empty(),
-        "{plugin_kind}: doorbell rang after plugin wake + toron next for {marker1}: {after_read_rings:?}"
+        "{plugin_kind}: doorbell rang after the pull covered {marker1} in the cursor: {after_read_rings:?}"
     );
 
     // 3. Kill connected client -> send second mail -> doorbell types fallback within ACK + sweep.
