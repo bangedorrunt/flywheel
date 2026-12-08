@@ -38,6 +38,9 @@ fn rows(harness: &str) -> Vec<Row> {
                 "empty" => InputLine::Empty,
                 "operator-text" => InputLine::OperatorText,
                 "wake-queued" => InputLine::WakeQueued,
+                // A screen with no input box at all (a harness quit banner):
+                // Unknown, which may be typed into like Empty.
+                "unknown" => InputLine::Unknown,
                 other => panic!("unknown expect {other:?}"),
             },
             last_typed: row

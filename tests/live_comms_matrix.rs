@@ -2033,11 +2033,22 @@ fn seat_resume_after_kill(
         .args(["crew", "control", &env.project, pin, "relaunch"])
         .output()
         .unwrap_or_else(|e| panic!("S15: crew control relaunch for {pin} failed to run: {e}"));
+    // Always log what the relaunch door said: gate 38 exited 0 while typing
+    // nothing (quit banner up, shell not back), and the log then showed
+    // neither its reasoning nor its exit code.
+    println!(
+        "S15: crew control relaunch for {pin} exited {}{}--- stdout ---\n{}--- stderr ---\n{}",
+        out.status,
+        if out.status.success() {
+            " "
+        } else {
+            " (FAILED) "
+        },
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
     if !out.status.success() {
-        panic!(
-            "S15: crew control relaunch cannot do it on rex for {pin} ({}).",
-            output_text(&out),
-        );
+        panic!("S15: crew control relaunch cannot do it on rex for {pin} (relaunch output above).");
     }
     if wait_fresh_plugin(
         env,

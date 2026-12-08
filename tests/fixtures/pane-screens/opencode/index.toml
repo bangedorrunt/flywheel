@@ -102,3 +102,13 @@ expect = "operator-text"
 [[screen]]
 file = "reconnecting-stale-tui.txt"
 expect = "operator-text"
+
+# bd-0jaqn gate 38: Ctrl+C quit opencode, leaving its quit banner (logo plus
+# "Session / Continue" lines, no input box) with no shell prompt back yet.
+# No box means Unknown, not operator text — keystrokes here are not known
+# to land in a TUI box, which is exactly the trap: the relaunch door must
+# additionally wait for the plane to report the harness gone (see
+# seat_resume::relaunch_ready) before typing the resume.
+[[screen]]
+file = "quit-banner-no-prompt.txt"
+expect = "unknown"

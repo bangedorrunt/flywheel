@@ -79,6 +79,18 @@ pub fn harness_exit_keys(harness: &str) -> Option<&'static [&'static str]> {
     }
 }
 
+/// Whether the relaunch door may type the resume launch now.
+///
+/// Gate 38: the opencode quit banner has no input box, so the screen alone
+/// reads Shell while the shell is not back yet — the resume typed then
+/// lands in the void and the pane sits on the banner forever. Typing needs
+/// the plane to report the harness gone (`agent_alive` false) in addition
+/// to a shell-reading screen. `None` is an inconclusive probe (or a backend
+/// without one): the screen decides, as before.
+pub fn relaunch_ready(foreground: RelaunchForeground, harness_alive: Option<bool>) -> bool {
+    foreground == RelaunchForeground::Shell && harness_alive != Some(true)
+}
+
 /// The full resume argv: the session flag plus what every seat of that harness
 /// carries (Claude's plugin dir and optional crew-card).
 pub fn resume_launch_args(harness: &str, recorded: Option<&str>) -> Result<Vec<String>> {
@@ -405,5 +417,40 @@ mod tests {
         assert_eq!(harness_exit_keys("pi"), None);
         assert_eq!(harness_exit_keys("claude"), None);
         assert_eq!(harness_exit_keys("mystery"), None);
+    }
+
+    /// bd-0jaqn gate 38: Ctrl+C printed opencode's quit banner (logo plus
+    /// "Session / Continue" lines, no input box), and the relaunch typed the
+    /// resume into the void behind it — the shell was not back yet, so the
+    /// pane sat on the banner forever and no plugin ever came live. The
+    /// banner reads Shell (no TUI chrome), which is exactly the trap: the
+    /// screen alone cannot tell the shell is back. Typing additionally needs
+    /// the plane to report the harness gone (see relaunch_ready test).
+    #[test]
+    fn relaunch_foreground_reads_the_quit_banner_as_shell() {
+        let tail = std::fs::read_to_string(format!(
+            "{}/tests/fixtures/pane-screens/opencode/quit-banner-no-prompt.txt",
+            env!("CARGO_MANIFEST_DIR")
+        ))
+        .expect("quit banner fixture");
+        assert_eq!(
+            relaunch_foreground("opencode", &tail),
+            RelaunchForeground::Shell,
+            "the quit banner has no input box: screen-only logic calls it shell-ready"
+        );
+    }
+
+    #[test]
+    fn relaunch_ready_needs_the_plane_to_report_the_harness_gone() {
+        // Screen Shell + harness still alive (quit banner while the TUI
+        // dies): not ready — typing now is lost.
+        assert!(!relaunch_ready(RelaunchForeground::Shell, Some(true)));
+        // Screen Shell + plane confirms the harness is gone: ready.
+        assert!(relaunch_ready(RelaunchForeground::Shell, Some(false)));
+        // Inconclusive probe (or a backend without one): the screen decides.
+        assert!(relaunch_ready(RelaunchForeground::Shell, None));
+        // TUI chrome in front is never ready, whatever the probe says.
+        assert!(!relaunch_ready(RelaunchForeground::HarnessTui, Some(false)));
+        assert!(!relaunch_ready(RelaunchForeground::HarnessTui, None));
     }
 }

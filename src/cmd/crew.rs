@@ -253,6 +253,12 @@ const RELAUNCH_EXIT_ATTEMPTS: u32 = 2;
 /// Settle time after each quit keypress so the TUI teardown (or dialog)
 /// renders before the next screen read.
 const RELAUNCH_EXIT_SETTLE: std::time::Duration = std::time::Duration::from_secs(2);
+/// How long relaunch waits for the shell to come back after the TUI exits
+/// before typing the resume: the quit banner reads Shell while the shell
+/// is not back yet (gate 38), so the resume typed then lands in the void.
+/// Bounded like the exit loop: a pane that never becomes shell-ready fails
+/// loud with its screen tail instead of absorbing keystrokes.
+const RELAUNCH_SHELL_ATTEMPTS: u32 = 5;
 
 /// bd-0jaqn S15: relaunch on rex when the seat pane's foreground may be a
 /// stale harness TUI instead of a shell. Typing the resume launch into a
@@ -326,6 +332,28 @@ fn relaunch_seat_on_rex(
         }
         println!("relaunched {name}: exited stale {harness} TUI first");
     }
+    // Gate 38: the quit banner reads Shell while the shell is not back yet,
+    // and the resume typed then lands in the void — the pane sat on the
+    // banner forever with no plugin ever coming live. Never type until the
+    // plane confirms the harness released the pane (bounded: a pane that
+    // never becomes shell-ready fails loud with its tail, never blind).
+    for _ in 0..RELAUNCH_SHELL_ATTEMPTS {
+        if seat_shell_ready(&*backend, pane, &harness, &screen, pin) {
+            break;
+        }
+        eprintln!(
+            "relaunch: shell not back yet on pane {pane} for {pin}; waiting before typing the resume"
+        );
+        std::thread::sleep(RELAUNCH_EXIT_SETTLE);
+        screen = capture_pane_text(&*backend, pane).map_err(|e| {
+            anyhow!("relaunch: lost pane {pane} for {pin} while waiting for the shell ({e:#})")
+        })?;
+    }
+    if !seat_shell_ready(&*backend, pane, &harness, &screen, pin) {
+        bail!(
+            "relaunch: shell never came back on pane {pane} for {pin} after its {harness} TUI exited; refusing to type the resume into the void (screen tail:\n{screen})"
+        );
+    }
     if archived {
         crate::state::restore_resumable(&seat_project, pin)?;
     }
@@ -356,6 +384,39 @@ fn relaunch_seat_on_rex(
         json!({ "op": "crew-control relaunch", "name": name, "pane_id": pane, "harness": harness }),
     );
     Ok(())
+}
+
+/// Whether the relaunch door may type into the pane now: the screen must
+/// read Shell AND the plane must not still report the harness alive there.
+/// Gate 38: the quit banner reads Shell while the shell is not back yet,
+/// and typing then lands in the void. An inconclusive or failed probe
+/// leaves the decision to the screen text, loudly.
+fn seat_shell_ready(
+    backend: &dyn crate::backend::MultiplexerBackend,
+    pane: &str,
+    harness: &str,
+    screen: &str,
+    pin: &str,
+) -> bool {
+    let foreground = crate::seat_resume::relaunch_foreground(harness, screen);
+    if foreground != crate::seat_resume::RelaunchForeground::Shell {
+        return false;
+    }
+    let alive = match backend.agent_alive(pane, &crate::harness_registry::canonical(harness)) {
+        Ok(answer) => answer,
+        Err(e) => {
+            eprintln!(
+                "relaunch: liveness probe for {pin} failed ({e:#}); deciding from the screen text"
+            );
+            None
+        }
+    };
+    if alive == Some(true) {
+        eprintln!(
+            "relaunch: plane still reports {harness} alive on pane {pane} for {pin}; not typing yet"
+        );
+    }
+    crate::seat_resume::relaunch_ready(foreground, alive)
 }
 
 /// Read one screen tail from the plane; `None`/error text never counts as a
