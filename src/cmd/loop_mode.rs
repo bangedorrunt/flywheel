@@ -1256,7 +1256,9 @@ done
 sub=""
 for arg in "$@"; do
   case "$arg" in
-    program_status|send-key|write|block.event) sub=$arg ;;
+    program_status|send-key) sub=$arg ;;
+    input) sub=input ;;
+    *server.version*) sub=server.version ;;
     *target.resolve*) sub=target.resolve ;;
     *list_blocks*) sub=list_blocks ;;
   esac
@@ -1264,6 +1266,9 @@ done
 case "$cmd:$sub" in
   ls:)
     printf '%s\n' '{"sessions":[{"session_id":"session:fake-9","label":"flywheel-probe-send-rex-default","pane_count":1,"tab_count":1}]}'
+    ;;
+  api:server.version)
+    printf '%s\n' '{"rex_version":"1.0.2","api_revision":39}'
     ;;
   api:target.resolve)
     printf '%s\n' '{"results":[{"query":"block:fake-1","status":"resolved","target":{"kind":"block","session_id":"session:fake-9","window_id":"window:fake-1","block_id":"block:fake-1","label":"NeatHeron"}}]}'
@@ -1274,11 +1279,8 @@ case "$cmd:$sub" in
   block:program_status)
     printf '%s\n' '{"records":[{"state":"idle"}]}'
     ;;
-  block:write)
-    printf '%s\n' '{}'
-    ;;
-  api:block.event)
-    printf '%s\n' '{}'
+  block:input)
+    printf '%s\n' '{"bytes_written":42}'
     ;;
   block:send-key)
     printf '%s\n' 'keyed'
@@ -1316,19 +1318,23 @@ esac
         unsafe { std::env::remove_var("FLYWHEEL_BACKEND") };
         out.expect("rex send of one prompt");
         let log = guard.log_text();
-        let paste_lines: Vec<&str> = log.lines().filter(|l| l.contains("block.event")).collect();
-        assert_eq!(paste_lines.len(), 1, "exactly one paste prompt:\n{log}");
-        let paste = paste_lines[0];
+        let input_lines: Vec<&str> = log.lines().filter(|l| l.contains(" input ")).collect();
+        assert_eq!(input_lines.len(), 1, "exactly one input call:\n{log}");
+        let input = input_lines[0];
         assert!(
-            paste.contains("session:fake-9"),
-            "session id in paste: {paste}"
+            input.contains("session:fake-9"),
+            "session id in input: {input}"
         );
-        assert!(paste.contains("block:fake-1"), "block id in paste: {paste}");
-        assert!(paste.contains("hello probe"), "text in paste: {paste}");
+        assert!(input.contains("block:fake-1"), "block id in input: {input}");
+        assert!(input.contains("hello probe"), "text in input: {input}");
+        assert!(
+            input.contains("\"key\":\"enter\""),
+            "the Enter rides the same call: {input}"
+        );
         assert_eq!(
             log.lines().filter(|l| l.contains("send-key")).count(),
-            1,
-            "one submit after the write:\n{log}"
+            0,
+            "no separate submit after the input call:\n{log}"
         );
         assert!(!log.contains("hc"), "no hc contact:\n{log}");
     }

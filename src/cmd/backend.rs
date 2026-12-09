@@ -166,7 +166,7 @@ mod tests {
     #[test]
     fn schema_view_is_machine_readable_and_names_both_states() {
         let value = rex_schema_contract();
-        assert_eq!(value["tested_revision"], 11);
+        assert_eq!(value["tested_revision"], 39);
         let rows = value["methods"].as_array().expect("methods array");
         assert!(
             rows.iter()
