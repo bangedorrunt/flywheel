@@ -31,7 +31,7 @@ use toron_core::kernel::{EngineStorage, JournalStore};
 use toron_core::pane_types::BackendErrorCode;
 use toron_plane::backend::EventStream;
 use toron_plane::backend::hc::Client;
-use toron_plane::backend::rex_cli::{Rex, RexEventStream, RexFail, list_blocks_args, ls_args};
+use toron_plane::backend::rex_cli::{Rex, RexFail, list_blocks_args, ls_args};
 
 use crate::doorbell::{self, OWNER_LEASE_WORKSPACE};
 use crate::doorbell_owner_obs::{self as obs, ObsMsg, ProjectRef};
@@ -778,13 +778,12 @@ impl LivePlanes {
             Ok(rex) => rex,
             Err(_) => return sink.unavailable(plane),
         };
-        let child = match rex.spawn(&obs::rex_events_args()) {
-            Ok(child) => child,
-            Err(RexFail::NotInstalled { .. }) => return sink.unavailable(plane),
-            Err(e) => return sink.closed(plane, &format!("{e:?}")),
-        };
-        let mut events = match RexEventStream::start(child, Vec::new()) {
+        // Supervised like every other long-lived rex events child: the
+        // reaper kills it if this process dies, and Drop reaps it after.
+        // No watched session (--all follows the server), so no tribunal.
+        let mut events = match rex.spawn_supervised_events(&obs::rex_events_args(), None) {
             Ok(events) => events,
+            Err(RexFail::NotInstalled { .. }) => return sink.unavailable(plane),
             Err(e) => return sink.closed(plane, &format!("{e:?}")),
         };
         events.set_timeout(Some(STREAM_POLL));
