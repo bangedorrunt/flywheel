@@ -549,6 +549,17 @@ fn proof_changed_file_tests_run_first() {
     assert!(status.success(), "changed-file test witness failed");
 }
 
+/// bd-0jaqn: the changed-file step must emit cargo-valid invocations — libtest
+/// flags after `--`, full module paths under --bin, --test <x> for top-level
+/// tests/<x>.rs — and fail loudly on zero tests.
+#[test]
+fn changed_file_tests_select_targets_and_fail_on_zero() {
+    let status = sandboxed_bash(root(), "test-clean-proof-changed-tests.sh")
+        .status()
+        .expect("run scripts/test-clean-proof-changed-tests.sh");
+    assert!(status.success(), "changed-file selection witness failed");
+}
+
 /// bd-events-plugin-pins-5h110: the install check fails closed when a bundle
 /// is missing, and agy resolves under the data home, never the real HOME.
 #[test]

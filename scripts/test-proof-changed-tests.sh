@@ -28,6 +28,12 @@ RAN="$TMP/ran.log"
 : >"$RAN"
 run_step() { printf '%s\n' "$1" >>"$RAN"; }
 # shellcheck source=/dev/null
+. "$ROOT/scripts/proof-lib.sh"
+# bd-0jaqn: hermetic list — the bin holds exactly these two tests as bare
+# names, so the bare-name step resolves without cargo.
+changed_test_bin_list() { printf 'alpha_test: test\nbeta_test: test\n'; }
+changed_test_one_list() { printf ''; }
+# shellcheck source=/dev/null
 . "$TMP/fn.sh"
 
 run_changed_file_tests

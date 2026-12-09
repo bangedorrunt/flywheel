@@ -453,15 +453,56 @@ fi
 
 run_changed_file_tests() {
   local file name
+  local target t list_output full
+  # bd-0jaqn: libtest flags ride after `--`; a bare fn name matches nothing
+  # under --bin, so resolve it against one `-- --list` run per target first.
+  # Files with no target (helpers, unknown shapes) or no tests skip silently;
+  # a step that runs zero tests fails loudly instead of reading green.
   while IFS= read -r file; do
     [ -n "$file" ] || continue
     [ -f "$TMP/flywheel/$file" ] || continue
-    while IFS= read -r name; do
-      [ -n "$name" ] || continue
-      run_step "changed-$name" "${MBX[@]}" test -p flywheel --bin flywheel \
-        "$name" --exact || return 1
-    done < <(grep -A1 '#\[.*test' "$TMP/flywheel/$file" 2>/dev/null \
-      | sed -n 's/.*fn \([A-Za-z0-9_]*\)(.*/\1/p')
+    target="$(changed_test_target "$file")" || continue
+    case "$target" in
+      __BIN__)
+        list_output="$(changed_test_bin_list 2>/dev/null)" || list_output=""
+        while IFS= read -r name; do
+          [ -n "$name" ] || continue
+          if [ -n "$list_output" ]; then
+            full="$(changed_test_full_paths "$list_output" "$name")"
+            if [ -z "$full" ]; then
+              echo "clean-proof: changed test $name matched nothing" >&2
+              return 1
+            fi
+          else
+            full="$name"
+          fi
+          # shellcheck disable=SC2086
+          run_step "changed-$name" "${MBX[@]}" test -p flywheel --bin flywheel -- \
+            $full --exact || return 1
+          changed_test_log_ran "$TMP/changed-$name.log" || return 1
+        done < <(changed_test_fns "$TMP/flywheel/$file")
+        ;;
+      __TEST__:*)
+        t="${target#__TEST__:}"
+        list_output="$(changed_test_one_list "$t" 2>/dev/null)" || list_output=""
+        while IFS= read -r name; do
+          [ -n "$name" ] || continue
+          if [ -n "$list_output" ]; then
+            full="$(changed_test_full_paths "$list_output" "$name")"
+            if [ -z "$full" ]; then
+              echo "clean-proof: changed test $name matched nothing" >&2
+              return 1
+            fi
+          else
+            full="$name"
+          fi
+          # shellcheck disable=SC2086
+          run_step "changed-$name" "${MBX[@]}" test -p flywheel --test "$t" -- \
+            $full --exact || return 1
+          changed_test_log_ran "$TMP/changed-$name.log" || return 1
+        done < <(changed_test_fns "$TMP/flywheel/$file")
+        ;;
+    esac
   done <<<"${CHANGED_RS:-}"
 }
 

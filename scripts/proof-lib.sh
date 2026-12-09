@@ -262,3 +262,80 @@ if receipt["ok"]:
             fh.write(body)
 PY
 }
+
+# bd-0jaqn: the changed-file step must pass cargo-valid invocations. libtest
+# flags (--exact, --list) go after `--`; a bare fn name matches nothing under
+# --bin, so resolve it against one `-- --list` run first. All helpers are pure
+# text filters (no cargo, no daemon) so a hermetic witness can cover them.
+
+# changed_test_fns <export-file>
+# Print the bare fn names carrying a #[test] (or #[tokio::test]) attribute.
+changed_test_fns() {
+  grep -A1 '#\[.*test' "$1" 2>/dev/null \
+    | sed -n 's/.*fn \([A-Za-z0-9_]*\)(.*/\1/p'
+}
+
+# changed_test_target <repo-relative path>
+# Print the cargo target selector for a changed .rs file: `__BIN__` for
+# src/ (the --bin flywheel unit tests), `__TEST__:<x>` for top-level
+# tests/<x>.rs. Anything else (helpers, benches, unknown shapes) is skipped
+# via a nonzero exit — never a loud failure.
+changed_test_target() {
+  case "$1" in
+    src/*) printf '__BIN__\n' ;;
+    tests/*.rs)
+      local base="${1#tests/}"
+      base="${base%.rs}"
+      case "$base" in "" | */*) return 1 ;; esac
+      case "$base" in *[!A-Za-z0-9_-]*) return 1 ;; esac
+      printf '__TEST__:%s\n' "$base"
+      ;;
+    *) return 1 ;;
+  esac
+}
+
+# changed_test_bin_list
+# Print `cargo test -p flywheel --bin flywheel -- --list` (one run per proof;
+# the caller caches it). Overridable by a witness stub.
+changed_test_bin_list() {
+  "${MBX[@]}" test -p flywheel --bin flywheel -- --list 2>/dev/null
+}
+
+# changed_test_one_list <test-target>
+# Print the `-- --list` output for one tests/<x>.rs target. Overridable.
+changed_test_one_list() {
+  "${MBX[@]}" test -p flywheel --test "$1" -- --list 2>/dev/null
+}
+
+# changed_test_full_paths <list-output> <bare>
+# Print the full module paths in a `-- --list` output whose test name is
+# <bare> or ends in ::<bare>. Empty when nothing matches.
+changed_test_full_paths() {
+  local list="$1" bare="$2" line name
+  while IFS= read -r line; do
+    name="${line%: *}"
+    if [ "$name" = "$bare" ]; then
+      printf '%s\n' "$name"
+    else
+      case "$name" in
+        *"::$bare") printf '%s\n' "$name" ;;
+      esac
+    fi
+  done <<<"$list"
+}
+
+# changed_test_log_ran <logfile>
+# Fail loudly when a step's log proves it ran zero tests (cargo still exits
+# 0 there, so without this the step reads green while proving nothing).
+changed_test_log_ran() {
+  local log="$1"
+  if grep -q 'running 0 tests' "$log" 2>/dev/null; then
+    echo "clean-proof: changed test matched nothing (see $log)" >&2
+    return 1
+  fi
+  if grep -q 'test result: ok\. 0 passed' "$log" 2>/dev/null; then
+    echo "clean-proof: changed test matched nothing (see $log)" >&2
+    return 1
+  fi
+  return 0
+}
