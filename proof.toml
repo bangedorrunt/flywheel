@@ -16,7 +16,7 @@ rev = "1352f6f19d937bd9c1abf7b8b908bd6ff1f1e4a5"
 
 [[sibling]]
 path = "../elm-effect-rs"
-rev = "3387c446ee5a0a2729274415272587d98d085fb8"
+rev = "f4ae92e653684ca5c5ee1d36a047b1f463f72914"
 
 # bd-events-plugins-uniform-05zl7: unified mcp-events monorepo (all four harness adapters).
 [[sibling]]
