@@ -1161,18 +1161,53 @@ printf '[{"rule_id":"e-1","warning":"drain parks are bounded"}]'
         let status_line = status_line.to_string();
         let body = body.to_string();
         std::thread::spawn(move || {
-            if let Ok((mut stream, _)) = listener.accept() {
-                let mut buf = [0u8; 2048];
-                let _ = stream.read(&mut buf);
-                if !delay.is_zero() {
-                    std::thread::sleep(delay);
+            let Ok((mut stream, _)) = listener.accept() else {
+                return;
+            };
+            // Read the FULL request (headers + Content-Length body) before
+            // responding. Answering after a single partial read leaves bytes
+            // in the server's receive buffer, so the close sends RST instead
+            // of FIN and the client's header read intermittently loses the
+            // race with it (EINVAL under parallel load, Offline not Ok).
+            let mut buf = vec![0u8; 0];
+            let mut tmp = [0u8; 2048];
+            let mut header_end: Option<usize> = None;
+            let mut need_body = 0usize;
+            loop {
+                match stream.read(&mut tmp) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        buf.extend_from_slice(&tmp[..n]);
+                        if header_end.is_none()
+                            && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                        {
+                            header_end = Some(pos + 4);
+                            let head = String::from_utf8_lossy(&buf[..pos]).to_ascii_lowercase();
+                            for line in head.split("\r\n") {
+                                if let Some(v) = line.strip_prefix("content-length:") {
+                                    need_body = v.trim().parse().unwrap_or(0);
+                                }
+                            }
+                        }
+                        if let Some(end) = header_end
+                            && buf.len() - end >= need_body
+                        {
+                            break;
+                        }
+                        if buf.len() > 65536 {
+                            break;
+                        }
+                    }
                 }
-                let resp = format!(
-                    "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                    body.len()
-                );
-                let _ = stream.write_all(resp.as_bytes());
             }
+            if !delay.is_zero() {
+                std::thread::sleep(delay);
+            }
+            let resp = format!(
+                "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes());
         });
         format!("http://{addr}")
     }
