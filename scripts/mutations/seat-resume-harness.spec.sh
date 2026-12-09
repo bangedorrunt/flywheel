@@ -28,10 +28,10 @@ mutation "R2  pi continues nothing" \
     replace='        session: SessionResume::SeatDirContinue { flag: "--resume" },'
 
 mutation "R3  resume drops the Claude plugin" \
-    file=src/seat_resume.rs \
+    file=src/seat_setup.rs \
     expect=claude_resume_keeps_the_seat_plugin \
-    find='    args.extend(crate::harness_registry::plugin_dir_args(harness));' \
-    replace='    let _ = crate::harness_registry::plugin_dir_args(harness);'
+    find='        argv_resume.extend(plugin_args.clone());' \
+    replace='        let _ = plugin_args.clone();'
 
 mutation "R4  retired gemini stops failing" \
     file=src/harness_registry.rs \
@@ -42,8 +42,8 @@ mutation "R4  retired gemini stops failing" \
 mutation "R5  claude spawn mints a non-uuid session" \
     file=src/cmd/spawn.rs \
     expect=claude_session_is_a_uuid_passed_with_session_id \
-    find='        claude_session_id()' \
-    replace='        opencode_session_id()'
+    find='        Some(claude_session_id())' \
+    replace='        Some(opencode_session_id())'
 
 mutation "R6  arrive leaves a moved seat on its old pane" \
     file=src/main.rs \

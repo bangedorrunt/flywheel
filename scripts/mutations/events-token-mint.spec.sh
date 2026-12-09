@@ -35,16 +35,7 @@ mutation "T4  the spawn step never reaches the seam" \
 mutation "T5  the rex path never prepares its seats" \
     file=src/cmd/spawn.rs \
     expect=both_spawn_paths_call_events_preparation \
-    find='                prepare_seat_events_before_launch(
-                    &cli,
-                    &crate::config::state_dir(),
-                    &kind,
-                    project,
-                    mail_identity.as_deref(),
-                    &mut pane_env,
-                );
-            }
+    find='            crate::cmd::spawn::prepare_seat_events(&cli, &setup.spec(), now_us, &mut pane_env);
             let cwd = utf8_path(&dir, "workspace dir")?;' \
-    replace='                let _ = (&cli, &mut pane_env);
-            }
+    replace='            let _ = (&cli, &setup, now_us, &mut pane_env);
             let cwd = utf8_path(&dir, "workspace dir")?;'

@@ -277,7 +277,7 @@ fn sidecar_file(project: &str) -> PathBuf {
 
 static REGISTRY_ROOT_OVERRIDE: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
 
-fn effective_registry_root() -> PathBuf {
+pub(crate) fn effective_registry_root() -> PathBuf {
     if let Some(root) = REGISTRY_ROOT_OVERRIDE
         .lock()
         .ok()

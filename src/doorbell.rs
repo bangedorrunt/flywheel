@@ -2473,8 +2473,10 @@ pub fn read_unanswered(path: &Path) -> Vec<String> {
         .collect()
 }
 
+/// Wake-state file for a workspace. Single owner; `seat_setup` is the
+/// derivation; this delegates so the path cannot drift per call site.
 pub fn wake_state_file(state_dir: &Path, workspace: &str) -> PathBuf {
-    state_dir.join(format!("doorbell-wake-{workspace}.json"))
+    crate::seat_setup::wake_state_file(state_dir, workspace)
 }
 
 /// Missing or corrupt file → DEFAULT (never a crash): at-least-once

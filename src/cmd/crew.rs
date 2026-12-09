@@ -296,27 +296,28 @@ fn relaunch_seat_on_rex(
     if archived {
         crate::state::restore_resumable(&seat_project, pin)?;
     }
-    // Same launch construction as `seat resume`: recorded session id, the
-    // seat's env, the pinned plugin, the optional crew card. Built once up
-    // front: both the retype and the fresh-pane paths run it verbatim.
-    // `project` is the CLI slug — the spawn-time identity token/state/watch
-    // paths must use. `seat_project` is only the registry file stem (a
-    // path-hashed key, never a project) and must not stand in here: events
-    // paths built from it strand the seat on phantom dirs (bd-0jaqn S15).
-    let args = crate::seat_resume::resume_launch_args(&harness, seat.harness_session.as_deref())?;
-    let mut env = crate::pane::pane_env_for_launch(cfg, seat.mail_identity.as_deref(), None)?;
-    let cli = crate::events_tokens::ToronTokenCli {
-        bin: std::env::var("TORON_BIN").unwrap_or_else(|_| "toron".to_string()),
-    };
-    crate::cmd::spawn::prepare_seat_events_before_launch(
-        &cli,
-        &crate::config::state_dir(),
-        &harness,
-        project,
-        seat.mail_identity.as_deref(),
-        &mut env,
-    );
-    let command = crate::pane::rex_env_command(&env, &harness, &args);
+    // One value for every launch path (bd-0jaqn): load the seat setup (or
+    // derive-and-persist it for a pre-setup seat) and launch only from it.
+    // `project` is the CLI slug — the spawn-time identity the setup carries.
+    // `seat_project` is only the registry file stem (lookup key only).
+    let state_dir = crate::config::state_dir();
+    let edge = crate::seat_setup::gather_edge(&harness, &state_dir);
+    let setup = crate::seat_setup::setup_for_pin(
+        &state_dir,
+        &crate::state::effective_registry_root(),
+        &seat_project,
+        &seat,
+        Some(project),
+        &edge,
+    )?;
+    let build = crate::seat_resume::resume_launch_build(
+        cfg,
+        &crate::events_tokens::ToronTokenCli {
+            bin: std::env::var("TORON_BIN").unwrap_or_else(|_| "toron".to_string()),
+        },
+        &setup,
+    )?;
+    let command = build.command;
     // Decide loop (bd-0jaqn S15, gates 37-40): each iteration re-reads the
     // screen frame plus the plane's foreground report and acts on the pair.
     // A live shell takes the typed resume; a TUI takes its own quit key; a
@@ -3055,24 +3056,42 @@ mod tests {
         );
         assert_eq!(seat.mail_identity.as_deref(), Some("PinB"));
 
-        // The relaunch construction, verbatim: recorded session argv, the
-        // seat's env, the pinned plugin. `project` is the spawn-time slug
-        // the caller passes (never the registry stem from the lookup).
-        let args =
-            crate::seat_resume::resume_launch_args("opencode", seat.harness_session.as_deref())
-                .expect("resume argv");
-        let cfg = crate::config::Config::default();
-        let mut env = crate::pane::pane_env_for_launch(&cfg, seat.mail_identity.as_deref(), None)
-            .expect("env");
-        crate::cmd::spawn::prepare_seat_events_before_launch(
-            &FakeMint,
+        // The relaunch construction from the seat setup: spawn derives and
+        // persists (the live-proof flag wiring the seat log); relaunch loads
+        // the setup with the spawn-time slug from the caller, never the
+        // registry stem from the lookup.
+        let mut edge = crate::seat_setup::gather_edge("opencode", &state);
+        edge.delivery_log = Some(root.join("logs").join("seatproj-PinB.jsonl"));
+        let spawn_inputs = crate::seat_setup::SeatInputs {
+            project_slug: "seatproj".to_string(),
+            pin: "PinB".to_string(),
+            harness: "opencode".to_string(),
+            mode: crate::seat_setup::SeatMode::Spawn,
+            harness_session: seat.harness_session.clone(),
+            env_model_pin: seat.model_pin.clone(),
+            mail_identity: seat.mail_identity.clone(),
+            plan_args: vec![],
+            has_peer_prime: true,
+            workspace: None,
+            edge,
+        };
+        let spawn_setup = crate::seat_setup::derive(&spawn_inputs).expect("spawn setup");
+        crate::seat_setup::persist(&state, &spawn_setup).expect("persist spawn setup");
+        let relaunch_edge = crate::seat_setup::gather_edge("opencode", &state);
+        let setup = crate::seat_setup::setup_for_pin(
             &state,
-            "opencode",
-            "seatproj",
-            seat.mail_identity.as_deref(),
-            &mut env,
-        );
-        let command = crate::pane::rex_env_command(&env, "opencode", &args);
+            &root,
+            &stem,
+            &seat,
+            Some("seatproj"),
+            &relaunch_edge,
+        )
+        .expect("relaunch setup");
+        let cfg = crate::config::Config::default();
+        let build = crate::seat_resume::resume_launch_build(&cfg, &FakeMint, &setup)
+            .expect("relaunch build");
+        let env = build.env;
+        let command = build.command;
 
         // Every events value names the relaunched pin under the slug.
         assert_eq!(

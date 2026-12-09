@@ -9,7 +9,7 @@ use anyhow::{Result, anyhow, bail};
 use crate::harness_registry::{SessionResume, canonical, deprecated_for, session_resume};
 
 /// Recorded ids may carry a harness prefix (`agy:<conversation>`).
-fn bare_id(recorded: &str) -> &str {
+pub(crate) fn bare_id(recorded: &str) -> &str {
     recorded.split_once(':').map_or(recorded, |(_, id)| id)
 }
 
@@ -37,18 +37,6 @@ pub fn resume_args(harness: &str, recorded: Option<&str>) -> Result<Vec<String>>
     if let Some(flag) = crate::harness_registry::standalone_arg(harness) {
         args.insert(0, flag.to_string());
     }
-    Ok(args)
-}
-
-/// The full resume argv with an explicitly supplied crew-card path.
-pub fn resume_launch_args_with_card(
-    harness: &str,
-    recorded: Option<&str>,
-    card_path: Option<&std::path::Path>,
-) -> Result<Vec<String>> {
-    let mut args = resume_args(harness, recorded)?;
-    args.extend(crate::harness_registry::plugin_dir_args(harness));
-    args.extend(crate::cmd::spawn::crew_card_args_for(harness, card_path));
     Ok(args)
 }
 
@@ -140,13 +128,6 @@ pub fn relaunch_step(foreground: RelaunchForeground, liveness: PaneLiveness) -> 
     }
 }
 
-/// The full resume argv: the session flag plus what every seat of that harness
-/// carries (Claude's plugin dir and optional crew-card).
-pub fn resume_launch_args(harness: &str, recorded: Option<&str>) -> Result<Vec<String>> {
-    let card = crate::cmd::spawn::default_crew_card_path();
-    resume_launch_args_with_card(harness, recorded, card.as_deref())
-}
-
 /// One line for a harness that has been replaced, or `None`.
 pub fn deprecation_notice(harness: &str) -> Option<String> {
     deprecated_for(harness).map(|new| {
@@ -167,7 +148,7 @@ pub fn cmd_resume(cfg: &crate::Config, pin: &str, dry_run: bool) -> Result<()> {
                 "resume: run this inside the Rex pane that should hold {pin} (REX_BLOCK is unset)"
             )
         })?;
-    let (project, seat, archived) = match crate::state::find_seat_by_pin(pin) {
+    let (stem, seat, archived) = match crate::state::find_seat_by_pin(pin) {
         Some((project, seat)) => (project, seat, false),
         None => crate::state::find_resumable_by_pin(pin)
             .map(|(project, seat)| (project, seat, true))
@@ -180,29 +161,67 @@ pub fn cmd_resume(cfg: &crate::Config, pin: &str, dry_run: bool) -> Result<()> {
     if let Some(line) = deprecation_notice(&harness) {
         eprintln!("{line}");
     }
-    let args = resume_launch_args(&harness, seat.harness_session.as_deref())?;
-    let mut env = crate::pane::pane_env_for_launch(cfg, seat.mail_identity.as_deref(), None)?;
-    let cli = crate::events_tokens::ToronTokenCli {
-        bin: std::env::var("TORON_BIN").unwrap_or_else(|_| "toron".to_string()),
-    };
-    crate::cmd::spawn::prepare_seat_events_before_launch(
-        &cli,
-        &crate::config::state_dir(),
-        &harness,
-        &project,
-        seat.mail_identity.as_deref(),
-        &mut env,
-    );
-    let command = crate::pane::rex_env_command(&env, &harness, &args);
+    // One value for every launch path (bd-0jaqn): load the seat setup (or
+    // derive-and-persist it for a pre-setup seat) and launch only from it.
+    // `stem` is the registry lookup key only — never the events identity.
+    let state_dir = crate::config::state_dir();
+    let edge = crate::seat_setup::gather_edge(&harness, &state_dir);
+    let setup = crate::seat_setup::setup_for_pin(
+        &state_dir,
+        &crate::state::effective_registry_root(),
+        &stem,
+        &seat,
+        None,
+        &edge,
+    )?;
+    let build = resume_launch_build(
+        cfg,
+        &crate::events_tokens::ToronTokenCli {
+            bin: std::env::var("TORON_BIN").unwrap_or_else(|_| "toron".to_string()),
+        },
+        &setup,
+    )?;
     if dry_run {
-        println!("project: {project}\npane: {pane}\ncommand: {command}");
+        println!(
+            "project: {}\npane: {pane}\ncommand: {}",
+            setup.project_slug, build.command
+        );
         return Ok(());
     }
     if archived {
-        crate::state::restore_resumable(&project, pin)?;
+        crate::state::restore_resumable(&stem, pin)?;
     }
-    crate::cmd::swarm::seat_adopt(&project, Some(pin), &pane, None)?;
-    exec_shell(&command)
+    crate::cmd::swarm::seat_adopt(&stem, Some(pin), &pane, None)?;
+    exec_shell(&build.command)
+}
+
+/// The resume launch construction from the seat setup (bd-0jaqn): the
+/// recorded session argv, the seat's env with its recorded model pin, the
+/// pinned plugin, the events wiring, one command string. Every field comes
+/// from the setup — no caller passes project, session or identity piecemeal.
+pub(crate) struct ResumeBuild {
+    pub command: String,
+    /// The interpreted pane env (tokens minted, configs written). The launch
+    /// itself needs only the command string; the relaunch/resume needle tests
+    /// assert the wiring through this map.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub env: std::collections::BTreeMap<String, String>,
+}
+
+pub(crate) fn resume_launch_build<C: crate::events_tokens::TokenCli>(
+    cfg: &crate::Config,
+    cli: &C,
+    setup: &crate::seat_setup::SeatSetup,
+) -> Result<ResumeBuild> {
+    let mut env = crate::pane::pane_env_for_launch(
+        cfg,
+        setup.mail_identity.as_deref(),
+        setup.env_model_pin.as_deref(),
+    )?;
+    let now_us = chrono::Utc::now().timestamp_micros();
+    crate::cmd::spawn::prepare_seat_events(cli, &setup.spec(), now_us, &mut env);
+    let command = crate::pane::rex_env_command(&env, &setup.harness, &setup.argv_resume);
+    Ok(ResumeBuild { command, env })
 }
 
 /// Which resumable seats `--all` can bring back, and why it skips the rest.
@@ -336,13 +355,19 @@ mod tests {
 
     #[test]
     fn claude_resume_keeps_the_seat_plugin() {
-        let args = resume_launch_args("claude", Some("sid")).unwrap();
-        assert_eq!(&args[..2], ["--resume", "sid"]);
-        assert!(args.iter().any(|a| a == "--plugin-dir"), "{args:?}");
-        let pi = resume_launch_args("pi", None).unwrap();
-        assert_eq!(pi[0], "--continue", "{pi:?}");
+        // Derive is the one place full launch argv is assembled: the resume
+        // argv is the session kernel plus the seat's plugin and crew card.
+        let setup = resume_setup("claude", Some("sid"));
+        assert_eq!(&setup.argv_resume[..2], ["--resume", "sid"]);
+        assert!(
+            setup.argv_resume.iter().any(|a| a == "--plugin-dir"),
+            "{:?}",
+            setup.argv_resume
+        );
+        let pi = resume_setup("pi", None);
+        assert_eq!(pi.argv_resume[0], "--continue", "{:?}", pi.argv_resume);
         assert_eq!(
-            resume_launch_args("opencode", Some("ses")).unwrap(),
+            resume_setup("opencode", Some("ses")).argv_resume,
             ["--standalone", "--session", "ses"],
             "gate 39: without its own server the resumed TUI attaches to the background service and exits"
         );
@@ -369,32 +394,71 @@ mod tests {
     }
 
     #[test]
-    fn resume_launch_args_with_card_is_deterministic() {
+    fn derive_resume_argv_with_card_is_deterministic() {
+        // Same assertions through derive: plugin and card ride the resume
+        // argv exactly once, in kernel order.
         let card = std::path::Path::new("/fake/crew-card.md");
-        let claude = resume_launch_args_with_card("claude", Some("sid"), Some(card)).unwrap();
+        let claude = resume_setup_with_card("claude", Some("sid"), Some(card));
         assert_eq!(
-            &claude[claude.len() - 2..],
+            &claude.argv_resume[claude.argv_resume.len() - 2..],
             ["--append-system-prompt-file", "/fake/crew-card.md"]
         );
-        let claude_none = resume_launch_args_with_card("claude", Some("sid"), None).unwrap();
+        let claude_none = resume_setup_with_card("claude", Some("sid"), None);
         assert!(
             !claude_none
+                .argv_resume
                 .iter()
                 .any(|a| a == "--append-system-prompt-file")
         );
         assert_eq!(
-            resume_launch_args_with_card("pi", None, Some(card)).unwrap(),
+            resume_setup_with_card("pi", None, Some(card)).argv_resume,
             ["--continue", "--append-system-prompt", "/fake/crew-card.md"]
         );
         assert_eq!(
-            resume_launch_args_with_card("pi", None, None).unwrap(),
+            resume_setup_with_card("pi", None, None).argv_resume,
             ["--continue"]
         );
         assert_eq!(
-            resume_launch_args_with_card("opencode", Some("ses"), Some(card)).unwrap(),
+            resume_setup_with_card("opencode", Some("ses"), Some(card)).argv_resume,
             ["--standalone", "--session", "ses"],
             "gate 39: the full launch rebuilds the private server too"
         );
+    }
+
+    /// Test-only derive: hermetic edge, resume mode, no disk or env reads.
+    fn resume_setup(harness: &str, session: Option<&str>) -> crate::seat_setup::SeatSetup {
+        resume_setup_with_card(harness, session, None)
+    }
+
+    fn resume_setup_with_card(
+        harness: &str,
+        session: Option<&str>,
+        card: Option<&std::path::Path>,
+    ) -> crate::seat_setup::SeatSetup {
+        use crate::seat_setup::{EdgeSnapshot, SeatInputs, SeatMode};
+        let edge = EdgeSnapshot {
+            state_dir: std::path::PathBuf::from("/tmp/flywheel-resume-test"),
+            data_home: std::path::PathBuf::from("/tmp/flywheel-resume-test/data"),
+            toron_mcp_url: "http://127.0.0.1:18080/mcp".to_string(),
+            opencode_plugin_package: "file:///tmp/flywheel-resume-test/plugin".to_string(),
+            pi_operator_settings: None,
+            card_path: card.map(std::path::Path::to_path_buf),
+            delivery_log: None,
+        };
+        crate::seat_setup::derive(&SeatInputs {
+            project_slug: "seatproj".to_string(),
+            pin: "PinB".to_string(),
+            harness: harness.to_string(),
+            mode: SeatMode::Resume,
+            harness_session: session.map(str::to_string),
+            env_model_pin: None,
+            mail_identity: Some("PinB".to_string()),
+            plan_args: vec![],
+            has_peer_prime: false,
+            workspace: None,
+            edge,
+        })
+        .expect("test setup derives")
     }
 
     fn row(pin: &str, harness: Option<&str>, session: Option<&str>) -> crate::state::SpawnEntry {
@@ -412,6 +476,180 @@ mod tests {
             skills_injected: false,
             incarnation: 1,
             harness_session: session.map(str::to_string),
+        }
+    }
+
+    struct FakeMint;
+    impl crate::events_tokens::TokenCli for FakeMint {
+        fn mint(&self, pin: &str, _project: &str, _ttl: u64) -> Result<String, String> {
+            Ok(format!("tok-{pin}"))
+        }
+        fn revoke(&self, _hash: &str) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    struct RestoreEnv {
+        key: &'static str,
+        prev: Option<std::ffi::OsString>,
+    }
+    impl RestoreEnv {
+        fn set(key: &'static str, value: &std::path::Path) -> Self {
+            let prev = std::env::var_os(key);
+            unsafe { std::env::set_var(key, value) };
+            Self { key, prev }
+        }
+    }
+    impl Drop for RestoreEnv {
+        fn drop(&mut self) {
+            match self.prev.take() {
+                Some(v) => unsafe { std::env::set_var(self.key, v) },
+                None => unsafe { std::env::remove_var(self.key) },
+            }
+        }
+    }
+
+    fn hermetic_launch_dirs(
+        tag: &str,
+    ) -> (std::path::PathBuf, crate::state::RegistryRootOverrideGuard) {
+        let root = std::env::temp_dir().join(format!(
+            "flywheel-resume-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(root.join("seatproj")).expect("ws dir");
+        std::fs::create_dir_all(root.join("home")).expect("home dir");
+        let guard = crate::state::set_registry_root_override(root.clone());
+        (root, guard)
+    }
+
+    /// bd-0jaqn needle (RED on main): `seat resume` builds the relaunch from
+    /// the registry lookup, which returns the file STEM — but the events
+    /// wiring (token path, state dir, watch project, delivery log) must use
+    /// the spawn-time SLUG (gate-41 class, resume path never fixed). Fails
+    /// today because the stem strands the seat on phantom dirs.
+    #[test]
+    fn resume_build_uses_spawn_slug_not_registry_stem() {
+        let _g = crate::config::lock_env();
+        let state = crate::config::state_dir();
+        let (root, _override) = hermetic_launch_dirs("slug");
+        let prev_home = std::env::var_os("HOME");
+        unsafe { std::env::set_var("HOME", root.join("home")) };
+        let _data = RestoreEnv::set("XDG_DATA_HOME", &root.join("data"));
+        let _url = RestoreEnv::set(
+            "TORON_MCP_URL",
+            std::path::Path::new("http://127.0.0.1:18080/mcp"),
+        );
+
+        let mut row_b = crate::state::SpawnEntry::profiled(
+            "block:old-b",
+            "flywheel-seatproj-oc2",
+            "coder",
+            "opencode",
+            Some("PinB".to_string()),
+        );
+        row_b.harness_session = Some("ses-b-1".to_string());
+        crate::state::save_spawn_registry("seatproj", &[row_b.clone()]).expect("seed registry");
+
+        // Exactly what cmd_resume passes today: the lookup's stem.
+        let (stem, seat) = crate::state::find_seat_by_pin("PinB").expect("PinB row");
+        assert_ne!(
+            stem, "seatproj",
+            "fixture must reproduce the stem/slug split"
+        );
+        // The setup resolves the slug off the stem; the relaunch builds from it.
+        let edge = crate::seat_setup::gather_edge("opencode", &state);
+        let setup = crate::seat_setup::setup_for_pin(&state, &root, &stem, &seat, None, &edge)
+            .expect("setup resolves the slug");
+        assert_eq!(setup.project_slug, "seatproj", "the setup names the slug");
+        let cfg = crate::config::Config::default();
+        let build = resume_launch_build(&cfg, &FakeMint, &setup).expect("resume build");
+
+        let doc: serde_json::Value = serde_json::from_str(&build.env["OPENCODE_CONFIG_CONTENT"])
+            .expect("valid plugin config");
+        let options = &doc["plugins"].as_array().expect("plugins array")[0]["options"];
+        let seat_state = state
+            .join("mcp-events")
+            .join("seatproj")
+            .join("PinB")
+            .join("state");
+        assert_eq!(
+            options["stateDir"].as_str(),
+            Some(seat_state.to_str().expect("utf8")),
+            "the plugin state dir is the seat's own under the slug, not the stem: {:?}",
+            options["stateDir"]
+        );
+        for watch in options["watches"].as_array().expect("watches") {
+            assert_eq!(
+                watch["arguments"]["project"].as_str(),
+                Some("seatproj"),
+                "watches subscribe to the spawn-time project: {watch}"
+            );
+        }
+        assert!(
+            !build.command.contains(&stem.replace('-', "_").replace(
+                |c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_',
+                "_"
+            )),
+            "no stem-derived segment leaks into the launch: {}",
+            build.command
+        );
+        match prev_home {
+            Some(v) => unsafe { std::env::set_var("HOME", v) },
+            None => unsafe { std::env::remove_var("HOME") },
+        }
+    }
+
+    /// bd-0jaqn needle (RED on main): relaunch/resume pass `None` for the env
+    /// model pin, so a relaunched seat loses its spawn-time pin. The setup
+    /// carries the pin; the build must apply it.
+    #[test]
+    fn resume_build_applies_recorded_env_model_pin() {
+        let _g = crate::config::lock_env();
+        let state = crate::config::state_dir();
+        let (root, _override) = hermetic_launch_dirs("modelpin");
+        let prev_home = std::env::var_os("HOME");
+        unsafe { std::env::set_var("HOME", root.join("home")) };
+        let _data = RestoreEnv::set("XDG_DATA_HOME", &root.join("data"));
+        let _url = RestoreEnv::set(
+            "TORON_MCP_URL",
+            std::path::Path::new("http://127.0.0.1:18080/mcp"),
+        );
+
+        let mut row_b = crate::state::SpawnEntry::profiled(
+            "block:old-b",
+            "flywheel-seatproj-oc2",
+            "coder",
+            "opencode",
+            Some("PinB".to_string()),
+        );
+        row_b.harness_session = Some("ses-b-1".to_string());
+        row_b.model_pin = Some("openai/gpt-5.2".to_string());
+        crate::state::save_spawn_registry("seatproj", &[row_b]).expect("seed registry");
+        let (stem, seat) = crate::state::find_seat_by_pin("PinB").expect("PinB row");
+
+        // Pre-setup seat: the recorded model pin rides the legacy setup into
+        // the pane env.
+        let edge = crate::seat_setup::gather_edge("opencode", &state);
+        let setup = crate::seat_setup::setup_for_pin(&state, &root, &stem, &seat, None, &edge)
+            .expect("setup resolves the slug");
+        let cfg = crate::config::Config::default();
+        let build = resume_launch_build(&cfg, &FakeMint, &setup).expect("resume build");
+        // Today the build passes None for env_model_pin: no model key is
+        // applied. The setup conversion must carry the recorded pin.
+        let doc: serde_json::Value = serde_json::from_str(&build.env["OPENCODE_CONFIG_CONTENT"])
+            .expect("valid plugin config");
+        assert_eq!(
+            doc.get("model").and_then(serde_json::Value::as_str),
+            Some("openai/gpt-5.2"),
+            "the recorded env model pin rides the pane env: {doc}"
+        );
+        match prev_home {
+            Some(v) => unsafe { std::env::set_var("HOME", v) },
+            None => unsafe { std::env::remove_var("HOME") },
         }
     }
 

@@ -11,7 +11,7 @@ mutation "S1  the standalone switch is dropped from the opencode plan" \
     replace='        let _ = &args;'
 
 mutation "S2  the common session-mint path drops standalone" \
-    file=src/cmd/spawn.rs \
+    file=src/seat_setup.rs \
     expect=cmd::spawn::spawn_profile_plan_tests::opencode_session_mint_keeps_one_standalone_switch \
-    find='        args.insert(0, flag.to_string());' \
-    replace='        let _ = flag;'
+    find='                    argv.insert(0, standalone.to_string());' \
+    replace='                    let _ = standalone;'

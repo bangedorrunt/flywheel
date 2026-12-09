@@ -41,10 +41,7 @@ mutation "H4  msg id is not stable (hash dropped)" \
     replace='        let _ = b;'
 
 mutation "H5  spawn mints no opencode session" \
-    file=src/cmd/spawn.rs \
+    file=src/seat_setup.rs \
     expect=opencode_session_minted_into_argv_and_recorded \
-    find='    args.push(start.to_string());
-    args.push(id.clone());
-    Some(id)' \
-    replace='    let _ = (args, start, id);
-    None'
+    find='                argv.push(start.to_string());' \
+    replace='                let _ = start;'

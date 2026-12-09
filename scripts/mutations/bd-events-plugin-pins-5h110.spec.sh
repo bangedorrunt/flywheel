@@ -46,23 +46,16 @@ mutation "C7  non-array packages returns Ok instead of an error" \
     };'
 
 mutation "C8  a corrupt settings file maps back to {}" \
-    file=src/cmd/spawn.rs \
+    file=src/seat_setup.rs \
     expect=pi_settings_read_errors_fail_open_without_events_env \
     find='                serde_json::from_str(&text).map_err(|e| format!("parse {}: {e}", path.display()))' \
     replace='                Ok(serde_json::from_str(&text).unwrap_or_else(|_| serde_json::json!({})))'
 
 mutation "C9  pi settings gate applies to every harness" \
-    file=src/cmd/spawn.rs \
+    file=src/seat_setup.rs \
     expect=pi_settings_read_errors_fail_open_without_events_env \
-    find='fn uses_pi_settings(kind: &str) -> bool {
-    crate::harness_registry::events_client(kind)
-        == crate::harness_registry::EventsClient::Plugin(
-            crate::harness_registry::EventsPlugin::PiExtension,
-        )
-}' \
-    replace='fn uses_pi_settings(_kind: &str) -> bool {
-    true
-}'
+    find='    let pi_operator_settings = (crate::harness_registry::events_client(kind)' \
+    replace='    let pi_operator_settings = (crate::harness_registry::events_client("pi")'
 
 mutation "C10 pi package source reverts to the unloaded path: prefix" \
     file=src/hc.rs \

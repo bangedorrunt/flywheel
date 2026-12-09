@@ -311,8 +311,7 @@ use crate::{
     swarm_label, utf8_path, verify_or_respawn_pane,
 };
 use crate::{
-    agent_ref, backend, captain_directory, config, doorbell, hc, models, pane, profile,
-    request_receipts, state,
+    agent_ref, backend, config, doorbell, hc, models, pane, profile, request_receipts, state,
 };
 
 /// bd-add-plane-dnzz: rex-plane add. The hc arm below builds an
@@ -1818,7 +1817,7 @@ pub(crate) enum SeatEventsEffect {
     },
 }
 
-fn sanitize_seat_segment(s: &str) -> String {
+pub(crate) fn sanitize_seat_segment(s: &str) -> String {
     s.chars()
         .map(|c| {
             if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
@@ -2102,7 +2101,7 @@ pub(crate) fn plan_seat_events(spec: &SeatEventsSpec) -> Vec<SeatEventsEffect> {
     effects
 }
 
-fn normalize_toron_mcp_url(raw: &str) -> String {
+pub(crate) fn normalize_toron_mcp_url(raw: &str) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return "http://127.0.0.1:18080/mcp".to_string();
@@ -2203,15 +2202,6 @@ pub(crate) fn prepare_seat_events<C: crate::events_tokens::TokenCli>(
     }
 }
 
-/// Only the pi plugin reads the operator's `~/.pi/agent/settings.json`; other
-/// harnesses must keep their events door even if that file is corrupt.
-fn uses_pi_settings(kind: &str) -> bool {
-    crate::harness_registry::events_client(kind)
-        == crate::harness_registry::EventsClient::Plugin(
-            crate::harness_registry::EventsPlugin::PiExtension,
-        )
-}
-
 /// Refuse a claude seat when the operator has enabled another plugin with our
 /// pinned plugin's name. Claude keys plugins by name, so an enabled marketplace
 /// copy plus `--plugin-dir` can shadow the pinned copy or double-deliver. Read
@@ -2286,147 +2276,29 @@ fn own_marketplace_points_at(doc: &serde_json::Value, install_root: &std::path::
         .is_some_and(|p| std::path::Path::new(p.trim_end_matches('/')) == install_root)
 }
 
-/// Where a seat's delivery log path is recorded: `delivery-log-path` inside
-/// the seat root, holding the exact file path spawn wired (bd-0jaqn S17).
-fn seat_delivery_log_sidecar(
-    state_dir: &std::path::Path,
-    project: &str,
-    pin: &str,
-) -> std::path::PathBuf {
-    state_dir
-        .join("mcp-events")
-        .join(sanitize_seat_segment(project))
-        .join(sanitize_seat_segment(pin))
-        .join("delivery-log-path")
-}
-
-/// The seat's delivery-log file. `FLYWHEEL_TEST_DELIVERY_LOG_DIR` is
-/// live-proof-only: the gated test exports it on the spawn command, but a
-/// later `crew control relaunch` runs in a fresh process without it — and
-/// the reloaded watcher would then log nowhere while S17 watches the log.
-/// So the spawn-time path is recorded in the seat sidecar and recovered
-/// when the flag is absent. Fleet seats never set the flag, record nothing,
-/// and stay log-free.
-fn resolve_seat_delivery_log(
-    state_dir: &std::path::Path,
-    project: &str,
-    pin: &str,
-) -> Option<std::path::PathBuf> {
-    let sidecar = seat_delivery_log_sidecar(state_dir, project, pin);
-    if let Some(dir) = std::env::var("FLYWHEEL_TEST_DELIVERY_LOG_DIR")
-        .ok()
-        .filter(|v| !v.trim().is_empty())
-    {
-        let path = std::path::PathBuf::from(dir).join(format!(
-            "{}-{}.jsonl",
-            sanitize_seat_segment(project),
-            sanitize_seat_segment(pin)
-        ));
-        if let Some(parent) = sidecar.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        let _ = std::fs::write(&sidecar, path.display().to_string());
-        return Some(path);
-    }
-    // No flag (relaunch/resume in a fresh process): recover the spawn-time
-    // path. The parent check keeps a stale sidecar from pointing the plugin
-    // at a deleted dir, where the first append would throw.
-    std::fs::read_to_string(&sidecar)
-        .ok()
-        .map(|s| std::path::PathBuf::from(s.trim()))
-        .filter(|p| !p.as_os_str().is_empty())
-        .filter(|p| p.parent().is_some_and(|d| d.is_dir()))
-}
-
-/// One preparation step for BOTH spawn paths: mint the per-pin token, then
-/// write the harness's per-seat events config pointing at that 0600 file.
-/// Fail-open: a mint/config failure warns; the seat still spawns on the
-/// doorbell fallback.
-pub(crate) fn prepare_seat_events_before_launch<C: crate::events_tokens::TokenCli>(
-    cli: &C,
-    state_dir: &std::path::Path,
-    kind: &str,
-    project: &str,
-    pin: Option<&str>,
-    pane_env: &mut BTreeMap<String, String>,
-) {
-    let Some(pin) = pin else { return };
-    let now_us = chrono::Utc::now().timestamp_micros();
-    let Ok(home) = std::env::var("HOME") else {
-        eprintln!("flywheel: warn: HOME is unset; using doorbell fallback for {pin}");
-        return;
-    };
-    let data_home = std::path::PathBuf::from(
-        std::env::var("XDG_DATA_HOME").unwrap_or_else(|_| format!("{home}/.local/share")),
-    );
-    let toron_mcp_url =
-        normalize_toron_mcp_url(&std::env::var("TORON_MCP_URL").unwrap_or_default());
-    // bd-34y2b: opencode resolves a bare path as an npm spec and silently
-    // skips the plugin (no load marker), so the package must ride as a
-    // file:// URL for the seat server to load it.
-    let opencode_plugin_package = format!(
-        "file://{}",
-        crate::harness_registry::opencode_plugin_path(&data_home).display()
-    );
-    // Live proof only: the gated test exports a directory; fleet seats never
-    // see this flag, so no plugin writes a delivery log in normal operation.
-    // A relaunch runs in a fresh process without the flag (bd-0jaqn S17):
-    // recover the seat's spawn-time log path from its sidecar instead of
-    // dropping observability.
-    let delivery_log = resolve_seat_delivery_log(state_dir, project, pin);
-    let pi_operator_settings = uses_pi_settings(kind).then(|| {
-        let path = std::path::Path::new(&home).join(".pi/agent/settings.json");
-        match std::fs::read_to_string(&path) {
-            Ok(text) => {
-                serde_json::from_str(&text).map_err(|e| format!("parse {}: {e}", path.display()))
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(serde_json::json!({})),
-            Err(e) => Err(format!("read {}: {e}", path.display())),
-        }
-    });
-    let spec = SeatEventsSpec {
-        project: project.to_string(),
-        pin: pin.to_string(),
-        client: crate::harness_registry::events_client(kind),
-        state_dir: state_dir.to_path_buf(),
-        data_home,
-        toron_mcp_url,
-        opencode_plugin_package,
-        pi_operator_settings,
-        delivery_log,
-    };
-    prepare_seat_events(cli, &spec, now_us, pane_env);
-}
-
-pub(crate) fn mint_harness_session(kind: &str, args: &mut Vec<String>) -> Option<String> {
-    let crate::harness_registry::SessionResume::ChosenId { start, .. } =
+/// Mint a fresh harness session id at the spawn edge (clock + pid + counter;
+/// impure by nature). `None` for harnesses without session ids.
+pub(crate) fn fresh_session_id(kind: &str) -> Option<String> {
+    let crate::harness_registry::SessionResume::ChosenId { .. } =
         crate::harness_registry::session_resume(kind)
     else {
         return None;
     };
-    if let Some(flag) = crate::harness_registry::standalone_arg(kind)
-        && !args.iter().any(|arg| arg == flag)
-    {
-        args.insert(0, flag.to_string());
-    }
-    let id = if crate::harness_registry::canonical(kind) == "opencode" {
-        opencode_session_id()
+    if crate::harness_registry::canonical(kind) == "opencode" {
+        Some(opencode_session_id())
     } else {
-        claude_session_id()
-    };
-    args.push(start.to_string());
-    args.push(id.clone());
-    Some(id)
+        Some(claude_session_id())
+    }
 }
 
-fn opencode_session_id() -> String {
+pub(crate) fn opencode_session_id() -> String {
     let (pid, now, seq) = session_seed();
     format!("ses-{pid}-{now}-{seq:x}")
 }
 
 /// A version-4-shaped UUID from the clock, pid and a counter; Claude's
 /// `--session-id` accepts only UUIDs.
-fn claude_session_id() -> String {
+pub(crate) fn claude_session_id() -> String {
     let (pid, now, seq) = session_seed();
     let mut bits = now ^ (u128::from(pid) << 96) ^ (u128::from(seq) << 64);
     bits = (bits & !(0xf << 76)) | (0x4 << 76);
@@ -2442,7 +2314,7 @@ fn claude_session_id() -> String {
     )
 }
 
-fn session_seed() -> (u32, u128, u64) {
+pub(crate) fn session_seed() -> (u32, u128, u64) {
     static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -3329,27 +3201,63 @@ projects available: {}",
                     (args, None, env_pin)
                 }
             };
-            let mut pane_env = hc::plane_launch_env(cfg, mail_identity.as_deref());
+            // One value for every launch path (bd-0jaqn): derive the seat
+            // setup from spawn inputs, persist it, and launch only from it.
+            // The peer-prime decision moves up here: derive needs it, and it
+            // depends only on template/name/identity/project.
+            let peer_args: Vec<String> = peer_template
+                .as_ref()
+                .map(|t| vec![peer_prompt_template(t, &name, identity, project)])
+                .unwrap_or_else(|| vec![doorbell::identity_prime(&name, identity, project)]);
+            let has_peer_prime = !peer_args.is_empty();
+            let state_dir = crate::config::state_dir();
+            let mut edge = crate::seat_setup::gather_edge(&kind, &state_dir);
+            if let Some(dir) = std::env::var("FLYWHEEL_TEST_DELIVERY_LOG_DIR")
+                .ok()
+                .filter(|v| !v.trim().is_empty())
             {
-                claude_plugin_clash_for_kind(&kind).map_err(anyhow::Error::msg)?;
-                let cli = crate::events_tokens::ToronTokenCli {
-                    bin: std::env::var("TORON_BIN").unwrap_or_else(|_| "toron".to_string()),
-                };
-                prepare_seat_events_before_launch(
-                    &cli,
-                    &crate::config::state_dir(),
-                    &kind,
-                    project,
-                    mail_identity.as_deref(),
-                    &mut pane_env,
-                );
+                edge.delivery_log = Some(std::path::PathBuf::from(dir).join(format!(
+                    "{}-{}.jsonl",
+                    crate::cmd::spawn::sanitize_seat_segment(project),
+                    crate::cmd::spawn::sanitize_seat_segment(
+                        mail_identity.as_deref().unwrap_or(&name)
+                    ),
+                )));
             }
+            let harness_session = fresh_session_id(&kind)
+                .or_else(|| crate::captain_directory::capture_harness_session(&kind));
+            let setup = crate::seat_setup::derive(&crate::seat_setup::SeatInputs {
+                project_slug: project.to_string(),
+                pin: mail_identity.as_deref().unwrap_or(&name).to_string(),
+                harness: kind.clone(),
+                mode: crate::seat_setup::SeatMode::Spawn,
+                harness_session,
+                env_model_pin: env_model_pin.clone(),
+                mail_identity: mail_identity.clone(),
+                plan_args: agent_args.clone(),
+                has_peer_prime,
+                workspace: Some(label.clone()),
+                edge,
+            })?;
+            if let Err(e) = crate::seat_setup::persist(&state_dir, &setup) {
+                eprintln!("flywheel: warn: cannot persist seat setup for {name}: {e:#}");
+            }
+            // The model pin rides the pane env exactly once, from the setup.
+            let mut pane_env = crate::pane::pane_env_for_launch(
+                cfg,
+                mail_identity.as_deref(),
+                setup.env_model_pin.as_deref(),
+            )?;
+            claude_plugin_clash_for_kind(&kind).map_err(anyhow::Error::msg)?;
+            let cli = crate::events_tokens::ToronTokenCli {
+                bin: std::env::var("TORON_BIN").unwrap_or_else(|_| "toron".to_string()),
+            };
+            let now_us = chrono::Utc::now().timestamp_micros();
+            crate::cmd::spawn::prepare_seat_events(&cli, &setup.spec(), now_us, &mut pane_env);
+            agent_args = setup.argv_launch.clone();
 
             if let Some(line) = crate::seat_resume::deprecation_notice(&kind) {
                 eprintln!("{line}");
-            }
-            if let Some(m) = &env_model_pin {
-                hc::apply_opencode_model_pin(&mut pane_env, m)?;
             }
             // bd-mdpfr: hooks are installed by the operator-run integration
             // verb against the agent's real config dir, never at spawn.
@@ -3367,19 +3275,12 @@ projects available: {}",
                 prev = p.pane_id.clone();
                 prev.clone()
             };
-            let peer_args: Vec<String> = peer_template
-                .as_ref()
-                .map(|t| vec![peer_prompt_template(t, &name, identity, project)])
-                .unwrap_or_else(|| vec![doorbell::identity_prime(&name, identity, project)]);
             let skills_digest = item
                 .profile
                 .as_deref()
                 .and_then(|pname| catalog.get(pname))
                 .and_then(|p| profile::skills_digest(&p.skills));
 
-            let has_peer_prime = !peer_args.is_empty();
-            agent_args = harness_launch_args(&kind, agent_args, has_peer_prime);
-            let harness_session = mint_harness_session(&kind, &mut agent_args);
             let shell_ready = hc::wait_shell_prompt(&c, &pane_id, Duration::from_secs(15));
             if !shell_ready {
                 eprintln!(
@@ -3500,8 +3401,7 @@ projects available: {}",
                 .filter(|e| !e.is_empty());
             entry.mode = None;
             entry.skills_digest = skills_digest;
-            entry.harness_session =
-                harness_session.or_else(|| captain_directory::capture_harness_session(&kind));
+            entry.harness_session = setup.harness_session.clone();
             registry.push(with_recorded_harness(entry, &kind));
             println!(
                 "  {} {}",
@@ -4238,7 +4138,7 @@ pub(crate) fn cmd_spawn_rex(
                 )?;
             }
             let identity = mail_identity.as_deref().unwrap_or(&name);
-            let (mut agent_args, model_pin, env_model_pin): (
+            let (agent_args, model_pin, env_model_pin): (
                 Vec<String>,
                 Option<String>,
                 Option<String>,
@@ -4278,34 +4178,58 @@ pub(crate) fn cmd_spawn_rex(
                     (args, None, env_pin)
                 }
             };
-            let mut pane_env = crate::pane::pane_env_for_launch(
-                cfg,
-                mail_identity.as_deref(),
-                env_model_pin.as_deref(),
-            )?;
-            {
-                claude_plugin_clash_for_kind(&kind).map_err(anyhow::Error::msg)?;
-                let cli = crate::events_tokens::ToronTokenCli {
-                    bin: std::env::var("TORON_BIN").unwrap_or_else(|_| "toron".to_string()),
-                };
-                prepare_seat_events_before_launch(
-                    &cli,
-                    &crate::config::state_dir(),
-                    &kind,
-                    project,
-                    mail_identity.as_deref(),
-                    &mut pane_env,
-                );
-            }
-            let cwd = utf8_path(&dir, "workspace dir")?;
+            // One value for every launch path (bd-0jaqn): derive the seat
+            // setup from spawn inputs, persist it, and launch only from it.
             let peer_args: Vec<String> = peer_template
                 .as_ref()
                 .map(|t| vec![peer_prompt_template(t, &name, identity, project)])
                 .unwrap_or_else(|| vec![doorbell::identity_prime(&name, identity, project)]);
             let has_peer_prime = !peer_args.is_empty();
-            agent_args = harness_launch_args(&kind, agent_args, has_peer_prime);
-            let harness_session = mint_harness_session(&kind, &mut agent_args);
-            let command = crate::pane::rex_env_command(&pane_env, &kind, &agent_args);
+            let state_dir = crate::config::state_dir();
+            let mut edge = crate::seat_setup::gather_edge(&kind, &state_dir);
+            if let Some(dir) = std::env::var("FLYWHEEL_TEST_DELIVERY_LOG_DIR")
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+            {
+                edge.delivery_log = Some(std::path::PathBuf::from(dir).join(format!(
+                    "{}-{}.jsonl",
+                    crate::cmd::spawn::sanitize_seat_segment(project),
+                    crate::cmd::spawn::sanitize_seat_segment(
+                        mail_identity.as_deref().unwrap_or(&name)
+                    ),
+                )));
+            }
+            let harness_session = fresh_session_id(&kind)
+                .or_else(|| crate::captain_directory::capture_harness_session(&kind));
+            let setup = crate::seat_setup::derive(&crate::seat_setup::SeatInputs {
+                project_slug: project.to_string(),
+                pin: mail_identity.as_deref().unwrap_or(&name).to_string(),
+                harness: kind.clone(),
+                mode: crate::seat_setup::SeatMode::Spawn,
+                harness_session,
+                env_model_pin: env_model_pin.clone(),
+                mail_identity: mail_identity.clone(),
+                plan_args: agent_args.clone(),
+                has_peer_prime,
+                workspace: Some(label.clone()),
+                edge,
+            })?;
+            if let Err(e) = crate::seat_setup::persist(&state_dir, &setup) {
+                eprintln!("flywheel: warn: cannot persist seat setup for {name}: {e:#}");
+            }
+            claude_plugin_clash_for_kind(&kind).map_err(anyhow::Error::msg)?;
+            let cli = crate::events_tokens::ToronTokenCli {
+                bin: std::env::var("TORON_BIN").unwrap_or_else(|_| "toron".to_string()),
+            };
+            let now_us = chrono::Utc::now().timestamp_micros();
+            let mut pane_env = crate::pane::pane_env_for_launch(
+                cfg,
+                mail_identity.as_deref(),
+                setup.env_model_pin.as_deref(),
+            )?;
+            crate::cmd::spawn::prepare_seat_events(&cli, &setup.spec(), now_us, &mut pane_env);
+            let cwd = utf8_path(&dir, "workspace dir")?;
+            let command = crate::pane::rex_env_command(&pane_env, &kind, &setup.argv_launch);
             let pane_id = if first {
                 toron_plane::backend::superlogical::create_agent_block(
                     &ws.workspace_id,
@@ -4419,8 +4343,7 @@ pub(crate) fn cmd_spawn_rex(
                 .as_deref()
                 .and_then(|pname| catalog.get(pname))
                 .and_then(|p| profile::skills_digest(&p.skills));
-            entry.harness_session =
-                harness_session.or_else(|| captain_directory::capture_harness_session(&kind));
+            entry.harness_session = setup.harness_session.clone();
             registry.push(with_recorded_harness(entry, &kind));
             println!("  {} {}", kind_paint(&kind), dim(&format!("({})", pane_id)));
             let exit_code: Option<i32> = launched_status
@@ -4789,57 +4712,95 @@ mod spawn_profile_plan_tests {
 
     /// bd-edva3: spawn never reads the spawner's environment for an agy
     /// conversation id — the seat's PreInvocation hook reports it later.
+    /// `derive` is pure: it takes the session as data, never env.
     #[test]
     fn agy_conversation_id_never_read_from_spawner_env() {
         let _env = lock_env();
         unsafe { std::env::set_var("ANTIGRAVITY_CONVERSATION_ID", "captains-own-conversation") };
-        let mut args = vec!["--agent".to_string(), "build".to_string()];
-        assert_eq!(mint_harness_session("agy", &mut args), None);
-        assert_eq!(args, vec!["--agent", "build"]);
+        // The edge mint leaves agy alone: a RecordedId seat's id arrives via
+        // its hook, never the spawner's env.
+        assert_eq!(fresh_session_id("agy"), None, "agy mints no id at spawn");
+        let setup = test_derive(
+            "agy",
+            None,
+            vec!["--agent".to_string(), "build".to_string()],
+        );
+        assert_eq!(
+            setup.harness_session, None,
+            "no id is minted or read at derive"
+        );
+        assert!(
+            !setup.argv_launch.iter().any(|a| a.contains("captains-own")),
+            "no spawner env leaks into the launch: {:?}",
+            setup.argv_launch
+        );
+        assert_eq!(
+            &setup.argv_launch[..2],
+            ["--agent", "build"],
+            "the plan leads"
+        );
     }
 
     #[test]
     fn opencode_session_mint_keeps_one_standalone_switch() {
-        let mut args = vec!["--agent".to_string(), "build".to_string()];
-        assert!(mint_harness_session("opencode", &mut args).is_some());
-        assert_eq!(
-            args.iter().filter(|arg| *arg == "--standalone").count(),
-            1,
-            "the common spawn path must add exactly one standalone switch: {args:?}"
+        let first = test_derive(
+            "opencode",
+            Some("ses-1"),
+            vec!["--agent".to_string(), "build".to_string()],
         );
-        assert!(mint_harness_session("oc", &mut args).is_some());
         assert_eq!(
-            args.iter().filter(|arg| *arg == "--standalone").count(),
+            first
+                .argv_launch
+                .iter()
+                .filter(|arg| *arg == "--standalone")
+                .count(),
             1,
-            "a second mint must not duplicate the switch: {args:?}"
+            "the common spawn path must add exactly one standalone switch: {:?}",
+            first.argv_launch
+        );
+        // A plan that already carries the switch is not doubled: derive
+        // inserts it only when missing.
+        let second = test_derive(
+            "oc",
+            Some("ses-2"),
+            vec!["--standalone".to_string(), "--agent".to_string()],
+        );
+        assert_eq!(
+            second
+                .argv_launch
+                .iter()
+                .filter(|arg| *arg == "--standalone")
+                .count(),
+            1,
+            "a second derive must not duplicate the switch: {:?}",
+            second.argv_launch
         );
     }
 
     /// bd-f888z: opencode seats get a unique `ses-` session minted into argv,
-    /// recorded on the entry; other harnesses are untouched.
+    /// recorded on the setup; other harnesses are untouched.
     #[test]
     fn opencode_session_minted_into_argv_and_recorded() {
-        let mut args = vec!["--agent".to_string(), "build".to_string()];
-        let sid = mint_harness_session("opencode", &mut args).expect("opencode session");
+        let sid = fresh_session_id("opencode").expect("opencode session");
         assert!(sid.starts_with("ses-"), "{sid}");
+        let setup = test_derive(
+            "opencode",
+            Some(&sid),
+            vec!["--agent".to_string(), "build".to_string()],
+        );
+        assert_eq!(setup.argv_launch[0], "--standalone");
         assert_eq!(
-            args,
-            vec![
-                "--standalone",
-                "--agent",
-                "build",
-                "--session",
-                sid.as_str()
-            ],
+            setup.argv_launch[setup.argv_launch.len() - 2..],
+            ["--session".to_string(), sid.clone()],
             "opencode must own its server so the seat's plugin config is the server's config"
         );
-        let second = mint_harness_session("oc", &mut args).expect("alias session");
-        assert_ne!(sid, second, "each seat gets a unique session");
+        assert_eq!(setup.harness_session.as_deref(), Some(sid.as_str()));
+        let other = fresh_session_id("oc").expect("alias session");
+        assert_ne!(sid, other, "each seat gets a unique session");
 
-        let mut pi_args = vec!["--model".to_string(), "x".to_string()];
-        assert_eq!(mint_harness_session("pi", &mut pi_args), None);
+        let pi = test_derive("pi", None, vec!["--model".to_string(), "x".to_string()]);
         assert_eq!(
-            pi_args,
+            pi.argv_launch,
             vec!["--model", "x"],
             "pi resumes from its seat dir"
         );
@@ -4847,10 +4808,44 @@ mod spawn_profile_plan_tests {
 
     #[test]
     fn claude_session_is_a_uuid_passed_with_session_id() {
-        let mut args = vec![];
-        let sid = mint_harness_session("claude", &mut args).expect("claude session");
+        let sid = fresh_session_id("claude").expect("claude session");
         assert!(uuid::Uuid::parse_str(&sid).is_ok(), "{sid}");
-        assert_eq!(args, vec!["--session-id", sid.as_str()]);
+        let setup = test_derive("claude", Some(&sid), vec![]);
+        assert!(setup.argv_launch.contains(&"--session-id".to_string()));
+        assert!(setup.argv_launch.contains(&sid));
+    }
+
+    /// Test-only derive: hermetic edge, spawn mode, no disk or env reads.
+    /// The session is minted at the edge (`fresh_session_id`) and rides in.
+    fn test_derive(
+        harness: &str,
+        session: Option<&str>,
+        plan_args: Vec<String>,
+    ) -> crate::seat_setup::SeatSetup {
+        use crate::seat_setup::{EdgeSnapshot, SeatInputs, SeatMode};
+        let edge = EdgeSnapshot {
+            state_dir: std::path::PathBuf::from("/tmp/flywheel-spawn-test"),
+            data_home: std::path::PathBuf::from("/tmp/flywheel-spawn-test/data"),
+            toron_mcp_url: "http://127.0.0.1:18080/mcp".to_string(),
+            opencode_plugin_package: "file:///tmp/flywheel-spawn-test/plugin".to_string(),
+            pi_operator_settings: None,
+            card_path: None,
+            delivery_log: None,
+        };
+        crate::seat_setup::derive(&SeatInputs {
+            project_slug: "seatproj".to_string(),
+            pin: "PinB".to_string(),
+            harness: harness.to_string(),
+            mode: SeatMode::Spawn,
+            harness_session: session.map(str::to_string),
+            env_model_pin: None,
+            mail_identity: Some("PinB".to_string()),
+            plan_args,
+            has_peer_prime: false,
+            workspace: None,
+            edge,
+        })
+        .expect("test setup derives")
     }
 
     #[test]
@@ -5031,6 +5026,7 @@ mod spawn_profile_plan_tests {
     /// bd-rrlo2: the rex spawn path never reached the mint. This is that
     /// preparation seam, driven through a FakeMint and a throwaway state dir:
     /// it must end with a 0600 token on disk AND a seat config pointing at it.
+    /// The setup is what spawn derives; the prepare runs on its spec.
     #[test]
     fn rex_preparation_mints_0600_token_and_points_seat_config() {
         let _home = crate::config::test_state_home();
@@ -5039,12 +5035,25 @@ mod spawn_profile_plan_tests {
             calls: std::cell::Cell::new(0),
         };
         let mut pane_env = std::collections::BTreeMap::new();
-        super::prepare_seat_events_before_launch(
+        let edge = crate::seat_setup::gather_edge("opencode", &state);
+        let setup = crate::seat_setup::derive(&crate::seat_setup::SeatInputs {
+            project_slug: "demo".to_string(),
+            pin: "RexSeat".to_string(),
+            harness: "opencode".to_string(),
+            mode: crate::seat_setup::SeatMode::Spawn,
+            harness_session: Some("ses-rex-1".to_string()),
+            env_model_pin: None,
+            mail_identity: Some("RexSeat".to_string()),
+            plan_args: vec![],
+            has_peer_prime: true,
+            workspace: None,
+            edge,
+        })
+        .expect("spawn setup derives");
+        super::prepare_seat_events(
             &cli,
-            &state,
-            "opencode",
-            "demo",
-            Some("RexSeat"),
+            &setup.spec(),
+            chrono::Utc::now().timestamp_micros(),
             &mut pane_env,
         );
         let token = crate::events_tokens::token_path(&state, "demo", "RexSeat");
@@ -5069,8 +5078,9 @@ mod spawn_profile_plan_tests {
         assert_eq!(cli.calls.get(), 1, "exactly one mint");
     }
 
-    /// bd-rrlo2: both spawn entrypoints must call the shared preparation before
-    /// launch. Removing the rex call (the original defect) turns this RED.
+    /// bd-rrlo2: both spawn entrypoints must prepare the seat's events from
+    /// its setup before launch. Removing a call (the original defect) turns
+    /// this RED.
     #[test]
     fn both_spawn_paths_call_events_preparation() {
         let src = crate::test_source::crate_source();
@@ -5090,8 +5100,8 @@ mod spawn_profile_plan_tests {
                 .unwrap_or(src.len());
             let body = &src[start..end];
             assert!(
-                body.contains("prepare_seat_events_before_launch("),
-                "{entry} must mint/configure its events seats before launch"
+                body.contains("prepare_seat_events("),
+                "{entry} must prepare its events seats from the setup before launch"
             );
         }
     }
@@ -6576,14 +6586,23 @@ mod launch_args_tests {
     }
 
     #[test]
-    fn every_launch_path_uses_the_common_harness_args_helper() {
+    fn every_launch_path_assembles_argv_from_one_place() {
         let src = include_str!("spawn.rs");
+        // `flywheel add` is out of scope for bd-0jaqn and still builds argv
+        // through the shared helper directly.
+        let add = body_of(src, "pub(crate) fn cmd_add_rex(", "\nfn add_model_launch(");
+        assert!(
+            add.contains("harness_launch_args("),
+            "cmd_add_rex lacks helper"
+        );
+        assert!(
+            !add.contains("plugin_dir_args("),
+            "cmd_add_rex still builds plugin args on its own"
+        );
+        // Both spawn paths derive one SeatSetup and launch only from it:
+        // derive() assembles plan + plugin + card + session from the registry
+        // tables, so no path repeats per-field argv work.
         for (name, start, end) in [
-            (
-                "cmd_add_rex",
-                "pub(crate) fn cmd_add_rex(",
-                "\nfn add_model_launch(",
-            ),
             (
                 "cmd_spawn",
                 "pub(crate) fn cmd_spawn(",
@@ -6596,7 +6615,18 @@ mod launch_args_tests {
             ),
         ] {
             let body = body_of(src, start, end);
-            assert!(body.contains("harness_launch_args("), "{name} lacks helper");
+            assert!(
+                body.contains("seat_setup::derive("),
+                "{name} must derive its setup instead of assembling argv"
+            );
+            assert!(
+                body.contains("setup.argv_launch"),
+                "{name} must launch from the setup argv, not the raw plan"
+            );
+            assert!(
+                !body.contains("harness_launch_args("),
+                "{name} must not assemble argv itself"
+            );
             assert!(
                 !body.contains("plugin_dir_args("),
                 "{name} still builds plugin args on its own"
@@ -10958,6 +10988,54 @@ mod prepare_seat_events_tests {
         }
     }
 
+    /// Test-only setup mirroring what `flywheel spawn` derives (bd-0jaqn):
+    /// gather the edge from the test env, honor the live-proof flag, derive.
+    /// The spec under test comes from `setup.spec()`, never a parallel build.
+    fn test_setup(
+        state: &std::path::Path,
+        kind: &str,
+        project: &str,
+        pin: &str,
+        session: Option<&str>,
+    ) -> crate::seat_setup::SeatSetup {
+        let mut edge = crate::seat_setup::gather_edge(kind, state);
+        if let Some(dir) = std::env::var("FLYWHEEL_TEST_DELIVERY_LOG_DIR")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+        {
+            edge.delivery_log = Some(PathBuf::from(dir).join(format!(
+                "{}-{}.jsonl",
+                super::sanitize_seat_segment(project),
+                super::sanitize_seat_segment(pin),
+            )));
+        }
+        crate::seat_setup::derive(&crate::seat_setup::SeatInputs {
+            project_slug: project.to_string(),
+            pin: pin.to_string(),
+            harness: kind.to_string(),
+            mode: crate::seat_setup::SeatMode::Spawn,
+            harness_session: session.map(str::to_string),
+            env_model_pin: None,
+            mail_identity: Some(pin.to_string()),
+            plan_args: vec![],
+            has_peer_prime: true,
+            workspace: None,
+            edge,
+        })
+        .expect("test setup derives")
+    }
+
+    /// Drive `prepare_seat_events` from a derived setup, the way every launch
+    /// path does. Returns the clock the interpreter saw (unused by asserts).
+    fn prepare_from_setup<C: crate::events_tokens::TokenCli>(
+        cli: &C,
+        setup: &crate::seat_setup::SeatSetup,
+        pane_env: &mut BTreeMap<String, String>,
+    ) {
+        let now_us = chrono::Utc::now().timestamp_micros();
+        super::prepare_seat_events(cli, &setup.spec(), now_us, pane_env);
+    }
+
     #[test]
     fn delivery_log_flag_is_set_only_for_the_live_seat() {
         let fleet = test_spec(
@@ -11522,14 +11600,8 @@ mod prepare_seat_events_tests {
         let cli = FakeMint::ok();
 
         let mut missing_env = BTreeMap::new();
-        super::prepare_seat_events_before_launch(
-            &cli,
-            &state,
-            "pi",
-            "demo",
-            Some("PiMissing"),
-            &mut missing_env,
-        );
+        let missing_setup = test_setup(&state, "pi", "demo", "PiMissing", None);
+        prepare_from_setup(&cli, &missing_setup, &mut missing_env);
         assert!(
             missing_env.contains_key("PI_MCP_EVENTS_CONFIG"),
             "a missing settings file means {{}} and still wires the door"
@@ -11537,28 +11609,16 @@ mod prepare_seat_events_tests {
 
         std::fs::write(agent.join("settings.json"), "{not json").expect("corrupt settings");
         let mut corrupt_env = BTreeMap::new();
-        super::prepare_seat_events_before_launch(
-            &cli,
-            &state,
-            "pi",
-            "demo",
-            Some("PiCorrupt"),
-            &mut corrupt_env,
-        );
+        let corrupt_setup = test_setup(&state, "pi", "demo", "PiCorrupt", None);
+        prepare_from_setup(&cli, &corrupt_setup, &mut corrupt_env);
         assert!(
             corrupt_env.is_empty(),
             "a corrupt settings file fails open with no events env: {corrupt_env:?}"
         );
 
         let mut claude_env = BTreeMap::new();
-        super::prepare_seat_events_before_launch(
-            &cli,
-            &state,
-            "claude",
-            "demo",
-            Some("CcCorrupt"),
-            &mut claude_env,
-        );
+        let claude_setup = test_setup(&state, "claude", "demo", "CcCorrupt", Some("ses-cc-1"));
+        prepare_from_setup(&cli, &claude_setup, &mut claude_env);
         assert!(
             claude_env.contains_key("MCP_EVENTS_CONFIG"),
             "a corrupt pi settings file must not cut events for claude: {claude_env:?}"
@@ -11649,14 +11709,14 @@ mod prepare_seat_events_tests {
         let state = crate::config::state_dir();
         let cli = FakeMint::ok();
         let mut env = BTreeMap::new();
-        super::prepare_seat_events_before_launch(
-            &cli,
+        let live_setup = test_setup(
             &state,
             "opencode",
             "demo",
-            Some("LiveOpencode"),
-            &mut env,
+            "LiveOpencode",
+            Some("ses-live-1"),
         );
+        prepare_from_setup(&cli, &live_setup, &mut env);
         let token = crate::events_tokens::token_path(&state, "demo", "LiveOpencode");
         assert!(token.is_file(), "plugin path must mint the token file");
         let doc: serde_json::Value =
@@ -11723,15 +11783,10 @@ mod prepare_seat_events_tests {
             ("claude", "LiveClaudePlugin", "MCP_EVENTS_CONFIG"),
             ("pi", "LivePiPlugin", "PI_MCP_EVENTS_CONFIG"),
         ] {
+            let session = (kind == "claude").then_some("ses-live-2");
+            let setup = test_setup(&state, kind, "demo", pin, session);
             let mut env = BTreeMap::new();
-            super::prepare_seat_events_before_launch(
-                &cli,
-                &state,
-                kind,
-                "demo",
-                Some(pin),
-                &mut env,
-            );
+            prepare_from_setup(&cli, &setup, &mut env);
             assert!(env.contains_key(key), "{kind}: {env:?}");
             let token = crate::events_tokens::token_path(&state, "demo", pin);
             assert!(token.is_file(), "{kind}: token file");
@@ -11764,14 +11819,8 @@ mod prepare_seat_events_tests {
         let cli = FakeMint::ok();
 
         let mut claude_env = BTreeMap::new();
-        super::prepare_seat_events_before_launch(
-            &cli,
-            &state,
-            "claude",
-            "demo",
-            Some("LiveClaude"),
-            &mut claude_env,
-        );
+        let claude_setup = test_setup(&state, "claude", "demo", "LiveClaude", Some("ses-live-3"));
+        prepare_from_setup(&cli, &claude_setup, &mut claude_env);
         assert!(claude_env.contains_key("MCP_EVENTS_CONFIG"));
         assert!(claude_env.contains_key("MCP_EVENTS_STATE_DIR"));
         assert!(crate::events_tokens::token_path(&state, "demo", "LiveClaude").is_file());
@@ -11785,23 +11834,11 @@ mod prepare_seat_events_tests {
         assert_eq!(watches[1]["arguments"]["importance_not"], "urgent");
 
         let mut agy_a_env = BTreeMap::new();
-        super::prepare_seat_events_before_launch(
-            &cli,
-            &state,
-            "antigravity",
-            "demo",
-            Some("LiveAgyA"),
-            &mut agy_a_env,
-        );
+        let agy_a_setup = test_setup(&state, "antigravity", "demo", "LiveAgyA", None);
+        prepare_from_setup(&cli, &agy_a_setup, &mut agy_a_env);
         let mut agy_b_env = BTreeMap::new();
-        super::prepare_seat_events_before_launch(
-            &cli,
-            &state,
-            "agy",
-            "demo",
-            Some("LiveAgyB"),
-            &mut agy_b_env,
-        );
+        let agy_b_setup = test_setup(&state, "agy", "demo", "LiveAgyB", None);
+        prepare_from_setup(&cli, &agy_b_setup, &mut agy_b_env);
         for (pin, env) in [("LiveAgyA", &agy_a_env), ("LiveAgyB", &agy_b_env)] {
             assert!(env.contains_key("MCP_EVENTS_CONFIG"), "{pin}: {env:?}");
             assert!(env.contains_key("MCP_EVENTS_STATE_DIR"), "{pin}: {env:?}");
@@ -11830,75 +11867,6 @@ mod prepare_seat_events_tests {
         assert_ne!(
             agy_a_env["MCP_EVENTS_DATA_DIR"],
             agy_b_env["MCP_EVENTS_DATA_DIR"]
-        );
-    }
-
-    /// bd-0jaqn S17 gate 42 (RED): a relaunched seat must keep its
-    /// delivery-log wiring even though the relaunch process never sees the
-    /// live-proof flag. Spawn runs with FLYWHEEL_TEST_DELIVERY_LOG_DIR set;
-    /// a fresh `crew control relaunch` process does not, so prepare must
-    /// recover the seat's log path instead of dropping the effect — S17
-    /// observes deliveries only through that log.
-    #[test]
-    fn relaunch_without_the_flag_recovers_the_seats_delivery_log() {
-        let _home = crate::config::test_state_home();
-        let state = crate::config::state_dir();
-        // Hermetic HOME + toron URL for the prepare seam (HOME is restored
-        // by the guard; the other two are restored by hand below).
-        let prev_home = std::env::var_os("HOME");
-        unsafe { std::env::set_var("HOME", state.join("home")) };
-        let prev_url = std::env::var_os("TORON_MCP_URL");
-        unsafe { std::env::set_var("TORON_MCP_URL", "http://127.0.0.1:18080/mcp") };
-        let prev_flag = std::env::var_os("FLYWHEEL_TEST_DELIVERY_LOG_DIR");
-        let cli = FakeMint::ok();
-
-        // Spawn-time: the flag is set (what `flywheel spawn` sees).
-        let logs = state.join("delivery-logs");
-        std::fs::create_dir_all(&logs).expect("logs dir");
-        unsafe { std::env::set_var("FLYWHEEL_TEST_DELIVERY_LOG_DIR", &logs) };
-        let mut spawn_env = BTreeMap::new();
-        super::prepare_seat_events_before_launch(
-            &cli,
-            &state,
-            "opencode",
-            "proj",
-            Some("PinB"),
-            &mut spawn_env,
-        );
-        let logged = spawn_env
-            .get("MCP_EVENTS_DELIVERY_LOG")
-            .expect("the flag wires the seat log")
-            .clone();
-
-        // Relaunch-time: a fresh `crew control relaunch` process never sees
-        // the flag. The seat must still log to the same file.
-        match &prev_flag {
-            Some(v) => unsafe { std::env::set_var("FLYWHEEL_TEST_DELIVERY_LOG_DIR", v) },
-            None => unsafe { std::env::remove_var("FLYWHEEL_TEST_DELIVERY_LOG_DIR") },
-        }
-        let mut relaunch_env = BTreeMap::new();
-        super::prepare_seat_events_before_launch(
-            &cli,
-            &state,
-            "opencode",
-            "proj",
-            Some("PinB"),
-            &mut relaunch_env,
-        );
-
-        // No more process-env reads below: restore before asserting.
-        match prev_url {
-            Some(v) => unsafe { std::env::set_var("TORON_MCP_URL", v) },
-            None => unsafe { std::env::remove_var("TORON_MCP_URL") },
-        }
-        match prev_home {
-            Some(v) => unsafe { std::env::set_var("HOME", v) },
-            None => unsafe { std::env::remove_var("HOME") },
-        }
-        assert_eq!(
-            relaunch_env.get("MCP_EVENTS_DELIVERY_LOG"),
-            Some(&logged),
-            "the relaunched seat keeps its delivery log without the flag"
         );
     }
 }

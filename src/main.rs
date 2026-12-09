@@ -131,6 +131,7 @@ mod run_state_recorder;
 mod seat_binder;
 mod seat_reconcile;
 mod seat_resume;
+mod seat_setup;
 mod self_watch;
 mod signoff;
 mod snapshot;
