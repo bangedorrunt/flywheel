@@ -12,11 +12,11 @@
 
 [[sibling]]
 path = "../toron"
-rev = "1352f6f19d937bd9c1abf7b8b908bd6ff1f1e4a5"
+rev = "04ff07e2532f88492db921e504587bc947fe1922"
 
 [[sibling]]
 path = "../elm-effect-rs"
-rev = "f4ae92e653684ca5c5ee1d36a047b1f463f72914"
+rev = "20f567cb8d862007b7d93854b9dba64424d76906"
 
 # bd-events-plugins-uniform-05zl7: unified mcp-events monorepo (all four harness adapters).
 [[sibling]]
