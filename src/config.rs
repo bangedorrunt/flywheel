@@ -268,8 +268,10 @@ pub struct DoorbellSection {
     #[serde(default)]
     pub toron_events: bool,
     /// rex `program_status_changed` push as the authoritative status source
-    /// (bd-sfxu1). Default false — flag-off keeps the 3s poll byte-identical.
-    #[serde(default)]
+    /// (bd-sfxu1), on by default: the stream covers status, exits and block
+    /// closes, and the poll stays as the fallback while it is down. Set
+    /// `program_status_push = false` to force polling.
+    #[serde(default = "default_true")]
     pub program_status_push: bool,
     /// beads-poller sensor (bd-asr2.15, D7; ready-bead lane
     /// bd-ux-papercuts-t2u5): read-only WAL poll of the br sqlite (holds,
@@ -844,13 +846,10 @@ impl Config {
             || crate::events_tokens::any_token_file(state_dir)
     }
 
-    /// bd-sfxu1: rex program_status push. False by default; flag-off is
-    /// byte-identical (the 3s poll stays the only status source).
+    /// bd-sfxu1: rex program_status push. On by default; the poll remains the
+    /// fallback while the stream is down.
     pub fn doorbell_program_status_push(&self) -> bool {
-        self.doorbell
-            .as_ref()
-            .map(|d| d.program_status_push)
-            .unwrap_or(false)
+        self.doorbell.as_ref().is_none_or(|d| d.program_status_push)
     }
 
     /// Cross-workspace scopes flag (bd-asr2.18, D5): false unless opted in.
@@ -2372,9 +2371,16 @@ daily = [
     mod program_status_push_tests {
         use super::*;
 
+        /// bd-0jaqn: the rex event stream is the default status source now;
+        /// the poll is the fallback while it is down.
         #[test]
-        fn program_status_push_is_off_by_default_so_behaviour_is_byte_identical() {
-            assert!(!Config::default().doorbell_program_status_push());
+        fn program_status_push_is_on_by_default() {
+            assert!(Config::default().doorbell_program_status_push());
+            let off: Config = toml::from_str("[doorbell]\nprogram_status_push = false\n").unwrap();
+            assert!(
+                !off.doorbell_program_status_push(),
+                "the escape hatch stays"
+            );
         }
     }
     #[test]

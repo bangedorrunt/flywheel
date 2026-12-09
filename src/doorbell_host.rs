@@ -249,37 +249,48 @@ fn cursor_answer_needs_fresh_status(
 /// Drive one push subscription to its end, then re-arm with backoff. Everything
 /// touching the plane is injected so a test can hand out a finite stream and
 /// prove the re-arm. `on_event` returns false to end the loop (shutdown).
+/// `on_lost` fires once per outage, when a live stream stops being live, so
+/// the fallback to polling is audited instead of silent.
 pub(crate) fn run_push_with_rearm(
     mut subscribe: impl FnMut() -> Result<Box<dyn toron_plane::backend::EventStream>, String>,
     mut on_event: impl FnMut(toron_plane::backend::BackendEvent) -> bool,
     mut sleep: impl FnMut(Duration),
     alive: &std::sync::atomic::AtomicBool,
+    mut on_lost: impl FnMut(&str),
 ) {
     use std::sync::atomic::Ordering;
     let mut failures = 0u32;
     loop {
-        match subscribe() {
+        let lost = match subscribe() {
             Ok(mut stream) => {
                 failures = 0;
                 alive.store(true, Ordering::Relaxed);
-                loop {
+                let lost = loop {
                     match stream.read_event() {
                         Ok(Some(ev)) => {
                             if !on_event(ev) {
                                 return;
                             }
                         }
-                        Ok(None) => break, // stream ended; re-arm
+                        Ok(None) => break "stream ended; re-arming".to_string(),
                         Err(e) => {
                             eprintln!("flywheel doorbell: rex status stream error ({e:#})");
-                            break;
+                            break format!("stream error: {e:#}");
                         }
                     }
-                }
+                };
+                Some(lost)
             }
-            Err(e) => eprintln!("flywheel doorbell: rex status subscribe failed ({e:#})"),
+            Err(e) => {
+                eprintln!("flywheel doorbell: rex status subscribe failed ({e:#})");
+                Some(format!("subscribe failed: {e}"))
+            }
+        };
+        if alive.swap(false, Ordering::Relaxed)
+            && let Some(reason) = lost
+        {
+            on_lost(&reason);
         }
-        alive.store(false, Ordering::Relaxed);
         sleep(push_rearm_backoff(failures));
         failures = failures.saturating_add(1);
     }
@@ -1279,7 +1290,12 @@ impl RtHost {
                         None => true,
                     }
                 };
-                run_push_with_rearm(subscribe, on_event, std::thread::sleep, &alive);
+                run_push_with_rearm(subscribe, on_event, std::thread::sleep, &alive, |reason| {
+                    let _ = push_tx.blocking_send(BrainMsg::Degraded {
+                        source: "rex-status-push".into(),
+                        reason: reason.to_string(),
+                    });
+                });
             });
         }
         let (refresh_tx, refresh_rx) = std::sync::mpsc::channel::<String>();
@@ -7689,6 +7705,7 @@ mod bd_8uozb_rearm_tests {
         let subscribes = RefCell::new(0u32);
         let sleeps: RefCell<Vec<Duration>> = RefCell::new(Vec::new());
         let delivered = RefCell::new(0u32);
+        let losses: RefCell<Vec<String>> = RefCell::new(Vec::new());
 
         run_push_with_rearm(
             || {
@@ -7709,12 +7726,24 @@ mod bd_8uozb_rearm_tests {
             },
             |d| sleeps.borrow_mut().push(d),
             &alive,
+            |reason| losses.borrow_mut().push(reason.to_string()),
         );
 
         assert_eq!(*subscribes.borrow(), 2, "a dead stream must re-subscribe");
         assert_eq!(*delivered.borrow(), 1, "the re-armed stream delivers");
         assert!(!sleeps.borrow().is_empty(), "re-arm backs off");
         assert_eq!(sleeps.borrow()[0], push_rearm_backoff(0));
+        assert_eq!(
+            losses.borrow().len(),
+            1,
+            "the fallback to polling is audited once: {:?}",
+            losses.borrow()
+        );
+        assert!(
+            losses.borrow()[0].contains("stream ended"),
+            "{:?}",
+            losses.borrow()
+        );
         assert_eq!(presence_poll_secs(true, false), 3, "dead push -> fast poll");
         assert_eq!(presence_poll_secs(true, true), 30, "live push -> slow poll");
         assert_eq!(
