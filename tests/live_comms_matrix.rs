@@ -1657,11 +1657,21 @@ fn wait_positive_delivery(
     }
 }
 
-fn s3_crew_to_crew_mail(world: &MatrixWorld) {
+/// State the S3 delivery half hands to its kill leg.
+struct S3Delivery {
+    start: usize,
+    marker: String,
+    pid: Option<u64>,
+}
+
+/// S3 delivery half: crew-to-crew mail lands through the plugin, and the
+/// doorbell stays silent while the plugin delivers. `None` = the fleet has no
+/// plugin (loud skip). The kill leg needs this delivery.
+fn s3_crew_to_crew_mail(world: &MatrixWorld) -> Option<S3Delivery> {
     let env = &world.env;
     let Some(plugin_kind) = opencode_plugin_kind(env) else {
         eprintln!("S3 skipped: opencode is not plugin-switched in this fleet");
-        return;
+        return None;
     };
     let seat_dir = env
         .state_dir
@@ -1706,17 +1716,33 @@ fn s3_crew_to_crew_mail(world: &MatrixWorld) {
         "S3: the doorbell must stay silent while the plugin delivers: {early:?}"
     );
 
-    let Some(pid) = receipt.pid.filter(|&p| p > 0) else {
+    Some(S3Delivery {
+        start,
+        marker,
+        pid: receipt.pid.filter(|&p| p > 0),
+    })
+}
+
+/// S3 kill leg: kill the plugin client, mail again, and the doorbell fallback
+/// rings exactly once. Needs the delivery above; the collector blocks it when
+/// that failed.
+fn s3_kill_leg(world: &MatrixWorld, delivery: Option<&S3Delivery>) {
+    let env = &world.env;
+    let Some(delivery) = delivery else {
+        return;
+    };
+    let Some(pid) = delivery.pid else {
         eprintln!("S3 kill leg skipped: delivery receipt carries no client pid");
         return;
     };
+    let start = delivery.start;
     let status = Command::new("kill")
         .args(["-KILL", &pid.to_string()])
         .status()
         .expect("kill the plugin client");
     assert!(status.success(), "S3: kill -KILL {pid} failed");
 
-    let marker2 = format!("{marker}-2");
+    let marker2 = format!("{}-2", delivery.marker);
     run_ok(
         Command::new(&env.flywheel_bin).args([
             "mail",
@@ -2630,6 +2656,92 @@ fn s20_teardown_removes_the_doorbell_unit(world: &MatrixWorld) {
 // every ring, so it runs last.)
 // ---------------------------------------------------------------------------
 
+/// One scenario's outcome in a collected matrix run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct MatrixFailure {
+    scenario: &'static str,
+    message: String,
+    /// The prerequisite that failed first; `None` for a fresh failure.
+    blocked_by: Option<&'static str>,
+}
+
+impl MatrixFailure {
+    fn describe(&self) -> String {
+        match self.blocked_by {
+            Some(dep) => format!("{}: blocked by {dep}", self.scenario),
+            None => format!("{}: {}", self.scenario, self.message),
+        }
+    }
+}
+
+/// Runs every scenario even after one fails, so one gate reports all
+/// failures. A scenario whose prerequisite is unavailable is recorded as
+/// blocked, never as a fresh failure (and a blocked scenario blocks its own
+/// dependents in turn).
+#[derive(Default)]
+struct MatrixCollector {
+    failures: Vec<MatrixFailure>,
+}
+
+impl MatrixCollector {
+    fn run(&mut self, scenario: &'static str, needs: &[&'static str], f: impl FnOnce()) {
+        if let Some(dep) = needs.iter().find(|dep| self.unavailable(dep)) {
+            self.failures.push(MatrixFailure {
+                scenario,
+                message: String::new(),
+                blocked_by: Some(dep),
+            });
+            return;
+        }
+        if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+            self.failures.push(MatrixFailure {
+                scenario,
+                message: panic_message(payload),
+                blocked_by: None,
+            });
+        }
+    }
+
+    /// A scenario that failed or was itself blocked cannot carry a dependent.
+    fn unavailable(&self, scenario: &str) -> bool {
+        self.failures.iter().any(|f| f.scenario == scenario)
+    }
+
+    /// The one report the run ends on, or `None` when everything ran clean.
+    fn report(&self) -> Option<String> {
+        if self.failures.is_empty() {
+            return None;
+        }
+        Some(
+            self.failures
+                .iter()
+                .map(|f| format!("- {}", f.describe()))
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )
+    }
+
+    fn finish(self) {
+        if let Some(report) = self.report() {
+            panic!(
+                "live comms matrix: {} scenario failure(s):\n{report}",
+                self.failures.len()
+            );
+        }
+    }
+}
+
+/// The message a caught panic carried, for the collected report.
+fn panic_message(payload: Box<dyn std::any::Any + Send>) -> String {
+    if let Some(text) = payload.downcast_ref::<&str>() {
+        return (*text).to_string();
+    }
+    if let Some(text) = payload.downcast_ref::<String>() {
+        return text.clone();
+    }
+    "non-string panic".to_string()
+}
+
 #[test]
 #[ignore = "gated live: FLYWHEEL_LIVE_E2E=1, run only via scripts/e2e-live-five.sh"]
 fn live_comms_matrix_s2_through_s10() {
@@ -2638,27 +2750,45 @@ fn live_comms_matrix_s2_through_s10() {
         return;
     };
     let world = provision(env);
-    s2_crew_done_wakes_captain_once(&world);
-    s2_background_job_still_rings_once(&world);
-    s4_mention_wakes_only_named(&world);
-    s8_busy_held_idle_rings_once(&world);
-    s16_urgent_preempts_held_wake(&world);
-    s10_add_mints_fresh_pin_and_arrive_keeps_alias(&world);
-    s15_self_pull_never_redelivered(&world);
-    s17_reload_reads_bound_session(&world);
-    s3_crew_to_crew_mail(&world);
-    s18_respawn_keeps_arrive_binding_and_crew_done_still_wakes(&world);
-    s19_send_to_foreign_session_pin_lands(&world);
-    s9_rings_have_mail_and_receipts_silent(&world);
-    s20_teardown_removes_the_doorbell_unit(&world);
+    // Every scenario runs; the dependencies below say which ones a failure
+    // makes moot. Keep this table next to the order it describes.
+    let mut c = MatrixCollector::default();
+    c.run("S2", &[], || s2_crew_done_wakes_captain_once(&world));
+    c.run("S2b", &["S2"], || {
+        s2_background_job_still_rings_once(&world)
+    });
+    c.run("S4", &[], || s4_mention_wakes_only_named(&world));
+    c.run("S8", &[], || s8_busy_held_idle_rings_once(&world));
+    c.run("S16", &["S8"], || s16_urgent_preempts_held_wake(&world));
+    c.run("S10", &[], || {
+        s10_add_mints_fresh_pin_and_arrive_keeps_alias(&world)
+    });
+    c.run("S15", &[], || s15_self_pull_never_redelivered(&world));
+    c.run("S17", &["S15"], || s17_reload_reads_bound_session(&world));
+    let mut s3: Option<S3Delivery> = None;
+    c.run("S3", &[], || s3 = s3_crew_to_crew_mail(&world));
+    c.run("S3-kill", &["S3"], || s3_kill_leg(&world, s3.as_ref()));
+    c.run("S18", &["S10"], || {
+        s18_respawn_keeps_arrive_binding_and_crew_done_still_wakes(&world)
+    });
+    c.run("S19", &["S18"], || {
+        s19_send_to_foreign_session_pin_lands(&world)
+    });
+    c.run("S9", &["S2", "S8"], || {
+        s9_rings_have_mail_and_receipts_silent(&world)
+    });
+    c.run("S20", &[], || {
+        s20_teardown_removes_the_doorbell_unit(&world)
+    });
+    c.finish();
 }
 
 #[cfg(test)]
 mod matrix_unit_tests {
     use super::{
-        DeliveryRow, S17Verdict, find_journal_for_pin, find_seat_pane, parse_brief_id, pid_alive,
-        read_delivery_rows, remove_supervisor_unit, s17_verdict, seat_summaries, seats_all_idle,
-        slice_rings_for_pin, swarm_rows, wait_delivery_growth,
+        DeliveryRow, MatrixCollector, S17Verdict, find_journal_for_pin, find_seat_pane,
+        parse_brief_id, pid_alive, read_delivery_rows, remove_supervisor_unit, s17_verdict,
+        seat_summaries, seats_all_idle, slice_rings_for_pin, swarm_rows, wait_delivery_growth,
     };
     use std::time::Duration;
 
@@ -3007,5 +3137,45 @@ mod matrix_unit_tests {
             src[start..end].contains("remove_supervisor_unit"),
             "Drop must call remove_supervisor_unit"
         );
+    }
+
+    /// A failure in the middle is recorded, and the later independent
+    /// scenarios still run.
+    #[test]
+    fn a_mid_run_failure_still_runs_independent_scenarios() {
+        let mut c = MatrixCollector::default();
+        let mut ran = Vec::new();
+        c.run("A", &[], || ran.push("A"));
+        c.run("B", &[], || panic!("boom"));
+        c.run("C", &[], || ran.push("C"));
+        assert_eq!(ran, vec!["A", "C"], "C is independent of B");
+        assert!(c.unavailable("B"));
+        assert!(!c.unavailable("C"));
+        let report = c.report().expect("one failure");
+        assert!(report.contains("B: boom"), "{report}");
+    }
+
+    /// A scenario whose prerequisite failed is blocked, and a chain of
+    /// dependents is blocked too - never reported as fresh failures.
+    #[test]
+    fn a_dependent_scenario_is_blocked_not_failed() {
+        let mut c = MatrixCollector::default();
+        let mut ran = Vec::new();
+        c.run("A", &[], || panic!("boom"));
+        c.run("B", &["A"], || ran.push("B"));
+        c.run("C", &["B"], || ran.push("C"));
+        assert!(ran.is_empty(), "B is blocked by A, C by B");
+        assert_eq!(c.failures.len(), 3);
+        assert_eq!(c.failures[1].blocked_by, Some("A"));
+        assert_eq!(c.failures[2].blocked_by, Some("B"));
+    }
+
+    /// An all-green run reports nothing.
+    #[test]
+    fn an_all_green_run_passes() {
+        let mut c = MatrixCollector::default();
+        c.run("A", &[], || {});
+        c.run("B", &["A"], || {});
+        assert!(c.report().is_none());
     }
 }
