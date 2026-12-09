@@ -83,8 +83,19 @@ fn harness_spec_manifest_covers_target_harnesses_from_registry() {
     assert_eq!(find("pi")["plugin_kind"].as_str(), Some("pi_extension"));
 }
 
+/// Gate 45: the model every live spawn uses. FLYWHEEL_LIVE_MODEL comes from
+/// the gate env (a paid model); default keeps harness-default. Blank counts
+/// as unset.
+fn live_model() -> String {
+    std::env::var("FLYWHEEL_LIVE_MODEL")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .unwrap_or_else(|| "harness-default".to_string())
+}
+
 #[test]
 fn spawn_dry_run_json_plans_every_target_events_harness() {
+    let model = live_model();
     let sandbox = TestSandbox::new();
     let ws = sandbox.root().join("home/workspace/e2e-proof");
     std::fs::create_dir_all(&ws).expect("create e2e-proof workspace");
@@ -114,7 +125,7 @@ fn spawn_dry_run_json_plans_every_target_events_harness() {
                 "--kind",
                 &format!("{flag_kind}=1"),
                 "--model",
-                "harness-default",
+                &model,
                 "--escape",
                 "--dry-run",
                 "--json",

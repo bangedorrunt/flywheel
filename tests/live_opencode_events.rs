@@ -36,9 +36,20 @@ fn json_field(v: &serde_json::Value, keys: &[&str]) -> Option<String> {
     cur.as_str().map(str::to_string)
 }
 
+/// Gate 45: the model every live spawn uses. FLYWHEEL_LIVE_MODEL comes from
+/// the gate env (a paid model); default keeps harness-default. Blank counts
+/// as unset.
+fn live_model() -> String {
+    std::env::var("FLYWHEEL_LIVE_MODEL")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .unwrap_or_else(|| "harness-default".to_string())
+}
+
 #[test]
 #[ignore = "gated live probe: FLYWHEEL_LIVE_E2E=1 needs a live toron and a throwaway rex session"]
 fn a_fresh_opencode_seat_receives_one_addressed_mail_natively() {
+    let model = live_model();
     let Some(project) = gate() else {
         eprintln!(
             "bd-o1z4m live witness skipped: set FLYWHEEL_LIVE_E2E=1 and FLYWHEEL_LIVE_PROJECT"
@@ -54,14 +65,7 @@ fn a_fresh_opencode_seat_receives_one_addressed_mail_natively() {
     let spawned = sandbox
         .command(bin)
         .args([
-            "spawn",
-            &project,
-            "--oc",
-            "1",
-            "--model",
-            "harness-default",
-            "--escape",
-            "--yes",
+            "spawn", &project, "--oc", "1", "--model", &model, "--escape", "--yes",
         ])
         .output()
         .expect("spawn a throwaway opencode seat");

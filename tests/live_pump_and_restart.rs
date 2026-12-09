@@ -100,9 +100,20 @@ fn pick_pump_harness<'a>(
     candidates.iter().copied().find(|h| installed(h))
 }
 
+/// Gate 45: the model every live spawn uses. FLYWHEEL_LIVE_MODEL comes from
+/// the gate env (a paid model); default keeps harness-default. Blank counts
+/// as unset.
+fn live_model() -> String {
+    std::env::var("FLYWHEEL_LIVE_MODEL")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .unwrap_or_else(|| "harness-default".to_string())
+}
+
 #[test]
 #[ignore = "gated live S12: FLYWHEEL_LIVE_E2E=1, run only via scripts/e2e-live-five.sh"]
 fn daemon_pump_seat_receives_mail_without_double_ring() {
+    let model = live_model();
     if !enabled() {
         eprintln!("{GATE} unset — S12 pump witness skipped");
         return;
@@ -127,7 +138,7 @@ fn daemon_pump_seat_receives_mail_without_double_ring() {
             "--kind",
             &format!("{harness}=1"),
             "--model",
-            "harness-default",
+            &model,
         ],
     );
     assert!(added.status.success(), "add {harness}: {}", text(&added));

@@ -1769,6 +1769,29 @@ pub(crate) fn merge_spawn_registry(
     merged
 }
 
+/// bd-0jaqn gate 45 (pure rule): which live-registry rows a fresh spawn
+/// retires to the resumable shelf. A row is stale when its pane is set, is
+/// not one of this spawn's fresh panes, and has no live agent — a gone seat
+/// from a closed workspace. The merge above keeps such rows (fail open: a
+/// lingering pane still lists), so without this the next `swarm status`
+/// counts them as fleet. Fresh rows and agent-live rows always stay; rows
+/// with an empty pane (never launched) stay too. Only call on the success
+/// path (fresh seats bound): a failing spawn leaves state untouched.
+pub(crate) fn stale_spawn_rows<'a>(
+    registry: &'a [state::SpawnEntry],
+    fresh_panes: &std::collections::HashSet<String>,
+    agent_panes: &std::collections::HashSet<String>,
+) -> Vec<&'a state::SpawnEntry> {
+    registry
+        .iter()
+        .filter(|e| {
+            !e.pane_id.is_empty()
+                && !fresh_panes.contains(&e.pane_id)
+                && !agent_panes.contains(&e.pane_id)
+        })
+        .collect()
+}
+
 /// bd-rrlo2: outcome of the spawn-time token ensure, for logs and tests.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SeatTokenOutcome {
@@ -3509,11 +3532,12 @@ projects available: {}",
     if live.is_none() {
         eprintln!("flywheel: cannot list panes, keeping existing registry rows");
     }
-    // Fresh panes gate the GS-039 name-binding check below: stale rows with
-    // dead panes are kept (fail open) but must not fail a re-spawn that heals.
+    // Fresh panes gate the GS-039 name-binding check below: rows that heal
+    // (fresh panes) must never fail, and stale rows retire to the resumable
+    // shelf on the success path (see the stale retire below).
     let fresh_panes: std::collections::HashSet<String> =
         registry.iter().map(|e| e.pane_id.clone()).collect();
-    let registry = merge_spawn_registry(
+    let mut registry = merge_spawn_registry(
         state::load_spawn_registry(project),
         live.as_ref(),
         "hc",
@@ -3610,8 +3634,9 @@ the panes may still be live in hc; `--no-verify` skips this check in scripts"
             }
         }
         let agents_after = c.agent_list()?;
-        // Only fresh seats gate swarm ready: stale rows with dead panes are
-        // kept by the merge (fail open) and reported below, never fatal.
+        // Only fresh seats gate swarm ready. Stale rows retire below, on
+        // the success path only — never fatal, and a failing spawn leaves
+        // state untouched.
         let still_unbound: Vec<String> = registry
             .iter()
             .filter(|e| !e.pane_id.is_empty() && fresh_panes.contains(&e.pane_id))
@@ -3634,26 +3659,46 @@ the panes may still be live in hc; `--no-verify` skips this check in scripts"
                 format!("{} ({}) saw={seen}", e.name, e.pane_id)
             })
             .collect();
-        let stale: Vec<String> = registry
-            .iter()
-            .filter(|e| {
-                !e.pane_id.is_empty()
-                    && !fresh_panes.contains(&e.pane_id)
-                    && !agents_after.iter().any(|a| a.pane_id == e.pane_id)
-            })
-            .map(|e| format!("{} ({})", e.name, e.pane_id))
-            .collect();
-        if !stale.is_empty() {
-            eprintln!(
-                "flywheel: stale registry rows with no live pane (kept, not verified): {}; clean them with flywheel retire <pin> --project {project}",
-                stale.join(", ")
-            );
-        }
         if !still_unbound.is_empty() {
             bail!(
                 "spawn name-binding failed after settle (GS-039 P0-4 / GS-043 AgentRef): panes still unbound/wrong-name: {}. Refusing swarm ready — rebind manually (flywheel rebind {project}) or re-spawn.",
                 still_unbound.join(", ")
             );
+        }
+        // bd-0jaqn gate 45: a non-fresh row with no live agent is a gone seat
+        // from a closed workspace. It leaves the live registry for the
+        // resumable shelf (relaunchable) so a later `swarm status` never
+        // counts it as fleet.
+        let agent_panes: std::collections::HashSet<String> =
+            agents_after.iter().map(|a| a.pane_id.clone()).collect();
+        let stale: Vec<(String, String)> = stale_spawn_rows(&registry, &fresh_panes, &agent_panes)
+            .iter()
+            .map(|e| (format!("{} ({})", e.name, e.pane_id), e.pane_id.clone()))
+            .collect();
+        if !stale.is_empty() {
+            let gone: std::collections::HashSet<&str> =
+                stale.iter().map(|(_, pane)| pane.as_str()).collect();
+            let kept: Vec<state::SpawnEntry> = registry
+                .iter()
+                .filter(|e| !gone.contains(e.pane_id.as_str()))
+                .cloned()
+                .collect();
+            match state::save_spawn_registry(project, &kept) {
+                Err(e) => eprintln!("flywheel: cannot save reaped registry: {e:#}"),
+                Ok(()) => {
+                    state::archive_dropped_rows(project, &registry, &kept);
+                    registry = kept;
+                    eprintln!(
+                        "flywheel: retired {} gone seat(s) to the resumable shelf: {}",
+                        stale.len(),
+                        stale
+                            .iter()
+                            .map(|(name, _)| name.as_str())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    );
+                }
+            }
         }
     }
 
@@ -4452,10 +4497,11 @@ pub(crate) fn cmd_spawn_rex(
         eprintln!("flywheel: cannot list panes, keeping existing registry rows");
     }
     // Fresh panes gate the GS-039 name-binding check below: stale rows with
-    // dead panes are kept (fail open) but must not fail a re-spawn that heals.
+    // dead panes are retired to the resumable shelf on the success path
+    // (see the stale retire below) and must not fail a re-spawn that heals.
     let fresh_panes: std::collections::HashSet<String> =
         registry.iter().map(|e| e.pane_id.clone()).collect();
-    let registry = merge_spawn_registry(
+    let mut registry = merge_spawn_registry(
         state::load_spawn_registry(project),
         live.as_ref(),
         backend.name(),
@@ -4546,8 +4592,9 @@ pub(crate) fn cmd_spawn_rex(
             }
         }
         let agents_after = backend.agent_list()?;
-        // Only fresh seats gate swarm ready: stale rows with dead panes are
-        // kept by the merge (fail open) and reported below, never fatal.
+        // Only fresh seats gate swarm ready. Stale rows retire below, on the
+        // success path only — never fatal, and a failing spawn leaves state
+        // untouched.
         let still_unbound: Vec<String> = registry
             .iter()
             .filter(|e| !e.pane_id.is_empty() && fresh_panes.contains(&e.pane_id))
@@ -4567,26 +4614,46 @@ pub(crate) fn cmd_spawn_rex(
                 format!("{} ({}) saw={seen}", e.name, e.pane_id)
             })
             .collect();
-        let stale: Vec<String> = registry
-            .iter()
-            .filter(|e| {
-                !e.pane_id.is_empty()
-                    && !fresh_panes.contains(&e.pane_id)
-                    && !agents_after.iter().any(|a| a.pane_id == e.pane_id)
-            })
-            .map(|e| format!("{} ({})", e.name, e.pane_id))
-            .collect();
-        if !stale.is_empty() {
-            eprintln!(
-                "flywheel: stale registry rows with no live pane (kept, not verified): {}; clean them with flywheel retire <pin> --project {project}",
-                stale.join(", ")
-            );
-        }
         if !still_unbound.is_empty() {
             bail!(
                 "spawn name-binding failed after settle (GS-039 P0-4 / GS-043 AgentRef): panes still unbound/wrong-name: {}. Refusing swarm ready — rebind manually (flywheel rebind {project}) or re-spawn.",
                 still_unbound.join(", ")
             );
+        }
+        // bd-0jaqn gate 45: a non-fresh row with no live agent is a gone seat
+        // from a closed workspace. It leaves the live registry for the
+        // resumable shelf (relaunchable) so a later `swarm status` never
+        // counts it as fleet.
+        let agent_panes: std::collections::HashSet<String> =
+            agents_after.iter().map(|a| a.pane_id.clone()).collect();
+        let stale: Vec<(String, String)> = stale_spawn_rows(&registry, &fresh_panes, &agent_panes)
+            .iter()
+            .map(|e| (format!("{} ({})", e.name, e.pane_id), e.pane_id.clone()))
+            .collect();
+        if !stale.is_empty() {
+            let gone: std::collections::HashSet<&str> =
+                stale.iter().map(|(_, pane)| pane.as_str()).collect();
+            let kept: Vec<state::SpawnEntry> = registry
+                .iter()
+                .filter(|e| !gone.contains(e.pane_id.as_str()))
+                .cloned()
+                .collect();
+            match state::save_spawn_registry(project, &kept) {
+                Err(e) => eprintln!("flywheel: cannot save reaped registry: {e:#}"),
+                Ok(()) => {
+                    state::archive_dropped_rows(project, &registry, &kept);
+                    registry = kept;
+                    eprintln!(
+                        "flywheel: retired {} gone seat(s) to the resumable shelf: {}",
+                        stale.len(),
+                        stale
+                            .iter()
+                            .map(|(name, _)| name.as_str())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    );
+                }
+            }
         }
     }
 
@@ -12171,6 +12238,33 @@ mod spawn_registry_merge_tests {
         )];
         let merged = merge_spawn_registry(existing, None, "rex", fresh);
         assert_eq!(panes(&merged), vec!["block:captain", "block:crew-a"]);
+    }
+
+    /// bd-0jaqn gate 45 (RED without stale_spawn_rows): only the agent-less
+    /// non-fresh row is stale. Fresh rows stay even before their agent
+    /// registers; agent-live rows stay; empty-pane rows stay.
+    #[test]
+    fn stale_spawn_rows_names_only_agentless_nonfresh_seats() {
+        use super::stale_spawn_rows;
+        let agent = |pane: &str, pin: &str| SpawnEntry::with_mail_identity(pane, pin, pin);
+        let registry = vec![
+            agent("block:old", "RusticCitadel"),
+            agent("block:new-a", "CreamCarp"),
+            agent("block:new-b", "YellowMaple"),
+            agent("block:live-old", "TealRidge"),
+            agent("", "NoPane"),
+        ];
+        let fresh = live(&["block:new-a", "block:new-b"]);
+        let agents = live(&["block:new-a", "block:new-b", "block:live-old"]);
+        let stale: Vec<String> = stale_spawn_rows(&registry, &fresh, &agents)
+            .iter()
+            .map(|e| e.mail_identity.clone().unwrap_or_default())
+            .collect();
+        assert_eq!(
+            stale,
+            vec!["RusticCitadel".to_string()],
+            "only the gone seat from the closed run is stale: {stale:?}"
+        );
     }
 }
 

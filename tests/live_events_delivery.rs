@@ -536,7 +536,18 @@ fn kill_pid(pid: u64) {
     assert!(status.success(), "kill -KILL {pid} failed");
 }
 
+/// Gate 45: the model every live spawn uses. FLYWHEEL_LIVE_MODEL comes from
+/// the gate env (a paid model); default keeps harness-default. Blank counts
+/// as unset.
+fn live_model() -> String {
+    std::env::var("FLYWHEEL_LIVE_MODEL")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .unwrap_or_else(|| "harness-default".to_string())
+}
+
 fn verify_one_harness(env: &LiveEnv, row: &HarnessProofRow) {
+    let model = live_model();
     let plugin_kind = row
         .plugin_kind
         .as_deref()
@@ -570,7 +581,7 @@ fn verify_one_harness(env: &LiveEnv, row: &HarnessProofRow) {
                 "--kind",
                 &format!("{}=1", profile.spawn_kind),
                 "--model",
-                "harness-default",
+                &model,
                 "--escape",
                 "--yes",
             ]),

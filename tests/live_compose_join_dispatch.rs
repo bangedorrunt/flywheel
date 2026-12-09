@@ -113,9 +113,20 @@ impl Drop for RetireSeat<'_> {
     }
 }
 
+/// Gate 45: the model every live spawn uses. FLYWHEEL_LIVE_MODEL comes from
+/// the gate env (a paid model); default keeps harness-default. Blank counts
+/// as unset.
+fn live_model() -> String {
+    std::env::var("FLYWHEEL_LIVE_MODEL")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .unwrap_or_else(|| "harness-default".to_string())
+}
+
 #[test]
 #[ignore = "gated live: FLYWHEEL_LIVE_E2E=1, run only via scripts/e2e-live-five.sh"]
 fn composed_join_dispatches_the_bound_step_to_the_live_pin() {
+    let model = live_model();
     if !enabled() {
         eprintln!("{GATE} unset — live join dispatch witness skipped");
         return;
@@ -139,7 +150,7 @@ fn composed_join_dispatches_the_bound_step_to_the_live_pin() {
             "--profile",
             "coder",
             "--model",
-            "harness-default",
+            &model,
             "--escape",
             "--yes",
             "--retire-orphans",

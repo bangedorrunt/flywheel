@@ -727,6 +727,35 @@ fn swarm_rows(raw: &str) -> Vec<serde_json::Value> {
         .unwrap_or_default()
 }
 
+/// Gate 45: rows this run's own spawn created. The project is shared across
+/// runs, so a killed run's gone rows can still list; the product retires
+/// them at spawn, and this filter keeps the gate from ever depending on
+/// that. Pins present before spawn are leftovers, never this run's seats.
+/// Rows without a pin are kept (fail open for malformed rows).
+fn own_spawn_rows<'a>(
+    rows: &'a [serde_json::Value],
+    prior_pins: &std::collections::HashSet<String>,
+) -> Vec<&'a serde_json::Value> {
+    rows.iter()
+        .filter(|s| {
+            s.get("pin")
+                .and_then(serde_json::Value::as_str)
+                .is_none_or(|pin| !prior_pins.contains(pin))
+        })
+        .collect()
+}
+
+/// Gate 45: the model every live spawn uses. The captain sets
+/// FLYWHEEL_LIVE_MODEL in the gate env (a paid model); default keeps
+/// harness-default so nothing changes for other runners. Blank counts as
+/// unset.
+fn live_model() -> String {
+    std::env::var("FLYWHEEL_LIVE_MODEL")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .unwrap_or_else(|| "harness-default".to_string())
+}
+
 /// Pure readiness check over swarm seat rows: at least `want` opencode
 /// seats, all idle|done. Returns (ready, per-seat "pin:status" lines for the
 /// timeout message, so a missing seat and a busy seat read differently).
@@ -823,6 +852,23 @@ fn provision(env: MatrixEnv) -> MatrixWorld {
     // warn-and-continue, which leaves the alias vacant for the first seat.
     enforce_captain_alias(&env, &capt_pin);
 
+    // Gate 45: the project is shared across runs. Pins already listed are a
+    // killed run's leftovers (RusticCitadel-style gone rows), never this
+    // spawn's seats — snapshot them now so every wait below counts only
+    // this run's fleet.
+    let prior_pins: std::collections::HashSet<String> = swarm_status_raw(&env)
+        .map(|raw| swarm_rows(&raw))
+        .unwrap_or_default()
+        .iter()
+        .filter(|s| s.get("harness").and_then(serde_json::Value::as_str) == Some("opencode"))
+        .filter_map(|s| {
+            s.get("pin")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_string)
+        })
+        .collect();
+
+    let model = live_model();
     let spawn_combined = run_ok_combined(
         Command::new(&env.flywheel_bin)
             .env("FLYWHEEL_TEST_DELIVERY_LOG_DIR", &delivery_dir)
@@ -832,7 +878,7 @@ fn provision(env: MatrixEnv) -> MatrixWorld {
                 "--kind",
                 "opencode=2",
                 "--model",
-                "harness-default",
+                model.as_str(),
                 "--escape",
                 "--yes",
             ]),
@@ -863,7 +909,8 @@ fn provision(env: MatrixEnv) -> MatrixWorld {
     loop {
         if let Some(raw) = swarm_status_raw(&env) {
             last_raw = raw.clone();
-            let listed = swarm_rows(&raw)
+            let rows = swarm_rows(&raw);
+            let listed = own_spawn_rows(&rows, &prior_pins)
                 .iter()
                 .filter(|s| {
                     s.get("harness").and_then(serde_json::Value::as_str) == Some("opencode")
@@ -887,9 +934,13 @@ fn provision(env: MatrixEnv) -> MatrixWorld {
         if let Some(raw) = swarm_status_raw(&env) {
             last_raw = raw.clone();
             let rows = swarm_rows(&raw);
-            let (ready, _) = seats_all_idle(&rows, 2);
+            let own: Vec<serde_json::Value> = own_spawn_rows(&rows, &prior_pins)
+                .into_iter()
+                .cloned()
+                .collect();
+            let (ready, _) = seats_all_idle(&own, 2);
             if ready {
-                let oc: Vec<serde_json::Value> = rows
+                let oc: Vec<serde_json::Value> = own
                     .into_iter()
                     .filter(|s| {
                         s.get("harness").and_then(serde_json::Value::as_str) == Some("opencode")
@@ -1473,6 +1524,7 @@ fn enforce_captain_alias(env: &MatrixEnv, pin: &str) {
 fn s10_add_mints_fresh_pin_and_arrive_keeps_alias(world: &MatrixWorld) {
     let env = &world.env;
     let capt = world.capt_pin.as_str();
+    let model = live_model();
     let before: std::collections::BTreeSet<String> = swarm_seats(env)
         .iter()
         .filter_map(|s| s.get("pin").and_then(serde_json::Value::as_str))
@@ -1484,7 +1536,14 @@ fn s10_add_mints_fresh_pin_and_arrive_keeps_alias(world: &MatrixWorld) {
         "S10: the captain alias must name the shell captain before add"
     );
     run_ok(
-        Command::new(&env.flywheel_bin).args(["add", "--kind", "opencode=1", &env.project]),
+        Command::new(&env.flywheel_bin).args([
+            "add",
+            "--kind",
+            "opencode=1",
+            &env.project,
+            "--model",
+            model.as_str(),
+        ]),
         "flywheel add a third crew seat",
     );
     let deadline = Instant::now() + SEAT_SETTLE;
@@ -2485,6 +2544,7 @@ fn s18_respawn_keeps_arrive_binding_and_crew_done_still_wakes(world: &MatrixWorl
     let capt = world.capt_pin.as_str();
     // One more crew seat: the merge must keep the arrive-bound captain row,
     // and the spawn must still report ready with it present.
+    let model = live_model();
     run_ok(
         Command::new(&env.flywheel_bin).args([
             "spawn",
@@ -2492,7 +2552,7 @@ fn s18_respawn_keeps_arrive_binding_and_crew_done_still_wakes(world: &MatrixWorl
             "--kind",
             "opencode=1",
             "--model",
-            "harness-default",
+            model.as_str(),
             "--escape",
             "--yes",
         ]),
@@ -2786,9 +2846,10 @@ fn live_comms_matrix_s2_through_s10() {
 #[cfg(test)]
 mod matrix_unit_tests {
     use super::{
-        DeliveryRow, MatrixCollector, S17Verdict, find_journal_for_pin, find_seat_pane,
-        parse_brief_id, pid_alive, read_delivery_rows, remove_supervisor_unit, s17_verdict,
-        seat_summaries, seats_all_idle, slice_rings_for_pin, swarm_rows, wait_delivery_growth,
+        DeliveryRow, MatrixCollector, S17Verdict, find_journal_for_pin, find_seat_pane, live_model,
+        own_spawn_rows, parse_brief_id, pid_alive, read_delivery_rows, remove_supervisor_unit,
+        s17_verdict, seat_summaries, seats_all_idle, slice_rings_for_pin, swarm_rows,
+        wait_delivery_growth,
     };
     use std::time::Duration;
 
@@ -2807,6 +2868,47 @@ mod matrix_unit_tests {
 
     fn row(pin: &str, status: &str) -> serde_json::Value {
         serde_json::json!({"pin": pin, "harness": "opencode", "status": status})
+    }
+
+    /// Gate 45 (RED without own_spawn_rows): a killed run's gone rows list
+    /// beside this run's seats — only pins absent before spawn count.
+    #[test]
+    fn own_spawn_excludes_pre_existing_pins() {
+        let rows = vec![
+            row("RusticCitadel", "gone"),
+            row("CreamCarp", "idle"),
+            row("YellowMaple", "idle"),
+        ];
+        let prior: std::collections::HashSet<String> =
+            ["RusticCitadel".to_string()].into_iter().collect();
+        let own: Vec<String> = own_spawn_rows(&rows, &prior)
+            .iter()
+            .map(|s| s["pin"].as_str().unwrap_or("?").to_string())
+            .collect();
+        assert_eq!(
+            own,
+            vec!["CreamCarp".to_string(), "YellowMaple".to_string()]
+        );
+        let empty_prior: std::collections::HashSet<String> = Default::default();
+        assert_eq!(own_spawn_rows(&rows, &empty_prior).len(), 3);
+    }
+
+    /// Gate 45: the live-model knob defaults to harness-default and honors
+    /// a non-blank FLYWHEEL_LIVE_MODEL.
+    #[test]
+    fn live_model_defaults_and_honors_env() {
+        unsafe { std::env::remove_var("FLYWHEEL_LIVE_MODEL") };
+        assert_eq!(live_model(), "harness-default");
+        unsafe { std::env::set_var("FLYWHEEL_LIVE_MODEL", " ") };
+        assert_eq!(live_model(), "harness-default", "blank counts as unset");
+        unsafe {
+            std::env::set_var(
+                "FLYWHEEL_LIVE_MODEL",
+                "opencode-go/muse-spark-1.3-contributor",
+            )
+        };
+        assert_eq!(live_model(), "opencode-go/muse-spark-1.3-contributor");
+        unsafe { std::env::remove_var("FLYWHEEL_LIVE_MODEL") };
     }
 
     #[test]

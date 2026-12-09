@@ -301,6 +301,10 @@ BLOCK_ID="${parsed##*$'\t'}"
 PLANE_SESSION="$SESSION"
 export FLYWHEEL_LIVE_SESSION="$SESSION_ID"
 export FLYWHEEL_LIVE_BLOCK="$BLOCK_ID"
+# Gate 45: live seats stop depending on opencode's own default model. Every
+# live spawn passes FLYWHEEL_LIVE_MODEL (the gate sets a paid model here);
+# default keeps harness-default so nothing changes for other runners.
+export FLYWHEEL_LIVE_MODEL="${FLYWHEEL_LIVE_MODEL:-harness-default}"
 
 if [ "$SELFTEST" = 1 ]; then
     printf 'selftest: session=%s block=%s\n' "$SESSION_ID" "$BLOCK_ID"
@@ -315,7 +319,7 @@ if [ -z "$FLYWHEEL_BIN" ]; then
         || die "cannot build flywheel from the export of $PROVEN_SHA"
     FLYWHEEL_BIN="$CARGO_TARGET_DIR/debug/flywheel"
 fi
-echo "e2e-live-five: proving $PROVEN_SHA (clean export $TEST_REPO)"
+echo "e2e-live-five: proving $PROVEN_SHA (clean export $TEST_REPO) model=$FLYWHEEL_LIVE_MODEL"
 [ -x "$FLYWHEEL_BIN" ] || die "flywheel binary missing at $FLYWHEEL_BIN"
 [ -n "$TORON_BIN" ] || die "TORON_BIN not found; name the toron binary"
 
