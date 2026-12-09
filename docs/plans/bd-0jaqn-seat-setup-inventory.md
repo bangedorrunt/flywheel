@@ -148,3 +148,33 @@ load_session_topology (1510). = 20 sites.
   and model pin applied directly. An added opencode seat cannot resume
   (E4 errors) and carries no events door. Captain to rule scope.
 - C5 is the sharpest stem leak after C1: toron reservation namespace.
+
+## Bead-2 leftover-stem audit (add paths + hook stem into SeatSetup)
+
+All launch paths now derive one SeatSetup and launch only from it; the
+registry stem survives only where the registry file is the namespace.
+
+- Converted: `cmd_add` hc + `cmd_add_rex` derive/persist/launch-from-setup
+  and record the minted `harness_session` via the new 8th
+  `record_added_seat` arg (needle:
+  `every_launch_path_assembles_argv_from_one_place`, now 4 paths).
+- Converted: hook trampoline (`main.rs` HookTrampoline) resolves the
+  reservation project through `pre_edit::project_for_pin` (setup slug,
+  fail-closed `None`); the retained `find_seat_by_pin` read supplies only
+  the harness kind for `hook_allowed` (needle:
+  `hook_reservation_names_the_spawn_slug_not_the_registry_stem`).
+- Converted: added seats relaunch/resume from their sidecar with the
+  recorded session (needle:
+  `added_seat_relaunches_and_resumes_from_its_sidecar`).
+- Already on setup (747e91ff): `cmd_resume`, `crew relaunch`,
+  `resume_all` pass the stem as the `setup_for_pin` lookup key only.
+- Correctly stem-keyed (registry files are stem-keyed, not leftovers):
+  `seat_adopt`, `restore_resumable`, `adopt_key`,
+  `arrive_rebind_project` → `seat_adopt`, and all test fixtures.
+- Deleted as dead: `harness_launch_args`, `harness_registry::plugin_dir_args`
+  (derive owns plan+plugin+card+session assembly now), and the
+  `harness_launch_args_is_the_same_for_every_harness_spelling` test.
+- Addendum: `prepare_seat_events` keeps the pre-747e91ff HOME-unset
+  fail-closed edge (warn + doorbell fallback, no mint) in the effectful
+  interpreter; gather/derive stay pure and total (needle:
+  `home_unset_skips_events_with_doorbell_fallback`).

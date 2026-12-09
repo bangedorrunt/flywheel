@@ -4111,8 +4111,11 @@ fn main() {
                 .as_ref()
                 .and_then(|(_, entry)| entry.harness.as_deref())
                 .map(crate::harness_registry::canonical);
+            // The toron project for every hook effect comes from the seat's
+            // SeatSetup (the spawn-time slug), never the registry stem, so a
+            // hook reservation lands where `toron reserve --project <slug>` does.
             if crate::integration::hook_allowed(in_pane, &pin, agent, seat_harness.as_deref())
-                && let Some((project, _)) = seat
+                && let Some(project) = crate::pre_edit::project_for_pin(&pin)
             {
                 if event == "PreToolUse" || event == "pre-edit" {
                     use std::io::Read as _;

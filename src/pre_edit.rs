@@ -79,9 +79,27 @@ pub fn lease_path(path: &str, workspace: &str) -> String {
 }
 
 /// The project a pin is seated in, so a commit can free that pin's pre-edit
-/// leases on the paths it just committed (bd-lk0kt gap 4).
+/// leases on the paths it just committed (bd-lk0kt gap 4). Resolved through
+/// the seat's SeatSetup (the spawn-time slug), never the registry stem: a
+/// reservation from a hook lands in the same toron project as one made with
+/// `toron reserve --project <slug>`. `None` when the seat is unknown or its
+/// setup cannot be built — the hook then fails open exactly as it does for
+/// an unseated pin today.
 pub fn project_for_pin(pin: &str) -> Option<String> {
-    crate::state::find_seat_by_pin(pin).map(|(project, _)| project)
+    let (stem, entry) = crate::state::find_seat_by_pin(pin)?;
+    let state_dir = crate::config::state_dir();
+    let harness = entry.harness.clone().unwrap_or_default();
+    let edge = crate::seat_setup::gather_edge(&harness, &state_dir);
+    crate::seat_setup::setup_for_pin(
+        &state_dir,
+        &crate::state::effective_registry_root(),
+        &stem,
+        &entry,
+        None,
+        &edge,
+    )
+    .ok()
+    .map(|setup| setup.project_slug)
 }
 
 /// Release only the named paths for this pin — the commit is the moment its
@@ -265,5 +283,60 @@ mod tests {
         let msg = blocked_message("src/main.rs", "TealCove");
         assert!(msg.contains("src/main.rs") && msg.contains("TealCove"));
         assert!(msg.contains("queued"));
+    }
+
+    /// bd-0jaqn needle (RED on main): the hook trampoline resolves a pin's
+    /// project for its toron reservation. The registry lookup returns the
+    /// file STEM — but the reservation must land in the spawn-time SLUG's
+    /// project, the same one `toron reserve --project <slug>` names.
+    /// Fails today because the stem is spent as the project.
+    #[test]
+    fn hook_reservation_names_the_spawn_slug_not_the_registry_stem() {
+        let _g = crate::config::lock_env();
+        let root = std::env::temp_dir().join(format!(
+            "flywheel-hookslug-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(root.join("seatproj")).expect("ws dir");
+        std::fs::create_dir_all(root.join("home")).expect("home dir");
+        let _override = crate::state::set_registry_root_override(root.clone());
+        let prev_home = std::env::var_os("HOME");
+        unsafe { std::env::set_var("HOME", root.join("home")) };
+        unsafe { std::env::set_var("XDG_DATA_HOME", root.join("data")) };
+        unsafe {
+            std::env::set_var("TORON_MCP_URL", "http://127.0.0.1:18080/mcp");
+        }
+
+        let mut row = crate::state::SpawnEntry::profiled(
+            "block:old-b",
+            "flywheel-seatproj-oc2",
+            "coder",
+            "opencode",
+            Some("PinB".to_string()),
+        );
+        row.harness_session = Some("ses-b-1".to_string());
+        crate::state::save_spawn_registry("seatproj", &[row]).expect("seed registry");
+
+        // The lookup the trampoline uses: the returned project is the STEM.
+        let (stem, _) = crate::state::find_seat_by_pin("PinB").expect("PinB row");
+        assert_ne!(
+            stem, "seatproj",
+            "fixture must reproduce the stem/slug split"
+        );
+        assert_eq!(
+            project_for_pin("PinB").as_deref(),
+            Some("seatproj"),
+            "the hook reservation lands in the spawn-time project"
+        );
+        assert_eq!(project_for_pin("NoSuchPin"), None, "no seat stays None");
+        match prev_home {
+            Some(v) => unsafe { std::env::set_var("HOME", v) },
+            None => unsafe { std::env::remove_var("HOME") },
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

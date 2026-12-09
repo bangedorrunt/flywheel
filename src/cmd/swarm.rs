@@ -1730,6 +1730,7 @@ mod tests {
             crate::cmd::spawn::AddedSeatModel {
                 reg: reg.as_ref(),
                 ask: None,
+                harness_session: None,
             },
         );
         // `record_spawn_entry` keys the absolute project dir; read it back the

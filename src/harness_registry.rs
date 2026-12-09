@@ -526,19 +526,6 @@ pub fn plugin_dir_args_with_data_home(name: &str, data_home: &str) -> Vec<String
     vec!["--plugin-dir".to_string(), path]
 }
 
-/// `--plugin-dir` launch args for `name` using `XDG_DATA_HOME` or `$HOME/.local/share`.
-#[must_use]
-pub fn plugin_dir_args(name: &str) -> Vec<String> {
-    if events_client(name).plugin_rel_dir().is_none() {
-        return Vec::new();
-    }
-    let data_home = std::env::var("XDG_DATA_HOME").unwrap_or_else(|_| {
-        let home = std::env::var("HOME").unwrap_or_default();
-        format!("{home}/.local/share")
-    });
-    plugin_dir_args_with_data_home(name, &data_home)
-}
-
 /// Every spelling the registry accepts, canonical names first.
 ///
 /// The one place the full accepted vocabulary is enumerable, and only tests

@@ -531,15 +531,54 @@ pub(crate) fn cmd_add_rex(
             }
             let identity = mail_identity.as_deref().unwrap_or(&name);
             let (add_args_raw, env_model_pin) = add_model_launch(&kind, model)?;
-            let add_args = harness_launch_args(&kind, add_args_raw, false);
-            let mut pane_env = crate::hc::plane_launch_env(cfg, mail_identity.as_deref());
-            if let Some(pin) = mail_identity.as_deref() {
-                // brief AmberGorge-1796307940412012: the seat's pin rides in
-                // its env so MCP Events channel hints name the exact --as.
-                pane_env.insert("FLYWHEEL_MCP_PIN".to_string(), pin.to_string());
+            // One value for every launch path (bd-0jaqn): derive the seat
+            // setup from the add inputs, persist it, and launch only from it —
+            // the same construction spawn uses, so an added seat relaunches
+            // and resumes with its recorded session. The prime always travels
+            // via pane_run on this path, never in-arg.
+            let state_dir = crate::config::state_dir();
+            let mut edge = crate::seat_setup::gather_edge(&kind, &state_dir);
+            if let Some(dir) = std::env::var("FLYWHEEL_TEST_DELIVERY_LOG_DIR")
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+            {
+                edge.delivery_log = Some(std::path::PathBuf::from(dir).join(format!(
+                    "{}-{}.jsonl",
+                    crate::cmd::spawn::sanitize_seat_segment(project),
+                    crate::cmd::spawn::sanitize_seat_segment(
+                        mail_identity.as_deref().unwrap_or(&name)
+                    ),
+                )));
             }
-            if let Some(m) = &env_model_pin {
-                crate::hc::apply_opencode_model_pin(&mut pane_env, m)?;
+            let harness_session = fresh_session_id(&kind)
+                .or_else(|| crate::captain_directory::capture_harness_session(&kind));
+            let setup = crate::seat_setup::derive(&crate::seat_setup::SeatInputs {
+                project_slug: project.to_string(),
+                pin: mail_identity.as_deref().unwrap_or(&name).to_string(),
+                harness: kind.clone(),
+                mode: crate::seat_setup::SeatMode::Spawn,
+                harness_session,
+                env_model_pin: env_model_pin.clone(),
+                mail_identity: mail_identity.clone(),
+                plan_args: add_args_raw,
+                has_peer_prime: true,
+                workspace: Some(crate::swarm_label(project)),
+                edge,
+            })?;
+            if let Err(e) = crate::seat_setup::persist(&state_dir, &setup) {
+                eprintln!("flywheel: warn: cannot persist seat setup for {name}: {e:#}");
+            }
+            let mut pane_env = crate::pane::pane_env_for_launch(
+                cfg,
+                mail_identity.as_deref(),
+                setup.env_model_pin.as_deref(),
+            )?;
+            {
+                let cli = crate::events_tokens::ToronTokenCli {
+                    bin: std::env::var("TORON_BIN").unwrap_or_else(|_| "toron".to_string()),
+                };
+                let now_us = chrono::Utc::now().timestamp_micros();
+                crate::cmd::spawn::prepare_seat_events(&cli, &setup.spec(), now_us, &mut pane_env);
             }
             let cwd = crate::utf8_path(&dir, "workspace dir")?;
             let split_pane = backend
@@ -560,7 +599,7 @@ pub(crate) fn cmd_add_rex(
                 identity,
                 &pane_env,
                 &kind,
-                &add_args,
+                &setup.argv_launch,
             )?;
             if let Err(e) = backend.pane_run(&prev, &command) {
                 bail!("add {name}: rex run failed on {prev}: {e:#}");
@@ -599,6 +638,7 @@ pub(crate) fn cmd_add_rex(
                 AddedSeatModel {
                     reg: model_reg.as_ref(),
                     ask: model,
+                    harness_session: setup.harness_session.as_deref(),
                 },
             );
             crate::bind_spawn_role(cfg, project, None, short, mail_identity.as_deref())?;
@@ -634,10 +674,12 @@ pub(crate) fn cmd_add_rex(
 /// empty harness. The model is the harness's fallback route (coupled default,
 /// then the implied slot), the same value a bare spawn would launch.
 /// The model inputs for an added seat: registry plus an optional explicit
-/// ask. One struct keeps `record_added_seat` within clippy's arg budget.
+/// ask, plus the freshly minted harness session the relaunch needs to
+/// reopen. One struct keeps `record_added_seat` within clippy's arg budget.
 pub(crate) struct AddedSeatModel<'a> {
     pub reg: Option<&'a crate::models::ModelRegistry>,
     pub ask: Option<&'a str>,
+    pub harness_session: Option<&'a str>,
 }
 
 impl<'a> AddedSeatModel<'a> {
@@ -684,6 +726,7 @@ pub(crate) fn record_added_seat(
     entry.harness = Some(kind.to_string());
     entry.model = model.ask_else_fallback(kind);
     entry.model_pin = entry.model.clone();
+    entry.harness_session = model.harness_session.map(str::to_string);
     crate::record_spawn_entry(cfg, project, entry);
 }
 
@@ -860,15 +903,56 @@ pub(crate) fn cmd_add(cfg: &Config, project: &str, opts: AddOpts) -> Result<()> 
                 crate::refuse_unpinned_spawn(&name, None, backend::mail_backend(cfg).is_ok())?;
             }
             let (launch_args, env_model_pin) = add_model_launch(&kind, model.as_deref())?;
-            let mut pane_env = crate::hc::plane_launch_env(cfg, mail_identity.as_deref());
-            if let Some(pin) = mail_identity.as_deref() {
-                // brief AmberGorge-1796307940412012: the seat's pin rides in
-                // its env so MCP Events channel hints name the exact --as.
-                pane_env.insert("FLYWHEEL_MCP_PIN".to_string(), pin.to_string());
+            // One value for every launch path (bd-0jaqn): derive the seat
+            // setup from the add inputs, persist it, and launch only from it —
+            // the same construction spawn uses, so an added seat relaunches
+            // and resumes with its recorded session. The prime always travels
+            // via send_text on this path, never in-arg.
+            let state_dir = crate::config::state_dir();
+            let mut edge = crate::seat_setup::gather_edge(&kind, &state_dir);
+            if let Some(dir) = std::env::var("FLYWHEEL_TEST_DELIVERY_LOG_DIR")
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+            {
+                edge.delivery_log = Some(std::path::PathBuf::from(dir).join(format!(
+                    "{}-{}.jsonl",
+                    crate::cmd::spawn::sanitize_seat_segment(project),
+                    crate::cmd::spawn::sanitize_seat_segment(
+                        mail_identity.as_deref().unwrap_or(&name)
+                    ),
+                )));
             }
-            if let Some(m) = &env_model_pin {
-                crate::hc::apply_opencode_model_pin(&mut pane_env, m)?;
+            let harness_session = fresh_session_id(&kind)
+                .or_else(|| crate::captain_directory::capture_harness_session(&kind));
+            let setup = crate::seat_setup::derive(&crate::seat_setup::SeatInputs {
+                project_slug: project.to_string(),
+                pin: mail_identity.as_deref().unwrap_or(&name).to_string(),
+                harness: kind.clone(),
+                mode: crate::seat_setup::SeatMode::Spawn,
+                harness_session,
+                env_model_pin: env_model_pin.clone(),
+                mail_identity: mail_identity.clone(),
+                plan_args: launch_args,
+                has_peer_prime: true,
+                workspace: Some(crate::swarm_label(project)),
+                edge,
+            })?;
+            if let Err(e) = crate::seat_setup::persist(&state_dir, &setup) {
+                eprintln!("flywheel: warn: cannot persist seat setup for {name}: {e:#}");
             }
+            let mut pane_env = crate::pane::pane_env_for_launch(
+                cfg,
+                mail_identity.as_deref(),
+                setup.env_model_pin.as_deref(),
+            )?;
+            {
+                let cli = crate::events_tokens::ToronTokenCli {
+                    bin: std::env::var("TORON_BIN").unwrap_or_else(|_| "toron".to_string()),
+                };
+                let now_us = chrono::Utc::now().timestamp_micros();
+                crate::cmd::spawn::prepare_seat_events(&cli, &setup.spec(), now_us, &mut pane_env);
+            }
+            let add_args: Vec<String> = setup.argv_launch.clone();
             let p = crate::hc::pane_split(
                 &c,
                 &prev,
@@ -877,10 +961,6 @@ pub(crate) fn cmd_add(cfg: &Config, project: &str, opts: AddOpts) -> Result<()> 
                 Some(&pane_env),
             )?;
             prev = p.pane_id.clone();
-            let mut add_args: Vec<String> = launch_args;
-            if crate::needs_in_arg_prime(&kind) {
-                add_args.push(crate::boot_prime_line().to_string());
-            }
             let shell_ready = crate::hc::wait_shell_prompt(&c, &prev, Duration::from_secs(15));
             if !shell_ready {
                 eprintln!(
@@ -943,6 +1023,7 @@ pub(crate) fn cmd_add(cfg: &Config, project: &str, opts: AddOpts) -> Result<()> 
                 crate::cmd::spawn::AddedSeatModel {
                     reg: model_reg.as_ref(),
                     ask: model.as_deref(),
+                    harness_session: setup.harness_session.as_deref(),
                 },
             );
             crate::bind_spawn_role(cfg, project, None, short, mail_identity.as_deref())?;
@@ -2186,6 +2267,18 @@ pub(crate) fn prepare_seat_events<C: crate::events_tokens::TokenCli>(
     now_us: i64,
     pane_env: &mut BTreeMap<String, String>,
 ) {
+    // bd-0jaqn addendum: pre-747e91ff refused to build seat paths with no
+    // HOME (the edge snapshot would hold relative data-home and plugin
+    // paths). Keep that fail-closed edge in the effectful interpreter —
+    // gather/derive stay pure and total — so the seat still spawns, on the
+    // doorbell fallback, exactly as before.
+    if std::env::var("HOME").is_err() {
+        eprintln!(
+            "flywheel: warn: HOME is unset; using doorbell fallback for {}",
+            spec.pin
+        );
+        return;
+    }
     if let Some(Err(err)) = &spec.pi_operator_settings {
         eprintln!(
             "flywheel: warn: seat events preparation for {} failed: {err}; using doorbell fallback",
@@ -2343,24 +2436,6 @@ pub(crate) fn default_crew_card_path() -> Option<std::path::PathBuf> {
     let home = std::env::var_os("HOME")?;
     let card_path = std::path::Path::new(&home).join(".agents/skills/flywheel-crew/crew-card.md");
     card_path.is_file().then_some(card_path)
-}
-
-/// The harness args every launch path needs, in one place: pinned plugin dir,
-/// crew card, and the boot prime when no peer prime already covers it.
-pub(crate) fn harness_launch_args(
-    kind: &str,
-    mut base: Vec<String>,
-    has_peer_prime: bool,
-) -> Vec<String> {
-    base.extend(crate::harness_registry::plugin_dir_args(kind));
-    base.extend(crew_card_args_for(
-        kind,
-        default_crew_card_path().as_deref(),
-    ));
-    if crate::needs_in_arg_prime(kind) && !has_peer_prime {
-        base.push(crate::boot_prime_line().to_string());
-    }
-    base
 }
 
 /// Verbatim `add`-accepted flags from a spawn request (bd-gjtcw): the join
@@ -6571,9 +6646,6 @@ mod workspace_origin_tests {
 
 #[cfg(test)]
 mod launch_args_tests {
-    use super::{crew_card_args_for, default_crew_card_path, harness_launch_args};
-    use crate::harness_registry::{REGISTRY, plugin_dir_args};
-
     fn body_of<'a>(src: &'a str, start: &str, end: &str) -> &'a str {
         let start = src
             .find(start)
@@ -6588,21 +6660,20 @@ mod launch_args_tests {
     #[test]
     fn every_launch_path_assembles_argv_from_one_place() {
         let src = include_str!("spawn.rs");
-        // `flywheel add` is out of scope for bd-0jaqn and still builds argv
-        // through the shared helper directly.
-        let add = body_of(src, "pub(crate) fn cmd_add_rex(", "\nfn add_model_launch(");
-        assert!(
-            add.contains("harness_launch_args("),
-            "cmd_add_rex lacks helper"
-        );
-        assert!(
-            !add.contains("plugin_dir_args("),
-            "cmd_add_rex still builds plugin args on its own"
-        );
-        // Both spawn paths derive one SeatSetup and launch only from it:
+        // Every launch path derives one SeatSetup and launches only from it:
         // derive() assembles plan + plugin + card + session from the registry
         // tables, so no path repeats per-field argv work.
         for (name, start, end) in [
+            (
+                "cmd_add",
+                "pub(crate) fn cmd_add(",
+                "\npub(crate) fn preflight_gate(",
+            ),
+            (
+                "cmd_add_rex",
+                "pub(crate) fn cmd_add_rex(",
+                "\nfn add_model_launch(",
+            ),
             (
                 "cmd_spawn",
                 "pub(crate) fn cmd_spawn(",
@@ -6632,36 +6703,6 @@ mod launch_args_tests {
                 "{name} still builds plugin args on its own"
             );
         }
-    }
-
-    #[test]
-    fn harness_launch_args_is_the_same_for_every_harness_spelling() {
-        for spec in REGISTRY {
-            let canonical_args = harness_launch_args(spec.canonical, vec!["base".into()], false);
-            let expected = {
-                let mut args = vec!["base".to_string()];
-                args.extend(plugin_dir_args(spec.canonical));
-                args.extend(crew_card_args_for(
-                    spec.canonical,
-                    default_crew_card_path().as_deref(),
-                ));
-                if crate::needs_in_arg_prime(spec.canonical) {
-                    args.push(crate::boot_prime_line().to_string());
-                }
-                args
-            };
-            assert_eq!(canonical_args, expected, "{}", spec.canonical);
-            for alias in spec.aliases {
-                assert_eq!(
-                    harness_launch_args(alias, vec!["base".into()], false),
-                    canonical_args,
-                    "{alias} vs {}",
-                    spec.canonical
-                );
-            }
-        }
-        let claude = harness_launch_args("claude", Vec::new(), false);
-        assert!(claude.iter().any(|arg| arg == "--plugin-dir"), "{claude:?}");
     }
 }
 
@@ -10922,9 +10963,19 @@ mod add_model_launch_tests {
                 body.contains("add_model_launch("),
                 "{name} add must compute the model launch"
             );
+            // bd-0jaqn: the model pin rides the SeatSetup, and the pane env
+            // is built from the setup — no path pins the model itself.
             assert!(
-                body.contains("apply_opencode_model_pin("),
-                "{name} add must pin an env-delivered model"
+                body.contains("env_model_pin: env_model_pin.clone()"),
+                "{name} add must carry the model pin in its SeatInputs"
+            );
+            assert!(
+                body.contains("setup.env_model_pin.as_deref()"),
+                "{name} add must pin an env-delivered model from the setup"
+            );
+            assert!(
+                !body.contains("apply_opencode_model_pin("),
+                "{name} add must not pin the model itself; the setup path owns it"
             );
         }
     }
@@ -11034,6 +11085,40 @@ mod prepare_seat_events_tests {
     ) {
         let now_us = chrono::Utc::now().timestamp_micros();
         super::prepare_seat_events(cli, &setup.spec(), now_us, pane_env);
+    }
+
+    /// bd-0jaqn addendum (RED without the HOME guard): with HOME unset,
+    /// events preparation refuses to build seat paths and leaves the pane on
+    /// the doorbell fallback — the pre-747e91ff fail-closed edge. No token
+    /// is minted, no events env lands, and the seat still spawns (callers
+    /// proceed after prepare either way).
+    #[test]
+    fn home_unset_skips_events_with_doorbell_fallback() {
+        let _g = crate::config::lock_env();
+        let state = crate::config::state_dir();
+        let prev_home = std::env::var_os("HOME");
+        unsafe { std::env::remove_var("HOME") };
+        let setup = test_setup(&state, "opencode", "proj", "HomePin", Some("ses-home-1"));
+        let cli = FakeMint::ok();
+        let mut pane_env = BTreeMap::new();
+        prepare_from_setup(&cli, &setup, &mut pane_env);
+        assert_eq!(cli.calls.get(), 0, "no token is minted without HOME");
+        assert!(
+            !pane_env.keys().any(|k| k == "OPENCODE_CONFIG_CONTENT"
+                || k == "MCP_EVENTS_CONFIG"
+                || k == "PI_MCP_EVENTS_CONFIG"
+                || k.starts_with("MCP_EVENTS_")
+                || k == "FLYWHEEL_MCP_PIN"),
+            "no events env rides the pane env without HOME: {pane_env:?}"
+        );
+        assert!(
+            !crate::events_tokens::token_path(&state, "proj", "HomePin").is_file(),
+            "no token file is minted without HOME"
+        );
+        match prev_home {
+            Some(v) => unsafe { std::env::set_var("HOME", v) },
+            None => unsafe { std::env::remove_var("HOME") },
+        }
     }
 
     #[test]

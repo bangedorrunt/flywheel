@@ -653,6 +653,112 @@ mod tests {
         }
     }
 
+    /// bd-0jaqn follow-up: an added seat relaunches and resumes from its
+    /// sidecar. cmd_add derives the setup, persists it, and records the
+    /// minted session — so relaunch/resume load instead of re-deriving a
+    /// legacy entry. Without the recorded session (main's add), opencode has
+    /// no id to reopen and the build fails.
+    #[test]
+    fn added_seat_relaunches_and_resumes_from_its_sidecar() {
+        let _g = crate::config::lock_env();
+        let state = crate::config::state_dir();
+        let (root, _override) = hermetic_launch_dirs("added");
+        let prev_home = std::env::var_os("HOME");
+        unsafe { std::env::set_var("HOME", root.join("home")) };
+        let _data = RestoreEnv::set("XDG_DATA_HOME", &root.join("data"));
+        let _url = RestoreEnv::set(
+            "TORON_MCP_URL",
+            std::path::Path::new("http://127.0.0.1:18080/mcp"),
+        );
+
+        // The add path derives a Spawn setup (plan argv + minted session) the
+        // way cmd_add does, and persists it before recording the row.
+        let edge = crate::seat_setup::gather_edge("opencode", &state);
+        let setup = crate::seat_setup::derive(&crate::seat_setup::SeatInputs {
+            project_slug: "seatproj".to_string(),
+            pin: "PinAdd".to_string(),
+            harness: "opencode".to_string(),
+            mode: crate::seat_setup::SeatMode::Spawn,
+            harness_session: Some("ses-add-1".to_string()),
+            env_model_pin: None,
+            mail_identity: Some("PinAdd".to_string()),
+            plan_args: vec!["--agent".to_string(), "build".to_string()],
+            has_peer_prime: true,
+            workspace: Some(crate::swarm_label("seatproj")),
+            edge,
+        })
+        .expect("add setup derives");
+        crate::seat_setup::persist(&state, &setup).expect("persist add setup");
+        let cfg = crate::config::Config {
+            workspace_root: Some(root.to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+        crate::cmd::spawn::record_added_seat(
+            &cfg,
+            "seatproj",
+            "flywheel-seatproj-oc1",
+            "block:added",
+            "opencode",
+            Some("PinAdd"),
+            crate::cmd::spawn::AddedSeatModel {
+                reg: None,
+                ask: None,
+                harness_session: setup.harness_session.as_deref(),
+            },
+        );
+
+        // Relaunch/resume resolve the slug off the stem and launch from the sidecar.
+        let (stem, seat) = crate::state::find_seat_by_pin("PinAdd").expect("added row");
+        assert_ne!(
+            stem, "seatproj",
+            "fixture must reproduce the stem/slug split"
+        );
+        let edge = crate::seat_setup::gather_edge("opencode", &state);
+        let loaded = crate::seat_setup::setup_for_pin(&state, &root, &stem, &seat, None, &edge)
+            .expect("relaunch loads the sidecar");
+        assert_eq!(loaded.project_slug, "seatproj");
+        assert_eq!(
+            loaded.harness_session.as_deref(),
+            Some("ses-add-1"),
+            "the recorded session rides the sidecar"
+        );
+        let build = resume_launch_build(&crate::config::Config::default(), &FakeMint, &loaded)
+            .expect("resume build");
+        assert!(
+            build.command.contains("ses-add-1"),
+            "the recorded session reopens: {}",
+            build.command
+        );
+        assert!(
+            build.command.contains("seatproj"),
+            "the slug rides the command, never the stem: {}",
+            build.command
+        );
+        let doc: serde_json::Value = serde_json::from_str(&build.env["OPENCODE_CONFIG_CONTENT"])
+            .expect("valid plugin config");
+        let options = &doc["plugins"].as_array().expect("plugins array")[0]["options"];
+        assert_eq!(
+            options["servers"]["toron"]["tokenFile"].as_str(),
+            Some(
+                crate::events_tokens::token_path(&state, "seatproj", "PinAdd")
+                    .to_str()
+                    .expect("utf8")
+            ),
+            "the token file is the seat's own"
+        );
+        for watch in options["watches"].as_array().expect("watches") {
+            assert!(
+                watch["arguments"]["project"].as_str() == Some("seatproj"),
+                "watches subscribe to the spawn-time project: {watch}"
+            );
+        }
+        match prev_home {
+            Some(v) => unsafe { std::env::set_var("HOME", v) },
+            None => unsafe { std::env::remove_var("HOME") },
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn resume_all_brings_back_only_seats_that_can_reopen() {
         let rows = [
