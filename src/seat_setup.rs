@@ -116,6 +116,102 @@ impl SeatSetup {
     }
 }
 
+/// bd-0jaqn gate 45: a harness launch argv that only a SeatSetup can build.
+/// The field is private, and the only constructors take `&SeatSetup` — so a
+/// harness-launch function that takes `SeatLaunch` cannot be called with
+/// hand-rolled argv. A bare `opencode` joins the shared background service
+/// and drops the seat's model pin and events plugin; this type makes that
+/// unrepresentable at every retyped launch site.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SeatLaunch(Vec<String>);
+
+impl SeatLaunch {
+    /// Fresh-spawn launch: the harness plan plus the private-server switch
+    /// and the freshly minted session.
+    pub(crate) fn spawn(setup: &SeatSetup) -> Self {
+        Self(setup.argv_launch.clone())
+    }
+
+    /// Relaunch/resume/recover launch: the private server plus the recorded
+    /// session id, never a fresh one.
+    pub(crate) fn resume(setup: &SeatSetup) -> Self {
+        Self(setup.argv_resume.clone())
+    }
+
+    pub(crate) fn into_argv(self) -> Vec<String> {
+        self.0
+    }
+
+    /// Test-only backdoor for the tests that must feed exact argv (the
+    /// poisoned-arg guard test, the taken-name retry tests). Production
+    /// code cannot call this (`#[cfg(test)]`); the gate holds everywhere
+    /// the compiler ships.
+    #[cfg(test)]
+    pub(crate) fn for_tests(argv: Vec<String>) -> Self {
+        Self(argv)
+    }
+}
+
+/// Fresh session id for a harness that picks its own (opencode, claude),
+/// `None` for harnesses without session ids. Same mint spawn uses.
+pub(crate) fn mint_session(harness: &str) -> Option<String> {
+    crate::cmd::spawn::fresh_session_id(harness)
+        .or_else(|| crate::captain_directory::capture_harness_session(harness))
+}
+
+/// Inputs for [`setup_for_spawn_plan`]: the profile plan plus the seat
+/// identity a compose/drain/hop path already resolved. A struct (not nine
+/// args) so the call sites stay readable.
+pub(crate) struct SpawnPlanInputs {
+    pub project_slug: String,
+    pub pin: String,
+    pub harness: String,
+    pub plan_args: Vec<String>,
+    pub env_model_pin: Option<String>,
+    pub mail_identity: Option<String>,
+    pub harness_session: Option<String>,
+    pub workspace: Option<String>,
+    pub persist_sidecar: bool,
+}
+/// Compose/crew-job launch (bd-0jaqn gate 45): derive a Spawn setup from a
+/// profile plan the caller already resolved, minting a fresh session and
+/// persisting the sidecar exactly like spawn does — the same construction,
+/// so relaunch/resume/recover find this seat later. This is the conversion
+/// for launch paths that predate SeatSetup (pane crew, spawn drain); they
+/// launched plan argv with no session, no plugin/card args and no sidecar.
+/// `has_peer_prime` is true: these paths dispatch missions out-of-band, so
+/// no prime rides argv (and `needs_in_arg_prime` is false today anyway).
+/// Fallback hops pass `persist_sidecar: false`: the pin keeps its primary
+/// setup, and a transient fallback must never overwrite it (a persisted
+/// fallback harness would make the next `setup_for_pin` refuse as mixed).
+pub(crate) fn setup_for_spawn_plan(inputs: SpawnPlanInputs) -> anyhow::Result<SeatSetup> {
+    let state_dir = crate::config::state_dir();
+    let edge = gather_edge(&inputs.harness, &state_dir);
+    let pin = inputs.pin.clone();
+    let harness_session = inputs
+        .harness_session
+        .or_else(|| mint_session(&inputs.harness));
+    let setup = derive(&SeatInputs {
+        project_slug: inputs.project_slug,
+        pin: pin.clone(),
+        harness: inputs.harness,
+        mode: SeatMode::Spawn,
+        harness_session,
+        env_model_pin: inputs.env_model_pin,
+        mail_identity: inputs.mail_identity,
+        plan_args: inputs.plan_args,
+        has_peer_prime: true,
+        workspace: inputs.workspace,
+        edge,
+    })?;
+    if inputs.persist_sidecar
+        && let Err(e) = persist(&state_dir, &setup)
+    {
+        eprintln!("flywheel: warn: cannot persist seat setup for {pin}: {e:#}");
+    }
+    Ok(setup)
+}
+
 /// Pure: assemble + validate + derive every launch value from inputs.
 /// Env reads, clock reads and disk reads are the caller's job ([`gather_edge`]
 /// and spawn's session mint); nothing here touches process state.
@@ -537,6 +633,60 @@ mod tests {
         ));
         std::fs::create_dir_all(&root).expect("tmp root");
         root
+    }
+
+    /// bd-01q9d via the gate-45 mechanism: a rebind/derived spawn plan keeps
+    /// the recorded session instead of minting a fresh one — the conversation
+    /// is context. Breaks if `setup_for_spawn_plan` drops the recorded id.
+    #[test]
+    fn spawn_plan_keeps_the_recorded_session() {
+        let setup = setup_for_spawn_plan(SpawnPlanInputs {
+            project_slug: "seatproj".to_string(),
+            pin: "PinS".to_string(),
+            harness: "opencode".to_string(),
+            plan_args: vec!["--standalone".to_string()],
+            env_model_pin: None,
+            mail_identity: Some("PinS".to_string()),
+            harness_session: Some("ses-old-123".to_string()),
+            workspace: None,
+            persist_sidecar: false,
+        })
+        .expect("derive");
+        for (name, argv) in [
+            ("launch", &setup.argv_launch),
+            ("resume", &setup.argv_resume),
+        ] {
+            assert!(
+                argv.windows(2)
+                    .any(|w| w[0] == "--session" && w[1] == "ses-old-123"),
+                "{name} argv must reopen the recorded session: {argv:?}"
+            );
+        }
+    }
+
+    /// bd-0jaqn gate 45: the compiler gate. SeatLaunch builds only from a
+    /// setup (private field, no other constructor): spawn carries the plan
+    /// argv, resume carries the recorded-session argv, both private-server
+    /// first. There is no way to spell a bare launch through this type.
+    #[test]
+    fn seat_launch_builds_only_from_a_setup() {
+        let dir = tmp_root("seat-launch");
+        let setup = derive(&spawn_inputs(&dir, "ses-b-1")).expect("derive");
+        assert_eq!(SeatLaunch::spawn(&setup).into_argv(), setup.argv_launch);
+        assert_eq!(SeatLaunch::resume(&setup).into_argv(), setup.argv_resume);
+        assert_eq!(
+            setup.argv_launch.first().map(String::as_str),
+            Some("--standalone"),
+            "spawn launches a private server: {:?}",
+            setup.argv_launch
+        );
+        assert_eq!(
+            setup.argv_resume.first().map(String::as_str),
+            Some("--standalone"),
+            "resume relaunches a private server: {:?}",
+            setup.argv_resume
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// bd-0jaqn: one value. Spawn-mode and resume-mode derivation from the

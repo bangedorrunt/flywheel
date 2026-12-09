@@ -178,3 +178,54 @@ registry stem survives only where the registry file is the namespace.
   fail-closed edge (warn + doorbell fallback, no mint) in the effectful
   interpreter; gather/derive stay pure and total (needle:
   `home_unset_skips_events_with_doorbell_fallback`).
+
+## Gate-45 follow-up: harness-launch inventory (SeatLaunch gate)
+
+Compiler gate: `SeatLaunch` (seat_setup.rs) has a private field and only
+`spawn(&SeatSetup)` / `resume(&SeatSetup)` constructors, so a launch
+function that takes it cannot be called with hand-rolled argv. Retyped
+(seats only): `start_agent_with_retry`, `start_agent_with_retry_profile`,
+`start_agent_with_retry_dyn_profile`, `rex_env_command`,
+`prepare_rex_launch_command`, `rex_launch_script_contents`
+(test-only backdoor: `SeatLaunch::for_tests`, `#[cfg(test)]` — prod cannot
+call it). Raw non-seat twins: `rex_command_raw`,
+`prepare_rex_command_raw`, `rex_script_contents_raw`.
+
+Converted (each launches from a setup now):
+- `cmd_recover` (main.rs): `setup_for_pin` + `SeatLaunch::resume`, rex
+  via `resume_launch_build` + `pane_run`, hc via
+  `start_agent_with_retry_dyn_profile` (needle:
+  `recover_respawn_reopens_the_recorded_session_on_a_private_server`).
+- `crew-control relaunch` hc (crew.rs): `setup_for_pin` + `SeatLaunch::resume`.
+- `respawn_binding` hc + rex (internal.rs): recorded seat resumes via
+  `setup_for_pin`; rebind derives a transient setup for the new harness
+  (recorded session carries over, never persisted over the primary);
+  unregistered seat derives transiently, never persisted.
+- Pane-crew compose hc + rex (pane.rs `spawn_crew_into`,
+  `spawn_crew_into_rex`): `setup_for_spawn_plan` (fresh session minted +
+  sidecar persisted) + `SeatLaunch::spawn`; rate-limit fallback derives
+  transiently (persist=false: the pin keeps its primary setup).
+- Spawn-drain jobs hc + rex (pane.rs `launch_spawn_job_hc/rex`): same
+  pattern via `setup_for_spawn_plan`.
+- Env-pin hop rex (envpin_hop.rs): transient setup for the next harness.
+  The hc arm stays a direct split+`agent_start`: a pane's env is fixed at
+  split, so the pin rides the split env there by design.
+- Tests pass exact argv via `SeatLaunch::for_tests` (poisoned-arg guard,
+  taken-name retry, rex command rendering, spill tests).
+- Needles restated for the new spelling:
+  `every_launch_path_assembles_argv_from_one_place` accepts
+  `setup.argv_launch` or `SeatLaunch::spawn|resume(&setup)`;
+  bd-k56p6 M1 breaks the `SeatLaunch::spawn(&setup)` constructor.
+
+Listed with reason (not seats, stay off the gate):
+- Profile/squad try-outs (profile.rs, squad.rs): direct backend
+  `agent_start` for one-shot dry runs, never registered.
+- Headless runs (headless.rs `Command::new("pi")`): no pane, no seat.
+- Opencode API probe (harness_api.rs `Command::new("opencode")`): reads
+  the session/model, never launches a seat.
+- Burst shell probe (burst.rs): `prepare_rex_command_raw` with `sh -c`,
+  a shell probe, never a harness.
+- Peer/boot primes (spawn.rs `pane_run(&prev, &prime)`,
+  `pane_run(&pane_id, &peer_args[0])`): prompt text into a live seat pane,
+  not launches. Recipe fallback (`try_recipe_launch*`): transport inside
+  the retry loop, fed the SeatLaunch argv by its callers.

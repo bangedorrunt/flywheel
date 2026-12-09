@@ -827,26 +827,41 @@ const REX_MAX_INLINE_CMD_BYTES: usize = 768;
 
 /// Render a self-deleting POSIX wrapper script for long Rex launch commands
 /// that would exceed macOS termios `MAX_CANON` (1024 B) if typed inline.
+/// Non-seat script body for [`prepare_rex_command_raw`].
 #[must_use]
-pub(crate) fn rex_launch_script_contents(
+pub(crate) fn rex_script_contents_raw(
     env: &BTreeMap<String, String>,
     kind: &str,
     args: &[String],
 ) -> String {
-    let inner = rex_env_command(env, kind, args);
+    let inner = rex_command_raw(env, kind, args);
     format!("#!/bin/sh\nrm -f \"$0\"\nexec {inner}\n")
 }
 
 /// Prepare a Rex pane launch command, spilling to `<state_dir>/launch/<key>.sh`
 /// when the inline `env ...` command exceeds `REX_MAX_INLINE_CMD_BYTES`.
+/// Seat-gated: `kind` here is always a seat harness launched from a setup.
 pub(crate) fn prepare_rex_launch_command(
+    state_dir: &std::path::Path,
+    seat_key: &str,
+    env: &BTreeMap<String, String>,
+    kind: &str,
+    launch: crate::seat_setup::SeatLaunch,
+) -> Result<String> {
+    prepare_rex_command_raw(state_dir, seat_key, env, kind, &launch.into_argv())
+}
+
+/// Non-seat escape hatch (bd-0jaqn gate 45 inventory): shell probes such as
+/// the burst runner launch `sh -c ...`, not a harness, so they cannot build
+/// a SeatLaunch. Same spill logic, raw argv, never a seat.
+pub(crate) fn prepare_rex_command_raw(
     state_dir: &std::path::Path,
     seat_key: &str,
     env: &BTreeMap<String, String>,
     kind: &str,
     args: &[String],
 ) -> Result<String> {
-    let inline = rex_env_command(env, kind, args);
+    let inline = rex_command_raw(env, kind, args);
     if inline.len() <= REX_MAX_INLINE_CMD_BYTES {
         return Ok(inline);
     }
@@ -869,7 +884,7 @@ pub(crate) fn prepare_rex_launch_command(
         .map(|d| d.as_nanos())
         .unwrap_or(0);
     let script_path = launch_dir.join(format!("{safe}-{suffix}.sh"));
-    let body = rex_launch_script_contents(env, kind, args);
+    let body = rex_script_contents_raw(env, kind, args);
     std::fs::write(&script_path, body)
         .with_context(|| format!("write rex launch script {}", script_path.display()))?;
     #[cfg(unix)]
@@ -889,6 +904,16 @@ pub(crate) fn prepare_rex_launch_command(
 /// integration env belongs to the hc plane and is dropped — a rex pane
 /// must not chase an hc socket. Pure so the contract is testable.
 pub(crate) fn rex_env_command(
+    env: &BTreeMap<String, String>,
+    kind: &str,
+    launch: crate::seat_setup::SeatLaunch,
+) -> String {
+    rex_command_raw(env, kind, &launch.into_argv())
+}
+
+/// Non-seat command renderer for [`prepare_rex_command_raw`]: shell probes
+/// (`sh -c ...`), never a harness launch.
+pub(crate) fn rex_command_raw(
     env: &BTreeMap<String, String>,
     kind: &str,
     args: &[String],
@@ -1225,12 +1250,17 @@ fn spawn_crew_into_rex(
                 })
                 .cloned();
             let mail_identity = crate::pinned_mail_identity(cfg, project, &name, harness);
-            let (agent_pane_id, name, model_pin) = if let Some(e) = existing {
+            let (agent_pane_id, name, model_pin, minted_session) = if let Some(e) = existing {
                 eprintln!(
                     "  crew {}: reusing {} ({}) @{}",
                     label, name, e.pane_id, role
                 );
-                (e.pane_id.clone(), name.clone(), e.model_pin.clone())
+                (
+                    e.pane_id.clone(),
+                    name.clone(),
+                    e.model_pin.clone(),
+                    e.harness_session.clone(),
+                )
             } else {
                 let (agent_args, model_pin, env_model_pin): (
                     Vec<String>,
@@ -1278,7 +1308,26 @@ fn spawn_crew_into_rex(
                     }
                 };
                 wait_rex_shell_ready(backend, &pane_id, &name, &pane_id, Duration::from_secs(15))?;
-                let command = rex_env_command(&pane_env, harness, &agent_args);
+                // bd-0jaqn gate 45: crew seats launch from a setup like
+                // every other seat (fresh session minted + sidecar
+                // persisted), never bare plan argv.
+                let setup =
+                    crate::seat_setup::setup_for_spawn_plan(crate::seat_setup::SpawnPlanInputs {
+                        project_slug: project.to_string(),
+                        pin: mail_identity.as_deref().unwrap_or(&name).to_string(),
+                        harness: harness.to_string(),
+                        plan_args: agent_args,
+                        env_model_pin,
+                        mail_identity: mail_identity.clone(),
+                        harness_session: None,
+                        workspace: Some(label.to_string()),
+                        persist_sidecar: true,
+                    })?;
+                let command = rex_env_command(
+                    &pane_env,
+                    harness,
+                    crate::seat_setup::SeatLaunch::spawn(&setup),
+                );
                 backend
                     .pane_run(&pane_id, &command)
                     .map_err(|e| anyhow!("pane crew: rex run for {name} ({pane_id}): {e:#}"))?;
@@ -1305,7 +1354,12 @@ fn spawn_crew_into_rex(
                         "flywheel: crew {name} readiness wait failed (dispatching anyway): {e}"
                     );
                 }
-                (pane_id, name.clone(), model_pin)
+                (
+                    pane_id,
+                    name.clone(),
+                    model_pin,
+                    setup.harness_session.clone(),
+                )
             };
             prev = Some(agent_pane_id.clone());
             let incarnation = next_incarnation(&registry, &name);
@@ -1323,7 +1377,7 @@ fn spawn_crew_into_rex(
                 mail_identity,
                 skills_injected: false,
                 incarnation,
-                harness_session: None,
+                harness_session: minted_session,
             });
             eprintln!("  crew {}: {} ({}) @{}", label, name, agent_pane_id, role);
             if let Some(live) = live_known.as_mut() {
@@ -1498,12 +1552,17 @@ fn spawn_crew_into(
                 })
                 .cloned();
             let mail_identity = crate::pinned_mail_identity(cfg, project, &name, harness);
-            let (agent_pane_id, name, model_pin) = if let Some(e) = existing {
+            let (agent_pane_id, name, model_pin, minted_session) = if let Some(e) = existing {
                 eprintln!(
                     "  crew {}: reusing {} ({}) @{}",
                     label, name, e.pane_id, role
                 );
-                (e.pane_id.clone(), name.clone(), e.model_pin.clone())
+                (
+                    e.pane_id.clone(),
+                    name.clone(),
+                    e.model_pin.clone(),
+                    e.harness_session.clone(),
+                )
             } else {
                 let (agent_args, model_pin, env_model_pin): (
                     Vec<String>,
@@ -1562,64 +1621,101 @@ fn spawn_crew_into(
                 if !crate::hc::wait_shell_prompt(c, &pane_id, Duration::from_secs(15)) {
                     return Err(shell_gate_refusal(&name, &pane_id));
                 }
-                let agent =
-                    match crate::start_agent_with_retry(c, &name, harness, &pane_id, &agent_args) {
-                        Ok(a) => a,
-                        Err(e) => {
-                            let route = registry_fallback_route(
-                                &e.to_string(),
-                                &profile.model,
-                                harness,
-                                || match ModelRegistry::load_routing() {
-                                    Ok(registry) => Some(registry),
-                                    Err(err) => {
-                                        eprintln!(
-                                            "pane crew: model registry unreadable \
+                // bd-0jaqn gate 45: crew seats launch from a setup like
+                // every other seat (fresh session minted + sidecar
+                // persisted), never bare plan argv.
+                let setup =
+                    crate::seat_setup::setup_for_spawn_plan(crate::seat_setup::SpawnPlanInputs {
+                        project_slug: project.to_string(),
+                        pin: mail_identity.as_deref().unwrap_or(&name).to_string(),
+                        harness: harness.to_string(),
+                        plan_args: agent_args,
+                        env_model_pin,
+                        mail_identity: mail_identity.clone(),
+                        harness_session: None,
+                        workspace: Some(label.to_string()),
+                        persist_sidecar: true,
+                    })?;
+                let agent = match crate::start_agent_with_retry(
+                    c,
+                    &name,
+                    harness,
+                    &pane_id,
+                    crate::seat_setup::SeatLaunch::spawn(&setup),
+                ) {
+                    Ok(a) => a,
+                    Err(e) => {
+                        let route = registry_fallback_route(
+                            &e.to_string(),
+                            &profile.model,
+                            harness,
+                            || match ModelRegistry::load_routing() {
+                                Ok(registry) => Some(registry),
+                                Err(err) => {
+                                    eprintln!(
+                                        "pane crew: model registry unreadable \
                                              — no rate-limit fallback: {err:#}"
-                                        );
-                                        None
-                                    }
-                                },
-                            );
-                            let Some(route) = route else { return Err(e) };
-                            let fallback_args = crate::interactive_pane_args(
-                                &route.harness,
-                                &route.model,
-                                (!profile.effort.is_empty()).then_some(profile.effort.as_str()),
-                            )
-                            .map_err(|why| {
-                                anyhow!(
-                                    "pane crew: @{role} rate-limited on {} and the fallback {} \
+                                    );
+                                    None
+                                }
+                            },
+                        );
+                        let Some(route) = route else { return Err(e) };
+                        let fallback_args = crate::interactive_pane_args(
+                            &route.harness,
+                            &route.model,
+                            (!profile.effort.is_empty()).then_some(profile.effort.as_str()),
+                        )
+                        .map_err(|why| {
+                            anyhow!(
+                                "pane crew: @{role} rate-limited on {} and the fallback {} \
                                      cannot be delivered into this pane: {why:#} (original \
                                      failure: {e:#})",
-                                    profile.model,
-                                    route.model_id
-                                )
-                            })?;
-                            let intent = model_fallback_intent(
-                                project,
+                                profile.model,
+                                route.model_id
+                            )
+                        })?;
+                        let intent = model_fallback_intent(
+                            project,
+                            &name,
+                            role,
+                            &profile.model,
+                            harness,
+                            &route,
+                            e.to_string(),
+                        );
+                        eprintln!(
+                            "pane crew: @{role} rate-limited on {} — registry fallback {}",
+                            profile.model, route.model_id
+                        );
+                        // Rate-limit fallback: same seat, new harness — a
+                        // transient setup (never persisted: the pin keeps
+                        // its primary setup, or the next setup_for_pin
+                        // refuses as mixed).
+                        let fallback_setup = crate::seat_setup::setup_for_spawn_plan(
+                            crate::seat_setup::SpawnPlanInputs {
+                                project_slug: project.to_string(),
+                                pin: mail_identity.as_deref().unwrap_or(&name).to_string(),
+                                harness: route.harness.clone(),
+                                plan_args: fallback_args,
+                                env_model_pin: None,
+                                mail_identity: mail_identity.clone(),
+                                harness_session: None,
+                                workspace: Some(label.to_string()),
+                                persist_sidecar: false,
+                            },
+                        )?;
+                        crate::agent_ref::commit_rebind(project, intent, |_| {
+                            crate::start_agent_with_retry(
+                                c,
                                 &name,
-                                role,
-                                &profile.model,
-                                harness,
-                                &route,
-                                e.to_string(),
-                            );
-                            eprintln!(
-                                "pane crew: @{role} rate-limited on {} — registry fallback {}",
-                                profile.model, route.model_id
-                            );
-                            crate::agent_ref::commit_rebind(project, intent, |_| {
-                                crate::start_agent_with_retry(
-                                    c,
-                                    &name,
-                                    &route.harness,
-                                    &pane_id,
-                                    &fallback_args,
-                                )
-                            })?
-                        }
-                    };
+                                &route.harness,
+                                &pane_id,
+                                crate::seat_setup::SeatLaunch::spawn(&fallback_setup),
+                            )
+                        })?
+                    }
+                };
                 crate::bind_pane_mail_identity(
                     cfg,
                     project,
@@ -1632,7 +1728,12 @@ fn spawn_crew_into(
                         "flywheel: crew {name} readiness wait failed (dispatching anyway): {e}"
                     );
                 }
-                (agent.pane_id.clone(), name.clone(), model_pin)
+                (
+                    agent.pane_id.clone(),
+                    name.clone(),
+                    model_pin,
+                    setup.harness_session.clone(),
+                )
             };
             prev = Some(agent_pane_id.clone());
             let incarnation = next_incarnation(&registry, &name);
@@ -1650,7 +1751,7 @@ fn spawn_crew_into(
                 mail_identity,
                 skills_injected: false,
                 incarnation,
-                harness_session: None,
+                harness_session: minted_session,
             });
             eprintln!("  crew {}: {} ({}) @{}", label, name, agent_pane_id, role);
             if let Some(live) = live_known.as_mut() {
@@ -3246,7 +3347,19 @@ fn launch_spawn_job_hc(
             &name,
             &plan.harness,
             &split.pane_id,
-            &plan.args,
+            crate::seat_setup::SeatLaunch::spawn(&crate::seat_setup::setup_for_spawn_plan(
+                crate::seat_setup::SpawnPlanInputs {
+                    project_slug: project.to_string(),
+                    pin: mail_identity.as_deref().unwrap_or(&name).to_string(),
+                    harness: plan.harness.clone(),
+                    plan_args: plan.args.clone(),
+                    env_model_pin: plan.env_model_pin.clone(),
+                    mail_identity: mail_identity.clone(),
+                    harness_session: None,
+                    workspace: None,
+                    persist_sidecar: true,
+                },
+            )?),
         ) {
             Ok(a) => a,
             Err(e) => {
@@ -3308,7 +3421,21 @@ fn launch_spawn_job_hc(
                         &name,
                         &route.harness,
                         &split.pane_id,
-                        &fallback_args,
+                        crate::seat_setup::SeatLaunch::spawn(
+                            &crate::seat_setup::setup_for_spawn_plan(
+                                crate::seat_setup::SpawnPlanInputs {
+                                    project_slug: project.to_string(),
+                                    pin: mail_identity.as_deref().unwrap_or(&name).to_string(),
+                                    harness: route.harness.clone(),
+                                    plan_args: fallback_args,
+                                    env_model_pin: None,
+                                    mail_identity: mail_identity.clone(),
+                                    harness_session: None,
+                                    workspace: None,
+                                    persist_sidecar: false,
+                                },
+                            )?,
+                        ),
                     )
                 })?
             }
@@ -3407,7 +3534,23 @@ fn launch_spawn_job_rex(
             &split.pane_id,
             Duration::from_secs(15),
         )?;
-        let command = rex_env_command(&pane_env, &plan.harness, &plan.args);
+        let command = rex_env_command(
+            &pane_env,
+            &plan.harness,
+            crate::seat_setup::SeatLaunch::spawn(&crate::seat_setup::setup_for_spawn_plan(
+                crate::seat_setup::SpawnPlanInputs {
+                    project_slug: project.to_string(),
+                    pin: mail_identity.as_deref().unwrap_or(&name).to_string(),
+                    harness: plan.harness.clone(),
+                    plan_args: plan.args.clone(),
+                    env_model_pin: plan.env_model_pin.clone(),
+                    mail_identity: mail_identity.clone(),
+                    harness_session: None,
+                    workspace: None,
+                    persist_sidecar: true,
+                },
+            )?),
+        );
         backend
             .pane_run(&split.pane_id, &command)
             .map_err(|e| anyhow!("spawn drain: rex run for {name} ({}): {e:#}", split.pane_id))?;
@@ -4007,16 +4150,26 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let mut short_env = BTreeMap::new();
         short_env.insert("AGENT_NAME".to_string(), "DustyHollow".to_string());
-        let short_cmd =
-            prepare_rex_launch_command(dir.path(), "DustyHollow", &short_env, "claude", &[])
-                .expect("short cmd");
+        let short_cmd = prepare_rex_launch_command(
+            dir.path(),
+            "DustyHollow",
+            &short_env,
+            "claude",
+            crate::seat_setup::SeatLaunch::for_tests(vec![]),
+        )
+        .expect("short cmd");
         assert!(!short_cmd.starts_with("sh "), "{short_cmd}");
 
         let mut long_env = short_env;
         long_env.insert("PATH".to_string(), "/usr/bin:".repeat(120));
-        let spilled =
-            prepare_rex_launch_command(dir.path(), "DustyHollow", &long_env, "claude", &[])
-                .expect("spilled cmd");
+        let spilled = prepare_rex_launch_command(
+            dir.path(),
+            "DustyHollow",
+            &long_env,
+            "claude",
+            crate::seat_setup::SeatLaunch::for_tests(vec![]),
+        )
+        .expect("spilled cmd");
         assert!(spilled.starts_with("sh "), "{spilled}");
         let script_path = spilled.strip_prefix("sh ").unwrap().trim_matches('\'');
         let body = std::fs::read_to_string(script_path).expect("script written");
@@ -6680,7 +6833,11 @@ steps:
         let hc_command: Vec<String> = std::iter::once("pi".to_string())
             .chain(args.iter().cloned())
             .collect();
-        let rex = rex_env_command(&pane_env, "pi", &args);
+        let rex = rex_env_command(
+            &pane_env,
+            "pi",
+            crate::seat_setup::SeatLaunch::for_tests(args.clone()),
+        );
         // Transport differs (rex prefixes `env K=V`); the COMMAND must not.
         let rex_tail: Vec<&str> = rex.split_whitespace().skip_while(|t| *t != "pi").collect();
         assert_eq!(
@@ -6706,7 +6863,11 @@ steps:
             !oc_args.iter().any(|a| a.contains("glm-5.3")),
             "an env-delivered model must not also ride argv: {oc_args:?}"
         );
-        let oc_rex = rex_env_command(&pane_env, "opencode", &oc_args);
+        let oc_rex = rex_env_command(
+            &pane_env,
+            "opencode",
+            crate::seat_setup::SeatLaunch::for_tests(oc_args.clone()),
+        );
         let oc_tail: Vec<&str> = oc_rex
             .split_whitespace()
             .skip_while(|t| *t != "opencode")
@@ -7224,7 +7385,14 @@ mod rex_door_tests {
         .into_iter()
         .collect();
         assert_eq!(
-            rex_env_command(&env, "opencode", &["--model".to_string(), "x".to_string()]),
+            rex_env_command(
+                &env,
+                "opencode",
+                crate::seat_setup::SeatLaunch::for_tests(vec![
+                    "--model".to_string(),
+                    "x".to_string()
+                ])
+            ),
             "env AGENT_NAME=Pin NOTE='a b' opencode --model x"
         );
     }
@@ -7241,14 +7409,25 @@ mod rex_door_tests {
         .into_iter()
         .collect();
         assert_eq!(
-            rex_env_command(&env, "opencode", &[]),
+            rex_env_command(
+                &env,
+                "opencode",
+                crate::seat_setup::SeatLaunch::for_tests(vec![])
+            ),
             "env AGENT_NAME=Pin PATH=/tmp/mise/bin:/usr/bin opencode"
         );
     }
 
     #[test]
     fn env_command_without_env_runs_kind_directly() {
-        assert_eq!(rex_env_command(&BTreeMap::new(), "pi", &[]), "pi");
+        assert_eq!(
+            rex_env_command(
+                &BTreeMap::new(),
+                "pi",
+                crate::seat_setup::SeatLaunch::for_tests(vec![])
+            ),
+            "pi"
+        );
     }
 
     #[test]

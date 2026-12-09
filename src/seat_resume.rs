@@ -220,7 +220,11 @@ pub(crate) fn resume_launch_build<C: crate::events_tokens::TokenCli>(
     )?;
     let now_us = chrono::Utc::now().timestamp_micros();
     crate::cmd::spawn::prepare_seat_events(cli, &setup.spec(), now_us, &mut env);
-    let command = crate::pane::rex_env_command(&env, &setup.harness, &setup.argv_resume);
+    let command = crate::pane::rex_env_command(
+        &env,
+        &setup.harness,
+        crate::seat_setup::SeatLaunch::resume(setup),
+    );
     Ok(ResumeBuild { command, env })
 }
 

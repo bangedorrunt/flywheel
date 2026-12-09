@@ -599,7 +599,7 @@ pub(crate) fn cmd_add_rex(
                 identity,
                 &pane_env,
                 &kind,
-                &setup.argv_launch,
+                crate::seat_setup::SeatLaunch::spawn(&setup),
             )?;
             if let Err(e) = backend.pane_run(&prev, &command) {
                 bail!("add {name}: rex run failed on {prev}: {e:#}");
@@ -952,7 +952,6 @@ pub(crate) fn cmd_add(cfg: &Config, project: &str, opts: AddOpts) -> Result<()> 
                 let now_us = chrono::Utc::now().timestamp_micros();
                 crate::cmd::spawn::prepare_seat_events(&cli, &setup.spec(), now_us, &mut pane_env);
             }
-            let add_args: Vec<String> = setup.argv_launch.clone();
             let p = crate::hc::pane_split(
                 &c,
                 &prev,
@@ -968,12 +967,18 @@ pub(crate) fn cmd_add(cfg: &Config, project: &str, opts: AddOpts) -> Result<()> 
                      within 15s — the launch command may be mangled by the booting shell"
                 );
             }
-            let agent = crate::start_agent_with_retry(&mut c, &name, &kind, &prev, &add_args)
-                .with_context(|| {
-                    format!(
-                        "add {name}: pane {prev} left behind — close it with `hc terminal close {prev}`"
-                    )
-                })?;
+            let agent = crate::start_agent_with_retry(
+                &mut c,
+                &name,
+                &kind,
+                &prev,
+                crate::seat_setup::SeatLaunch::spawn(&setup),
+            )
+            .with_context(|| {
+                format!(
+                    "add {name}: pane {prev} left behind — close it with `hc terminal close {prev}`"
+                )
+            })?;
             let foreground =
                 crate::hc::wait_agent_foreground(&c, &prev, &kind, &name, Duration::from_secs(15));
             if !foreground {
@@ -3391,7 +3396,7 @@ projects available: {}",
                 &name,
                 &kind,
                 &pane_id,
-                &agent_args,
+                crate::seat_setup::SeatLaunch::spawn(&setup),
                 LaunchCtx {
                     profile_name: item.profile.as_deref(),
                     project: Some(project),
@@ -4349,7 +4354,11 @@ pub(crate) fn cmd_spawn_rex(
             )?;
             crate::cmd::spawn::prepare_seat_events(&cli, &setup.spec(), now_us, &mut pane_env);
             let cwd = utf8_path(&dir, "workspace dir")?;
-            let command = crate::pane::rex_env_command(&pane_env, &kind, &setup.argv_launch);
+            let command = crate::pane::rex_env_command(
+                &pane_env,
+                &kind,
+                crate::seat_setup::SeatLaunch::spawn(&setup),
+            );
             let pane_id = if first {
                 toron_plane::backend::superlogical::create_agent_block(
                     &ws.workspace_id,
@@ -6291,9 +6300,13 @@ mod internal_respawn_tests {
             started[0].2, "wA:p2",
             "agent starts on the fresh split pane"
         );
+        // bd-0jaqn gate 45: no launch path is bare anymore — even an
+        // unprofiled seat launches from a setup (private server + session),
+        // never an empty argv that joins the shared background service.
         assert!(
-            started[0].3.is_empty(),
-            "unprofiled agent has no registry profile → unchanged empty argv"
+            started[0].3.iter().any(|a| a == "--standalone"),
+            "a private server, never the shared one: {:?}",
+            started[0].3
         );
     }
 
@@ -6758,8 +6771,10 @@ mod launch_args_tests {
                 "{name} must derive its setup instead of assembling argv"
             );
             assert!(
-                body.contains("setup.argv_launch"),
-                "{name} must launch from the setup argv, not the raw plan"
+                body.contains("setup.argv_launch")
+                    || body.contains("SeatLaunch::spawn(&setup)")
+                    || body.contains("SeatLaunch::resume(&setup)"),
+                "{name} must launch from the setup argv (a SeatLaunch only a setup can build), not the raw plan"
             );
             assert!(
                 !body.contains("harness_launch_args("),
@@ -7520,7 +7535,7 @@ mod taken_name_recovery_tests {
             "flywheel-demo-oc",
             "opencode",
             "wA:p1",
-            &[],
+            crate::seat_setup::SeatLaunch::for_tests(vec![]),
             LaunchCtx::default(),
         )
         .expect("recover's respawn must free its own stale binding and restart");
@@ -7548,7 +7563,7 @@ mod taken_name_recovery_tests {
             "flywheel-demo-oc",
             "opencode",
             "wA:p1",
-            &[],
+            crate::seat_setup::SeatLaunch::for_tests(vec![]),
             LaunchCtx::default(),
         )
         .expect_err("a foreign holder is a refusal, not a retry");

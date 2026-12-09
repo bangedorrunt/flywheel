@@ -1112,23 +1112,20 @@ pub(crate) fn respawn_binding(
         }
         pane
     };
-    // bd-01q9d: read the seat's recorded session BEFORE building argv. A
-    // respawn keeps the opencode conversation by default; a fresh one is an
-    // explicit choice, not the side effect of a patch.
+    // bd-01q9d: read the seat's recorded session BEFORE building the launch.
+    // A respawn keeps the opencode conversation by default; a fresh one is an
+    // explicit choice, not the side effect of a patch. bd-0jaqn gate 45: every
+    // arm launches from a setup, never bare argv — a recorded seat resumes
+    // its setup, a rebind derives a transient setup for the new harness (the
+    // recorded setup names the old harness), an unregistered seat derives
+    // transiently and never persists. Lazy: when split_for_binding already
+    // launched (rex env-pin arm), no second setup is derived and no second
+    // session is minted.
     let recorded = project_dir_str(cfg, project).ok().and_then(|key| {
         state::load_spawn_registry(&key)
             .into_iter()
             .find(|e| e.name == name)
     });
-    let args = match to {
-        Some(want) => crate::cmd::swarm::respawn_args_with_session(
-            want.harness.as_str(),
-            binding_args(want).0,
-            recorded.as_ref().and_then(|e| e.harness_session.as_deref()),
-        ),
-        None => respawn_launch_args(cfg, project, name, kind),
-    };
-    let profile = recorded.and_then(|e| e.profile);
     let fresh = if launched {
         backend
             .agent_list()?
@@ -1136,12 +1133,68 @@ pub(crate) fn respawn_binding(
             .find(|a| a.pane_id == new_pane)
             .ok_or_else(|| anyhow!("rex seat relaunch on {new_pane} did not register an agent"))?
     } else {
+        let (launch, profile): (crate::seat_setup::SeatLaunch, Option<String>) = match to {
+            None => match recorded {
+                Some(entry) => {
+                    let profile = entry.profile.clone();
+                    let setup = crate::seat_setup::setup_for_pin(
+                        &crate::config::state_dir(),
+                        &crate::state::effective_registry_root(),
+                        &crate::state::spawn_registry_key(project),
+                        &entry,
+                        Some(project),
+                        &crate::seat_setup::gather_edge(kind, &crate::config::state_dir()),
+                    )?;
+                    (crate::seat_setup::SeatLaunch::resume(&setup), profile)
+                }
+                None => {
+                    let plan_args = respawn_launch_args(cfg, project, name, kind);
+                    let setup = crate::seat_setup::setup_for_spawn_plan(
+                        crate::seat_setup::SpawnPlanInputs {
+                            project_slug: project.to_string(),
+                            pin: name.to_string(),
+                            harness: kind.to_string(),
+                            plan_args,
+                            env_model_pin: None,
+                            mail_identity: None,
+                            harness_session: None,
+                            workspace: None,
+                            persist_sidecar: false,
+                        },
+                    )?;
+                    (crate::seat_setup::SeatLaunch::spawn(&setup), None)
+                }
+            },
+            Some(want) => {
+                let (plan_args, env_pin) = binding_args(want);
+                let pin = recorded
+                    .as_ref()
+                    .and_then(|e| e.mail_identity.clone())
+                    .unwrap_or_else(|| name.to_string());
+                let identity = recorded.as_ref().and_then(|e| e.mail_identity.clone());
+                let session = recorded.as_ref().and_then(|e| e.harness_session.clone());
+                let persist = recorded.is_some();
+                let setup =
+                    crate::seat_setup::setup_for_spawn_plan(crate::seat_setup::SpawnPlanInputs {
+                        project_slug: project.to_string(),
+                        pin,
+                        harness: want.harness.to_string(),
+                        plan_args,
+                        env_model_pin: env_pin,
+                        mail_identity: identity,
+                        harness_session: session,
+                        workspace: None,
+                        persist_sidecar: persist,
+                    })?;
+                (crate::seat_setup::SeatLaunch::spawn(&setup), None)
+            }
+        };
         start_agent_with_retry_dyn_profile(
             backend,
             name,
             kind,
             &new_pane,
-            &args,
+            launch,
             LaunchCtx {
                 profile_name: profile.as_deref(),
                 project: Some(project),
@@ -1268,7 +1321,29 @@ fn split_for_binding(
         &pane.pane_id,
         std::time::Duration::from_secs(15),
     )?;
-    let command = crate::pane::rex_env_command(&env, want.harness.as_str(), &args);
+    // bd-0jaqn gate 45: the rebind launch rides a transient setup for the
+    // new harness (the recorded setup names the old harness). The recorded
+    // session carries over, same as the hc respawn arm above.
+    let session = crate::state::load_spawn_registry(project)
+        .into_iter()
+        .find(|e| e.name == name)
+        .and_then(|e| e.harness_session);
+    let setup = crate::seat_setup::setup_for_spawn_plan(crate::seat_setup::SpawnPlanInputs {
+        project_slug: project.to_string(),
+        pin: identity.as_deref().unwrap_or(name).to_string(),
+        harness: want.harness.to_string(),
+        plan_args: args,
+        env_model_pin: env_pin,
+        mail_identity: identity.clone(),
+        harness_session: session,
+        workspace: None,
+        persist_sidecar: false,
+    })?;
+    let command = crate::pane::rex_env_command(
+        &env,
+        want.harness.as_str(),
+        crate::seat_setup::SeatLaunch::spawn(&setup),
+    );
     if let Err(e) = backend.pane_run(&pane.pane_id, &command) {
         let _ = backend.pane_close(&pane.pane_id);
         return Err(anyhow!("rex seat relaunch run on {}: {e}", pane.pane_id));

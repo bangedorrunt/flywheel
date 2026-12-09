@@ -619,8 +619,18 @@ fn cmd_crew_control(cfg: &Config, project: &str, pin: &str, verb: &ControlVerbCm
                 .get(profile)
                 .ok_or_else(|| anyhow!("unknown profile '{profile}' (flywheel profile list)"))?;
             let kind = old.harness.clone().unwrap_or_else(|| p.harness.clone());
+            // bd-0jaqn gate 45: relaunch from the seat's recorded setup
+            // (private server + recorded session + plugin/card args),
+            // never bare profile argv. Legacy seats derive + persist.
+            let setup = crate::seat_setup::setup_for_pin(
+                &crate::config::state_dir(),
+                &crate::state::effective_registry_root(),
+                &crate::state::spawn_registry_key(project),
+                &old,
+                Some(project),
+                &crate::seat_setup::gather_edge(&kind, &crate::config::state_dir()),
+            )?;
             let plan = crate::profile_launch_plan(&kind, p, None)?;
-            let args = plan.args.clone();
 
             crate::control::save_relaunch_journal(project, &old)?;
             c.terminal_kill(&a.pane_id)
@@ -653,7 +663,13 @@ fn cmd_crew_control(cfg: &Config, project: &str, pin: &str, verb: &ControlVerbCm
                      within 15s — the launch command may be mangled by the booting shell"
                 );
             }
-            let launch = crate::start_agent_with_retry(&mut c, &name, &kind, &pane_id, &args);
+            let launch = crate::start_agent_with_retry(
+                &mut c,
+                &name,
+                &kind,
+                &pane_id,
+                crate::seat_setup::SeatLaunch::resume(&setup),
+            );
             match crate::control::relaunch_decide(launch.is_ok()) {
                 crate::control::RelaunchAction::Commit => {
                     let _ = launch.with_context(|| format!("launch {name} ({kind})"))?;

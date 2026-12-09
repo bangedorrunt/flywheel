@@ -294,7 +294,26 @@ pub(crate) fn envpin_hop_rex_launch(
     let mut pane_env =
         crate::pane::pane_env_for_launch(cfg, identity.as_deref(), Some(&hop.next_model))?;
     pane_env.extend(hop.next_env.clone());
-    let command = crate::pane::rex_env_command(&pane_env, &hop.next_harness, &hop.next_args);
+    // bd-0jaqn gate 45: the hop is a seat relaunch onto a fresh pane — a
+    // transient setup for the next harness (never persisted: the pin keeps
+    // its primary setup). The hc arm above stays a direct trait split+start:
+    // a pane's env is fixed at split, so the pin rides the split env there.
+    let setup = crate::seat_setup::setup_for_spawn_plan(crate::seat_setup::SpawnPlanInputs {
+        project_slug: project.to_string(),
+        pin: identity.as_deref().unwrap_or(&hop.agent).to_string(),
+        harness: hop.next_harness.clone(),
+        plan_args: hop.next_args.clone(),
+        env_model_pin: Some(hop.next_model.clone()),
+        mail_identity: identity.clone(),
+        harness_session: None,
+        workspace: None,
+        persist_sidecar: false,
+    })?;
+    let command = crate::pane::rex_env_command(
+        &pane_env,
+        &hop.next_harness,
+        crate::seat_setup::SeatLaunch::spawn(&setup),
+    );
     if let Err(e) = backend.pane_run(&split.pane_id, &command) {
         let _ = backend.pane_close(&split.pane_id);
         return Err(anyhow::anyhow!(

@@ -9508,7 +9508,7 @@ mod envpin_reroute_tests {
             "TestyCreek",
             "opencode",
             "block:old-pane",
-            &[],
+            crate::seat_setup::SeatLaunch::for_tests(vec![]),
             LaunchCtx {
                 profile_name: Some("opencode-fallback"),
                 project: Some("envpin-rex-proj"),
@@ -9642,9 +9642,9 @@ pub(crate) fn start_agent_with_retry(
     name: &str,
     kind: &str,
     pane_id: &str,
-    args: &[String],
+    launch: crate::seat_setup::SeatLaunch,
 ) -> Result<AgentInfo> {
-    start_agent_with_retry_profile(c, name, kind, pane_id, args, LaunchCtx::default())
+    start_agent_with_retry_profile(c, name, kind, pane_id, launch, LaunchCtx::default())
 }
 
 pub(crate) fn start_agent_with_retry_profile(
@@ -9652,13 +9652,14 @@ pub(crate) fn start_agent_with_retry_profile(
     name: &str,
     kind: &str,
     pane_id: &str,
-    args: &[String],
+    launch: crate::seat_setup::SeatLaunch,
     ctx: LaunchCtx<'_>,
 ) -> Result<AgentInfo> {
-    ensure_ascii_launch_args(args)?;
+    let args = launch.into_argv();
+    ensure_ascii_launch_args(&args)?;
     let mut recipe_launched = false;
     let mut current_kind = kind.to_string();
-    let mut current_args = args.to_vec();
+    let mut current_args = args;
     let mut current_profile = ctx.profile_name.map(std::string::ToString::to_string);
     let mut attempted_profiles: Vec<String> = current_profile.clone().into_iter().collect();
     let mut already_rerouted = false;
@@ -9914,10 +9915,11 @@ fn start_agent_with_retry_dyn_profile(
     name: &str,
     kind: &str,
     pane_id: &str,
-    args: &[String],
+    launch: crate::seat_setup::SeatLaunch,
     ctx: LaunchCtx<'_>,
 ) -> Result<AgentInfo> {
-    ensure_ascii_launch_args(args)?;
+    let args = launch.into_argv();
+    ensure_ascii_launch_args(&args)?;
     let mut recipe_launched = false;
     let mut current_kind = kind.to_string();
     let mut current_args = args.to_vec();
@@ -10259,7 +10261,9 @@ mod peer_encoding_tests {
             "flywheel-toron-coder1",
             "opencode",
             "w9:p1",
-            &["peer template with § section sign".to_string()],
+            crate::seat_setup::SeatLaunch::for_tests(vec![
+                "peer template with § section sign".to_string(),
+            ]),
             crate::LaunchCtx::default(),
         )
         .expect_err("poisoned arg must fail fast");
@@ -10949,6 +10953,8 @@ mod recover_session_loss_tests {
         created: Mutex<Vec<Option<String>>>,
         panes: Mutex<Vec<PaneInfo>>,
         agents: Mutex<Vec<AgentInfo>>,
+        started: Mutex<Vec<(String, String, Vec<String>)>>,
+        ran: Mutex<Vec<(String, String)>>,
     }
 
     const WS: &str = "w-recreated";
@@ -10997,11 +11003,23 @@ mod recover_session_loss_tests {
             name: &str,
             _kind: &str,
             pane_id: &str,
-            _args: &[String],
+            args: &[String],
         ) -> Result<AgentInfo, BackendError> {
             let a = agent(name, pane_id, WS);
             self.agents.lock().unwrap().push(a.clone());
+            self.started.lock().unwrap().push((
+                name.to_string(),
+                pane_id.to_string(),
+                args.to_vec(),
+            ));
             Ok(a)
+        }
+        fn pane_run(&self, pane_id: &str, command: &str) -> Result<(), BackendError> {
+            self.ran
+                .lock()
+                .unwrap()
+                .push((pane_id.to_string(), command.to_string()));
+            Ok(())
         }
         fn agent_rename(&self, _target: &str, _name: Option<&str>) -> Result<(), BackendError> {
             Ok(())
@@ -11024,9 +11042,13 @@ mod recover_session_loss_tests {
             ..Default::default()
         };
         state::save_captain_alias("demo", "SlateHarbor").expect("captain alias");
-        let crew = |pane_id: &str, name: &str, pin: &str, profile: &str| {
+        let crew = |pane_id: &str, name: &str, pin: &str, profile: &str, session: &str| {
             let mut e = state::SpawnEntry::with_mail_identity(pane_id, name, pin);
             e.profile = Some(profile.to_string());
+            // Real registry rows always record the harness and the minted
+            // session; recover relaunches from the recorded setup.
+            e.harness = Some("opencode".to_string());
+            e.harness_session = Some(session.to_string());
             e
         };
         state::save_spawn_registry(
@@ -11042,8 +11064,15 @@ mod recover_session_loss_tests {
                     "flywheel-demo-job",
                     "FrostyCreek",
                     "coder",
+                    "ses-demo-1",
                 ),
-                crew("block:dead:rev", "flywheel-demo-rev", "BoldBay", "reviewer"),
+                crew(
+                    "block:dead:rev",
+                    "flywheel-demo-rev",
+                    "BoldBay",
+                    "reviewer",
+                    "ses-demo-2",
+                ),
             ],
         )
         .expect("registry");
@@ -11088,6 +11117,50 @@ mod recover_session_loss_tests {
             "role bind survives"
         );
         assert_eq!(after[1].name, "flywheel-demo-job");
+    }
+
+    /// bd-0jaqn gate 45 (RED on the bare-&[] launch): a respawned opencode
+    /// seat relaunches its recorded session on its own private server. The
+    /// pre-fix path starts a bare `opencode` — no --standalone, no --session
+    /// — which joins the shared background service and drops the seat's
+    /// model pin and events plugin.
+    #[test]
+    fn recover_respawn_reopens_the_recorded_session_on_a_private_server() {
+        let _g = lock_env();
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        std::fs::create_dir_all(dir.path().join("demo")).expect("project dir");
+        let cfg = Config {
+            workspace_root: Some(dir.path().to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+        state::save_captain_alias("demo", "SlateHarbor").expect("captain alias");
+        let mut seat = state::SpawnEntry::with_mail_identity(
+            "block:dead:job",
+            "flywheel-demo-oc",
+            "FrostyCreek",
+        );
+        seat.harness = Some("opencode".to_string());
+        seat.harness_session = Some("ses-add-1".to_string());
+        state::save_spawn_registry("demo", &[seat]).expect("registry");
+        let fleet = LostFleet::default();
+        let (ws_id, panes) = recover_workspace(&fleet, "demo").expect("recreate");
+        let panes = panes.expect("root pane");
+        let entries = state::load_spawn_registry("demo");
+        let rep = recover_seats(&fleet, &cfg, "demo", &ws_id, Some(&panes), &entries, false)
+            .expect("seats");
+        assert_eq!(rep.recovered.len(), 1, "the gone seat respawns");
+        let started = fleet.started.lock().unwrap();
+        assert_eq!(started.len(), 1, "one relaunch: {started:?}");
+        let argv = &started[0].2;
+        assert!(
+            argv.iter().any(|a| a == "--standalone"),
+            "a private server, never the shared one: {argv:?}"
+        );
+        assert!(
+            argv.windows(2)
+                .any(|w| w[0] == "--session" && w[1] == "ses-add-1"),
+            "the recorded session reopens: {argv:?}"
+        );
     }
 }
 
@@ -13537,12 +13610,61 @@ fn recover_seats(
                     }
                 };
                 let Some(target) = target else { continue };
+                // bd-0jaqn gate 45: relaunch the recorded setup, never a bare
+                // harness. A bare `opencode` joins the shared background
+                // service and drops the seat's model pin and events plugin;
+                // the setup carries the private server plus the recorded
+                // session. Legacy seats derive (and persist) their setup from
+                // the registry row, the same fallback as relaunch/resume.
+                let setup = match crate::seat_setup::setup_for_pin(
+                    &crate::config::state_dir(),
+                    &crate::state::effective_registry_root(),
+                    &crate::state::spawn_registry_key(project),
+                    entry,
+                    Some(project),
+                    &crate::seat_setup::gather_edge(kind, &crate::config::state_dir()),
+                ) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        eprintln!(
+                            "flywheel: recover {name}: cannot build launch setup ({e:#}); skipping"
+                        );
+                        continue;
+                    }
+                };
+                let launch = crate::seat_setup::SeatLaunch::resume(&setup);
+                if backend.name() == "rex" || backend.name() == "superlogical" {
+                    let cli = crate::events_tokens::ToronTokenCli {
+                        bin: std::env::var("TORON_BIN").unwrap_or_else(|_| "toron".to_string()),
+                    };
+                    let build = match crate::seat_resume::resume_launch_build(cfg, &cli, &setup) {
+                        Ok(b) => b,
+                        Err(e) => {
+                            eprintln!(
+                                "flywheel: recover {name}: cannot build relaunch command ({e:#}); skipping"
+                            );
+                            continue;
+                        }
+                    };
+                    if let Err(e) = backend.pane_run(&target, &build.command) {
+                        eprintln!("flywheel: recover {name} failed: {e:#}");
+                        continue;
+                    }
+                    if target != *pane_id {
+                        moved.push((pane_id.clone(), target.clone()));
+                    }
+                    recovered.push(json!({
+                        "name": name, "pane_id": target, "action": "respawned",
+                        "kind": setup.harness.as_str(), "reason": reason
+                    }));
+                    continue;
+                }
                 match start_agent_with_retry_dyn_profile(
                     backend,
                     &hname,
-                    kind,
+                    &setup.harness,
                     &target,
-                    &[],
+                    launch,
                     LaunchCtx {
                         profile_name: entry.profile.as_deref(),
                         project: Some(project),
@@ -13555,7 +13677,7 @@ fn recover_seats(
                         }
                         recovered.push(json!({
                             "name": name, "pane_id": a.pane_id, "action": "respawned",
-                            "kind": kind, "reason": reason
+                            "kind": setup.harness.as_str(), "reason": reason
                         }));
                     }
                     Err(e) => eprintln!("flywheel: recover {name} failed: {e:#}"),

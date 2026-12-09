@@ -828,21 +828,6 @@ pub(crate) fn consent_refusal(need: &[String]) -> anyhow::Error {
 
 /// bd-01q9d: a respawn of an opencode seat reuses its recorded session id, so
 /// the new pane resumes the conversation instead of minting a fresh one.
-pub(crate) fn respawn_args_with_session(
-    harness: &str,
-    mut args: Vec<String>,
-    session: Option<&str>,
-) -> Vec<String> {
-    if crate::harness_registry::canonical(harness) == "opencode"
-        && let Some(id) = session
-        && !id.is_empty()
-    {
-        args.push("--session".to_string());
-        args.push(id.to_string());
-    }
-    args
-}
-
 /// The base a legacy (pre-plan) swarm mints: the seats it actually runs. A
 /// registry row whose pane is gone never enters the record — minting from it
 /// would plan a spawn for a seat that no longer exists.
@@ -2253,19 +2238,6 @@ mod planned_spawn_tests {
             super::consent_required(&[crate::seat_reconcile::SeatEffect::Keep { pin: "P".into() }])
                 .is_empty()
         );
-    }
-
-    /// bd-01q9d: a respawn into the same seat keeps the recorded opencode
-    /// session by default — the conversation is context, not a fresh pane.
-    #[test]
-    fn a_respawn_keeps_the_recorded_harness_session() {
-        let session = "ses-old-123";
-        let args =
-            super::respawn_args_with_session("opencode", vec!["--model".into()], Some(session));
-        assert!(args.iter().any(|a| a == "--session"), "{args:?}");
-        assert!(args.iter().any(|a| a == session), "{args:?}");
-        let fresh = super::respawn_args_with_session("opencode", vec!["--model".into()], None);
-        assert!(!fresh.iter().any(|a| a == "--session"), "{fresh:?}");
     }
 
     /// ADR-0022 D1 condition 3: a seat the journal plans but the fleet lacks is

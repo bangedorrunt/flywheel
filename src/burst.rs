@@ -232,7 +232,9 @@ impl BurstRunner for RexBurstRunner<'_> {
             std::time::Duration::from_secs(15),
         )?;
         let launch_state_dir = out_file.parent().unwrap_or(dir);
-        let prepared = crate::pane::prepare_rex_launch_command(
+        // Non-seat shell probe (bd-0jaqn gate 45 inventory): `sh -c ...`,
+        // never a harness — the raw command, not a SeatLaunch.
+        let prepared = crate::pane::prepare_rex_command_raw(
             launch_state_dir,
             "burst",
             &std::collections::BTreeMap::new(),
