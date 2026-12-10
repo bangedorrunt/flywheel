@@ -47,7 +47,22 @@ while [ $# -gt 0 ]; do
     --mutate) MUTATE=1; shift ;;
     --contention) CONTENTION_ONLY=1; shift ;;
     --self-test) SELF_TEST=1; shift ;;
-    --five) exec "$ROOT/scripts/e2e-live-five.sh" --sha "$TARGET_REV" "${@:2}" ;;
+    --five)
+      # bd-0jaqn gate46: bash reads a script file as it executes it, so a
+      # mid-run edit of the working tree kills a multi-hour gate with a
+      # syntax error. Export the whole tree at the proven rev first and exec
+      # that copy: nothing the gate executes comes from the live tree. The
+      # export carries no .git; the copy gets the source repo path for the
+      # git reads it still needs (rev lookup, sibling pins).
+      git -C "$ROOT" cat-file -e "${TARGET_REV}^{commit}" 2>/dev/null \
+        || { echo "e2e-live: rev not found: $TARGET_REV" >&2; exit 2; }
+      FIVE_EXP="$(mktemp -d "${TMPDIR:-/tmp}/e2e-live-five-driver.XXXXXX")" \
+        || { echo "e2e-live: cannot create the driver export dir" >&2; exit 2; }
+      git -C "$ROOT" archive "$TARGET_REV" | tar -x -C "$FIVE_EXP" \
+        || { echo "e2e-live: cannot archive $TARGET_REV" >&2; rm -rf "$FIVE_EXP"; exit 2; }
+      export E2E_LIVE_FIVE_DRIVER_EXPORT="$FIVE_EXP"
+      export E2E_LIVE_FIVE_SOURCE_REPO="$ROOT"
+      exec "$FIVE_EXP/scripts/e2e-live-five.sh" --sha "$TARGET_REV" "${@:2}" ;;
     *) echo "e2e-live: unknown arg: $1" >&2; exit 2 ;;
   esac
 done

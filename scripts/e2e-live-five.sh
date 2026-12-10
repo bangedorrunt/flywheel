@@ -27,6 +27,12 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
+# bd-0jaqn gate46: the gate execs this file from a clean export, never the
+# live tree (bash reads a running script incrementally, so a mid-run edit
+# of the working tree kills the gate with a syntax error). Git reads still
+# need objects: use the source checkout the gate passed in, defaulting to
+# this tree for direct (hermetic, short-lived) invocations.
+SRC_REPO="${E2E_LIVE_FIVE_SOURCE_REPO:-$ROOT}"
 
 DRY=0
 KEEP=0
@@ -163,7 +169,7 @@ if [ "$DRY" = 1 ]; then
 e2e-live --five --dry-run: nothing is created, nothing runs.
 session:  $SESSION   (then: $REX_BIN kill $SESSION on exit)
 pane:     first pane of $SESSION, block $BLOCK, pin $PIN
-sha:      $(git -C "$ROOT" rev-parse "$TARGET_REV")
+sha:      $(git -C "$SRC_REPO" rev-parse "$TARGET_REV")
 env:      FLYWHEEL_LIVE_E2E=1
           FLYWHEEL_LIVE_SESSION=$SESSION
           FLYWHEEL_LIVE_BLOCK=$BLOCK
@@ -266,6 +272,9 @@ cleanup() {
         if [ -n "$LIVE_WORKSPACE" ]; then rm -rf "$LIVE_WORKSPACE"; fi
     fi
     if [ -n "${EXPORT_ROOT:-}" ]; then rm -rf "$EXPORT_ROOT"; fi
+    # The driver itself runs from a clean export (see e2e-live.sh --five):
+    # remove it last, after the last line of this file has run.
+    if [ -n "${E2E_LIVE_FIVE_DRIVER_EXPORT:-}" ]; then rm -rf "$E2E_LIVE_FIVE_DRIVER_EXPORT"; fi
     exit "$rc"
 }
 trap cleanup EXIT INT TERM HUP
@@ -319,7 +328,7 @@ if [ "$SELFTEST" = 1 ]; then
     exit 0
 fi
 
-prepare_export "$ROOT"
+prepare_export "$SRC_REPO"
 check_target_link "$TEST_REPO" || exit 2
 export CARGO_TARGET_DIR="${E2E_LIVE_FIVE_TARGET_DIR:-$EXPORT_ROOT/target}"
 if [ -z "$FLYWHEEL_BIN" ]; then
@@ -356,7 +365,7 @@ CAPTAIN_PIN="${AGENT_NAME:-$PIN}"
 # bd-oo7zi: both live legs use a REAL opencode harness pane. The guard leg
 # clears its typed line on exit and the wake leg uses a short marker, so they
 # cannot contaminate each other. No pi, grok or antigravity seat is spawned.
-spawn_out="$("$FLYWHEEL_BIN" spawn e2e-live-five --oc 1 --model harness-default --escape --yes --retire-orphans 2>&1)" \
+spawn_out="$("$FLYWHEEL_BIN" spawn e2e-live-five --oc 1 --model "$FLYWHEEL_LIVE_MODEL" --escape --yes --retire-orphans 2>&1)" \
     || die "flywheel spawn failed: $spawn_out"
 # Read pins and panes from the spawn receipt, not swarm status: once kill
 # clears the captain alias, the first spawned seat (opencode) is the captain
@@ -408,6 +417,13 @@ PY
 done
 
 printf 'e2e-live-five: session %s (block %s), receipt %s\n' "$SESSION_ID" "$BLOCK_ID" "$RECEIPT"
+# Gate 46: every live seat must run the PINNED model before any scenario.
+# A seat on the harness default burns free quota and fails later as a wake
+# failure instead of the real cause ("model not applied"), so fail loud here.
+bash "$ROOT/scripts/check-live-model.sh" \
+  "${FLYWHEEL_LIVE_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}}" \
+  "$FLYWHEEL_LIVE_MODEL" "$SPAWNED_PIN" \
+  || die "live seats are not on the pinned model"
 results=""
 passed=0
 failed=0

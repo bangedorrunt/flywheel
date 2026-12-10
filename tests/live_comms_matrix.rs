@@ -394,21 +394,15 @@ fn rex_session(label: &str) -> (String, String) {
 }
 
 /// Type text into a throwaway pane and press Enter (own panes only).
-fn pane_type(session_label: &str, block: &str, text: &str) {
+/// Sessions are addressed by id, never by label: a rename (agent title)
+/// makes the creation label unresolvable mid-run.
+fn pane_type(session_id: &str, block: &str, text: &str) {
     run_ok(
-        Command::new("rex").args(["block", "send", "-s", session_label, "-b", block, text]),
+        Command::new("rex").args(["block", "send", "-s", session_id, "-b", block, text]),
         "rex block send",
     );
     run_ok(
-        Command::new("rex").args([
-            "block",
-            "send-key",
-            "-s",
-            session_label,
-            "-b",
-            block,
-            "enter",
-        ]),
+        Command::new("rex").args(["block", "send-key", "-s", session_id, "-b", block, "enter"]),
         "rex block send-key enter",
     );
 }
@@ -417,15 +411,16 @@ fn pane_type(session_label: &str, block: &str, text: &str) {
 /// while it is busy (not injectable) and idles when the sleep ends. Rex
 /// ignores shell-emitted OSC 7501 (verified live: program_status stays
 /// empty), so synthetic records are not a way to steer the detector —
-/// real process states are.
-fn pane_busy_sleep(session_label: &str, block: &str, secs: u64) {
-    pane_type(session_label, block, &format!("sleep {secs}"));
+/// real process states are. Addressed by session id (see pane_type).
+fn pane_busy_sleep(session_id: &str, block: &str, secs: u64) {
+    pane_type(session_id, block, &format!("sleep {secs}"));
 }
 
 /// Run a background sleep in a throwaway shell pane: the pane stays at its
-/// prompt (idle) while the session runs a background job.
-fn pane_bg_sleep(session_label: &str, block: &str, secs: u64) {
-    pane_type(session_label, block, &format!("sleep {secs} &"));
+/// prompt (idle) while the session runs a background job. Addressed by
+/// session id (see pane_type).
+fn pane_bg_sleep(session_id: &str, block: &str, secs: u64) {
+    pane_type(session_id, block, &format!("sleep {secs} &"));
 }
 
 /// Detector status for one pane via `flywheel --robot-status`.
@@ -472,8 +467,8 @@ struct MatrixWorld {
     crew_b_journal: PathBuf,
     capt_journal: PathBuf,
     busy_journal: PathBuf,
-    capt_session_label: String,
-    busy_session_label: String,
+    capt_session: String,
+    busy_session: String,
     capt_block: String,
     busy_block: String,
     _teardown: MatrixTeardown,
@@ -826,8 +821,8 @@ fn provision(env: MatrixEnv) -> MatrixWorld {
     // seat count off swarm status can never reach two (bd-dhx1s gate).
     // Arrive exits 0 while its register/claim steps warn-and-continue, so
     // log the transcript and verify the fold right away.
-    let (_capt_session, capt_block) = rex_session(&capt_session_label);
-    teardown.sessions.push(capt_session_label.clone());
+    let (capt_session, capt_block) = rex_session(&capt_session_label);
+    teardown.sessions.push(capt_session.clone());
     eprintln!(
         "pre-arrive captain alias: {:?}",
         toron_alias_quiet(&env, &env.project)
@@ -961,8 +956,8 @@ fn provision(env: MatrixEnv) -> MatrixWorld {
         std::thread::sleep(Duration::from_secs(10));
     };
 
-    let (_busy_session, busy_block) = rex_session(&busy_session_label);
-    teardown.sessions.push(busy_session_label.clone());
+    let (busy_session, busy_block) = rex_session(&busy_session_label);
+    teardown.sessions.push(busy_session.clone());
     run_ok(
         Command::new(&env.flywheel_bin)
             .args([
@@ -1000,9 +995,9 @@ fn provision(env: MatrixEnv) -> MatrixWorld {
         busy_journal,
         capt_pin,
         busy_pin,
-        capt_session_label,
+        capt_session,
         capt_block,
-        busy_session_label,
+        busy_session,
         busy_block,
         _teardown: teardown,
     }
@@ -1114,10 +1109,11 @@ fn crew_done_logged(env: &MatrixEnv, brief: &str, pin: &str, receipt: &str) -> S
 
 /// Screen text of one of our own throwaway panes (read-only). REX_BLOCK
 /// scopes the read across sessions; panes are ours, never anyone else's.
-fn pane_screen(session_label: &str, block: &str) -> String {
+/// The session is addressed by id: labels can be renamed mid-run.
+fn pane_screen(session_id: &str, block: &str) -> String {
     let out = Command::new("rex")
         .args(["capture"])
-        .env("REX_SESSION", session_label)
+        .env("REX_SESSION", session_id)
         .env("REX_BLOCK", block)
         .output()
         .expect("rex capture");
@@ -1174,7 +1170,7 @@ fn s2_crew_done_wakes_captain_once(world: &MatrixWorld) {
     // A foreground sleep is genuinely busy but never injectable, so crew
     // done must defer instead of typing; when the sleep ends the deferred
     // wake must ring exactly once.
-    pane_busy_sleep(&world.capt_session_label, &world.capt_block, 150);
+    pane_busy_sleep(&world.capt_session, &world.capt_block, 150);
     let capt_busy_deadline = Instant::now() + Duration::from_secs(60);
     loop {
         let capt_status =
@@ -1225,14 +1221,14 @@ fn s2_background_job_still_rings_once(world: &MatrixWorld) {
     // never neither.
     let env = &world.env;
     let capt = world.capt_pin.as_str();
-    pane_bg_sleep(&world.capt_session_label, &world.capt_block, 900);
+    pane_bg_sleep(&world.capt_session, &world.capt_block, 900);
     let status = wait_pane_status(env, &world.capt_block, Duration::from_secs(120));
     assert!(
         status == "idle" || status == "done",
         "S2b: captain with a background job must read idle|done, got {status}"
     );
     let marker = format!("matrix-s2b-{}", std::process::id());
-    let screen_before = pane_screen(&world.capt_session_label, &world.capt_block);
+    let screen_before = pane_screen(&world.capt_session, &world.capt_block);
     let start = journal_lines_checked(&world.capt_journal, capt).len();
     let brief = crew_prompt(env, capt, &world.crew_a_pin, &marker);
     if !brief.closed_by_seat {
@@ -1264,7 +1260,7 @@ fn s2_background_job_still_rings_once(world: &MatrixWorld) {
         rings.is_empty(),
         "S2b: at most one deferred ring for one wake: {rings:?}"
     );
-    let screen_after = pane_screen(&world.capt_session_label, &world.capt_block);
+    let screen_after = pane_screen(&world.capt_session, &world.capt_block);
     let before = screen_before.matches("[wake]").count();
     let after = screen_after.matches("[wake]").count();
     assert!(
@@ -1395,7 +1391,7 @@ fn s8_busy_held_idle_rings_once(world: &MatrixWorld) {
     let busy = world.busy_pin.as_str();
     // A foreground sleep is genuinely busy but never injectable; the wake
     // must wait for the shell prompt, then ring exactly once.
-    pane_busy_sleep(&world.busy_session_label, &world.busy_block, 150);
+    pane_busy_sleep(&world.busy_session, &world.busy_block, 150);
     let busy_deadline = Instant::now() + Duration::from_secs(60);
     loop {
         let busy_status =
@@ -2346,7 +2342,7 @@ fn s15_self_pull_never_redelivered(world: &MatrixWorld) {
 fn s16_urgent_preempts_held_wake(world: &MatrixWorld) {
     let env = &world.env;
     let busy = world.busy_pin.as_str();
-    pane_busy_sleep(&world.busy_session_label, &world.busy_block, 300);
+    pane_busy_sleep(&world.busy_session, &world.busy_block, 300);
     let busy_deadline = Instant::now() + Duration::from_secs(60);
     loop {
         let busy_status =
@@ -2583,7 +2579,7 @@ fn s18_respawn_keeps_arrive_binding_and_crew_done_still_wakes(world: &MatrixWorl
     // the wake lands exactly once (journal ring) or types directly (screen).
     let marker = format!("matrix-s18-{}", std::process::id());
     let brief = crew_prompt_open(env, capt, &world.crew_a_pin, &marker, "S18");
-    let screen_before = pane_screen(&world.capt_session_label, &world.capt_block);
+    let screen_before = pane_screen(&world.capt_session, &world.capt_block);
     let start = journal_lines_checked(&world.capt_journal, capt).len();
     let done_out = crew_done_logged(env, &brief, &world.crew_a_pin, &format!("{marker} proof"));
     assert!(
@@ -2611,7 +2607,7 @@ fn s18_respawn_keeps_arrive_binding_and_crew_done_still_wakes(world: &MatrixWorl
         rings.is_empty(),
         "S18: at most one ring for one wake: {rings:?}"
     );
-    let screen_after = pane_screen(&world.capt_session_label, &world.capt_block);
+    let screen_after = pane_screen(&world.capt_session, &world.capt_block);
     let before = screen_before.matches(&marker).count() + screen_before.matches("[wake]").count();
     let after = screen_after.matches(&marker).count() + screen_after.matches("[wake]").count();
     assert!(
@@ -2630,7 +2626,7 @@ fn s19_send_to_foreign_session_pin_lands(world: &MatrixWorld) {
     let capt = world.capt_pin.as_str();
     // Pre-fix this failed with "{pin} has no pane in this workspace".
     let marker = format!("matrix-s19-{}", std::process::id());
-    let screen_before = pane_screen(&world.capt_session_label, &world.capt_block);
+    let screen_before = pane_screen(&world.capt_session, &world.capt_block);
     let start = journal_lines_checked(&world.capt_journal, capt).len();
     run_ok(
         Command::new(&env.flywheel_bin).args([
@@ -2663,7 +2659,7 @@ fn s19_send_to_foreign_session_pin_lands(world: &MatrixWorld) {
         rings.is_empty(),
         "S19: at most one ring for one wake: {rings:?}"
     );
-    let screen_after = pane_screen(&world.capt_session_label, &world.capt_block);
+    let screen_after = pane_screen(&world.capt_session, &world.capt_block);
     let before = screen_before.matches(&marker).count() + screen_before.matches("[wake]").count();
     let after = screen_after.matches(&marker).count() + screen_after.matches("[wake]").count();
     assert!(
