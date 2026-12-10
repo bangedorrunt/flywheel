@@ -10,20 +10,19 @@ fail() { echo "FAIL: $*" >&2; exit 1; }
 pass() { echo "PASS: $*"; }
 
 mkdir -p "$TMP/home/Library/LaunchAgents" "$TMP/state" "$TMP/config" \
-  "$TMP/cargo" "$TMP/fakeshim" "$TMP/bin" "$TMP/src"
+  "$TMP/cargo" "$TMP/fakeshim" "$TMP/bin" "$TMP/src" "$TMP/src/scripts"
 : >"$TMP/src/Cargo.toml"
+# The install ships the captain guard alongside the binaries; the fixture
+# source tree carries the real hook (fail-closed install needs it present).
+cp "$ROOT/scripts/flywheel-captain-guard" "$TMP/src/scripts/flywheel-captain-guard"
 
 # stack.sh install uses a prebuilt plugin root in exports (no plugin .git).
+# Canonical hermetic prebuilt shared with the plugin-pins witness: unified
+# layout, hooks, bootable stubs (never hand-roll bundle blobs here).
+# shellcheck source=test-plugin-fixtures.sh
+. "$ROOT/scripts/test-plugin-fixtures.sh"
 PREBUILT="$TMP/prebuilt"
-for rel in \
-  flywheel/plugins/claude-mcp-events/dist/bridge.mjs \
-  flywheel/extensions/pi-mcp-events/dist/index.js \
-  flywheel/plugins/opencode-mcp-events/dist/index.js \
-  .gemini/config/plugins/mcp-events/dist/bridge.mjs
-do
-  mkdir -p "$PREBUILT/${rel%/*}"
-  printf '// tokenFile MCP_EVENTS_DELIVERY_LOG\n' >"$PREBUILT/$rel"
-done
+make_good_prebuilt "$PREBUILT"
 PLIST="$TMP/home/Library/LaunchAgents/com.toron.logrotate.plist"
 printf '<string>cp "$f" "$f.1" && : > "$f"</string>\n' >"$PLIST"
 
@@ -31,6 +30,10 @@ for tool in launchctl systemctl; do
   printf '#!/bin/sh\nexit 1\n' >"$TMP/fakeshim/$tool"
   chmod +x "$TMP/fakeshim/$tool"
 done
+# The install's layout gate boots adapters with node (same precedent as
+# test-plugin-pins.sh T9/T10): a symlink to the real runtime, never PATH
+# leakage into the sandbox.
+ln -sf "$(command -v node)" "$TMP/fakeshim/node"
 printf '#!/bin/sh\nexit 0\n' >"$TMP/fakeshim/cargo"
 chmod +x "$TMP/fakeshim/cargo"
 printf '#!/bin/sh\nexit 0\n' >"$TMP/bin/flywheel"

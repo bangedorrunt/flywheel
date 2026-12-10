@@ -294,9 +294,13 @@ show_owner_status() {
       echo "owner: unit loaded=$loaded, lease STALE (heartbeat ${age}s ago)"
       bad=1
     fi
-  else
+  elif [ "$loaded" = yes ]; then
     echo "owner: unit loaded=$loaded, no lease"
     bad=1
+  else
+    # Never installed (unit absent, no lease file): nothing to manage, so a
+    # fresh machine is not red. Installed-but-never-heartbeated stays red.
+    echo "owner: unit loaded=$loaded, no lease (owner not installed)"
   fi
 }
 

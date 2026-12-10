@@ -300,8 +300,14 @@ fn owner_expected_workspaces(state_dir: &std::path::Path) -> BTreeSet<String> {
 
 fn doorbell_probe(cfg: &Config) -> Probe {
     let state_dir = crate::config::state_dir();
-    let expected =
-        crate::doorbell::owner_enabled(&state_dir).then(|| owner_expected_workspaces(&state_dir));
+    // Defer to the owner only while it actually manages dispatch: a live
+    // lease means the owner hosts its expected set, so anything else is
+    // legitimately skipped. With no live lease the owner hosts nothing and a
+    // down dispatcher must fail loud instead of being skipped as
+    // "not expected" — a fresh machine with a dead dispatcher read green.
+    let managing = crate::doorbell::owner_enabled(&state_dir)
+        && crate::doorbell::owner_lease_live(&state_dir, doorbell_rt::lease::unix_now());
+    let expected = managing.then(|| owner_expected_workspaces(&state_dir));
     doorbell_probe_from(
         &live_workspaces(cfg),
         &dispatcher_states(&state_dir),
@@ -363,6 +369,9 @@ fn doorbell_probe_from(
 
 /// The owner unit and its lease. `lease_age_s` is None when no lease file
 /// reads; `lease_live` is the lease verdict from `owner_lease_live`.
+/// Never installed (unit absent, no lease file ever) is vacuous, not red:
+/// a fresh machine has nothing for the owner to manage. Installed but never
+/// heartbeated (unit present, no live lease) stays red.
 fn owner_probe_from(
     enabled: bool,
     unit_loaded: bool,
@@ -393,9 +402,10 @@ fn owner_probe_from(
     } else {
         "unit not loaded"
     };
+    let never_installed = !unit_loaded && lease_age_s.is_none();
     Probe {
         name: "doorbell-owner",
-        ok: unit_loaded && lease_live,
+        ok: (unit_loaded && lease_live) || never_installed,
         detail: format!("{} {unit}; {lease}", crate::daemon::DOORBELL_OWNER_LABEL),
         fix,
         warn,
@@ -653,11 +663,18 @@ mod tests {
         assert!(ok.detail.contains("lease live, heartbeat 4s ago"));
         let stale = owner_probe_from(true, true, Some(400), false, 0);
         assert!(!stale.ok && stale.detail.contains("lease stale"));
+        // Never installed (unit absent, no lease file ever) is vacuous, not
+        // red: a fresh machine has nothing for the owner to manage.
         let unloaded = owner_probe_from(true, false, None, false, 0);
-        assert!(!unloaded.ok);
+        assert!(unloaded.ok, "{}", unloaded.detail);
         assert!(
             unloaded.detail.contains("unit not loaded") && unloaded.detail.contains("no lease")
         );
+        // Installed but never heartbeated stays red: the unit is present
+        // with no live owner behind it.
+        let broken = owner_probe_from(true, true, None, false, 0);
+        assert!(!broken.ok);
+        assert!(broken.detail.contains("unit loaded") && broken.detail.contains("no lease"));
     }
 
     #[test]

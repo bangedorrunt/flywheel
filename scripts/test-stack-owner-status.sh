@@ -45,4 +45,16 @@ pass "an old lease reads stale"
 out="$(FLYWHEEL_DOORBELL_OWNER=0 status)"
 grep -qF 'switched off' <<<"$out" && grep -qxF 'bad=0' <<<"$out" || fail "rollback flag: $out"
 pass "the rollback flag reports the owner switched off"
+
+# Never installed (unit absent from launchd, no lease file ever): nothing to
+# manage, so a fresh machine is not red. Installed-but-broken above stays red.
+cat >"$TMP/bin/launchctl" <<'SH'
+#!/usr/bin/env bash
+printf ''
+SH
+rm -f "$lease"
+out="$(status)"
+grep -qF 'owner not installed' <<<"$out" && grep -qxF 'bad=0' <<<"$out" \
+  || fail "never-installed owner must pass: $out"
+pass "a never-installed owner is vacuous, not red"
 echo ok

@@ -43,6 +43,9 @@ case "$1" in
     case "$*" in
       *{bad}) if [ -f "$mark" ]; then printf 'state = running\n'; else printf 'state = spawn failed\n'; fi ;;
       *com.toron.logrotate) printf 'state = idle\n' ;;
+      # The owner unit was never installed on a fresh machine: print fails
+      # like real launchctl for a missing unit (not "running").
+      *dev.flywheel.doorbell-owner*) exit 1 ;;
       *) printf 'state = running\n' ;;
     esac ;;
 esac
@@ -54,7 +57,13 @@ exit 0
     executable(
         &sandbox.bin_dir().join("rex"),
         r#"#!/bin/sh
-printf '%s\n' '{"sessions":[{"session_id":"session:live-1","label":"live","pane_count":1,"tab_count":1}]}'
+# The superlogical backend probes the rex api revision before listing
+# sessions (toron 1352f6f1): answer the version call or workspace_list
+# fails and every seat reads stale.
+case "$*" in
+  *server.version*) printf '%s\n' '{"api_revision": 39}' ;;
+  *) printf '%s\n' '{"sessions":[{"session_id":"session:live-1","label":"live","pane_count":1,"tab_count":1}]}' ;;
+esac
 "#,
     );
 
