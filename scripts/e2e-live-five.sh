@@ -27,6 +27,8 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
+# shellcheck source=run-guard-lib.sh
+. "$ROOT/scripts/run-guard-lib.sh"
 # bd-0jaqn gate46: the gate execs this file from a clean export, never the
 # live tree (bash reads a running script incrementally, so a mid-run edit
 # of the working tree kills the gate with a syntax error). Git reads still
@@ -55,6 +57,7 @@ while [ $# -gt 0 ]; do
 done
 
 die() { printf 'e2e-live-five: %s\n' "$*" >&2; exit 2; }
+run_guard_id || die "cannot mint a run id"
 
 # bd-833ya: this script KILLS its project on exit. A live project name here
 # would reap the real fleet's crews, so refuse before creating any session.
@@ -187,6 +190,8 @@ session:  $SESSION   (then: $REX_BIN kill $SESSION on exit)
 pane:     first pane of $SESSION, block $BLOCK, pin $PIN
 sha:      $(sha_line)
 env:      FLYWHEEL_LIVE_E2E=1
+          FLYWHEEL_RUN_ID=$FLYWHEEL_RUN_ID
+          FLYWHEEL_RUN_ROOT=$FLYWHEEL_RUN_ROOT (created only on a live run)
           FLYWHEEL_LIVE_SESSION=$SESSION
           FLYWHEEL_LIVE_BLOCK=$BLOCK
           FLYWHEEL_LIVE_PIN=$PIN
@@ -217,6 +222,8 @@ fi
 
 PLANE_SESSION=""
 SPAWNED_PIN=""
+# bd-flp02: every test dir, seat cwd and export lives under this run's root.
+run_guard_init || die "cannot create the run root"
 LIVE_WORKSPACE="$(mktemp -d "${TMPDIR:-/tmp}/e2e-live-five-ws.XXXXXX")" || die "cannot create the temp workspace root"
 LIVE_WORKSPACE="$(cd "$LIVE_WORKSPACE" && pwd -P)"
 export FLYWHEEL_ROOT="$LIVE_WORKSPACE"
@@ -245,7 +252,7 @@ retire_throwaway_project() { # project
 survivors() {
     local out="" attempt
     for attempt in 1 2 3 4 5; do
-        if out="$(bash "$ROOT/scripts/live-survivors.sh" "$PROJECT" "$SESSION" "$LIVE_WORKSPACE" 2>&1)"; then
+        if out="$(bash "$ROOT/scripts/live-survivors.sh" "$PROJECT" "$SESSION" "$LIVE_WORKSPACE" "$FLYWHEEL_RUN_ID" 2>&1)"; then
             return 0
         fi
         sleep 2
@@ -273,7 +280,7 @@ cleanup() {
     # export first made every teardown verb below "command not found" (all
     # swallowed by `|| true`), leaving registry rows and a live session.
     if [ -n "$SPAWNED_PIN" ] && [ "$KEEP" = 0 ]; then
-        "$FLYWHEEL_BIN" retire "$SPAWNED_PIN" --project e2e-live-five --force-working >/dev/null 2>&1 || true
+        "$FLYWHEEL_BIN" retire "$SPAWNED_PIN" --project "$PROJECT" --force-working >/dev/null 2>&1 || true
     fi
     if [ "$KEEP" = 0 ]; then
         retire_throwaway_project "$PROJECT"
@@ -298,6 +305,18 @@ cleanup() {
     # The driver itself runs from a clean export (see e2e-live.sh --five):
     # remove it last, after the last line of this file has run.
     if [ -n "${E2E_LIVE_FIVE_DRIVER_EXPORT:-}" ]; then rm -rf "$E2E_LIVE_FIVE_DRIVER_EXPORT"; fi
+    # bd-flp02: after every teardown, the private run root must be empty.
+    if [ "$KEEP" = 0 ] && [ -n "${FLYWHEEL_RUN_ROOT:-}" ] && [ -d "$FLYWHEEL_RUN_ROOT" ]; then
+        local left
+        left="$(find "$FLYWHEEL_RUN_ROOT" -mindepth 1 -maxdepth 1 2>/dev/null)"
+        if [ -n "$left" ]; then
+            printf 'e2e-live-five: run root not empty (%s):\n%s\n' "$FLYWHEEL_RUN_ROOT" "$left" >&2
+            mark_receipt_survivors "run dir: $left"
+            [ "$rc" -ne 0 ] || rc=1
+        else
+            rmdir "$FLYWHEEL_RUN_ROOT" 2>/dev/null || true
+        fi
+    fi
     exit "$rc"
 }
 trap cleanup EXIT INT TERM HUP

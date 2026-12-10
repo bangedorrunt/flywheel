@@ -34,6 +34,9 @@
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
+# shellcheck source=run-guard-lib.sh
+. "$ROOT/scripts/run-guard-lib.sh"
+run_guard_id || exit 2
 # shellcheck source=proof-lib.sh
 . "$ROOT/scripts/proof-lib.sh"
 
@@ -49,6 +52,12 @@ while [ $# -gt 0 ]; do
     --contention) CONTENTION_ONLY=1; shift ;;
     --self-test) SELF_TEST=1; shift ;;
     --five)
+      # bd-flp02: a driven run carries its own id in the project, session and
+      # temp root; an explicit FLYWHEEL_LIVE_PROJECT still wins.
+      export FLYWHEEL_LIVE_PROJECT="${FLYWHEEL_LIVE_PROJECT:-e2e-live-$FLYWHEEL_RUN_ID}"
+      dry=0
+      for arg in "${@:2}"; do [ "$arg" = --dry-run ] && dry=1; done
+      mkdir -p "$FLYWHEEL_RUN_ROOT" || { echo "e2e-live: cannot create $FLYWHEEL_RUN_ROOT" >&2; exit 2; }
       # bd-0jaqn gate46: bash reads a script file as it executes it, so a
       # mid-run edit of the working tree kills a multi-hour gate with a
       # syntax error. Export the whole tree at the proven rev first and exec
@@ -58,18 +67,36 @@ while [ $# -gt 0 ]; do
       if [ -e "$ROOT/.git" ]; then
         git -C "$ROOT" cat-file -e "${TARGET_REV}^{commit}" 2>/dev/null \
           || { echo "e2e-live: rev not found: $TARGET_REV" >&2; exit 2; }
-        FIVE_EXP="$(mktemp -d "${TMPDIR:-/tmp}/e2e-live-five-driver.XXXXXX")" \
+        FIVE_EXP="$(mktemp -d "$FLYWHEEL_RUN_ROOT/e2e-live-five-driver.XXXXXX")" \
           || { echo "e2e-live: cannot create the driver export dir" >&2; exit 2; }
         git -C "$ROOT" archive "$TARGET_REV" | tar -x -C "$FIVE_EXP" \
           || { echo "e2e-live: cannot archive $TARGET_REV" >&2; rm -rf "$FIVE_EXP"; exit 2; }
         export E2E_LIVE_FIVE_DRIVER_EXPORT="$FIVE_EXP"
         export E2E_LIVE_FIVE_SOURCE_REPO="$ROOT"
+        if [ "$dry" = 1 ]; then
+          # The dry run exits before the five script installs its cleanup trap.
+          set +e
+          "$FIVE_EXP/scripts/e2e-live-five.sh" --sha "$TARGET_REV" "${@:2}"
+          rc=$?
+          set -e
+          rm -rf "$FIVE_EXP"
+          rmdir "$FLYWHEEL_RUN_ROOT" 2>/dev/null || true
+          exit "$rc"
+        fi
         exec "$FIVE_EXP/scripts/e2e-live-five.sh" --sha "$TARGET_REV" "${@:2}"
       fi
       # bd-0jaqn dry-run: a git-less export (clean proof) has no objects to
       # archive and is already the proven copy, so run it in place. A dry run
       # only prints the plan; a live run needs the checkout and refuses with
       # a clear error in e2e-live-five.sh.
+      if [ "$dry" = 1 ]; then
+        set +e
+        "$ROOT/scripts/e2e-live-five.sh" --sha "$TARGET_REV" "${@:2}"
+        rc=$?
+        set -e
+        rmdir "$FLYWHEEL_RUN_ROOT" 2>/dev/null || true
+        exit "$rc"
+      fi
       exec "$ROOT/scripts/e2e-live-five.sh" --sha "$TARGET_REV" "${@:2}" ;;
     *) echo "e2e-live: unknown arg: $1" >&2; exit 2 ;;
   esac
@@ -77,6 +104,11 @@ done
 
 REAL_HOME="$HOME"
 die() { printf 'e2e-live: %s\n' "$*" >&2; exit 2; }
+# bd-flp02: a non-five run gets its own temp root; test dirs and seats made
+# under it carry the id. The five path execs the driver, which does this.
+run_guard_init || die "cannot create the run root"
+# Before the full cleanup is installed, drop only the empty run root.
+trap 'rmdir "$FLYWHEEL_RUN_ROOT" 2>/dev/null || true' EXIT
 
 # L3 matcher: (a) peer request-release JSON captured by script (sent=true,
 # target, verb=request-release, wake line) and (b) proof it reached the pane:
@@ -282,6 +314,15 @@ cleanup() {
   done
   if [ -e "$SANDBOX" ]; then
     echo "e2e-live: WARNING sandbox survived cleanup: $SANDBOX" >&2
+  fi
+  # bd-flp02: the run id must have no survivors after teardown.
+  if [ -n "${FLYWHEEL_RUN_ID:-}" ] && [ -d "${FLYWHEEL_RUN_ROOT:-}" ]; then
+    local survivors=""
+    if ! survivors="$(run_guard_check)"; then
+      printf 'e2e-live: survivors after teardown (%s):\n%s\n' "$FLYWHEEL_RUN_ID" "$survivors" >&2
+      exit 1
+    fi
+    rmdir "$FLYWHEEL_RUN_ROOT" 2>/dev/null || true
   fi
 }
 

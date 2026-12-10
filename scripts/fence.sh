@@ -29,6 +29,9 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+# shellcheck source=run-guard-lib.sh
+. "$ROOT/scripts/run-guard-lib.sh"
+run_guard_id || exit 1
 REPO="$ROOT"
 REV="HEAD"
 KEEP=0
@@ -77,6 +80,10 @@ TMP="$(mktemp -d "${TMPDIR:-/tmp}/fence.${PIN}.XXXXXX")"
 # bd-250g4: a live lock marks a running fence. Never sweep a dir that holds one.
 LOCK="$TMP/.fence-running.lock"
 : >"$LOCK"
+# bd-flp02: the test steps get a private TMPDIR naming this run.
+AMBIENT_TMPDIR="${TMPDIR:-/tmp}"
+FLYWHEEL_RUN_ROOT="$TMP/run-$FLYWHEEL_RUN_ID"
+run_guard_init || exit 1
 
 export_is_live() {
     local dir="$1"
@@ -114,13 +121,26 @@ sweep_kept_exports() {
 
 cleanup() {
     local status="${FENCE_TEST_STATUS:-$?}"
+    local survivors=""
+    # bd-flp02: list everything still naming this run; the check kills nothing.
+    # Only a run that executed tests can start a seat.
+    if [ -z "${FENCE_SWEEP_TEST:-}" ] && [ -n "${FLYWHEEL_RUN_ID:-}" ] \
+        && [ -d "${FLYWHEEL_RUN_ROOT:-}" ] \
+        && { [ -n "$TEST_FILTER" ] || [ "$MODULES" -eq 1 ]; }; then
+        if ! survivors="$(run_guard_check)"; then
+            printf 'fence: survivors after teardown (%s):\n%s\n' "$FLYWHEEL_RUN_ID" "$survivors" >&2
+            status=1
+        fi
+    fi
     rm -f "$LOCK"
+    TMPDIR="$AMBIENT_TMPDIR"
     if [ "$KEEP" -eq 1 ] || [ "$status" -ne 0 ]; then
         echo "fence: kept $TMP" >&2
         sweep_kept_exports
     else
         rm -rf "$TMP"
     fi
+    exit "$status"
 }
 trap cleanup EXIT
 # bd-250g4: test hook — drive the sweep policy without a real build.
