@@ -15,6 +15,14 @@ fn fake_toron(sandbox: &TestSandbox) -> std::path::PathBuf {
         r#"#!/usr/bin/env bash
 printf '%s\n' "$*" >> "$TORON_ARGV_LOG"
 if [ "$1" = reserve ] && [ "$2" = acquire ]; then
+  if [ -n "$FAKE_REFUSAL" ]; then
+    printf '%s\n' "$FAKE_REFUSAL" >&2
+    exit 2
+  fi
+  if [ -n "$FAKE_UNREACHABLE" ]; then
+    printf '%s\n' "$FAKE_UNREACHABLE" >&2
+    exit 1
+  fi
   if [ -n "$FAKE_HOLDER" ]; then
     printf '{"conflicts":[{"path":"x","holders":["%s"]}]}\n' "$FAKE_HOLDER"
   else
@@ -56,12 +64,12 @@ fn seed_seat(sandbox: &TestSandbox, project: &str, pin: &str) {
     std::fs::write(dir.join(format!("{project}.json")), row.to_string()).expect("seat row");
 }
 
-fn pre_edit(
+fn pre_edit_with_env(
     sandbox: &TestSandbox,
     toron: &std::path::Path,
     pin: &str,
     payload: &str,
-    holder: Option<&str>,
+    extra: &[(&str, &str)],
 ) -> std::process::Output {
     let argv_log = sandbox.root().join("toron-argv.log");
     let mut cmd = sandbox.command(env!("CARGO_BIN_EXE_flywheel"));
@@ -74,8 +82,8 @@ fn pre_edit(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    if let Some(holder) = holder {
-        cmd.env("FAKE_HOLDER", holder);
+    for (key, value) in extra {
+        cmd.env(key, value);
     }
     let mut child = cmd.spawn().expect("spawn hook");
     use std::io::Write as _;
@@ -86,6 +94,19 @@ fn pre_edit(
         .write_all(payload.as_bytes())
         .expect("write payload");
     child.wait_with_output().expect("hook output")
+}
+
+fn pre_edit(
+    sandbox: &TestSandbox,
+    toron: &std::path::Path,
+    pin: &str,
+    payload: &str,
+    holder: Option<&str>,
+) -> std::process::Output {
+    let envs: Vec<(&str, &str)> = holder
+        .map(|holder| vec![("FAKE_HOLDER", holder)])
+        .unwrap_or_default();
+    pre_edit_with_env(sandbox, toron, pin, payload, &envs)
 }
 
 fn argv_log(sandbox: &TestSandbox) -> String {
@@ -110,14 +131,74 @@ fn a_free_path_gets_the_lease() {
     let argv = argv_log(&sandbox);
     assert!(
         argv.contains(
-            "reserve acquire --project joinproj --as Alpha --paths src/main.rs --exclusive --queue"
+            "reserve acquire --project joinproj --as Alpha --paths src/main.rs --exclusive"
         ),
         "acquire argv: {argv}"
+    );
+    assert!(
+        !argv.contains("--queue"),
+        "the removed flag is gone: {argv}"
+    );
+}
+
+/// B1: toron refused the acquire for a reason that is not reachability (a
+/// usage error, `removed:`). The edit must fail closed and show toron's
+/// stderr, so a flag drift can never silently disable leases.
+#[test]
+fn a_refused_acquire_fails_closed_with_toron_stderr() {
+    let sandbox = TestSandbox::new();
+    let toron = fake_toron(&sandbox);
+    seed_seat(&sandbox, "joinproj", "Alpha");
+    let out = pre_edit_with_env(
+        &sandbox,
+        &toron,
+        "Alpha",
+        &payload("src/main.rs"),
+        &[("FAKE_REFUSAL", "removed: mail the holder")],
+    );
+    assert_eq!(out.status.code(), Some(2), "a refusal must deny the edit");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("removed: mail the holder"),
+        "the refusal carries toron's stderr: {err}"
+    );
+    assert!(
+        !err.contains("failing open"),
+        "a refusal never fails open: {err}"
+    );
+}
+
+/// B1: only unreachability fails open. A daemon-down error is a known
+/// unreachable shape and keeps the old behaviour, with the reason logged.
+#[test]
+fn an_unreachable_toron_fails_open_with_the_reason() {
+    let sandbox = TestSandbox::new();
+    let toron = fake_toron(&sandbox);
+    seed_seat(&sandbox, "joinproj", "Alpha");
+    let out = pre_edit_with_env(
+        &sandbox,
+        &toron,
+        "Alpha",
+        &payload("src/main.rs"),
+        &[(
+            "FAKE_UNREACHABLE",
+            "daemon unreachable at http://127.0.0.1:18080/mcp (connection refused)",
+        )],
+    );
+    assert!(
+        out.status.success(),
+        "an unreachable toron fails open: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("connection refused") && err.contains("failing open"),
+        "the fail-open reason is logged: {err}"
     );
 }
 
 #[test]
-fn a_held_path_names_the_holder_and_queues_one_waiter() {
+fn a_held_path_names_the_holder_and_the_request_release_command() {
     let sandbox = TestSandbox::new();
     let toron = fake_toron(&sandbox);
     seed_seat(&sandbox, "joinproj", "Beta");
@@ -131,18 +212,28 @@ fn a_held_path_names_the_holder_and_queues_one_waiter() {
     assert_eq!(out.status.code(), Some(2), "holder must deny the edit");
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(
-        err.contains("src/main.rs is leased by Alpha") && err.contains("queued"),
-        "blocked message: {err}"
+        err.contains("src/main.rs is leased by Alpha"),
+        "blocked message names the holder: {err}"
     );
+    assert!(
+        err.contains("flywheel peer request-release Alpha")
+            && err.contains("--path src/main.rs")
+            && err.contains("--project joinproj"),
+        "blocked message names the real request-release call: {err}"
+    );
+    assert!(!err.contains("queued"), "the waitlist is gone: {err}");
     let argv = argv_log(&sandbox);
     assert_eq!(
         argv.lines()
             .filter(|l| l.contains("reserve acquire"))
             .count(),
         1,
-        "exactly one queued acquire: {argv}"
+        "exactly one acquire: {argv}"
     );
-    assert!(argv.contains("--queue"), "the acquire must queue: {argv}");
+    assert!(
+        !argv.contains("--queue"),
+        "the removed flag is gone: {argv}"
+    );
 }
 
 #[test]

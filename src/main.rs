@@ -4173,19 +4173,27 @@ fn main() {
                         let lease = crate::pre_edit::lease_path(&path, &root.to_string_lossy());
                         let reason = crate::pre_edit::lease_reason(&project, &pin);
                         match crate::pre_edit::acquire(&project, &pin, &lease, Some(&reason)) {
-                            Ok(holder) if !holder.is_empty() => {
+                            crate::pre_edit::AcquireOutcome::Acquired => {}
+                            crate::pre_edit::AcquireOutcome::Held { holder } => {
                                 // Claude blocks an edit on exit 2; the stderr
-                                // line is shown to the model. A queued waiter
-                                // must never let the write proceed.
+                                // line is shown to the model.
                                 eprintln!(
                                     "{}",
-                                    crate::pre_edit::blocked_message(&lease, &holder)
+                                    crate::pre_edit::blocked_message(
+                                        &project,
+                                        &lease,
+                                        &holder,
+                                        Some(&reason)
+                                    )
                                 );
                                 std::process::exit(crate::pre_edit::block_exit_code(&holder));
                             }
-                            Ok(_) => {}
-                            Err(e) => {
-                                eprintln!("flywheel: pre-edit lease: {e}; failing open")
+                            crate::pre_edit::AcquireOutcome::Unreachable(reason) => {
+                                eprintln!("flywheel: pre-edit lease: {reason}; failing open")
+                            }
+                            crate::pre_edit::AcquireOutcome::Refused(stderr) => {
+                                eprintln!("blocked: pre-edit lease refused by toron: {stderr}");
+                                std::process::exit(2);
                             }
                         }
                     }

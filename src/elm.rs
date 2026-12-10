@@ -21,7 +21,6 @@ pub mod events_read_fallback_statechart;
 pub mod inbox;
 pub mod leaf;
 pub mod lease_dirty_statechart;
-pub mod lease_waitlist_statechart;
 pub mod mail_queue_statechart;
 pub mod plan_statechart;
 pub mod result_mail_statechart;

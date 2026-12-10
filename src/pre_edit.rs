@@ -1,7 +1,8 @@
 // governed-by: ADR-0039
 //! bd-lk0kt: the pre-edit hook takes the lease. A seat never has to remember
-//! to reserve before writing; the first edit acquires, a conflict queues one
-//! waiter and names the holder, and a repeat by the holder is a no-op.
+//! to reserve before writing; the first edit acquires, a conflict blocks the
+//! edit and names the holder and the request-release call, and a repeat by
+//! the holder is a no-op.
 
 use std::path::PathBuf;
 use std::process::Command;
@@ -141,46 +142,93 @@ pub fn block_exit_code(holder: &str) -> i32 {
     if holder.is_empty() { 0 } else { 2 }
 }
 
-pub fn blocked_message(path: &str, holder: &str) -> String {
+/// The full `toron reserve acquire` argv, in one place so the toron contract
+/// test can call it. `--queue` was removed from toron (ADR-0047); never add
+/// it back.
+pub fn acquire_argv(project: &str, pin: &str, path: &str, reason: Option<&str>) -> Vec<String> {
+    let mut argv = vec![
+        "reserve".to_string(),
+        "acquire".to_string(),
+        "--project".to_string(),
+        project.to_string(),
+        "--as".to_string(),
+        pin.to_string(),
+        "--paths".to_string(),
+        path.to_string(),
+        "--exclusive".to_string(),
+    ];
+    if let Some(reason) = reason.filter(|r| !r.is_empty()) {
+        argv.push("--reason".to_string());
+        argv.push(reason.to_string());
+    }
+    argv
+}
+
+/// One acquire, one hook result.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AcquireOutcome {
+    Acquired,
+    Held { holder: String },
+    Unreachable(String),
+    Refused(String),
+}
+
+/// A toron exit is unreachable only for transport failures; every other
+/// non-zero exit is a refusal and fails closed.
+fn is_unreachable(stderr: &str) -> bool {
+    let text = stderr.to_ascii_lowercase();
+    [
+        "connection refused",
+        "daemon unreachable",
+        "failed to connect",
+        "timed out",
+        "timeout",
+    ]
+    .iter()
+    .any(|needle| text.contains(needle))
+}
+
+pub fn blocked_message(project: &str, path: &str, holder: &str, bead: Option<&str>) -> String {
+    let bead = bead
+        .filter(|b| !b.is_empty() && !b.starts_with("pre-edit:"))
+        .unwrap_or("<bead>");
     format!(
-        "blocked: {path} is leased by {holder}; your edit was queued and you will be woken when the file is handed over"
+        "blocked: {path} is leased by {holder}. Ask for it: flywheel peer request-release {holder} --path {path} --bead {bead} --project {project}"
     )
 }
 
-/// Invoke toron's queued acquire. The CLI owns the waitlist and the single
-/// request-release per holder; this module only translates the outcome.
-/// An empty project is a bug at the caller (never a toron namespace):
-/// fail closed with a clear message instead of sending `--project ''`.
-pub fn acquire(project: &str, pin: &str, path: &str, reason: Option<&str>) -> Result<String> {
+/// Invoke toron's acquire. The CLI owns the waitlist (now empty) and the
+/// request-release; this module only translates the outcome. An empty
+/// project is a bug at the caller: fail closed instead of `--project ''`.
+pub fn acquire(project: &str, pin: &str, path: &str, reason: Option<&str>) -> AcquireOutcome {
     if project.trim().is_empty() {
-        anyhow::bail!("pre-edit lease needs a project (no seat, env or cwd resolved one)");
-    }
-    let mut cmd = Command::new("toron");
-    cmd.args([
-        "reserve",
-        "acquire",
-        "--project",
-        project,
-        "--as",
-        pin,
-        "--paths",
-        path,
-        "--exclusive",
-        "--queue",
-    ]);
-    if let Some(reason) = reason.filter(|r| !r.is_empty()) {
-        cmd.args(["--reason", reason]);
-    }
-    let out = cmd.output()?;
-    if !out.status.success() {
-        bail!(
-            "pre-edit lease failed: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
+        return AcquireOutcome::Refused(
+            "pre-edit lease needs a project (no seat, env or cwd resolved one)".to_string(),
         );
     }
+    let out = Command::new("toron")
+        .args(acquire_argv(project, pin, path, reason))
+        .output();
+    let out = match out {
+        Ok(out) => out,
+        Err(error) => return AcquireOutcome::Unreachable(error.to_string()),
+    };
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return if is_unreachable(&stderr) {
+            AcquireOutcome::Unreachable(stderr)
+        } else {
+            AcquireOutcome::Refused(stderr)
+        };
+    }
     let text = String::from_utf8_lossy(&out.stdout);
-    let first = text.lines().find(|line| line.trim_start().starts_with('{'));
-    let value: serde_json::Value = serde_json::from_str(first.unwrap_or("{}"))?;
+    let Some(first) = text.lines().find(|line| line.trim_start().starts_with('{')) else {
+        return AcquireOutcome::Refused(format!("unreadable toron output: {}", text.trim()));
+    };
+    let value: serde_json::Value = match serde_json::from_str(first) {
+        Ok(value) => value,
+        Err(error) => return AcquireOutcome::Refused(format!("unreadable toron output: {error}")),
+    };
     let holder = value["conflicts"]
         .as_array()
         .and_then(|rows| rows.first())
@@ -188,7 +236,13 @@ pub fn acquire(project: &str, pin: &str, path: &str, reason: Option<&str>) -> Re
         .and_then(|names| names.first())
         .and_then(|name| name.as_str())
         .unwrap_or_default();
-    Ok(holder.to_string())
+    if holder.is_empty() {
+        AcquireOutcome::Acquired
+    } else {
+        AcquireOutcome::Held {
+            holder: holder.to_string(),
+        }
+    }
 }
 
 pub fn workspace_root() -> PathBuf {
@@ -264,10 +318,27 @@ mod tests {
     }
 
     #[test]
-    fn a_blocked_edit_names_the_holder() {
-        let msg = blocked_message("src/main.rs", "TealCove");
+    fn a_blocked_edit_names_the_holder_and_the_request_release() {
+        let msg = blocked_message("flywheel", "src/main.rs", "TealCove", Some("bd-x"));
         assert!(msg.contains("src/main.rs") && msg.contains("TealCove"));
-        assert!(msg.contains("queued"));
+        assert!(
+            msg.contains("flywheel peer request-release TealCove")
+                && msg.contains("--path src/main.rs")
+                && msg.contains("--project flywheel")
+                && msg.contains("--bead bd-x")
+        );
+        assert!(!msg.contains("queued"));
+    }
+
+    /// B1: toron removed `--queue` (ADR-0047). The argv lives in one place so
+    /// this cannot drift back in.
+    #[test]
+    fn the_acquire_argv_never_passes_the_removed_queue_flag() {
+        let argv = acquire_argv("flywheel", "TopazCove", "src/main.rs", Some("bd-x"));
+        assert_eq!(argv[0], "reserve");
+        assert_eq!(argv[1], "acquire");
+        assert!(!argv.iter().any(|arg| arg == "--queue"), "{argv:?}");
+        assert!(argv.windows(2).any(|w| w == ["--exclusive", "--reason"]));
     }
 
     /// bd-0jaqn needle (RED on main): the hook trampoline resolves a pin's
