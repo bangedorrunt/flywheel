@@ -11,7 +11,7 @@
 4. **Wakes:** Mail reaches a spawned seat first as an MCP Events event inside its session. The doorbell is the fallback: it types a `[wake]` line into an idle pane. Either way the seat reads with `toron next`. `peer-aware=off` (or `flywheel spawn --no-peer-aware`) turns wakes off.
 5. **Coordinate:** Cite board posts by `#seq` (`@verifier check #14`) instead of pasting summaries. `@mention` only the next actor; tag the captain only on `[done]`, `[fork]` or a blocker.
 6. **Watch & land:** Follow the crew with `toron dashboard --project <p>` and `flywheel swarm status <p>`. Prove the integration HEAD on a clean export, then land with `flywheel ship land <bead> --sha <40-hex> --project <p>`.
-7. **Steer & recover:** `flywheel crew control <p> <pin> exit` closes a seat. To stop a running tool call on rex, run `rex send-key <pane> escape`. To respawn a seat whose pane is gone, run `flywheel recover <p>`, or reset the harness (OpenCode `/new`), then re-brief. Never fan out hundreds of toron calls at once.
+7. **Steer & recover:** `flywheel crew control <p> <pin> exit` closes a seat; `relaunch` resumes its recorded session in place (rex too). To stop a running tool call on rex, run `rex send-key <pane> escape`. After a rex restart drops panes to shells, run `flywheel crew resume-all --project <p>` (`--dry-run` first). To respawn a seat whose pane is gone, run `flywheel recover <p>`, or reset the harness (OpenCode `/new`), then re-brief. Never fan out hundreds of toron calls at once.
 8. **No harness subagents:** spread work through flywheel crews, not the harness's own subagents (`flywheel __subagent-guard` blocks them).
 
 Principles: `prove-it-works`, `sequence-verifiable-units`, `guard-the-context-window`, `never-block-on-the-human`.

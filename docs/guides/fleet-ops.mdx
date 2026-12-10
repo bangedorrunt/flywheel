@@ -9,9 +9,9 @@ description: Crew lifecycle control, monitoring, intervention recipes, harness i
 
 | Verb | Semantics |
 |---|---|
-| `interrupt` | Sends Escape only. Cancel is `confirmed` when the composer is provably empty (agent idle), `UNCONFIRMED` when working. Kill-style keys stay off this plane. |
+| `interrupt` | Sends Escape only, and only on hc. On rex the verb refuses with the working alternative: `rex send-key <pane> escape`. Cancel is `confirmed` when the composer is provably empty (agent idle), `UNCONFIRMED` when working. Kill-style keys stay off this plane. |
 | `exit` | Closes the pane. Agent gone; toron reservations and dirty files preserved (leases are never released). |
-| `relaunch` | Journaled transaction: checkpoint the spawn record, stop, relaunch the same pin with an incarnation token (`relaunch-<n+1>-<unix>`), roll back the durable record if the launch fails. Profile-row panes only. |
+| `relaunch` | Journaled transaction: checkpoint the spawn record, stop, relaunch the same pin with an incarnation token (`relaunch-<n+1>-<unix>`), roll back the durable record if the launch fails. Works on hc and rex. On rex it resumes the seat's recorded session in place, opens a fresh pane when the old one is dead, and derives a missing seat setup from the registry (discovering the session by cwd when none was recorded). |
 
 Plain `flywheel interrupt <project> --to <name>` sends Escape by default and refuses kill-style keys unless `--force`, because they terminate the agent process and drop the pane to a shell.
 
@@ -58,6 +58,7 @@ Monitor git and beads for truth, not mail. Address the captain by pin: `flywheel
 | Dead pane | `flywheel recover <p>` |
 | Seat's pane closed, its session still on disk | In a fresh pane: `flywheel seat resume <pin>` (re-binds the seat, reopens its claude/opencode/pi/agy session) |
 | Several crew panes gone (captain) | `flywheel seat resume --all --project <p> [--dry-run]`: one new pane per lost seat; the prune keeps dead rows resumable until `retire` |
+| Panes alive but back at a shell after a rex restart | `flywheel crew resume-all --project <p> [--dry-run]`: retypes each seat's recorded session in place; live harnesses are never touched; seats with no live pane need `seat resume --all` instead; opencode seats do not speak rex Program Resume, so this is the path after a restart |
 | Agent resumed its own session in a new pane | `flywheel arrive <p> --as <pin>` moves the seat row to this pane; agents do this at session start |
 | Adversarial decision | `flywheel debate "<proposition>" --rounds 3 --agent-a oc --agent-b oc2 --judge pi` (threaded, ack-gated) |
 | Plan approval | `flywheel plan-review <p> "<feature>"` (plan, review gate, implement, verify) |
@@ -65,7 +66,7 @@ Monitor git and beads for truth, not mail. Address the captain by pin: `flywheel
 
 ## Harness integration
 
-Lifecycle authority is the program's own OSC 7501 report (idle/working/done/blocked/error): pi, omp, kimi, opencode, kilo, mastracode. hc has no agent-kind enum: `terminal.send` types into any terminal, and an unknown kind is a flywheel catalog error, not an hc one. A harness that reports nothing stays `unknown` — readable and typeable, but not injectable (`should_inject` = idle|done|blocked), so its wakes go to the digest.
+Lifecycle authority is the program's own OSC 7501 report (idle/working/done/blocked/error), read through the plane: a rex seat's status comes from `program_status` records, and exits come from `child_exited` / `block_closed` events, never from reading the screen. pi, omp, kimi, opencode, kilo, mastracode report. hc has no agent-kind enum: `terminal.send` types into any terminal, and an unknown kind is a flywheel catalog error, not an hc one. A harness that reports nothing stays `unknown` — readable and typeable, but not injectable (`should_inject` = idle|done|blocked), so its wakes go to the digest.
 
 Symptom: a pane that never leaves `unknown` in `hc ls`, or a send that reports `started:false`. Read the forensics reference, section "Pane not promptable", before prompting.
 

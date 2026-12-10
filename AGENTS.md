@@ -25,7 +25,10 @@ bash scripts/fence.sh --paths a.rs,b.rs --test cmd::spawn::
 ```
 
 `test --exclude-ignored` is invalid. Live tests (`tests/live_*.rs`) need a
-multiplexer and mail; run with `FLYWHEEL_LIVE_E2E=1 bash scripts/e2e-live.sh`.
+multiplexer and mail. The gate is
+`FLYWHEEL_LIVE_E2E=1 bash scripts/e2e-live.sh --five --sha <sha>`: it runs from
+a clean export of that sha, pins `FLYWHEEL_LIVE_MODEL`, and
+`scripts/check-live-model.sh` checks every seat before the first scenario.
 
 ## Working in the shared tree
 
@@ -39,7 +42,8 @@ scratch target dirs).
   CAS). Never `git add -A`, `stash`, `checkout --`, `restore`, `reset`,
   `rebase` or `--amend`.
 - Before mailing a sha, run `scripts/fence.sh --sha <sha>` plus targeted tests
-  and mutation specs for your paths (not the full suite; never `--keep`).
+  and, when the pause lifts, mutation specs for your paths (not the full suite;
+  never `--keep`).
 - Run in-place source tools (mutation harness, codemod) only in a scratch export.
 
 ## Live stack
@@ -52,7 +56,8 @@ Everyone else puts the need in mail.
 
 `FLYWHEEL_BACKEND` / `[backend] multiplexer` in `{auto,rex,superlogical,hc}`;
 default `rex`, `hc` fallback. One resolution via `toron_core::backend::plane`;
-status from OSC 7501 (`docs/agent-instructions/backends.md`).
+status from the plane's `program_status` records (the harness's OSC 7501
+report), never the screen (`docs/agent-instructions/backends.md`).
 
 ## Test sandbox (hard)
 
@@ -61,7 +66,7 @@ Tests spawning binaries or supervisor tools must:
 1. Use `flywheel_test_sandbox::TestSandbox` (temp `HOME`/XDG/`TORON_DATA_DIR`,
    scrubbed routing env, `launchctl`/`systemctl` deny-shims first on `PATH`).
    `scripts/check-test-sandbox.sh` enforces it.
-2. Bind spare ports; never touch `:18080` (toron), `:18980` (retired doorbell),
+2. Bind spare ports; never touch `:18080` (toron),
    `~/.local/share/toron/index.sqlite`, or `~/.config/toron/`.
 3. Never print key material (`~/.config/toron/operator_nsec`).
 4. Never read ambient state without `config::test_state_home()`.
@@ -72,6 +77,8 @@ Only `tests/live_*.rs` (`#[ignore]`, `FLYWHEEL_LIVE_E2E`) is exempt.
 
 ## Rules
 
+- **Mutation runs are paused.** The specs stay in CI; no crew or captain runs
+  them locally or in a proof until the operator lifts the pause.
 - **Tick law.** Reducers are pure `(Model, Msg) -> (Model, Vec<Cmd>)`: no I/O,
   clock, rand, env, locks (`docs/agent-instructions/effect-kernel.md`).
 - **Journal first.** Live effects journal before provider runs

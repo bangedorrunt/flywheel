@@ -169,7 +169,7 @@ is a compile-level `IllegalTransition`, table-tested.
 
 ## Doorbell (peer wake)
 
-Agents are woken, not pushed to. A `[wake]` line in the pane tells the agent to run `toron next`. [Doorbell guide](docs/guides/doorbell.mdx).
+Mail reaches a spawned seat first as an MCP Events event inside its session; the doorbell types a `[wake]` line in the pane as the fallback. Either way the agent pulls with `toron next`. [Doorbell guide](docs/guides/doorbell.mdx).
 
 ## Supervisor host (Phase 4a)
 
@@ -296,7 +296,7 @@ Stages resolve by semantic name only (`fresh-eyes-explore`, `ce-execute`). `send
 | Debate | `flywheel debate "<proposition>" --rounds 3` | A/B + judge, thread `debate-<ts>` |
 | Plan→review→implement | `flywheel plan-review <project> "<feature>"` | APPROVE/CHANGES/VERIFIED/REJECT; paper-first |
 | Cross-project | `flywheel xproj send …` | product + contact; `--to-project` handshake, then name-based delivery |
-| Peer-triggered | spawn (doorbell ON) | kind-9 `@pin` / job / request-release → `[wake]`; agent pulls |
+| Peer-triggered | spawn (doorbell ON) | kind-9 `@pin` / job / request-release → events event, else `[wake]`; agent pulls with `toron next` |
 | Workflow run | `flywheel workflow run <name> --execute --mode headless\|pane` | declarative graph; role-conditioned dispatch; model-injected |
 | Coalition | `flywheel coalition form <goal> --crews <squad>` | intent protocol: declare → soft-conflict → propose → negotiate |
 | Cron | `flywheel cron start` | standalone scheduled primitive; body composes workflows; durable-sleep |
