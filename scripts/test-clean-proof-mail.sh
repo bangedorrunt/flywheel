@@ -36,3 +36,12 @@ pass "no pin: nothing sent, note printed"
 mail_red_owners "$TMP/receipt.json" "$TMP/repo" flywheel CalmRiver >/dev/null 2>&1
 grep -q -- "--as CalmRiver" "$TORON_CALLS" || fail "pin not used as sender: $(cat "$TORON_CALLS")"
 pass "pin: mail sent as that pin"
+
+# bd-0jaqn: the red row names EVERY failing test (binary + test name), never
+# just the step. Two failing binaries must both appear in the mailed body.
+printf '%s' '{"ok": false, "failed_step": "suite", "logs": "/logs", "mutations": [], "failed_tests": ["host_clock_fence-abc123::allowlist_counts_are_exact", "doorbell_cli-def456::some_other_red"]}' >"$TMP/receipt2.json"
+: >"$TORON_CALLS"
+mail_red_owners "$TMP/receipt2.json" "$TMP/repo" flywheel CalmRiver >/dev/null 2>&1
+grep -q -- "host_clock_fence-abc123::allowlist_counts_are_exact" "$TORON_CALLS" || fail "first binary missing from red mail: $(cat "$TORON_CALLS")"
+grep -q -- "doorbell_cli-def456::some_other_red" "$TORON_CALLS" || fail "second binary missing from red mail: $(cat "$TORON_CALLS")"
+pass "suite red: both failing binaries named in the mail"

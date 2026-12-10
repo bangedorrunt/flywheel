@@ -68,8 +68,8 @@ const ALLOW: &[(&str, &str, usize, &str)] = &[
     (
         "crates/doorbell-rt/src/file_host.rs",
         "now_unix(",
-        7,
-        "file_host.rs:1083 now_unix helper + :1300 refresh_index/:1591/:1822/:1922/:1923/:2200 edge callers (OUT)",
+        3,
+        "file_host.rs:1088 with_now_unix builder + :1099 system_now_unix source + :1941 now_unix helper (OUT); the 4 live callers read self.now_unix() (injected, not hits) since c8f09a3b froze the clock",
     ),
     (
         "crates/doorbell-rt/src/file_host.rs",
@@ -206,14 +206,14 @@ const ALLOW: &[(&str, &str, usize, &str)] = &[
     (
         "src/doorbell.rs",
         "std::time::Instant::now",
-        2,
-        "doorbell.rs:421/425 lock_state deadline (OUT)",
+        4,
+        "doorbell.rs:684/688 lock_state deadline + :921/922 terminate_pid TERM-escalation deadline (OUT)",
     ),
     (
         "src/doorbell.rs",
         "unix_now(",
-        3,
-        "doorbell.rs:474 unix_now helper, :1500 spawn_child, :1548 ensure_running edge stamps (OUT)",
+        5,
+        "doorbell.rs:737 unix_now helper, :2085 spawn_child, :2134 ensure_running, :2164 ensure_running proxy-deference (6de772e37), :2597 heal_tick_body owner-watchdog (00e86c005) edge stamps (OUT)",
     ),
     (
         "src/doorbell.rs",

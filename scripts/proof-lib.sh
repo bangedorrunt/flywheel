@@ -187,7 +187,7 @@ proof_write_receipt() {
   PROOF_STAMP="$5" PROOF_MODE="$6" PROOF_TMP="$7" PROOF_FAILED="$8" \
   PROOF_STEPS="$9" PROOF_STATUSES="${10}" PROOF_SIBLINGS="${11}" \
   PROOF_MUTATIONS_FILE="${12}" PROOF_STEP_SECS="${13:-}" \
-  PROOF_DRIVER_SHA="${CLEAN_PROOF_DRIVER_SHA:-}" python3 - <<'PY'
+  PROOF_DRIVER_SHA="${CLEAN_PROOF_DRIVER_SHA:-}" PROOF_FAILED_TESTS_FILE="${PROOF_FAILED_TESTS_FILE:-}" python3 - <<'PY'
 import json, os
 
 def lines(key):
@@ -225,6 +225,14 @@ if mid and os.path.exists(mid):
 mutations_mode = os.environ.get("PROOF_MUTATIONS_MODE") or None
 mutations_base = os.environ.get("PROOF_MUTATIONS_BASE") or None
 changed_paths = lines("PROOF_CHANGED_PATHS")
+# bd-0jaqn: every failing test the suite reported (binary::test), so a red
+# receipt names them all instead of just the step. Empty when the suite
+# passed (or never ran); a missing file is not an error.
+failed_tests = []
+_ftf = os.environ.get("PROOF_FAILED_TESTS_FILE", "")
+if _ftf and os.path.exists(_ftf):
+    with open(_ftf, encoding="utf-8") as fh:
+        failed_tests = [l.strip() for l in fh if l.strip()]
 receipt = {
     "schema": "flywheel-clean-proof.v1",
     "ok": os.environ["PROOF_OK"] == "0",
@@ -245,6 +253,7 @@ receipt = {
     "mutations_mode": mutations_mode,
     "mutations_base": mutations_base,
     "changed_paths": changed_paths,
+    "failed_tests": failed_tests,
     "logs": os.environ.get("PROOF_TMP"),
 }
 path = os.environ["PROOF_RECEIPT"]

@@ -406,6 +406,42 @@ collect_parallel() {
   PARALLEL_NAMES=""
 }
 
+# bd-0jaqn: every failing test in the suite log, attributed per binary.
+# cargo --no-fail-fast prints one `failures:` list per test binary; this
+# emits `binary::test` rows so the receipt and the red mail name them all.
+# Compile errors have no binary — they are recorded as `build::compile error`.
+suite_failed_tests() {
+  [ -f "$TMP/suite.log" ] || return 0
+  python3 - "$TMP/suite.log" <<'PY'
+import re, sys
+binary, in_failures, seen = None, False, []
+with open(sys.argv[1], encoding="utf-8", errors="replace") as fh:
+    for line in fh:
+        line = line.rstrip("\n")
+        m = re.match(r"^\s*Running .*[(]([^)]+)[)]\s*$", line)
+        if m:
+            import os
+            binary = os.path.basename(m.group(1))
+            in_failures = False
+            continue
+        if re.match(r"^error(\[|:\s*could not compile)", line):
+            seen.append("build::compile error (see suite.log)")
+            in_failures = False
+            continue
+        if line.strip() == "failures:":
+            in_failures = True
+            continue
+        if in_failures:
+            m = re.match(r"^\s{4}(\S+)\s*$", line)
+            if m:
+                seen.append(f"{binary or 'unknown'}::{m.group(1)}")
+                continue
+            in_failures = False
+for row in dict.fromkeys(seen):
+    print(row)
+PY
+}
+
 # bd-lfii3: a proof covers every repo it pins. Each sibling's OWN workspace
 # suite runs in this same export at its pinned rev, fail-fast before the
 # mutation stage, and is recorded as a receipt step.
@@ -582,8 +618,17 @@ fi
 # bd-lfii3: sibling suites before flywheel's own suite and mutations.
 PROOF_PARALLEL=1
 sibling_tests <<< "$SIBLING_TEST_STEPS"
-[ -n "$FAILED_STEP" ] || run_parallel_step suite "${MBX[@]}" test -p flywheel --tests
+# bd-0jaqn: the suite reports EVERY red, never just the first. Without
+# --no-fail-fast the first failing binary stops the run and later binaries
+# never report, so each proof run shows one new red. Still exits non-zero
+# on any red (collect_parallel records the status); the failing tests are
+# extracted below into the receipt and the red mail.
+[ -n "$FAILED_STEP" ] || run_parallel_step suite "${MBX[@]}" test -p flywheel --tests --no-fail-fast
 collect_parallel
+# bd-0jaqn: attribute every failing test (binary + name) from the suite log.
+# cargo prints one `failures:` list per binary; without this the receipt and
+# the red mail name only the step, and a second red binary stays invisible.
+suite_failed_tests >"$TMP/suite-failed-tests.txt" || true
 [ -n "$FAILED_STEP" ] || run_step workflow-verify \
   env "XDG_CONFIG_HOME=$TMP/config" "XDG_STATE_HOME=$TMP/state" \
   "${MBX[@]}" run --quiet --bin flywheel -- workflow verify --json || true
@@ -851,7 +896,14 @@ failed = receipt.get("failed_step")
 if failed:
     owner = owner_for_step(failed, receipt.get("mutations_base") or receipt.get("sha"))
     log = f"{logs}/{failed}.log" if logs else "(see receipt logs)"
-    rows.append((owner, f"clean-proof failed at {failed}\nlog: {log}\nrerun: bash scripts/clean-proof.sh --sha <sha>"))
+    body = f"clean-proof failed at {failed}\nlog: {log}\nrerun: bash scripts/clean-proof.sh --sha <sha>"
+    failed_tests = [t for t in receipt.get("failed_tests", []) if isinstance(t, str) and t]
+    if failed_tests:
+        shown = failed_tests[:50]
+        body += "\nfailing tests:\n" + "\n".join(f"  - {t}" for t in shown)
+        if len(failed_tests) > len(shown):
+            body += f"\n  ... and {len(failed_tests) - len(shown)} more (see log)"
+    rows.append((owner, body))
 
 batched = {}
 for owner, body in rows:
@@ -886,6 +938,7 @@ PROOF_MUTATIONS_MODE="${MUTATIONS_MODE:-witnesses}" \
 PROOF_MUTATIONS_BASE="$RECEIPT_MUTATIONS_BASE" \
 PROOF_CHANGED_PATHS="$RECEIPT_CHANGED_PATHS" \
 PROOF_MUTATION_FAILED_SPEC="$MUT_FAILED_SPEC" \
+PROOF_FAILED_TESTS_FILE="$TMP/suite-failed-tests.txt" \
 PROOF_RECEIPT_ARCHIVE="$RECEIPT_ARCHIVE" \
 proof_write_receipt "$RECEIPT" "$OK" "$PROVEN_SHA" "$SHORT" "$STAMP" "$MODE" "$TMP" \
   "$FAILED_STEP" "$STEP_NAMES" "$STEP_STATUSES" "$SIBLING_RECORDS" "$MUTATION_RECORDS_FILE" \

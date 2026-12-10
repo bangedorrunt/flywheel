@@ -3990,8 +3990,9 @@ async fn run_embedded_async(
             }
             ticks += 1;
             if ticks.is_multiple_of(WORKSPACE_PROBE_SECS) {
-                let owner_live = tokio::task::spawn_blocking(|| {
-                    doorbell::owner_lease_live(&config::state_dir(), doorbell_rt::lease::unix_now())
+                let probe_clock = clock.clone();
+                let owner_live = tokio::task::spawn_blocking(move || {
+                    doorbell::owner_lease_live(&config::state_dir(), probe_clock.now_unix())
                 })
                 .await
                 .unwrap_or(false);
