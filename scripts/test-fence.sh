@@ -21,6 +21,28 @@ git -C "$REPO" config user.name test
 printf '#!/usr/bin/env bash\nexit 0\n' >"$REPO/scripts/verify-clippy.sh"
 printf '#!/usr/bin/env bash\nexit 0\n' >"$REPO/scripts/verify-coverage.sh"
 printf 'fn main() {}\n' >"$REPO/main.rs"
+# bd-fence-ratchet-r3jxt: the fixture carries one sleep and one ignore so the
+# ratchet baseline has something to hold.
+mkdir -p "$REPO/src"
+cat >"$REPO/src/main.rs" <<'RS'
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn waits() {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+
+    #[test]
+    #[ignore]
+    fn later() {}
+}
+RS
+cat >"$REPO/scripts/ratchet.toml" <<'TOML'
+test_sleeps = 1
+retry_masks = 0
+ignores = 1
+legacy_wake = 0
+TOML
 chmod +x "$REPO/scripts/verify-clippy.sh" "$REPO/scripts/verify-coverage.sh"
 
 # bd-gmrxv: a pinned sibling, so the fence's sibling step has something to read.
@@ -238,5 +260,83 @@ run_sweep BlackRidge
 count_blackridge="$(find "$SW" -maxdepth 1 -type d -name 'fence.BlackRidge.*' | wc -l | tr -d ' ')"
 [ "$count_blackridge" = 1 ] || fail "expected exactly this pin's current export, got $count_blackridge"
 pass "the sweep keeps other pins and locked exports, drops stale ones"
+
+# bd-fence-ratchet-r3jxt: a new sleep or ignore fails the ratchet step, a
+# lower count passes and names the baseline line to lower.
+run_ratchet_fence() {
+    FENCE_CARGO="$TMP/bin/cargo" bash "$ROOT/scripts/fence.sh" --repo "$REPO" --sha "$GOOD" \
+        --paths src/main.rs 2>&1
+}
+cat >"$REPO/src/main.rs" <<'RS'
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn waits() {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+
+    #[test]
+    #[ignore]
+    fn later() {}
+}
+RS
+if out="$(run_ratchet_fence)"; then fail "a new sleep must fail the ratchet: $out"; fi
+case "$out" in
+    *"ratchet: test_sleeps: 2 sites (baseline 1)"*) ;;
+    *) fail "the ratchet must name the sleep count: $out" ;;
+esac
+pass "a new sleep fails the ratchet step"
+
+cat >"$REPO/src/main.rs" <<'RS'
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn waits() {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+
+    #[test]
+    #[ignore]
+    fn later() {}
+
+    #[test]
+    #[ignore]
+    fn also_later() {}
+}
+RS
+if out="$(run_ratchet_fence)"; then fail "a new ignore must fail the ratchet: $out"; fi
+case "$out" in
+    *"ratchet: ignores: 2 sites (baseline 1)"*) ;;
+    *) fail "the ratchet must name the ignore count: $out" ;;
+esac
+pass "a new #[ignore] fails the ratchet step"
+
+cat >"$REPO/src/main.rs" <<'RS'
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn later() {}
+}
+RS
+out="$(run_ratchet_fence)" || fail "a lower count must pass the ratchet: $out"
+case "$out" in
+    *"ratchet: test_sleeps: 0 < 1; lower it: scripts/ratchet.toml: test_sleeps = 0"*) ;;
+    *) fail "a lower count must name the baseline line to lower: $out" ;;
+esac
+pass "a lower count passes and prints the baseline line"
+cat >"$REPO/src/main.rs" <<'RS'
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn waits() {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+
+    #[test]
+    #[ignore]
+    fn later() {}
+}
+RS
 
 echo "ok"

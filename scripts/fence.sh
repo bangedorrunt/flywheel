@@ -253,6 +253,10 @@ run_changed_modules() {
 # minutes into a proof. Coverage is sub-second; run it at commit time.
 step "coverage ledger"
 bash scripts/verify-coverage.sh --repo "$DEST"
+# bd-fence-ratchet-r3jxt: counts may only fall; a lower count prints the
+# baseline line to lower in the same commit.
+step "ratchet"
+bash "$ROOT/scripts/ratchet.sh" --repo "$DEST"
 if [ "$INDEX" = 1 ]; then
     # bd-4z7mb: the commit gate. Clippy runs the same type check as `cargo
     # check` plus the lints, so a clippy-only regression cannot slip past it
