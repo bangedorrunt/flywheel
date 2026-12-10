@@ -517,18 +517,19 @@ else
       ;;
   esac
 fi
-# bd-p7oim: fail on a changed file's test before the long suite starts.
-[ -n "$FAILED_STEP" ] || run_changed_file_tests || true
 # bd-jp9z1.5: the suite now executes the tests/ targets, and
 # tests/adr0027_slice1 refuses an installed toron on purpose — it needs the
 # PINNED sibling built at ../toron/target/debug/toron. Build the export's
-# sibling, never the host's.
+# sibling, never the host's. The contract test (tests/toron_contract.rs) also
+# runs from the changed-file step, so the build must precede it.
 if [ ! -f "$TMP/toron/Cargo.toml" ]; then
   echo "clean-proof: no sibling toron to build; integration tests that need it are ignored"
 elif [ -z "$FAILED_STEP" ]; then
   # bd-9dxjt: this sibling keeps its own proof-owned real target dir too.
   run_step sibling-toron env "CARGO_TARGET_DIR=$TMP/toron/target" "${MBX[@]}" build --manifest-path "$TMP/toron/Cargo.toml" -p toron-cli || true
 fi
+# bd-p7oim: fail on a changed file's test before the long suite starts.
+[ -n "$FAILED_STEP" ] || run_changed_file_tests || true
 # bd-lfii3: sibling suites before flywheel's own suite.
 PROOF_PARALLEL=1
 sibling_tests <<< "$SIBLING_TEST_STEPS"
@@ -537,7 +538,11 @@ sibling_tests <<< "$SIBLING_TEST_STEPS"
 # never report, so each proof run shows one new red. Still exits non-zero
 # on any red (collect_parallel records the status); the failing tests are
 # extracted below into the receipt and the red mail.
-[ -n "$FAILED_STEP" ] || run_parallel_step suite "${MBX[@]}" test -p flywheel --tests --no-fail-fast
+# tests/toron_contract.rs runs the toron built at the proof.toml pin; the env
+# rides this step only, so sibling suites never see it.
+[ -n "$FAILED_STEP" ] || run_parallel_step suite env \
+  "FLYWHEEL_CONTRACT_TORON=$TMP/toron/target/debug/toron" \
+  "${MBX[@]}" test -p flywheel --tests --no-fail-fast
 collect_parallel
 # bd-0jaqn: attribute every failing test (binary + name) from the suite log.
 # cargo prints one `failures:` list per binary; without this the receipt and

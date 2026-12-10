@@ -8,10 +8,18 @@
 #[path = "../src/toron_argv.rs"]
 mod toron_argv;
 
-use std::ffi::OsString;
+// Keep the table in this target's dep-info, so a table edit cannot leave a
+// stale contract binary reading green.
+const _TABLE_SOURCE: &str = include_str!("../src/toron_argv.rs");
+
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 
 use flywheel_test_sandbox::TestSandbox;
+
+const PROJECT: &str = "contract";
+const PIN: &str = "ContractPin";
+const PEER: &str = "ContractPeer";
 
 struct Row {
     name: &'static str,
@@ -31,20 +39,14 @@ fn rows() -> Vec<Row> {
     };
     vec![
         row(
-            "reserve acquire",
-            toron_argv::reserve_acquire(
-                "contract",
-                "ContractPin",
-                "src/contract.rs",
-                true,
-                Some("bd-contract"),
-            ),
+            "reserve acquire (pre-edit)",
+            toron_argv::reserve_acquire(PROJECT, PIN, "src/contract.rs", true, Some("bd-contract")),
         ),
         row(
             "reserve release-by-reason (pre-edit)",
             toron_argv::reserve_release_by_reason(
-                "contract",
-                "ContractPin",
+                PROJECT,
+                PIN,
                 "pre-edit:ContractPin",
                 true,
                 false,
@@ -52,95 +54,59 @@ fn rows() -> Vec<Row> {
         ),
         row(
             "reserve release-by-reason (land)",
-            toron_argv::reserve_release_by_reason(
-                "contract",
-                "ContractPin",
-                "bd-contract",
-                false,
-                true,
-            ),
+            toron_argv::reserve_release_by_reason(PROJECT, PIN, "bd-contract", false, true),
         ),
-        row("reserve list", toron_argv::reserve_list("contract")),
+        row("reserve list", toron_argv::reserve_list(PROJECT)),
         row(
             "reserve conflicts",
-            toron_argv::reserve_conflicts(
-                "contract",
-                "ContractPin",
-                "src/contract.rs,src/other.rs",
-            ),
+            toron_argv::reserve_conflicts(PROJECT, PIN, "src/contract.rs,src/other.rs"),
         ),
         row(
             "reserve release",
-            toron_argv::reserve_release("contract", "ContractPin", "src/contract.rs"),
+            toron_argv::reserve_release(PROJECT, PIN, "src/contract.rs"),
         ),
         row(
             "reserve force-release",
             toron_argv::reserve_force_release(
-                "contract",
-                "ContractPin",
+                PROJECT,
+                PIN,
                 "src/contract.rs",
                 "dead reservation holder",
             ),
         ),
         row(
             "mail send plain",
-            toron_argv::mail_send(
-                "contract",
-                "ContractPin",
-                "ContractPeer",
-                "subject",
-                "body",
-                &plain,
-            ),
+            toron_argv::mail_send(PROJECT, PIN, PEER, "subject", "body", &plain),
         ),
         row(
             "mail send tagged",
-            toron_argv::mail_send(
-                "contract",
-                "ContractPin",
-                "ContractPeer",
-                "subject",
-                "body",
-                &tagged,
-            ),
+            toron_argv::mail_send(PROJECT, PIN, PEER, "subject", "body", &tagged),
         ),
-        row(
-            "next peek",
-            toron_argv::next_peek("contract", "ContractPin"),
-        ),
+        row("next peek", toron_argv::next_peek(PROJECT, PIN)),
         row(
             "mail inbox",
-            toron_argv::mail_inbox("ContractPin", "contract", "2026-01-01T00:00:00Z"),
+            toron_argv::mail_inbox(PIN, PROJECT, "2026-01-01T00:00:00Z"),
         ),
-        row(
-            "inbox cursor",
-            toron_argv::inbox_cursor("contract", "ContractPin"),
-        ),
+        row("inbox cursor", toron_argv::inbox_cursor(PROJECT, PIN)),
         row("receipt list", toron_argv::receipt_list()),
-        row(
-            "mail whois",
-            toron_argv::mail_whois("contract", "ContractPin"),
-        ),
+        row("mail whois", toron_argv::mail_whois(PROJECT, PIN)),
         row(
             "channel read",
-            toron_argv::channel_read("contract-room", "contract", "ContractPin", 50),
+            toron_argv::channel_read("contract-room", PROJECT, PIN, 50),
         ),
         row(
             "channel create",
-            toron_argv::channel_create("contract-room", "Contract Room", "contract", "ContractPin"),
+            toron_argv::channel_create("contract-room", "Contract Room", PROJECT, PIN),
         ),
         row(
             "channel join",
-            toron_argv::channel_join("contract-room", "contract", "ContractPin", true),
+            toron_argv::channel_join("contract-room", PROJECT, PIN, true),
         ),
         row(
             "contact request",
-            toron_argv::contact_request("ContractPeer", "ContractPin", "contract", "introduce"),
+            toron_argv::contact_request(PEER, PIN, PROJECT, "introduce"),
         ),
-        row(
-            "contact captain",
-            toron_argv::contact_captain("contract", "ContractPin"),
-        ),
+        row("contact captain", toron_argv::contact_captain(PROJECT, PIN)),
         row("daemon status", toron_argv::daemon_status()),
         row("serve mcp http", toron_argv::serve_mcp_http("127.0.0.1:0")),
     ]
@@ -160,6 +126,48 @@ fn toron_bin() -> PathBuf {
     path
 }
 
+fn seed(sandbox: &TestSandbox, bin: &Path) -> PathBuf {
+    let repo = sandbox.root().join("repo");
+    std::fs::create_dir_all(repo.join("src")).expect("seed repo dir");
+    std::fs::write(repo.join("src/contract.rs"), "").expect("seed contract path");
+    std::fs::write(repo.join("src/other.rs"), "").expect("seed other path");
+    seed_cmd(sandbox, &repo, host_git(), &["init", "-q"]);
+    for pin in [PIN, PEER] {
+        seed_cmd(
+            sandbox,
+            &repo,
+            bin,
+            &["agent", "bootstrap", "--project", PROJECT, "--as", pin],
+        );
+    }
+    repo
+}
+
+fn host_git() -> PathBuf {
+    std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+        .map(|dir| dir.join("git"))
+        .find(|candidate| candidate.is_file())
+        .expect("git on the host PATH")
+}
+
+fn seed_cmd(sandbox: &TestSandbox, cwd: &Path, program: impl AsRef<OsStr>, args: &[&str]) {
+    let out = sandbox
+        .command(program)
+        .current_dir(cwd)
+        .env("PATH", sandbox.path_env())
+        // project ensure cannot find the operator key while TORON_MCP_DATA_DIR
+        // is set; TORON_DATA_DIR selects the same store.
+        .env_remove("TORON_MCP_DATA_DIR")
+        .args(args)
+        .output()
+        .unwrap_or_else(|e| panic!("seed {args:?}: {e}"));
+    assert!(
+        out.status.success(),
+        "seed {args:?} failed: {}",
+        String::from_utf8_lossy(&out.stderr).trim()
+    );
+}
+
 #[test]
 fn every_builder_parses_on_the_pinned_toron() {
     let sandbox = TestSandbox::new();
@@ -167,10 +175,11 @@ fn every_builder_parses_on_the_pinned_toron() {
     // live supervisor runs and the shim log is expected.
     sandbox.allow_supervisor_calls();
     let bin = toron_bin();
+    let repo = seed(&sandbox, &bin);
     let mut failures = Vec::new();
     for row in rows() {
         let mut cmd = sandbox.command(&bin);
-        cmd.args(&row.argv);
+        cmd.current_dir(&repo).args(&row.argv);
         match toron_core::proc::run_bounded(&mut cmd, std::time::Duration::from_secs(2)) {
             Ok(out) => {
                 let stderr = String::from_utf8_lossy(&out.stderr);
