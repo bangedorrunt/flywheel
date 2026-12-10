@@ -1375,10 +1375,12 @@ impl RtHost {
         });
     }
 
-    /// bd-sfxu1: one rex `program_status_changed` event -> one typed status
-    /// message. No poll, no screen scrape. OSC `error` is reported as an error
-    /// status (never done or idle) so the fold cannot inject into that pane.
-    /// `kind` is carried in the event and is what gates blocked typing.
+    /// bd-sfxu1: one rex push event -> one typed status message. No poll, no
+    /// screen scrape. OSC `error` is reported as an error status (never done
+    /// or idle) so the fold cannot inject into that pane. `kind` is carried
+    /// in the event and is what gates blocked typing. A child exit or a
+    /// closed block reports `unknown`: never injectable, and the poll
+    /// reconciles what comes next.
     pub(crate) fn program_status_to_brain(
         ev: &toron_plane::backend::BackendEvent,
         pin_by_pane: &HashMap<String, String>,
@@ -1399,6 +1401,22 @@ impl RtHost {
                 Some(BrainMsg::PlaneStatus {
                     pin,
                     status,
+                    now_us: clock.now_micros() as u64,
+                })
+            }
+            toron_plane::backend::BackendEvent::AgentStatusChanged { pane, status, .. } => {
+                let pin = pin_by_pane.get(pane.as_str())?.clone();
+                Some(BrainMsg::PlaneStatus {
+                    pin,
+                    status: status.as_str().to_string(),
+                    now_us: clock.now_micros() as u64,
+                })
+            }
+            toron_plane::backend::BackendEvent::PaneExited { pane } => {
+                let pin = pin_by_pane.get(pane.as_str())?.clone();
+                Some(BrainMsg::PlaneStatus {
+                    pin,
+                    status: "unknown".into(),
                     now_us: clock.now_micros() as u64,
                 })
             }
@@ -5245,6 +5263,34 @@ mod presence_producer_tests {
                 assert_eq!(status, "error", "an OSC error is never done or idle");
             }
             other => panic!("expected a typed status, got {other:?}"),
+        }
+    }
+
+    /// bd-0jaqn: liveness comes from the event stream and the process, never
+    /// a screen read: a child exit reports unknown, a running command in
+    /// front reports working.
+    #[test]
+    fn exit_and_process_events_map_without_a_screen() {
+        let mut panes = HashMap::new();
+        panes.insert("block:seat".to_string(), "BoldCliff".to_string());
+        let exited = r#"{"type":"session_event","payload":{"event":{"type":"block_event","payload":{"block_id":"block:seat","name":"child_exited","payload":{"exit_code":7}}}}}"#;
+        let ev = toron_plane::backend::rex_cli::rex_map::event_from_line(exited);
+        match RtHost::program_status_to_brain(&ev, &panes, &fixed_clock()).expect("an exit maps") {
+            BrainMsg::PlaneStatus { pin, status, .. } => {
+                assert_eq!(pin, "BoldCliff");
+                assert_eq!(status, "unknown");
+            }
+            other => panic!("expected unknown for an exit, got {other:?}"),
+        }
+        let changed = r#"{"type":"session_event","payload":{"event":{"type":"process_changed","payload":{"block_id":"block:seat","foreground":{"name":"sleep"}}}}}"#;
+        let ev = toron_plane::backend::rex_cli::rex_map::event_from_line(changed);
+        match RtHost::program_status_to_brain(&ev, &panes, &fixed_clock())
+            .expect("a process change maps")
+        {
+            BrainMsg::PlaneStatus { status, .. } => {
+                assert_eq!(status, "working", "a running command is busy");
+            }
+            other => panic!("expected working, got {other:?}"),
         }
     }
 
