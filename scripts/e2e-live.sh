@@ -28,7 +28,8 @@
 #                to fail: the seat must not move when the dry arm suppresses it.
 #   --contention run ONLY the contention legs
 #   --self-test  run fixture checks for L3 prompt matching (no sandbox)
-# Requires a git checkout (rev lookup and git archive fail in an export).
+# Requires a git checkout for a live run (rev lookup and git archive fail in an
+# export); `--five --dry-run` also works inside a git-less export.
 # Exit: 0 all legs green, 1 a leg failed, 2 a tool or dir was missing.
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -54,15 +55,22 @@ while [ $# -gt 0 ]; do
       # that copy: nothing the gate executes comes from the live tree. The
       # export carries no .git; the copy gets the source repo path for the
       # git reads it still needs (rev lookup, sibling pins).
-      git -C "$ROOT" cat-file -e "${TARGET_REV}^{commit}" 2>/dev/null \
-        || { echo "e2e-live: rev not found: $TARGET_REV" >&2; exit 2; }
-      FIVE_EXP="$(mktemp -d "${TMPDIR:-/tmp}/e2e-live-five-driver.XXXXXX")" \
-        || { echo "e2e-live: cannot create the driver export dir" >&2; exit 2; }
-      git -C "$ROOT" archive "$TARGET_REV" | tar -x -C "$FIVE_EXP" \
-        || { echo "e2e-live: cannot archive $TARGET_REV" >&2; rm -rf "$FIVE_EXP"; exit 2; }
-      export E2E_LIVE_FIVE_DRIVER_EXPORT="$FIVE_EXP"
-      export E2E_LIVE_FIVE_SOURCE_REPO="$ROOT"
-      exec "$FIVE_EXP/scripts/e2e-live-five.sh" --sha "$TARGET_REV" "${@:2}" ;;
+      if [ -e "$ROOT/.git" ]; then
+        git -C "$ROOT" cat-file -e "${TARGET_REV}^{commit}" 2>/dev/null \
+          || { echo "e2e-live: rev not found: $TARGET_REV" >&2; exit 2; }
+        FIVE_EXP="$(mktemp -d "${TMPDIR:-/tmp}/e2e-live-five-driver.XXXXXX")" \
+          || { echo "e2e-live: cannot create the driver export dir" >&2; exit 2; }
+        git -C "$ROOT" archive "$TARGET_REV" | tar -x -C "$FIVE_EXP" \
+          || { echo "e2e-live: cannot archive $TARGET_REV" >&2; rm -rf "$FIVE_EXP"; exit 2; }
+        export E2E_LIVE_FIVE_DRIVER_EXPORT="$FIVE_EXP"
+        export E2E_LIVE_FIVE_SOURCE_REPO="$ROOT"
+        exec "$FIVE_EXP/scripts/e2e-live-five.sh" --sha "$TARGET_REV" "${@:2}"
+      fi
+      # bd-0jaqn dry-run: a git-less export (clean proof) has no objects to
+      # archive and is already the proven copy, so run it in place. A dry run
+      # only prints the plan; a live run needs the checkout and refuses with
+      # a clear error in e2e-live-five.sh.
+      exec "$ROOT/scripts/e2e-live-five.sh" --sha "$TARGET_REV" "${@:2}" ;;
     *) echo "e2e-live: unknown arg: $1" >&2; exit 2 ;;
   esac
 done

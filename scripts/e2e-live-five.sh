@@ -85,6 +85,11 @@ check_target_link() { # dir -> 0 when target is usable, 1 with one diagnosis lin
 # build/run every suite there, so a neighbour's WIP cannot break or fake a leg.
 prepare_export() { # repo-dir -> sets PROVEN_SHA, TEST_REPO, EXPORT_ROOT
     local repo="$1" rel pin sib_repo
+    # bd-0jaqn dry-run: a git-less export carries the tree but no objects, so a
+    # live run cannot archive the rev or its pins. Say what is missing instead
+    # of dying inside git.
+    [ -e "$repo/.git" ] \
+        || die "no git repo at $repo: a live run archives $TARGET_REV and the proof.toml siblings from a checkout; run from one, or use --dry-run"
     # shellcheck source=proof-lib.sh
     . "$ROOT/scripts/proof-lib.sh"
     git -C "$repo" cat-file -e "$TARGET_REV^{commit}" 2>/dev/null \
@@ -164,12 +169,23 @@ else
 fi
 TORON_BIN="${TORON_BIN:-$(resolve_tool toron || true)}"
 
+# bd-0jaqn dry-run: a git-less export has no history to look up, so name the
+# tree instead of failing the rev read.
+sha_line() {
+    local sha
+    if sha="$(git -C "$SRC_REPO" rev-parse --verify "$TARGET_REV" 2>/dev/null)"; then
+        printf '%s' "$sha"
+    else
+        printf '%s (no git repo at %s: this exported tree)' "$TARGET_REV" "$SRC_REPO"
+    fi
+}
+
 if [ "$DRY" = 1 ]; then
     cat <<EOF
 e2e-live --five --dry-run: nothing is created, nothing runs.
 session:  $SESSION   (then: $REX_BIN kill $SESSION on exit)
 pane:     first pane of $SESSION, block $BLOCK, pin $PIN
-sha:      $(git -C "$SRC_REPO" rev-parse "$TARGET_REV")
+sha:      $(sha_line)
 env:      FLYWHEEL_LIVE_E2E=1
           FLYWHEEL_LIVE_SESSION=$SESSION
           FLYWHEEL_LIVE_BLOCK=$BLOCK
@@ -191,6 +207,13 @@ EOF
 fi
 
 [ "${FLYWHEEL_LIVE_E2E:-}" = 1 ] || die "set FLYWHEEL_LIVE_E2E=1 to run the live suites deliberately"
+
+# bd-0jaqn dry-run: a live run archives the rev and its pinned siblings from a
+# checkout. Refuse before creating anything when this tree has no repo (a
+# --dry-run from a git-less export is fine).
+if [ "$SELFTEST" = 0 ] && [ ! -e "$SRC_REPO/.git" ]; then
+    die "no git repo at $SRC_REPO: a live run archives $TARGET_REV and the proof.toml siblings from a checkout; run from one, or use --dry-run"
+fi
 
 PLANE_SESSION=""
 SPAWNED_PIN=""

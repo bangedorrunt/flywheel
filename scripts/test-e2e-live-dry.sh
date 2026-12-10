@@ -31,6 +31,13 @@ if [ "$1" = new ]; then
 {"session_id":"sess-abc123","initial_windows":[{"window_id":"win-1","block_ids":["blk-9"],"revision":1}]}
 JSON
 fi
+# bd-0jaqn wake-B: the rename is verified against the session it was just
+# created in (block ls -s <id> --json, real shape), so the fixture answers it.
+if [ "$1" = block ] && [ "$2" = ls ]; then
+  cat <<JSON
+{"blocks":[{"block_id":"blk-9","label":"shell","creator_name":"com.superlogical.terminal","flavor":"com.superlogical.terminal.shell","host_id":"host-1","placement":"placed","window_id":"win-1","layer_id":"layer-1"}]}
+JSON
+fi
 exit 0
 ' "$TMP/rex.log" >"$TMP/bin/rex"
 chmod +x "$TMP/bin/rex"
