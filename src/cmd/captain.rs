@@ -25,7 +25,6 @@ use crate::authority::{Clock, SystemClock};
 #[cfg(feature = "backend-superlogical")]
 use crate::backend::MultiplexerBackend as _;
 use crate::config::Config;
-use crate::mail::MailInboxFilter;
 use crate::output::print_json;
 use crate::preflight;
 
@@ -285,9 +284,7 @@ fn pin_unread(
 /// this poll already read, and what each pin holds unread (captain mail plus
 /// any unrung deferral). All I/O lives here; [`IdleWatch::step`] sees data.
 fn idle_sample(
-    mail: &crate::mail::Mail,
     project: &str,
-    key: &str,
     snap: &crate::snapshot::Snapshot,
     registry: &[crate::state::SpawnEntry],
 ) -> Result<Vec<IdleSample>> {
@@ -322,28 +319,9 @@ fn idle_sample(
             .pins
             .iter()
             .any(|row| row.pane_id == entry.pane_id && row.verdict.starts_with("Busy"));
-        // Each crew pin has its own inbox: read AS the pin, not as the watch's
-        // identity, or the mailbox answers for the wrong reader.
-        let unread_rows = mail
-            .clone()
-            .with_name(pin.clone())
-            .inbox_filtered(
-                key,
-                &pin,
-                &MailInboxFilter {
-                    // bd-yc6jf: the idle alarm's "consumed" is the pull cursor
-                    // toron next advances (since_ts = "last"), not the read
-                    // flag, which pulling never sets. A brief already acted on
-                    // is no longer counted as unread.
-                    since_ts: Some("last".to_string()),
-                    unread_only: false,
-                    include_bodies: false,
-                    limit: 50,
-                    ..Default::default()
-                },
-            )
-            .map(|v| v.as_array().cloned().unwrap_or_default())
-            .unwrap_or_default();
+        // bd-observers-peek: peek as the pin. The peek commits nothing,
+        // so the captain's own pull stays the only owner of the cursor.
+        let unread_rows = peek_rows(&peek_batch(project, &pin)?.0);
         let unread = pin_unread(&unread_rows, &pin, &crew, deferred.contains(&pin));
         sample.push(IdleSample {
             pin,
@@ -402,10 +380,13 @@ fn newest_since(rows: &[Value], baseline_us: i64) -> Option<&Value> {
         .max_by_key(|row| created_us(row).unwrap_or(i64::MIN))
 }
 
-/// One row's creation time in unix micros. Missing/unparseable → None (the row
-/// is not evidence of new mail, never a false arrival).
+/// One row's order key: its creation time when it has one, else the peek
+/// batch's log offset. Missing/unparseable → None (the row is not evidence of
+/// new mail, never a false arrival).
 fn created_us(row: &Value) -> Option<i64> {
-    row.get("created_ts_us").and_then(Value::as_i64)
+    row.get("created_ts_us")
+        .or_else(|| row.get("offset"))
+        .and_then(Value::as_i64)
 }
 
 /// What one stall probe observed. Shared with `loop-mode supervise` (rweq),
@@ -528,13 +509,14 @@ fn cmd_captain_watch_with_clock(
     let mail = crate::mail_as(cfg, &key, as_agent)?.with_clock(clock.clone());
     mail.ensure_project(&key)?;
 
-    let armed = inbox_rows(&mail, &key, None)?;
+    let (armed_items, cursor_before) = peek_batch(project, &mail.name)?;
+    let armed = peek_rows(&armed_items);
     let baseline_us = armed.iter().filter_map(created_us).max().unwrap_or(0);
-    let baseline_rfc = doorbell_core::inbox_high_water_from_values(armed.iter().collect());
+    let baseline_rfc = format!("cursor {cursor_before} (peek {baseline_us})");
 
     eprintln!(
         "flywheel: captain watch {project} armed (mail water {}, stall {}, idle-page on); Ctrl-C to abort",
-        baseline_rfc.as_deref().unwrap_or("<empty>"),
+        baseline_rfc,
         if stall {
             format!("on, {} min", stall_minutes.max(1))
         } else {
@@ -557,18 +539,18 @@ fn cmd_captain_watch_with_clock(
     let armed_now = watch_now(&clock);
     let armed_snap =
         crate::snapshot::assemble_with_label(cfg, project, &swarm_label_for(project), armed_now);
-    let _ = idle.step(&idle_sample(&mail, project, &key, &armed_snap, &registry)?);
+    let _ = idle.step(&idle_sample(project, &armed_snap, &registry)?);
     // bd-7ky1v: stream mode emits one line per event and never exits. The set
     // keeps a stall or a repeated preflight failure from printing every poll.
     let mut emitted: BTreeSet<String> = BTreeSet::new();
     loop {
         std::thread::sleep(std::time::Duration::from_secs(interval));
 
-        // bd-yc6jf: one notion of consumed — the pull cursor toron next
-        // advances, read here as since_ts = "last". A message the captain has
-        // already pulled is not returned, so it cannot ring an empty wake;
-        // the arm-time baseline still keeps pre-arm backlog quiet.
-        let rows = inbox_rows(&mail, &key, Some("last"))?;
+        // bd-observers-peek: peek the pull cursor. A peek commits
+        // nothing, so the captain's own pull remains the only consumer; a
+        // message it has already pulled is absent and cannot ring again.
+        let (items, _) = peek_batch(project, &mail.name)?;
+        let rows = peek_rows(&items);
         if let Some(row) = newest_since(&rows, baseline_us) {
             let sender = row.get("sender").and_then(Value::as_str).unwrap_or("?");
             let subject = row
@@ -578,7 +560,9 @@ fn cmd_captain_watch_with_clock(
             if stream {
                 let key = format!(
                     "mail:{}",
-                    row.get("id").and_then(Value::as_str).unwrap_or(subject)
+                    row.get("msg_key")
+                        .and_then(Value::as_str)
+                        .unwrap_or(subject)
                 );
                 if emitted.insert(key) {
                     if json_out {
@@ -623,7 +607,7 @@ fn cmd_captain_watch_with_clock(
             crate::snapshot::assemble_with_label(cfg, project, &swarm_label_for(project), now);
 
         if let Some(page) = idle
-            .step(&idle_sample(&mail, project, &key, &snap, &registry)?)
+            .step(&idle_sample(project, &snap, &registry)?)
             .into_iter()
             .next()
         {
@@ -1022,16 +1006,56 @@ fn busy_panes(snap: &crate::snapshot::Snapshot) -> BTreeSet<String> {
 /// One inbox read for the watch. `since` scopes the read server-side so the
 /// store's limit (which keeps the OLDEST rows of an ascending page) cannot hide
 /// a brand-new message — the same trap `mail watch` guards against.
-fn inbox_rows(mail: &crate::mail::Mail, key: &str, since: Option<&str>) -> Result<Vec<Value>> {
-    let filter = MailInboxFilter {
-        unread_only: false,
-        include_bodies: true,
-        limit: 50,
-        since_ts: since.map(str::to_owned),
-        ..Default::default()
-    };
-    let v = mail.inbox_filtered(key, &mail.name, &filter)?;
-    Ok(v.as_array().cloned().unwrap_or_default())
+/// One non-destructive read of the pin's unread batch. `toron next --peek`
+/// commits neither the pull cursor nor Delivered, so an observer never hides a
+/// message from another observer or from the pin's own pull.
+fn peek_batch(project: &str, pin: &str) -> Result<(Vec<Value>, u64)> {
+    let out = std::process::Command::new("toron")
+        .args([
+            "next",
+            "--project",
+            project,
+            "--as",
+            pin,
+            "--peek",
+            "--json",
+        ])
+        .output()?;
+    if !out.status.success() {
+        anyhow::bail!(
+            "captain watch: toron next --peek for {pin} failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    let v: Value = serde_json::from_slice(&out.stdout)?;
+    let cursor = v["cursor_before"].as_u64().unwrap_or(0);
+    let items = v["items"].as_array().cloned().unwrap_or_default();
+    Ok((items, cursor))
+}
+
+/// Map peek items onto the inbox-row shape the watch's pure decisions use.
+/// The batch carries no wall clock, so `offset` (monotone per message) stands
+/// in as the order key; a pulled message leaves the batch and never re-rings.
+fn peek_rows(items: &[Value]) -> Vec<Value> {
+    items
+        .iter()
+        .map(|item| {
+            let env = &item["envelope"];
+            let body = &env["body"];
+            let text = body["title"]
+                .as_str()
+                .or_else(|| body["text"].as_str())
+                .unwrap_or("");
+            let subject = text.lines().next().unwrap_or("").to_string();
+            json!({
+                "msg_key": item["msg_key"],
+                "offset": item["offset"],
+                "created_ts_us": item["offset"],
+                "sender": env["from"],
+                "subject": subject,
+            })
+        })
+        .collect()
 }
 
 /// ADR-0019 D2/D4: one pin's directory inputs, loaded by the CLI.
@@ -1677,18 +1701,22 @@ mod tests {
         assert_eq!(pin_unread(&log, "CyanCove", &crew, false).len(), 3);
     }
 
-    /// bd-yc6jf: both captain decisions read the pull cursor (toron's
-    /// since_ts = "last"), the one notion of consumed, not the read flag.
+    /// bd-observers-peek: both captain decisions peek; neither moves
+    /// the cursor. Only the agent's own `toron next` consumes mail.
     #[test]
     fn both_captain_decisions_use_the_pull_cursor() {
         let src = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/cmd/captain.rs"));
         assert!(
-            src.contains("inbox_rows(&mail, &key, Some(\"last\"))?"),
-            "the ring read must use the pull cursor"
+            src.contains("--peek"),
+            "the watch must read toron next --peek"
         );
         assert!(
-            src.contains("since_ts: Some(\"last\".to_string()),"),
-            "the idle read must use the pull cursor"
+            !src.contains("since_ts: Some(\"la"),
+            "the watch must not use the destructive cursor read"
+        );
+        assert!(
+            !src.contains("\"inbox\""),
+            "the watch must not read mail inbox"
         );
     }
 

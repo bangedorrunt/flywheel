@@ -3,9 +3,10 @@
 //! Mikasa-side pull-fresh poller for a hosted Grok Bot captain.
 //!
 //! A hosted Grok Bot cannot poll `toron mail inbox` every 60s from its own
-//! box (approved Shell only, bot-to-bot via SendToAgent). Freshness is the
-//! durable reader cursor (D2), so mikasa advances that cursor by reading
-//! the inbox *as the pin*. This module is pure argv + cadence; the CLI
+//! box (approved Shell only, bot-to-bot via SendToAgent). The poller peeks as
+//! the pin: `toron next --peek` commits neither the pull cursor nor Delivered,
+//! so an observer never steals mail from another observer or from the pin's
+//! own pull (bd-observers-peek). This module is pure argv + cadence; the CLI
 //! interpreter shells `toron`. Effects return as process status — no I/O
 //! inside the pure helpers.
 
@@ -21,21 +22,17 @@ pub fn due(last_tick_ms: Option<i64>, now_ms: i64) -> bool {
     }
 }
 
-/// Pure argv for one tick. `--since last` advances the durable high-water
-/// for the pin; `--limit 1` keeps the page small. The read itself is the
-/// freshness signal (ADR-0019 D2).
+/// Pure argv for one tick. `toron next --peek` commits neither the pull cursor
+/// nor Delivered, so the poller observes without stealing mail from the pin's
+/// own pull (bd-observers-peek; ADR-0019 D2).
 pub fn tick_argv(project: &str, pin: &str) -> Vec<String> {
     vec![
-        "mail".into(),
-        "inbox".into(),
+        "next".into(),
         "--project".into(),
         project.into(),
         "--as".into(),
         pin.into(),
-        "--since".into(),
-        "last".into(),
-        "--limit".into(),
-        "1".into(),
+        "--peek".into(),
         "--json".into(),
     ]
 }
@@ -63,21 +60,17 @@ mod tests {
     }
 
     #[test]
-    fn tick_argv_is_inbox_as_pin_since_last() {
+    fn tick_argv_peeks_as_pin_without_moving_a_cursor() {
         let argv = tick_argv("flywheel", "HostedGrok");
         assert_eq!(
             argv,
             [
-                "mail",
-                "inbox",
+                "next",
                 "--project",
                 "flywheel",
                 "--as",
                 "HostedGrok",
-                "--since",
-                "last",
-                "--limit",
-                "1",
+                "--peek",
                 "--json",
             ]
         );
@@ -85,6 +78,7 @@ mod tests {
             argv.windows(2)
                 .any(|w| w[0] == "--as" && w[1] == "HostedGrok")
         );
+        assert!(!argv.iter().any(|arg| arg == "--since"));
     }
 
     #[test]
