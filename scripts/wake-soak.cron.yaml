@@ -1,0 +1,23 @@
+# Nightly wake soak (bd-wake-soak-a1st0). Paused: `flywheel cron resume wake-soak`.
+name: wake-soak
+description: "Five sandbox seats for an hour with scheduled mail, board and crew-done wakes and periodic toron/doorbell/rex restarts; reports lost, doubled, late and mistyped wakes."
+schedule: "0 3 * * *"
+owner: oracle
+scope: host
+mode: headless
+enabled: false
+policy:
+  on_failure: bead
+  on_repeat_failure: escalate
+  repeat_threshold: 2
+  on_success: log
+  max_retries: 0
+  no_claim_timeout: 600
+  catchup: skip
+steps:
+  - name: soak
+    action: dispatch_job
+    assignee: x
+    spec:
+      profile: "@housekeeper"
+      task: "Run the nightly wake soak: bash scripts/soak.sh from the flywheel repo with FLYWHEEL_LIVE_E2E=1. It owns its sandbox, seats, daemon and private rex server, tears everything down, and prints one summary line plus JSON. Reply with that summary line only."
