@@ -207,10 +207,21 @@ exit 0
 fn proof_suite_step_runs_the_tests_directory() {
     let src = std::fs::read_to_string(format!("{}/scripts/clean-proof.sh", root()))
         .expect("scripts/clean-proof.sh");
-    let step = src
-        .lines()
-        .find(|line| line.contains("run_parallel_step suite "))
-        .expect("a suite step exists");
+    let mut step = String::new();
+    let mut in_step = false;
+    for line in src.lines() {
+        if !in_step && line.contains("run_parallel_step suite ") {
+            in_step = true;
+        }
+        if in_step {
+            step.push_str(line.trim_end_matches('\\'));
+            step.push(' ');
+            if !line.trim_end().ends_with('\\') {
+                break;
+            }
+        }
+    }
+    assert!(!step.is_empty(), "a suite step exists");
     assert!(
         step.contains("--tests"),
         "the suite step must run the tests/ targets too (bd-jp9z1.5): {step}"

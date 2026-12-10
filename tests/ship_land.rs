@@ -133,7 +133,15 @@ else:
     let toron = r#"#!/usr/bin/env bash
 set -euo pipefail
 state="${FAKE_STATE:?}"
-printf '%s\n' "$*" >>"$state/released"
+if [ "$1" = reserve ] && [ "$2" = release-by-reason ]; then
+    reason=""
+    for arg in "$@"; do
+        case "$arg" in -*) ;; *) reason="$arg" ;; esac
+    done
+    printf 'reserve release-by-reason %s\n' "$reason" >>"$state/released"
+else
+    printf '%s\n' "$*" >>"$state/released"
+fi
 printf '{"leases":[],"count":0}\n'
 "#;
     std::fs::write(bin.join("toron"), toron).expect("write toron");
