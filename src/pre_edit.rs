@@ -102,33 +102,13 @@ pub fn project_for_pin(pin: &str) -> Option<String> {
     .map(|setup| setup.project_slug)
 }
 
-/// Release only the named paths for this pin — the commit is the moment its
-/// edit is done, so those leases must not block the next lane.
-pub fn release_paths(project: &str, pin: &str, paths: &[String]) -> Result<()> {
-    if paths.is_empty() {
-        return Ok(());
-    }
-    let status = Command::new("toron")
-        .args([
-            "reserve",
-            "release",
-            "--project",
-            project,
-            "--as",
-            pin,
-            "--paths",
-            &paths.join(","),
-            "--json",
-        ])
-        .status()?;
-    if !status.success() {
-        bail!("release pre-edit leases for {pin} failed");
-    }
-    Ok(())
-}
-
 /// `crew done` frees any leases left under the fallback reason.
+/// An empty project is a bug at the caller (never a toron namespace):
+/// fail closed with a clear message instead of sending `--project ''`.
 pub fn release_all_fallback(project: &str, pin: &str) -> Result<()> {
+    if project.trim().is_empty() {
+        anyhow::bail!("pre-edit release needs a project (no seat, env or cwd resolved one)");
+    }
     let status = Command::new("toron")
         .args([
             "reserve",
@@ -169,7 +149,12 @@ pub fn blocked_message(path: &str, holder: &str) -> String {
 
 /// Invoke toron's queued acquire. The CLI owns the waitlist and the single
 /// request-release per holder; this module only translates the outcome.
+/// An empty project is a bug at the caller (never a toron namespace):
+/// fail closed with a clear message instead of sending `--project ''`.
 pub fn acquire(project: &str, pin: &str, path: &str, reason: Option<&str>) -> Result<String> {
+    if project.trim().is_empty() {
+        anyhow::bail!("pre-edit lease needs a project (no seat, env or cwd resolved one)");
+    }
     let mut cmd = Command::new("toron");
     cmd.args([
         "reserve",

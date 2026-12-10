@@ -68,10 +68,15 @@ fn git(dir: &Path, args: &[&str]) {
 fn seed_seat(sandbox: &TestSandbox, project: &str) {
     let dir = sandbox.root().join("state/flywheel/agents");
     std::fs::create_dir_all(&dir).expect("agents dir");
+    // A real launched seat always records its harness session (spawn mints
+    // it into the setup; the hook reports it back). Without one the row
+    // models a seat that never launched, and setup derivation rightly
+    // refuses to invent its project.
     let row = serde_json::json!([{
         "pane_id": "block:test",
         "name": "test-seat",
         "harness": "opencode",
+        "harness_session": "ses-test-1",
         "mail_identity": PIN,
         "skills_injected": false,
         "incarnation": 0

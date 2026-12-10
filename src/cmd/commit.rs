@@ -467,9 +467,14 @@ pub(crate) struct ReservationCtx {
 impl ReservationCtx {
     pub(crate) fn from_env() -> Self {
         let pin = std::env::var("AGENT_NAME").ok().filter(|p| !p.is_empty());
+        // A seat's commit lands in the seat's project even when the env and
+        // the cwd name none: the SeatSetup slug is the same namespace
+        // `toron reserve --project <slug>` uses. An empty project reaches no
+        // toron call — the call sites below fail closed on it.
         let project = std::env::var("FLYWHEEL_PROJECT")
             .ok()
             .or_else(|| crate::cron::detect_project(&crate::config::Config::default(), None))
+            .or_else(|| pin.as_deref().and_then(crate::pre_edit::project_for_pin))
             .unwrap_or_default();
         let toron_bin = std::env::var("FLYWHEEL_TORON_BIN")
             .map(PathBuf::from)
@@ -497,7 +502,12 @@ impl ReservationCtx {
 /// Best effort: a missing identity, an unreachable toron or a failed send
 /// degrades to a loud warning, never to stripping the neighbour's stage.
 fn report_unclassifiable(paths: &[String], ctx: &ReservationCtx) {
-    let Some((pin, project)) = ctx.pin.as_deref().map(|p| (p, ctx.project.as_str())) else {
+    let Some((pin, project)) = ctx
+        .pin
+        .as_deref()
+        .map(|p| (p, ctx.project.as_str()))
+        .filter(|(_, project)| !project.trim().is_empty())
+    else {
         for path in paths {
             eprintln!(
                 "flywheel commit: UNIQUE staged content for {path} was left alone; mail the reserving holder"
@@ -557,6 +567,13 @@ fn guard_commit_reservations(repo: &Path, paths: &[String], ctx: &ReservationCtx
     let pin = ctx.pin.as_deref().ok_or_else(|| {
         anyhow!("flywheel commit: no AGENT_NAME/--as identity; set it or {RESERVATION_ESCAPE}")
     })?;
+    // No project scope is not consent either: without one the conflicts
+    // check cannot name a namespace, so refuse instead of sending ''.
+    if ctx.project.trim().is_empty() {
+        anyhow::bail!(
+            "flywheel commit: no project resolved (set FLYWHEEL_PROJECT, run inside the workspace, or commit as the seated pin); {RESERVATION_ESCAPE}"
+        );
+    }
     let project = &ctx.project;
     // bd-kam8b: the board keys sibling lanes relative to the project dir,
     // so the check must ask about the project-relative paths, not the
@@ -701,23 +718,46 @@ fn release_own_reservations(repo: &Path, paths: &[String], ctx: &ReservationCtx)
     let Some(pin) = ctx.pin.as_deref() else {
         return;
     };
-    let project = &ctx.project;
+    // One release path (bd-lk0kt gap 4 folded in): the seat-aware chain
+    // resolves the same project the hook leased under, so the commit frees
+    // exactly what it landed. Unresolvable skips loudly, never `--project
+    // ''`; a failed release is loud but never fails the commit.
+    let project = (!ctx.project.is_empty())
+        .then(|| ctx.project.clone())
+        .or_else(|| crate::cron::detect_project_in(&crate::config::Config::default(), repo, None))
+        .or_else(|| crate::pre_edit::project_for_pin(pin))
+        .filter(|p| !p.trim().is_empty());
+    let Some(project) = project else {
+        eprintln!(
+            "flywheel commit: no project resolved, keeping pre-edit leases for {pin} (release them with an explicit --project)"
+        );
+        return;
+    };
     // bd-kam8b: release the project-relative paths the board holds, not the
     // repo-relative ones the commit named.
     let root = board_workspace_root();
-    let release = reservation_paths(project, &root, repo, paths);
-    let _ = Command::new(&ctx.toron_bin)
+    let release = reservation_paths(&project, &root, repo, paths);
+    match Command::new(&ctx.toron_bin)
         .args([
             "reserve",
             "release",
             "--project",
-            project,
+            &project,
             "--as",
             pin,
             "--paths",
             &release.join(","),
+            "--json",
         ])
-        .status();
+        .output()
+    {
+        Ok(out) if out.status.success() => {}
+        Ok(out) => eprintln!(
+            "flywheel: pre-edit lease release after commit failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ),
+        Err(e) => eprintln!("flywheel: pre-edit lease release after commit failed: {e:#}"),
+    }
 }
 
 /// After a successful CAS, point every stale shared-index entry (any path,
@@ -1021,20 +1061,6 @@ pub(crate) fn cmd_commit(
         &ctx,
     )?;
     println!("commit {}", &sha[..sha.len().min(12)]);
-    // bd-lk0kt: the pre-edit hook leased these exact paths under a fallback
-    // reason when the seat had no brief; the commit is the end of the edit.
-    if let Some(pin) = ctx.pin.as_deref()
-        && !pin.is_empty()
-        && let Some(project) = (!ctx.project.is_empty())
-            .then(|| ctx.project.clone())
-            .or_else(|| {
-                crate::cron::detect_project_in(&crate::config::Config::default(), &repo, None)
-            })
-            .or_else(|| crate::pre_edit::project_for_pin(pin))
-        && let Err(e) = crate::pre_edit::release_paths(&project, pin, paths)
-    {
-        eprintln!("flywheel: pre-edit lease release after commit failed: {e}");
-    }
     Ok(())
 }
 
