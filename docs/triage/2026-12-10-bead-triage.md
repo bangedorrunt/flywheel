@@ -23,3 +23,12 @@ The captain closed these flywheel beads as stale, duplicate or not worth fixing 
 | bd-u4b28 | nice-to-have; not worth the cost now. |
 | bd-0y9cf | nice-to-have; not worth the cost now. |
 | bd-4koya | nice-to-have; not worth the cost now. |
+
+## Closed as done, no single citing work commit
+
+| Bead | Why |
+|---|---|
+| bd-y5dvc | epic: every child closed against its own work commit; host clock fences pass in the clean proof at eeb1769d. |
+| bd-svw08 | fixed by the doorbell fallback replay work; its commits cite it only in Test-Change lines (bd-svw08.spec.sh), so this row records the close. |
+| bd-live-events-positive-proof-tppsm | live_events_delivery is now a positive proof and passes in gate 46; its commits cite it only through its spec file name. |
+| bd-ihiqo | epic: every child closed; the ce- revamp shipped (8 stages, 10 workflows). |
