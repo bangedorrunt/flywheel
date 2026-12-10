@@ -15,12 +15,10 @@ Captain fleet-ops (`clean-proof.sh`, `stack.sh`, `ship land`, `seat resume`,
 # targeted test & lint (always prefix cargo with mbx; never set CARGO_TARGET_DIR)
 mbx +nightly-aarch64-apple-darwin test -p flywheel --bin flywheel <filter>
 bash scripts/verify-clippy.sh
-bash scripts/verify-needles.sh            # mutation find= matches once; TEST_FILTER names a real test
-bash scripts/verify-mutations.sh scripts/mutations/<spec>.spec.sh
 
 # commit and pre-mail check
 flywheel commit <paths> -m <msg> [--repo <dir>] [--allow-empty] [--keep-lease]
-bash scripts/fence.sh --sha <sha>         # needles, -Dwarnings build, no-run, clippy on clean export
+bash scripts/fence.sh --sha <sha>         # -Dwarnings build, no-run, clippy on clean export
 bash scripts/fence.sh --paths a.rs,b.rs --test cmd::spawn::
 ```
 
@@ -42,9 +40,8 @@ scratch target dirs).
   CAS). Never `git add -A`, `stash`, `checkout --`, `restore`, `reset`,
   `rebase` or `--amend`.
 - Before mailing a sha, run `scripts/fence.sh --sha <sha>` plus targeted tests
-  and, when the pause lifts, mutation specs for your paths (not the full suite;
-  never `--keep`).
-- Run in-place source tools (mutation harness, codemod) only in a scratch export.
+  (not the full suite; never `--keep`).
+- Run in-place source tools (codemod) only in a scratch export.
 
 ## Live stack
 
@@ -77,8 +74,6 @@ Only `tests/live_*.rs` (`#[ignore]`, `FLYWHEEL_LIVE_E2E`) is exempt.
 
 ## Rules
 
-- **Mutation runs are paused.** The specs stay in CI; no crew or captain runs
-  them locally or in a proof until the operator lifts the pause.
 - **Tick law.** Reducers are pure `(Model, Msg) -> (Model, Vec<Cmd>)`: no I/O,
   clock, rand, env, locks (`docs/agent-instructions/effect-kernel.md`).
 - **Journal first.** Live effects journal before provider runs
@@ -100,7 +95,7 @@ Only `tests/live_*.rs` (`#[ignore]`, `FLYWHEEL_LIVE_E2E`) is exempt.
 Reducer tests feed one message log and assert model plus cmds; interpreter
 tests fake the clock and services; success, typed failure, defect and interrupt
 stay distinct; retry keeps the same effect key; terminal states emit no further
-cmds. Prove each test can fail with a mutation that turns it RED.
+cmds. Prove each test can fail: show it red on the unfixed code.
 
 ## Details
 

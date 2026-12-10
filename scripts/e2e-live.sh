@@ -807,8 +807,7 @@ for s in d.get("seats",[]):
 # L4's DEFER half needs a pane that is genuinely working, which a sandbox has no
 # authenticated harness to produce (the limit bd-iscat already names). So L4
 # proves the RING half live from a real deferral row in the dispatcher's own
-# shape, and the defer half is the pure fold already RED-proven by
-# `scripts/mutations/doorbell-deferral.spec.sh`.
+# shape, and the defer half is the pure fold.
 contention_legs() {
   local project="e2e-contention"
   local p="$project"
@@ -942,8 +941,7 @@ print(json.load(sys.stdin)["seats"][0]["pin"])')"
   # prompt it is DEFERRED into the one handoff, never dropped. That is the busy
   # arm of the matrix, live through the real CLI. If the seat is idle (e.g. model
   # limited), the doorbell may type the ask instead — delivery is also a correct
-  # non-drop outcome; deferral is mutation-proven
-  # (scripts/mutations/doorbell-deferral.spec.sh).
+  # non-drop outcome.
   local deferred="$XDG_STATE_HOME/flywheel/doorbell-deferred-$project.jsonl"
   local journals="$XDG_STATE_HOME/flywheel/journals"
   rm -f "$deferred"
@@ -1031,8 +1029,7 @@ for s in d.get("seats",[]):
   # L4: that deferral is TAKEN by the owning host and journaled — a refusal,
   # not a silent drop. The RING needs an exact Idle verdict (ADR-0010 D3: an
   # Unknown presence never prompts) and a sandbox pane reports `unknown`, so
-  # this leg stops at the handoff outcome. The at-prompt ring is the pure fold,
-  # mutation-proven (`scripts/mutations/doorbell-deferral.spec.sh`).
+  # this leg stops at the handoff outcome. The at-prompt ring is the pure fold.
   if [ "$l3_delivered" -eq 1 ]; then
     echo "  NOTE: L4 N/A — L3 delivered, not deferred; deferral was not exercised in this run" | tee -a "$LOG"
     echo "  PASS  L4 N/A (L3 delivered, not deferred; no deferral to take/journal)" | tee -a "$LOG"

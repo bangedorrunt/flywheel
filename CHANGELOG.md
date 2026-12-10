@@ -5,6 +5,11 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+- **Mutation testing retired.** The harness, specs, witness store and every reader (fence, proof, CI, ship land, crew receipts) are deleted. Old proof receipts still load; their mutation keys no longer gate a landing.
+
 ## [0.10.5] — 2026-11-09
 
 ### Fixed

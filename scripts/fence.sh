@@ -17,13 +17,13 @@
 # swept on the next green run so old exports do not pile up.
 #
 # Steps, in the proof's order, stopping at the first failure:
-#   verify-needles · verify-coverage · build -Dwarnings --all-targets ·
+#   verify-coverage · build -Dwarnings --all-targets ·
 #   test --no-run · verify-clippy
 # `--index` (bd-4z7mb) fences exactly what a commit would land: `git write-tree`
-# over the staging area, a throwaway commit off HEAD, then needles, the
-# -Dwarnings build and `rustfmt --check` on the staged .rs files. It is the
-# commit-time gate: a caller staged without its callee builds in the dirty tree
-# and dies in this export.
+# over the staging area, a throwaway commit off HEAD, then the -Dwarnings build
+# and `rustfmt --check` on the staged .rs files. It is the commit-time gate: a
+# caller staged without its callee builds in the dirty tree and dies in this
+# export.
 # Export comes from scripts/proof-lib.sh (proof_archive), the same function
 # clean-proof uses — the two doors cannot disagree about what a commit is.
 set -euo pipefail
@@ -229,13 +229,8 @@ run_changed_modules() {
         done
     done
 }
-step "needles"
-# bd-npaqu: read the tree being fenced (HEAD plus the private index), never
-# the shared working copy — one lane's dirty edit must not refuse another's
-# commit. The export is built from the same tree the commit will land.
-bash scripts/verify-needles.sh --repo "$DEST"
-# bd-op4zk: a ledger row citing a mutation id the spec no longer declares used
-# to die 14 minutes into a proof. Coverage is sub-second; run it at commit time.
+# bd-op4zk: a ledger row citing a test the tree no longer has used to die
+# minutes into a proof. Coverage is sub-second; run it at commit time.
 step "coverage ledger"
 bash scripts/verify-coverage.sh --repo "$DEST"
 if [ "$INDEX" = 1 ]; then

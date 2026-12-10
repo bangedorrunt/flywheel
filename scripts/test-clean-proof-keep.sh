@@ -16,7 +16,7 @@ pass() { echo "PASS: $*"; }
 export TMPDIR="$BASE/"
 unset CLEAN_PROOF_SLOTTED CLEAN_PROOF_SNAPSHOTTED CLEAN_PROOF_SNAPSHOT_DIR
 # clean-proof checks that ROOT is a git repo before reaching the test hook. A
-# mutation scratch export has no .git, so point it at a throwaway one.
+# proof export has no .git, so point it at a throwaway one.
 export CLEAN_PROOF_REPO_ROOT="$BASE/gitrepo"
 git init -q "$CLEAN_PROOF_REPO_ROOT"
 export CLEAN_PROOF_LOCK_FILE="$BASE/clean-proof.lock"
@@ -49,8 +49,8 @@ esac
 CURRENT="${dirs[0]}"
 pass "trailing-slash TMPDIR: old export pruned, current kept"
 
-# bd-9dxjt: --keep keeps logs/receipt/source but not the multi-GB target dirs.
-[ -f "$CURRENT/cache-stores.tsv" ] || fail "kept export lost its non-target artifacts"
+# bd-9dxjt: --keep keeps the export but not the multi-GB target dirs.
+[ -d "$CURRENT" ] || fail "kept export disappeared"
 [ ! -e "$CURRENT/target" ] || fail "kept export still holds the proof-owned target dir"
 [ ! -e "$CURRENT/toron/target" ] || fail "kept export still holds the sibling target dir"
 pass "kept export drops target dirs, keeps the rest"

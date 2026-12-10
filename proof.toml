@@ -23,9 +23,3 @@ rev = "20f567cb8d862007b7d93854b9dba64424d76906"
 path = "../mcp-events"
 rev = "26b916243443c2ad8ca0c6dcca305143afc328f9"
 
-# bd-b2yg7: the mutation base is derived automatically from the newest GREEN
-# receipt that is an ancestor of the proven sha (archived under
-# $XDG_STATE_HOME/flywheel/clean-proof/receipts). Set `base` only as a manual
-# override; a stale pin re-runs every spec on every landing. Unset means derive.
-[mutations]
-# base = "<sha>"

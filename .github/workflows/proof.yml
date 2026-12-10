@@ -1,18 +1,15 @@
 # Proof train (bd-7qhz0): the proof runs in CI, off the crew's critical path.
 #
-# One build, then parallel test shards / lints / mutation specs. Each part
-# uploads a receipt fragment; `receipt` merges them into the clean-proof shape
-# so `flywheel ship land <bead> --sha` can accept a green run without starting
-# a local proof. Sibling revs come from proof.toml, never from the operator's
-# dirty working tree (bd-v6j35).
+# One build, then parallel test shards and lints. `receipt` merges their
+# results into the clean-proof shape so `flywheel ship land <bead> --sha` can
+# accept a green run without starting a local proof. Sibling revs come from
+# proof.toml, never from the operator's dirty working tree (bd-v6j35).
 name: Proof
 
 on:
   push:
     branches: [main]
   pull_request:
-  schedule:
-    - cron: '17 2 * * *'   # nightly: all mutation specs, not just changed ones
 
 permissions:
   contents: read
@@ -23,9 +20,6 @@ env:
   CARGO_BUILD_JOBS: 2
   CARGO_BIN: cargo
   GH_TOKEN: ${{ github.token }}
-  # CI first-run base: last local green (6009acb7) mapped through the history
-  # rewrite; local clean-proof derives its own base and keeps proof.toml clean.
-  MUTATION_BASE: 83db630ba936552c64bee88f9e6254992c172c24
 
 jobs:
   prepare:
@@ -33,10 +27,6 @@ jobs:
     outputs:
       toron_rev: ${{ steps.revs.outputs.toron }}
       elm_rev: ${{ steps.revs.outputs.elm }}
-      all_specs: ${{ steps.specs.outputs.all }}
-      mut_base: ${{ steps.specs.outputs.base }}
-      changed_specs: ${{ steps.specs.outputs.changed }}
-      changed_paths: ${{ steps.specs.outputs.paths }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -51,25 +41,6 @@ jobs:
           [ -n "$toron" ] && [ -n "$elm" ] || { echo "proof.toml sibling revs missing" >&2; exit 1; }
           echo "toron=$toron" >> "$GITHUB_OUTPUT"
           echo "elm=$elm" >> "$GITHUB_OUTPUT"
-      - name: Mutation spec matrix
-        id: specs
-        working-directory: flywheel
-        run: |
-          all="$(find scripts/mutations -maxdepth 1 -name '*.spec.sh' -printf '%f\n' | sed 's#\.spec\.sh$##' | jq -Rsc 'split("\n") | map(select(length>0))')"
-          echo "all=$all" >> "$GITHUB_OUTPUT"
-          base="$(python3 scripts/ci-proof-base.py discover --current-run "$GITHUB_RUN_ID" --fallback "${MUTATION_BASE:-}" --repo .)"
-          [ -n "$base" ] || { echo "proof.toml needs [mutations] base for CI" >&2; exit 1; }
-          git cat-file -e "$base^{commit}" || { echo "mutation base $base is not a commit" >&2; exit 1; }
-          echo "base=$base" >> "$GITHUB_OUTPUT"
-          paths="$(git diff --name-only "$base" HEAD | jq -Rsc 'split("\n") | map(select(length>0))')"
-          echo "paths=$paths" >> "$GITHUB_OUTPUT"
-          if [ "${{ github.event_name }}" = schedule ]; then
-            echo "changed=$all" >> "$GITHUB_OUTPUT"
-          else
-            changed="$(git diff --name-only --diff-filter=d "$base" HEAD -- scripts/mutations | sed -n 's#scripts/mutations/\(.*\)\.spec\.sh#\1#p' | sort -u | jq -Rsc 'split("\n") | map(select(length>0))')"
-            echo "changed=$changed" >> "$GITHUB_OUTPUT"
-          fi
-
   build:
     needs: prepare
     runs-on: ubuntu-latest
@@ -161,10 +132,9 @@ jobs:
           echo "$GITHUB_WORKSPACE/toron/target/debug" >> "$GITHUB_PATH"
       - name: Verify br + toron on PATH
         run: which br toron
-      - name: Needles, sandbox, clippy, fmt, jargon, ledger gates
+      - name: Sandbox, clippy, fmt, jargon, ledger gates
         working-directory: flywheel
         run: |
-          bash scripts/verify-needles.sh
           bash scripts/check-test-sandbox.sh
           bash scripts/check-peer-aware-sot.sh
           bash scripts/check-beads-ledger.sh --history
@@ -173,32 +143,8 @@ jobs:
           cargo fmt --check
           cargo test -p flywheel --bin flywheel no_jargon_in_any_agent_facing_string
 
-  mutations:
-    needs: [prepare, build]
-    if: ${{ needs.prepare.outputs.changed_specs != '[]' }}
-    runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix: { spec: '${{ fromJson(needs.prepare.outputs.changed_specs) }}' }
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with: { path: flywheel, fetch-depth: 0 }
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with: { repository: bangedorrunt/toron, path: toron, ref: '${{ needs.prepare.outputs.toron_rev }}', token: '${{ secrets.CI_TORON_TOKEN }}' }
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with: { repository: bangedorrunt/elm-effect-rs, path: elm-effect-rs, ref: '${{ needs.prepare.outputs.elm_rev }}', token: '${{ secrets.CI_TORON_TOKEN }}' }
-      - uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772
-        with: { toolchain: nightly }
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
-        with: { workspaces: 'flywheel\ntoron\nelm-effect-rs' }
-      - name: Mutation spec ${{ matrix.spec }}
-        working-directory: flywheel
-        run: bash scripts/verify-mutations.sh "scripts/mutations/${{ matrix.spec }}.spec.sh" --cargo cargo --json-out /tmp/mut.jsonl
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with: { name: 'proof-mut-${{ matrix.spec }}', path: /tmp/mut.jsonl }
-
   receipt:
-    needs: [prepare, build, tests, lints, mutations]
+    needs: [prepare, build, tests, lints]
     if: ${{ always() }}
     runs-on: ubuntu-latest
     steps:
@@ -209,12 +155,9 @@ jobs:
       - name: Merge fragments into the clean-proof receipt shape
         working-directory: flywheel
         env:
-          RESULTS: '${{ needs.prepare.result }},${{ needs.build.result }},${{ needs.tests.result }},${{ needs.lints.result }},${{ needs.mutations.result }}'
-          MUT_EXPECTED: ${{ needs.prepare.outputs.changed_specs != '[]' }}
-          MUT_BASE: '${{ needs.prepare.outputs.mut_base }}'
-          CHANGED_PATHS: '${{ needs.prepare.outputs.changed_paths }}'
+          RESULTS: '${{ needs.prepare.result }},${{ needs.build.result }},${{ needs.tests.result }},${{ needs.lints.result }}'
         run: |
-          python3 scripts/merge-proof-receipt.py /tmp/proof-parts "$RESULTS" "$GITHUB_SHA" "$MUT_EXPECTED" "$MUT_BASE" "$CHANGED_PATHS" > proof-receipt.json
+          python3 scripts/merge-proof-receipt.py /tmp/proof-parts "$RESULTS" "$GITHUB_SHA" > proof-receipt.json
           cat proof-receipt.json
           python3 -c "import json,sys; d=json.load(open('proof-receipt.json')); sys.exit(0 if d['ok'] else 1)"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2

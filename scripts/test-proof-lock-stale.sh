@@ -17,8 +17,6 @@ git init -q .
 git config user.email proof@test
 git config user.name proof
 cp "$ROOT/scripts/clean-proof.sh" "$ROOT/scripts/proof-lib.sh" scripts/
-printf '#!/usr/bin/env bash\nexit 0\n' >scripts/verify-needles.sh
-chmod +x scripts/verify-needles.sh
 printf 'STALE LOCK MARKER\n' >Cargo.lock
 git add .
 git commit -qm stale-lock
