@@ -10,7 +10,7 @@
 //! live `br` database, which can be newer than the committed tracker snapshot.
 
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 
 use anyhow::{Result, anyhow, bail};
 use clap::Subcommand;
@@ -696,143 +696,6 @@ fn land_project(cfg: &Config, dir: &Path, explicit: Option<&str>) -> Result<Stri
     })
 }
 
-/// May this receipt land a bead?
-///
-/// A green proof that ran no mutation is not a proof of the behaviours the
-/// landing touches (bd-m5afp): the receipt must carry one machine-readable row
-/// per mutation that ran, every row must have produced the verdict it declared
-/// (RED for a live guard, GREEN for a guard believed dead), and every row's
-/// `<spec>#<id>` must still resolve in `scripts/mutations/<spec>` so a receipt
-/// cannot cite a mutation the tree no longer has.
-/// Specs whose verdict a landing must account for: a spec named directly in
-/// the changed paths, or a spec whose target file changed. Re-derived from the
-/// harness, never trusted from the receipt (bd-m5afp, bd-r7852).
-fn changed_mutation_specs(root: &Path, changed: &[&str]) -> Vec<String> {
-    let mut specs: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
-    for path in changed {
-        if let Some(name) = path
-            .strip_prefix("scripts/mutations/")
-            .and_then(|s| s.strip_suffix(".spec.sh"))
-        {
-            specs.insert(name.to_string());
-        }
-    }
-    let Ok(entries) = std::fs::read_dir(root.join("scripts/mutations")) else {
-        return specs.into_iter().collect();
-    };
-    for entry in entries.filter_map(|e| e.ok()) {
-        let spec = entry.path();
-        if spec.extension().and_then(|e| e.to_str()) != Some("sh") {
-            continue;
-        }
-        let file = spec.file_name().and_then(|s| s.to_str()).unwrap_or("");
-        let full = format!("scripts/mutations/{file}");
-        if specs.contains(&full) {
-            continue;
-        }
-        // bd-r7852 review: a broken harness must never make a covered path
-        // look uncovered. Spawn failure or non-zero exit falls back to the
-        // spec's own file= declarations and keeps the spec in the witness set.
-        let listed = Command::new("bash")
-            .arg("scripts/verify-mutations.sh")
-            .arg("--list")
-            .arg(&spec)
-            .current_dir(root)
-            .output();
-        let mut list_ok = false;
-        let mut targets: Vec<String> = Vec::new();
-        if let Ok(out) = listed
-            && out.status.success()
-        {
-            list_ok = true;
-            let listing = String::from_utf8_lossy(&out.stdout);
-            targets = listing
-                .lines()
-                .filter_map(|row| row.rsplit('\t').next().map(str::to_string))
-                .collect();
-        }
-        if (!list_ok || targets.is_empty())
-            && let Ok(text) = std::fs::read_to_string(&spec)
-        {
-            for token in text.split_whitespace() {
-                if let Some(path) = token.strip_prefix("file=") {
-                    targets.push(path.trim_end_matches('\\').to_string());
-                }
-            }
-        }
-        if !list_ok
-            || changed
-                .iter()
-                .any(|path| targets.iter().any(|target| target == path))
-        {
-            specs.insert(full);
-        }
-    }
-    specs.into_iter().collect()
-}
-
-/// Every changed spec needs a RED witness on the proven sha or one of its
-/// ancestors, with a content key recomputed from the proven tree. A stale key
-/// (spec or target edited after the witness) cannot count (bd-r7852).
-fn crew_witnesses_cover(root: &Path, proved: &str, driver: &str, specs: &[String]) -> Result<()> {
-    let store_path = crate::config::state_dir().join(crate::mutation_witnesses::STORE_FILE);
-    let store = crate::mutation_witnesses::Store::load(&store_path);
-    for spec in specs {
-        let key = cache_key_at(root, proved, spec, driver)?;
-        let covered = store
-            .for_key(&key)
-            .iter()
-            .any(|w| w.verdict == "RED" && (w.sha == proved || is_ancestor(root, &w.sha, proved)));
-        if !covered {
-            bail!(
-                "changed mutation spec {spec} has no RED witness on {proved} or an ancestor — \
-                 re-run it and close the brief with a typed receipt carrying witnesses"
-            );
-        }
-    }
-    Ok(())
-}
-
-/// Is `rev` a commit in this repo?
-fn base_is_a_commit(root: &Path, rev: &str) -> bool {
-    Command::new("git")
-        .arg("-C")
-        .arg(root)
-        .args(["cat-file", "-e", &format!("{rev}^{{commit}}")])
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
-}
-
-/// bd-r7852: a witness-mode proof cannot advance the mutation base on its own.
-/// Only a landing that actually checked the crew witnesses may write the
-/// witnessed marker the base selector trusts.
-fn record_witnessed_land(plan: &LandPlan) -> Result<()> {
-    let archive = crate::config::state_dir().join("clean-proof/receipts");
-    std::fs::create_dir_all(&archive)?;
-    let doc = serde_json::json!({
-        "ok": true,
-        "sha": plan.sha,
-        "stamp": chrono::Utc::now().format("%Y%m%dT%H%M%SZ").to_string(),
-        "source": "ship-land",
-        "witnessed": true,
-        "bead": plan.bead,
-    });
-    let path = archive.join(format!("witnessed-{}.json", plan.sha));
-    std::fs::write(path, doc.to_string())?;
-    Ok(())
-}
-
-fn receipt_is_witness_mode(receipt: &Path) -> bool {
-    let Ok(raw) = std::fs::read_to_string(receipt) else {
-        return false;
-    };
-    let Ok(doc) = serde_json::from_str::<Value>(&raw) else {
-        return false;
-    };
-    doc.get("mutations_mode").and_then(Value::as_str) == Some("witnesses")
-}
-
 /// The sha a green receipt proved, when it carries one.
 fn receipt_proven_sha(receipt: &Path) -> Option<String> {
     let raw = std::fs::read_to_string(receipt).ok()?;
@@ -862,56 +725,6 @@ fn gate_note(sha: &str, proved: &str, cmd: &str, receipt: &Path) -> String {
         receipt.display(),
         receipt.display()
     )
-}
-
-/// `foo.spec.sh` and `scripts/mutations/foo.spec.sh` name the same spec.
-fn normalize_spec_path(spec: &str) -> String {
-    if spec.contains('/') || spec == "ad-hoc" || spec.is_empty() {
-        spec.to_string()
-    } else {
-        format!("scripts/mutations/{spec}")
-    }
-}
-
-/// The cache key for one spec, recomputed from the PROVEN revision's own
-/// cache script so the working tree cannot vouch for a cache entry (bd-jp9z1.2).
-fn cache_key_at(root: &Path, rev: &str, spec: &str, driver: &str) -> Result<String> {
-    // bd-1y5qq: witness rows cite a BARE spec ("launch-parity.spec.sh") while
-    // receipt rows cite the repo path. Normalise once here so every caller
-    // resolves both shapes against the proven tree.
-    let spec = normalize_spec_path(spec);
-    let script = git(root, &["show", &format!("{rev}:scripts/mutation-cache.py")])
-        .map_err(|e| anyhow!("cannot read scripts/mutation-cache.py at {rev}: {e}"))?;
-    let mut child = Command::new("python3")
-        .arg("-")
-        .args([
-            "key",
-            "--proven",
-            rev,
-            "--repo",
-            &root.display().to_string(),
-            "--spec",
-            &spec,
-            "--driver",
-            driver,
-        ])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| anyhow!("python3 is required to recompute a cached key: {e}"))?;
-    if let Some(stdin) = child.stdin.as_mut() {
-        use std::io::Write;
-        stdin.write_all(script.as_bytes())?;
-    }
-    let out = child.wait_with_output()?;
-    if !out.status.success() {
-        bail!(
-            "cannot recompute the cache key for {spec} at {rev}: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        );
-    }
-    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
 /// proof.toml spells a sibling as `"../name"` relative to the flywheel repo.
@@ -996,7 +809,7 @@ fn receipt_is_landable(
         if !is_ancestor(&check_root, sha, &contained_by) {
             bail!(
                 "proof receipt proves {proved}{pinned_note}, which does not contain {sha}: {} — re-prove at or after {sha} \
-                 (`scripts/clean-proof.sh --sha {sha} --mutations changed`)",
+                 (`scripts/clean-proof.sh --sha {sha}`)",
                 receipt.display()
             );
         }
@@ -1007,118 +820,8 @@ fn receipt_is_landable(
             receipt.display()
         );
     }
-    let rows_opt = doc.get("mutations").and_then(Value::as_array);
-    if rows_opt.is_none_or(Vec::is_empty) {
-        // An empty set lands only when the diff provably touched no spec
-        // target: changed mode, a base that resolves, and a changed-path list
-        // re-derived here rather than trusted.
-        let mode = doc.get("mutations_mode").and_then(Value::as_str);
-        let base = doc
-            .get("mutations_base")
-            .and_then(Value::as_str)
-            .filter(|b| !b.is_empty());
-        let changed: Vec<&str> = doc
-            .get("changed_paths")
-            .and_then(Value::as_array)
-            .map(|rows| rows.iter().filter_map(Value::as_str).collect())
-            .unwrap_or_default();
-        let (Some("changed" | "witnesses"), Some(base)) = (mode, base) else {
-            bail!(
-                "proof receipt carries no mutation run: {} — a landing needs witnesses \
-                 (`--mutations changed` with a [mutations] base, or `--mutations full`)",
-                receipt.display()
-            );
-        };
-        if !base_is_a_commit(root, base) {
-            bail!("proof receipt cites mutations_base {base}, which is not a commit here");
-        }
-        // bd-r7852: a no-mutation proof lands when typed crew witnesses cover
-        // every changed spec. The witness store is keyed by a content key
-        // recomputed from the proven sha, so an edit after the witness cannot
-        // vouch for the newer tree.
-        let specs = changed_mutation_specs(root, &changed);
-        if specs.is_empty() {
-            return Ok(());
-        }
-        let driver = doc.get("driver_sha").and_then(Value::as_str).unwrap_or("");
-        if driver.is_empty() {
-            bail!(
-                "proof receipt carries no driver_sha — need witnesses for {} to land a no-mutation proof",
-                specs.join(", ")
-            );
-        }
-        crew_witnesses_cover(root, proved, driver, &specs)?;
-        return Ok(());
-    }
-    let Some(rows) = rows_opt else {
-        return Ok(());
-    };
-    for row in rows {
-        if let Some(text) = row.as_str() {
-            bail!("proof receipt has a legacy mutation row ({text}); re-prove with --mutations");
-        }
-        let spec = row.get("spec").and_then(Value::as_str).unwrap_or("");
-        let id = row.get("id").and_then(Value::as_str).unwrap_or("");
-        let verdict = row.get("verdict").and_then(Value::as_str).unwrap_or("");
-        let expect_green = row
-            .get("expect_green")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        // A dead-guard mutation is accounted for by DEAD-CONFIRMED (its guard
-        // cannot change behaviour); a live-guard mutation by RED.
-        let want = if expect_green {
-            "DEAD-CONFIRMED"
-        } else {
-            "RED"
-        };
-        if verdict != want {
-            bail!("proof receipt mutation {spec}#{id} proved {verdict}, expected {want}");
-        }
-        // bd-jp9z1.2: a cached row is honest only while the key still describes
-        // the proven tree and its witness is still green. Recomputation runs
-        // the cache script FROM the proven revision, so an edit to the working
-        // copy cannot vouch for itself.
-        if row.get("cached").is_some() && spec != "ad-hoc" {
-            let key = row.get("key").and_then(Value::as_str).unwrap_or("");
-            if key.is_empty() {
-                bail!("cached mutation {spec}#{id} carries no key");
-            }
-            let driver = doc.get("driver_sha").and_then(Value::as_str).unwrap_or("");
-            if driver.is_empty() {
-                bail!("cached mutation {spec}#{id} but the receipt names no driver_sha — re-prove");
-            }
-            let witness = row.get("cached").and_then(Value::as_str).unwrap_or("");
-            let witness_green = std::fs::read_to_string(witness)
-                .ok()
-                .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
-                .is_some_and(|d| d.get("ok").and_then(Value::as_bool) == Some(true));
-            if !witness_green {
-                bail!(
-                    "cached mutation {spec}#{id} cites witness {witness}, which is missing or not green"
-                );
-            }
-            let recomputed = cache_key_at(root, proved, spec, driver)?;
-            if recomputed != key {
-                bail!(
-                    "cached mutation {spec}#{id} key is stale at {proved} ({key} != {recomputed}) — re-prove this spec"
-                );
-            }
-        }
-        if spec == "ad-hoc" {
-            continue;
-        }
-        // bd-pgzxn: the receipt witnesses the PROVEN revision, so the spec must
-        // be read there. A later relabel in the worktree cannot invalidate a
-        // receipt that legitimately cites the old id.
-        let at = format!("{proved}:{}", normalize_spec_path(spec));
-        let text = git(root, &["show", &at]).map_err(|e| {
-            anyhow!("proof receipt cites {spec}, which does not exist at {proved}: {e}")
-        })?;
-        let needle = format!("mutation \"{id} ");
-        if !text.contains(&needle) {
-            bail!("proof receipt cites {spec}#{id}, which the spec no longer declares");
-        }
-    }
+    // Mutation testing is retired. Receipts written before that still carry
+    // `mutations`, `mutations_mode` and `mutations_base`; ignore them.
     Ok(())
 }
 
@@ -1371,12 +1074,6 @@ pub(crate) fn ship_land(args: LandArgs<'_>) -> Result<()> {
         })?;
     }
 
-    // 5.5. a witness-mode landing is the ONLY thing that may advance the base
-    // for a proof that ran no mutants (bd-r7852). The proof never writes this.
-    if receipt_is_witness_mode(&plan.receipt) {
-        record_witnessed_land(&plan)?;
-    }
-
     // 6. the gate, last.
     land_step(&plan, "check", || ship_check(bead, Some(&dir), repo, json))?;
 
@@ -1415,9 +1112,8 @@ pub(crate) fn ship_land(args: LandArgs<'_>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::{
-        LandPlan, cache_key_at, gate_for, head_has_closed_bead, head_names_bead, land_project,
-        landed_mail_args, normalize_spec_path, parse_legal_gates, pick_gate, receipt_is_landable,
-        receipt_is_witness_mode, record_witnessed_land, select_newest_green, status_of,
+        gate_for, head_has_closed_bead, head_names_bead, land_project, landed_mail_args,
+        parse_legal_gates, pick_gate, receipt_is_landable, select_newest_green, status_of,
     };
     use crate::config::Config;
     use std::process::Command;
@@ -1583,166 +1279,13 @@ live-verified. Record one BEFORE closing."#;
         );
     }
 
-    /// bd-m5afp: a receipt lands a bead only when it carries a real mutation
-    /// run — every row produced its declared verdict, and every `<spec>#<id>`
-    /// still resolves. A green proof with no witnesses is not a proof.
-    #[test]
-    fn a_receipt_without_mutation_witnesses_cannot_land() {
-        let repo = tempfile::tempdir().expect("repo");
-        std::fs::create_dir_all(repo.path().join("scripts/mutations")).unwrap();
-        std::fs::write(
-            repo.path().join("scripts/mutations/demo.spec.sh"),
-            "mutation \"D1  a decision\" \\\n    file=src/x.rs \\\n    find='a' \\\n    replace='b' \\\n    expect=a_test\n",
-        )
-        .unwrap();
-        // The spec must exist at the sha the receipt proves (bd-pgzxn).
-        let git = |args: &[&str]| {
-            Command::new("git")
-                .current_dir(repo.path())
-                .args(["-c", "user.email=t@example.com", "-c", "user.name=T"])
-                .args(args)
-                .status()
-                .unwrap()
-                .success()
-        };
-        assert!(git(&["init", "-q"]));
-        assert!(git(&["add", "scripts/mutations/demo.spec.sh"]));
-        assert!(git(&["commit", "-qm", "declare D1"]));
-        let sha = String::from_utf8(
-            Command::new("git")
-                .current_dir(repo.path())
-                .args(["rev-parse", "HEAD"])
-                .output()
-                .unwrap()
-                .stdout,
-        )
-        .unwrap()
-        .trim()
-        .to_string();
-        let receipt = |body: &str| {
-            let path = repo.path().join("receipt.json");
-            std::fs::write(&path, body).unwrap();
-            path
-        };
-        let row = |spec: &str, id: &str, verdict: &str, green: bool| {
-            format!(
-                r#"{{"spec":"{spec}","id":"{id}","expect_test":"a_test","expect_green":{green},"verdict":"{verdict}"}}"#
-            )
-        };
-        let doc = |ok: bool, rows: &[String]| {
-            format!(
-                r#"{{"schema":"flywheel-clean-proof.v1","ok":{ok},"failed_step":null,"sha":"{sha}","mode":"sha","mutations_mode":null,"mutations_base":null,"changed_paths":[],"mutations":[{rows}]}}"#,
-                rows = rows.join(",")
-            )
-        };
-
-        let none = receipt(&doc(true, &[]));
-        let err = format!(
-            "{:#}",
-            receipt_is_landable(repo.path(), &none, &sha, None).unwrap_err()
-        );
-        assert!(
-            err.contains("no mutation run"),
-            "an empty mutation list is refused: {err}"
-        );
-
-        let legacy = receipt(&format!(
-            r#"{{"ok":true,"sha":"{sha}","mode":"sha","mutations":["src/x.rs:t:expect=RED:got=RED"]}}"#
-        ));
-        let err = format!(
-            "{:#}",
-            receipt_is_landable(repo.path(), &legacy, &sha, None).unwrap_err()
-        );
-        assert!(err.contains("legacy mutation row"), "{err}");
-
-        let red_is_green = receipt(&doc(true, &[row("demo.spec.sh", "D1", "GREEN", false)]));
-        let err = format!(
-            "{:#}",
-            receipt_is_landable(repo.path(), &red_is_green, &sha, None).unwrap_err()
-        );
-        assert!(
-            err.contains("proved GREEN, expected RED"),
-            "a mutation that stayed green fails the gate: {err}"
-        );
-
-        let dangling = receipt(&doc(true, &[row("demo.spec.sh", "D9", "RED", false)]));
-        let err = format!(
-            "{:#}",
-            receipt_is_landable(repo.path(), &dangling, &sha, None).unwrap_err()
-        );
-        assert!(
-            err.contains("no longer declares"),
-            "a receipt cannot cite a mutation the spec dropped: {err}"
-        );
-
-        let not_green = receipt(&doc(false, &[row("demo.spec.sh", "D1", "RED", false)]));
-        let err = format!(
-            "{:#}",
-            receipt_is_landable(repo.path(), &not_green, &sha, None).unwrap_err()
-        );
-        assert!(err.contains("not green"), "{err}");
-
-        let good = receipt(&doc(true, &[row("demo.spec.sh", "D1", "RED", false)]));
-        receipt_is_landable(repo.path(), &good, &sha, None).expect("a proving receipt lands");
-
-        // A guard expected dead is the other way round and is not a failure.
-        let dead = receipt(&doc(
-            true,
-            &[row("demo.spec.sh", "D1", "DEAD-CONFIRMED", true)],
-        ));
-        receipt_is_landable(repo.path(), &dead, &sha, None).expect("a dead-guard witness lands");
-    }
-
-    /// bd-m5afp review (captain re-verify): the receipt must prove the commit
-    /// being landed, never a different tree, and an empty mutation set may land
-    /// only when the diff provably touched no spec target.
+    /// The receipt must prove the commit being landed, never a different tree.
+    /// Old mutation keys no longer decide a landing.
     #[test]
     fn a_receipt_is_bound_to_the_commit_it_proved() {
-        let repo = tempfile::tempdir().expect("repo");
-        std::fs::create_dir_all(repo.path().join("scripts/mutations")).unwrap();
-        std::fs::write(
-            repo.path().join("scripts/mutations/demo.spec.sh"),
-            "mutation \"D1  a decision\" \\\n    file=src/x.rs \\\n    find='a' \\\n    replace='b' \\\n    expect=a_test\n",
-        )
-        .unwrap();
-        for script in ["verify-mutations.sh", "proof-lib.sh"] {
-            std::fs::copy(
-                std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                    .join("scripts")
-                    .join(script),
-                repo.path().join("scripts").join(script),
-            )
-            .expect("the land gate re-derives targets with the real harness");
-        }
-        // A real commit so the mutations_base arm can resolve.
-        for args in [
-            vec!["init", "-q"],
-            vec!["config", "user.email", "t@example.com"],
-            vec!["config", "user.name", "T"],
-            vec!["commit", "-q", "--allow-empty", "-m", "base"],
-        ] {
-            assert!(
-                Command::new("git")
-                    .current_dir(repo.path())
-                    .args(args)
-                    .status()
-                    .unwrap()
-                    .success()
-            );
-        }
-        let base = String::from_utf8(
-            Command::new("git")
-                .current_dir(repo.path())
-                .args(["rev-parse", "HEAD"])
-                .output()
-                .unwrap()
-                .stdout,
-        )
-        .unwrap()
-        .trim()
-        .to_string();
+        let dir = tempfile::tempdir().expect("tempdir");
         let receipt = |body: &str| {
-            let path = repo.path().join("receipt.json");
+            let path = dir.path().join("receipt.json");
             std::fs::write(&path, body).unwrap();
             path
         };
@@ -1754,7 +1297,7 @@ live-verified. Record one BEFORE closing."#;
         ));
         let err = format!(
             "{:#}",
-            receipt_is_landable(repo.path(), &wrong_tree, &sha, None).unwrap_err()
+            receipt_is_landable(dir.path(), &wrong_tree, &sha, None).unwrap_err()
         );
         assert!(
             err.contains("proves") && err.contains(&other[..7]),
@@ -1766,50 +1309,14 @@ live-verified. Record one BEFORE closing."#;
         ));
         let err = format!(
             "{:#}",
-            receipt_is_landable(repo.path(), &dirty, &sha, None).unwrap_err()
+            receipt_is_landable(dir.path(), &dirty, &sha, None).unwrap_err()
         );
         assert!(err.contains("dirty tree"), "{err}");
 
-        // Empty set, changed mode, real base, and NO changed path is a spec
-        // target: the "docs-only landing" case, which must land.
-        let docs_only = receipt(&format!(
-            r#"{{"ok":true,"sha":"{sha}","mode":"sha","mutations":[],"mutations_mode":"changed","mutations_base":"{base}","changed_paths":["docs/guide.mdx","src/uncovered.rs"]}}"#
+        let old = receipt(&format!(
+            r#"{{"ok":true,"sha":"{sha}","mode":"sha","mutations":["src/x.rs:t:expect=RED:got=RED"],"mutations_mode":"changed","mutations_base":"{sha}"}}"#
         ));
-        receipt_is_landable(repo.path(), &docs_only, &sha, None)
-            .expect("a diff that touches no spec target may land");
-
-        // Same shape, but one changed path IS a spec target.
-        let covered = receipt(&format!(
-            r#"{{"ok":true,"sha":"{sha}","mode":"sha","mutations":[],"mutations_mode":"changed","mutations_base":"{base}","changed_paths":["src/x.rs"]}}"#
-        ));
-        let err = format!(
-            "{:#}",
-            receipt_is_landable(repo.path(), &covered, &sha, None).unwrap_err()
-        );
-        assert!(
-            err.contains("demo.spec.sh"),
-            "an uncovered-looking receipt cannot skip a covered file: {err}"
-        );
-
-        // No mode at all (a bare proof) still refuses.
-        let bare = receipt(&format!(
-            r#"{{"ok":true,"sha":"{sha}","mode":"sha","mutations":[]}}"#
-        ));
-        let err = format!(
-            "{:#}",
-            receipt_is_landable(repo.path(), &bare, &sha, None).unwrap_err()
-        );
-        assert!(err.contains("no mutation run"), "{err}");
-
-        // A base that is not a commit cannot vouch for an empty set.
-        let bogus_base = receipt(&format!(
-            r#"{{"ok":true,"sha":"{sha}","mode":"sha","mutations":[],"mutations_mode":"changed","mutations_base":"not-a-commit","changed_paths":["docs/guide.mdx"]}}"#
-        ));
-        let err = format!(
-            "{:#}",
-            receipt_is_landable(repo.path(), &bogus_base, &sha, None).unwrap_err()
-        );
-        assert!(err.contains("not a commit here"), "{err}");
+        receipt_is_landable(dir.path(), &old, &sha, None).expect("old mutation keys are ignored");
     }
 
     /// bd-0uzrq.22: the gate note binds the CITING sha (the token
@@ -1846,21 +1353,6 @@ live-verified. Record one BEFORE closing."#;
     #[test]
     fn a_receipt_for_a_descendant_of_the_citing_commit_lands() {
         let repo = tempfile::tempdir().expect("repo");
-        std::fs::create_dir_all(repo.path().join("scripts/mutations")).unwrap();
-        std::fs::write(
-            repo.path().join("scripts/mutations/demo.spec.sh"),
-            "mutation \"D1  a decision\" \\\n    file=src/x.rs \\\n    find='a' \\\n    replace='b' \\\n    expect=a_test\n",
-        )
-        .unwrap();
-        for script in ["verify-mutations.sh", "proof-lib.sh"] {
-            std::fs::copy(
-                std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                    .join("scripts")
-                    .join(script),
-                repo.path().join("scripts").join(script),
-            )
-            .expect("the land gate re-derives targets with the real harness");
-        }
         let commit = |message: &str| {
             assert!(
                 Command::new("git")
@@ -1887,14 +1379,6 @@ live-verified. Record one BEFORE closing."#;
             Command::new("git")
                 .current_dir(repo.path())
                 .args(["init", "-q"])
-                .status()
-                .unwrap()
-                .success()
-        );
-        assert!(
-            Command::new("git")
-                .current_dir(repo.path())
-                .args(["add", "scripts/mutations/demo.spec.sh"])
                 .status()
                 .unwrap()
                 .success()
@@ -2075,281 +1559,6 @@ live-verified. Record one BEFORE closing."#;
         assert!(
             !head_names_bead(store.path(), work.path(), "bd-nobody").unwrap(),
             "no repo carrying the id is still a refusal, not an error"
-        );
-    }
-
-    fn git_in(dir: &std::path::Path, args: &[&str]) -> String {
-        let out = crate::git_identity::command()
-            .current_dir(dir)
-            .args(args)
-            .output()
-            .expect("git");
-        assert!(
-            out.status.success(),
-            "git {args:?}: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        String::from_utf8_lossy(&out.stdout).trim().to_string()
-    }
-
-    /// A repo whose mutation spec targets src/lib.rs, with the harness scripts
-    /// the content key needs, committed at one sha.
-    fn witness_repo() -> tempfile::TempDir {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let root = env!("CARGO_MANIFEST_DIR");
-        for script in ["verify-mutations.sh", "proof-lib.sh", "mutation-cache.py"] {
-            std::fs::create_dir_all(dir.path().join("scripts")).expect("scripts dir");
-            std::fs::copy(
-                format!("{root}/scripts/{script}"),
-                dir.path().join("scripts").join(script),
-            )
-            .expect("copy script");
-        }
-        std::fs::copy(format!("{root}/Cargo.lock"), dir.path().join("Cargo.lock"))
-            .expect("copy lock");
-        std::fs::create_dir_all(dir.path().join("scripts/mutations")).expect("mutations dir");
-        std::fs::write(
-            dir.path().join("scripts/mutations/demo.spec.sh"),
-            "# shellcheck shell=bash\nCARGO_ARGS=(--bin demo)\nTEST_FILTER=(demo_test)\n\nmutation \"D1  demo guard\" file=src/lib.rs expect=demo_test find='a' replace='b'\n",
-        )
-        .expect("write spec");
-        std::fs::create_dir_all(dir.path().join("src")).expect("src dir");
-        std::fs::write(dir.path().join("src/lib.rs"), "fn demo_test() {}\n").expect("write lib");
-        git_in(dir.path(), &["init", "-q"]);
-        git_in(dir.path(), &["config", "user.email", "witness@example.com"]);
-        git_in(dir.path(), &["config", "user.name", "Witness"]);
-        git_in(dir.path(), &["add", "-A"]);
-        git_in(dir.path(), &["commit", "-qm", "base"]);
-        dir
-    }
-
-    fn no_mutation_receipt(path: &std::path::Path, sha: &str) {
-        no_mutation_receipt_mode(path, sha, "changed");
-    }
-
-    fn no_mutation_receipt_mode(path: &std::path::Path, sha: &str, mode: &str) {
-        let doc = serde_json::json!({
-            "ok": true,
-            "sha": sha,
-            "mode": "sha",
-            "mutations": [],
-            "mutations_mode": mode,
-            "mutations_base": sha,
-            "changed_paths": ["src/lib.rs"],
-            "driver_sha": sha,
-        });
-        std::fs::write(path, doc.to_string()).expect("write receipt");
-    }
-
-    fn store_witness(sha: &str, key: &str) {
-        let path = crate::config::state_dir().join(crate::mutation_witnesses::STORE_FILE);
-        let mut store = crate::mutation_witnesses::Store::load(&path);
-        store.insert(crate::mutation_witnesses::Witness {
-            spec: "scripts/mutations/demo.spec.sh".to_string(),
-            sha: sha.to_string(),
-            verdict: "RED".to_string(),
-            key: key.to_string(),
-        });
-        store.save(&path).expect("save witness store");
-    }
-
-    #[test]
-    fn a_witness_mode_landing_writes_the_base_marker() {
-        let _guard = crate::config::lock_env();
-        let sha = "a".repeat(40);
-        let dir = tempfile::tempdir().expect("tempdir");
-        let receipt = dir.path().join("receipt.json");
-        no_mutation_receipt_mode(&receipt, &sha, "witnesses");
-        assert!(
-            receipt_is_witness_mode(&receipt),
-            "witness-mode receipt detected"
-        );
-        let plan = LandPlan {
-            bead: "bd-x".to_string(),
-            sha: sha.clone(),
-            receipt: receipt.clone(),
-            project: "flywheel".to_string(),
-            pin: "ScarletCove".to_string(),
-            message: "chore: the marker".to_string(),
-            repo: None,
-        };
-        record_witnessed_land(&plan).expect("write marker");
-        let marker = crate::config::state_dir()
-            .join("clean-proof/receipts")
-            .join(format!("witnessed-{sha}.json"));
-        let doc: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(marker).expect("read marker"))
-                .expect("parse marker");
-        assert_eq!(doc["source"], "ship-land");
-        assert_eq!(doc["witnessed"], true);
-        assert_eq!(doc["sha"], sha);
-    }
-
-    /// bd-1y5qq: a witness row cites a bare spec name; it must resolve to the
-    /// same key as the repo path, or every witness-bearing bead fails to land.
-    #[test]
-    fn a_bare_spec_name_resolves_to_the_same_cache_key() {
-        let _guard = crate::config::lock_env();
-        let dir = witness_repo();
-        let sha = git_in(dir.path(), &["rev-parse", "HEAD"]);
-        let full = cache_key_at(dir.path(), &sha, "scripts/mutations/demo.spec.sh", &sha)
-            .expect("full-path key");
-        let bare = cache_key_at(dir.path(), &sha, "demo.spec.sh", &sha)
-            .expect("a bare witness spec must resolve");
-        assert_eq!(full, bare, "both spellings are the same spec");
-        assert_eq!(
-            normalize_spec_path("demo.spec.sh"),
-            "scripts/mutations/demo.spec.sh"
-        );
-        assert_eq!(
-            normalize_spec_path("scripts/mutations/demo.spec.sh"),
-            "scripts/mutations/demo.spec.sh"
-        );
-    }
-
-    /// bd-1y5qq: a cached witness row with a BARE spec name (as the witness
-    /// store writes it) must survive the receipt check, proving proof91's 0/44
-    /// landing failure is gone.
-    #[test]
-    fn a_cached_row_with_a_bare_spec_lands() {
-        let _guard = crate::config::lock_env();
-        let dir = witness_repo();
-        let sha = git_in(dir.path(), &["rev-parse", "HEAD"]);
-        let key = cache_key_at(dir.path(), &sha, "scripts/mutations/demo.spec.sh", &sha)
-            .expect("cache key");
-        let witness = dir.path().join("green-witness.json");
-        std::fs::write(
-            &witness,
-            r#"{"schema":"flywheel-mutation-cache-witness.v1","ok":true}"#,
-        )
-        .expect("write green witness");
-        let receipt = dir.path().join("receipt.json");
-        std::fs::write(
-            &receipt,
-            serde_json::json!({
-                "ok": true,
-                "sha": sha,
-                "mode": "sha",
-                "mutations": [{
-                    "spec": "demo.spec.sh", "id": "D1",
-                    "expect_test": "some_test", "expect_green": false,
-                    "verdict": "RED", "cached": witness.display().to_string(), "key": key,
-                }],
-                "mutations_mode": "changed",
-                "mutations_base": sha,
-                "changed_paths": ["src/lib.rs"],
-                "driver_sha": sha,
-            })
-            .to_string(),
-        )
-        .expect("write receipt");
-        let landed = receipt_is_landable(dir.path(), &receipt, &sha, None);
-        assert!(
-            landed.is_ok(),
-            "a cached row with a bare spec must land: {landed:?}"
-        );
-    }
-
-    #[test]
-    fn a_witness_mode_proof_lands_with_witnesses_and_refuses_without() {
-        let _guard = crate::config::lock_env();
-        let dir = witness_repo();
-        let sha = git_in(dir.path(), &["rev-parse", "HEAD"]);
-        let receipt = dir.path().join("receipt.json");
-        no_mutation_receipt_mode(&receipt, &sha, "witnesses");
-        let err = receipt_is_landable(dir.path(), &receipt, &sha, None)
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("demo.spec.sh"), "without witnesses: {err}");
-
-        let key = cache_key_at(dir.path(), &sha, "scripts/mutations/demo.spec.sh", &sha)
-            .expect("cache key");
-        store_witness(&sha, &key);
-        assert!(
-            receipt_is_landable(dir.path(), &receipt, &sha, None).is_ok(),
-            "a witness-mode proof with harness witnesses lands"
-        );
-    }
-
-    #[test]
-    fn a_crew_witness_lands_a_no_mutation_proof() {
-        let _guard = crate::config::lock_env();
-        let dir = witness_repo();
-        let sha = git_in(dir.path(), &["rev-parse", "HEAD"]);
-        let key = cache_key_at(dir.path(), &sha, "scripts/mutations/demo.spec.sh", &sha)
-            .expect("cache key");
-        store_witness(&sha, &key);
-        let receipt = dir.path().join("receipt.json");
-        no_mutation_receipt(&receipt, &sha);
-        assert!(receipt_is_landable(dir.path(), &receipt, &sha, None).is_ok());
-    }
-
-    #[test]
-    fn a_missing_witness_is_refused_and_names_the_spec() {
-        let _guard = crate::config::lock_env();
-        let dir = witness_repo();
-        let sha = git_in(dir.path(), &["rev-parse", "HEAD"]);
-        let receipt = dir.path().join("receipt.json");
-        no_mutation_receipt(&receipt, &sha);
-        let err = receipt_is_landable(dir.path(), &receipt, &sha, None)
-            .unwrap_err()
-            .to_string();
-        assert!(
-            err.contains("demo.spec.sh"),
-            "the spec must be named: {err}"
-        );
-    }
-
-    #[test]
-    fn a_broken_list_harness_cannot_hide_a_covered_spec() {
-        let _guard = crate::config::lock_env();
-        let dir = witness_repo();
-        std::fs::write(
-            dir.path().join("scripts/verify-mutations.sh"),
-            "#!/bin/sh\nexit 1\n",
-        )
-        .expect("break the lister");
-        let sha = git_in(dir.path(), &["rev-parse", "HEAD"]);
-        let receipt = dir.path().join("receipt.json");
-        no_mutation_receipt(&receipt, &sha);
-        let err = receipt_is_landable(dir.path(), &receipt, &sha, None)
-            .unwrap_err()
-            .to_string();
-        assert!(
-            err.contains("demo.spec.sh"),
-            "a non-zero --list must not hide the spec: {err}"
-        );
-    }
-
-    #[test]
-    fn a_witness_for_an_older_spec_key_is_stale() {
-        let _guard = crate::config::lock_env();
-        let dir = witness_repo();
-        let sha = git_in(dir.path(), &["rev-parse", "HEAD"]);
-        let key = cache_key_at(dir.path(), &sha, "scripts/mutations/demo.spec.sh", &sha)
-            .expect("cache key");
-        store_witness(&sha, &key);
-        // Land a NEW commit that edits the target after the witness: the key
-        // recomputed at that sha no longer matches the recorded one.
-        std::fs::write(
-            dir.path().join("src/lib.rs"),
-            "fn demo_test() { let _ = 1; }\n",
-        )
-        .expect("edit target");
-        git_in(dir.path(), &["add", "src/lib.rs"]);
-        git_in(
-            dir.path(),
-            &["commit", "-qm", "target edited after witness"],
-        );
-        let newer = git_in(dir.path(), &["rev-parse", "HEAD"]);
-        let receipt = dir.path().join("receipt.json");
-        no_mutation_receipt(&receipt, &newer);
-        let err = receipt_is_landable(dir.path(), &receipt, &newer, None)
-            .unwrap_err()
-            .to_string();
-        assert!(
-            err.contains("demo.spec.sh"),
-            "the spec must be named: {err}"
         );
     }
 

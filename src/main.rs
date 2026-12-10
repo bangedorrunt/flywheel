@@ -99,7 +99,6 @@ mod mail;
 mod mail_wake;
 mod mcp_http;
 mod models;
-mod mutation_witnesses;
 mod output;
 mod pane;
 mod pane_keep;
@@ -22735,7 +22734,6 @@ mod integration_tests {
             "ce-resume",
             "ce-compound",
             "ce-retro",
-            "mutation-full",
         ];
         for name in ce_names {
             assert!(

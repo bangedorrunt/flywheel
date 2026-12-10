@@ -1558,8 +1558,7 @@ daily = [
             "drop restores the prior value; removing the var would hand the next test \
              the real state dir. Note this only proves the restore when the ambient \
              XDG_STATE_HOME is SET — with it unset both arms are `None` and the \
-             assertion is vacuous, which is why M2 in scripts/mutations/ \
-             state-home.spec.sh names this test rather than a hand-built guard"
+             assertion is vacuous, so the guard pins the SET arm explicitly"
         );
     }
 

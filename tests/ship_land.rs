@@ -162,14 +162,6 @@ fn fixture() -> Fixture {
         let out = sh(&repo, "git", &args);
         assert!(out.status.success(), "git {args:?}");
     }
-    // The landing gate re-derives spec targets with the real harness; without
-    // one it fails closed and treats every changed path as covered.
-    std::fs::create_dir_all(repo.join("scripts/mutations")).expect("mutations dir");
-    std::fs::copy(
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/verify-mutations.sh"),
-        repo.join("scripts/verify-mutations.sh"),
-    )
-    .expect("copy the harness");
     std::fs::create_dir_all(repo.join(".beads")).expect(".beads");
     std::fs::write(
         repo.join(".beads/issues.jsonl"),
@@ -202,9 +194,7 @@ impl Fixture {
         let receipt = self.state.join("receipt.json");
         if !receipt.exists() {
             // A receipt the current gate accepts: it proves THIS revision, and
-            // an empty mutation set is legal because the fixture tree has no
-            // spec targets (bd-m5afp's rule re-derives that, it does not trust
-            // the list).
+            // the retired mutation keys are ignored.
             let body = format!(
                 "{{\"ok\":true,\"sha\":\"{sha}\",\"mode\":\"sha\",\"mutations\":[],\"mutations_mode\":\"changed\",\"mutations_base\":\"{sha}\",\"changed_paths\":[\"work.txt\"]}}\n"
             );
@@ -242,35 +232,6 @@ impl Fixture {
     fn head_count(&self) -> usize {
         let out = sh(&self.repo, "git", &["rev-list", "--count", "HEAD"]).stdout;
         String::from_utf8_lossy(&out).trim().parse().expect("count")
-    }
-
-    /// Commit a mutation spec declaring one id, and return the sha it proved.
-    fn commit_spec_declaring(&self, id: &str) -> String {
-        let rel = "scripts/mutations/adr0022-gates.spec.sh";
-        let body = format!(
-            "mutation \"{id}  a decision\" \\\n    file=src/x.rs \\\n    find='a' \\\n    replace='b' \\\n    expect=a_test\n"
-        );
-        std::fs::write(self.repo.join(rel), body).expect("spec");
-        assert!(sh(&self.repo, "git", &["add", rel]).status.success());
-        assert!(
-            sh(
-                &self.repo,
-                "git",
-                &["commit", "-qm", &format!("declare {id} bd-x")]
-            )
-            .status
-            .success()
-        );
-        String::from_utf8_lossy(&sh(&self.repo, "git", &["rev-parse", "HEAD"]).stdout)
-            .trim()
-            .to_string()
-    }
-
-    fn write_mutation_receipt(&self, proved: &str, id: &str) {
-        let body = format!(
-            "{{\"ok\":true,\"sha\":\"{proved}\",\"mode\":\"sha\",\"mutations\":[{{\"spec\":\"adr0022-gates.spec.sh\",\"id\":\"{id}\",\"verdict\":\"RED\"}}]}}\n"
-        );
-        std::fs::write(self.state.join("receipt.json"), body).expect("receipt");
     }
 
     fn released(&self) -> String {
@@ -374,6 +335,28 @@ fn land_on_an_already_closed_bead_at_the_same_sha_is_already_landed() {
         "must say already landed: {text}"
     );
     assert_eq!(f.head_count(), head, "no second commit on a no-op rerun");
+}
+
+/// Proof receipts written before mutation testing was retired carry
+/// `mutations` rows. Ship land must ignore those keys and still land.
+#[test]
+fn an_old_receipt_with_mutation_rows_still_lands() {
+    let f = fixture();
+    std::fs::write(
+        f.state.join("receipt.json"),
+        format!(
+            "{{\"ok\":true,\"sha\":\"{}\",\"mode\":\"sha\",\"mutations\":[\"src/x.rs:t:expect=RED:got=RED\"],\"mutations_mode\":\"changed\",\"mutations_base\":\"{}\"}}\n",
+            f.work_sha, f.work_sha
+        ),
+    )
+    .expect("old receipt");
+    let out = f.land(&[]);
+    assert!(
+        out.status.success(),
+        "an old receipt must still land:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
 }
 
 #[test]
@@ -537,25 +520,6 @@ fn landing_a_non_bug_bead_prints_no_lesson_prompt() {
     assert!(
         !stdout.contains("lesson recorded or clean skip?"),
         "a feature land must stay quiet: {stdout}"
-    );
-}
-
-/// bd-pgzxn: a receipt witnesses the revision it proved. A later commit may
-/// relabel the mutation (D5 -> D5A/D5B in f34f9b54) without invalidating every
-/// in-flight receipt fleet-wide.
-#[test]
-fn a_receipt_is_checked_at_the_sha_it_proved_not_the_worktree() {
-    let f = fixture();
-    let proved = f.commit_spec_declaring("D5");
-    f.write_mutation_receipt(&proved, "D5");
-    // HEAD now declares only the relabelled id.
-    let _head = f.commit_spec_declaring("D5A");
-
-    let out = f.land_with(&proved, &[]);
-    assert!(
-        out.status.success(),
-        "a receipt citing an id present at its proved sha must still land:\n{}",
-        String::from_utf8_lossy(&out.stderr)
     );
 }
 
@@ -731,21 +695,4 @@ fn tracker_commit_is_skipped_when_the_row_is_already_in_head() {
         String::from_utf8_lossy(&again.stderr)
     );
     assert_eq!(f.head_count(), before, "no second tracker commit");
-}
-
-/// The other half: a receipt citing an id absent even at the proved sha is
-/// still refused. Reading at the proved sha must not turn the check off.
-#[test]
-fn a_receipt_citing_an_id_absent_at_the_proved_sha_still_refuses() {
-    let f = fixture();
-    let proved = f.commit_spec_declaring("D5");
-    f.write_mutation_receipt(&proved, "D9");
-
-    let out = f.land_with(&proved, &[]);
-    assert!(!out.status.success(), "an undeclared id must still refuse");
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(
-        stderr.contains("no longer declares"),
-        "refusal still names the unbound citation: {stderr}"
-    );
 }

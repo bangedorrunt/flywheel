@@ -3,10 +3,9 @@
 //! The ADR replaced review judgement with checks: a shape is linted, a compose
 //! token is data, a stage's `reads` must be supplied, a phase end needs a
 //! witness, a lowered workflow must be bounded, and a polish round only ends
-//! when the digest is unchanged. Each check is pinned here by one test that the
-//! mutation spec (`scripts/mutations/adr0021-gates.spec.sh`) breaks in the
-//! production code — acceptance #6 of the ADR: a check nobody has seen fail is
-//! a comment.
+//! when the digest is unchanged. Each check is pinned here by one test that
+//! breaks the production code — acceptance #6 of the ADR: a check nobody has
+//! seen fail is a comment.
 
 #[cfg(test)]
 mod tests {

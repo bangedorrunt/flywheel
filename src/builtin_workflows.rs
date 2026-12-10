@@ -578,28 +578,6 @@ steps:
     on_error: fail_run
 "#,
     ),
-    (
-        "mutation-full",
-        r#"
-name: mutation-full
-description: "Nightly full mutation proof (bd-m5afp): a clean export of HEAD runs every spec under scripts/mutations/, so no witness is ever only as fresh as the last landing that touched its file. A red spec files a bead."
-trigger:
-  type: schedule
-  cron: "30 3 * * *"
-  owner: housekeeper
-  scope: host
-policy:
-  on_failure: bead
-  on_success: log
-  max_retries: 0
-  no_claim_timeout: 600
-steps:
-  - name: full-mutations
-    action: verify
-    command: 'bash scripts/clean-proof.sh --head --mutations full --receipt /tmp/clean-proof-mutation-full.json'
-    on_error: fail_run
-"#,
-    ),
 ];
 
 /// Load the compiled-in built-in workflows as parsed `Workflow`s.
@@ -702,11 +680,6 @@ pub const WORKFLOW_GUIDANCE: &[(&str, &str, &str)] = &[
         "ce-retro",
         "compound",
         "recall, promote, forget, reinforce learnings",
-    ),
-    (
-        "mutation-full",
-        "ops",
-        "nightly full mutation proof; a red spec files a bead",
     ),
 ];
 
@@ -830,7 +803,6 @@ mod tests {
             "ce-resume",
             "ce-compound",
             "ce-retro",
-            "mutation-full",
         ] {
             assert!(wfs.contains_key(name), "built-in {name} present");
         }
@@ -1161,42 +1133,6 @@ graph:
         assert!(
             legacy.len() <= 3,
             "the legacy-by-design set should not grow silently: {legacy:?}"
-        );
-    }
-
-    /// bd-gtw4i: a cron can never ship a workflow its runner REFUSES. Every
-    /// schedule-triggered catalog workflow must open on the durable models —
-    /// the check the weekly-review failure slipped past for a whole week —
-    /// including the TICK workflow the cron actually fires.
-    /// bd-m5afp: the full mutation proof runs nightly through flywheel cron, so
-    /// a witness is never only as fresh as the last landing that touched its
-    /// file. Host scope: one run proves the repo, not one project's copy.
-    #[test]
-    fn mutation_full_is_a_nightly_host_cron() {
-        use toron_workflow::schema::{Action, CronScope, Trigger};
-        let wfs = builtin_workflows();
-        let mf = &wfs["mutation-full"];
-        match &mf.trigger {
-            Some(Trigger::Schedule { cron, owner, scope }) => {
-                assert_eq!(cron, "30 3 * * *", "nightly");
-                assert_eq!(owner.as_deref(), Some("housekeeper"));
-                assert_eq!(*scope, CronScope::Host);
-            }
-            other => panic!("mutation-full must be schedule-triggered: {other:?}"),
-        }
-        let [step] = mf.steps.as_slice() else {
-            panic!("one step: the proof is one command, not a pipeline");
-        };
-        let Action::Verify { command } = &step.action else {
-            panic!("the proof is a verify step");
-        };
-        assert!(
-            command.contains("clean-proof.sh") && command.contains("--mutations full"),
-            "the nightly job runs the FULL mutation set: {command}"
-        );
-        assert!(
-            crate::cron::builtin_crons().contains_key("mutation-full"),
-            "cron list shows it"
         );
     }
 

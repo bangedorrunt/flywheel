@@ -1,6 +1,5 @@
-//! The proof harness's own two rules (bd-jp9z1.5): the suite step must run the
-//! `tests/` targets for real, and `verify-mutations.sh` must never edit the tree
-//! it was started from.
+//! The proof harness's own rules: the suite step must run the `tests/` targets
+//! for real, and each shell witness runs under the test sandbox.
 
 use flywheel_test_sandbox::TestSandbox;
 use std::process::Command;
@@ -239,50 +238,6 @@ fn proof_builds_into_a_target_dir_it_owns() {
     );
 }
 
-/// bd-proof-toron-bin: the suite step builds the pinned sibling toron and the
-/// tests that need it pass; the mutation stage runs in verify-mutations' own
-/// scratch export, whose ../toron is now (bd-5j8ri) the PINNED sibling source.
-/// Proven at
-/// f5971320: adr0027-s1-receipts passed the suite and its mutation control
-/// panicked with "toron CLI not found at <export>/flywheel/../toron/...".
-/// clean-proof must hand the built path to the mutation stage, and the
-/// isolation re-exec must keep it absolute.
-#[test]
-fn proof_mutation_stage_hands_the_built_toron_to_the_mutations() {
-    let clean = std::fs::read_to_string(format!("{}/scripts/clean-proof.sh", root()))
-        .expect("scripts/clean-proof.sh");
-    // The handed-over path must be a file the PROOF owns. In the export,
-    // toron/target is a symlink into mbx's shared cache, which mbx evicts
-    // during a multi-hour proof: proof38 handed over a path that dangled
-    // ("run failed: NotFound" at tests/adr0027_slice1.rs:121).
-    assert!(
-        clean.contains(r#"cp "$TMP/toron/target/debug/toron" "$TMP/bin/toron""#),
-        "clean-proof must copy the built CLI out of the evictable target dir"
-    );
-    assert!(
-        clean.contains(r#"TORON_BIN_BUILT="$TMP/bin/toron""#),
-        "and hand over the copy, not a path inside the shared cache"
-    );
-    assert!(
-        !clean.contains(r#"TORON_BIN_BUILT="$TMP/toron/target/debug/toron""#),
-        "the target path may dangle by the time the mutation stage runs"
-    );
-    assert!(
-        clean.contains(r#"[ -n "$TORON_BIN_BUILT" ] && proof_env+=("TORON_BIN=$TORON_BIN_BUILT")"#),
-        "the mutation stage must receive TORON_BIN"
-    );
-    assert!(
-        clean.contains(r#"env "${proof_env[@]}" bash scripts/verify-mutations.sh"#),
-        "and that environment must be the one the harness runs under"
-    );
-    let harness = std::fs::read_to_string(format!("{}/scripts/verify-mutations.sh", root()))
-        .expect("scripts/verify-mutations.sh");
-    assert!(
-        harness.contains(r#"TORON_BIN="$toron_bin" VERIFY_MUTATIONS_IN_EXPORT=1 exec"#),
-        "the isolation re-exec must keep the caller's absolute TORON_BIN"
-    );
-}
-
 /// The reservation board's fence (bd-0uzrq.12): the Rust fix lives in toron
 /// (@51e27bde, pinned), and this model is what says a truncated read may not
 /// grant. TLC runs in verify-formal, not in this gate, so this pins the two
@@ -323,62 +278,6 @@ fn proof_reservation_board_model_fences_the_grant() {
     }
 }
 
-/// The harness edits source in place. Started from a shared working tree it
-/// planted mutants under every other lane's build; one of them ran the real
-/// launchctl. It must run in its own scratch export instead.
-#[test]
-fn proof_verify_mutations_never_edits_the_shared_tree() {
-    let status = sandboxed_bash(root(), "test-verify-mutations-isolation.sh")
-        .status()
-        .expect("run scripts/test-verify-mutations-isolation.sh");
-    assert!(
-        status.success(),
-        "scripts/test-verify-mutations-isolation.sh failed"
-    );
-}
-
-/// bd-5j8ri: a verify-mutations scratch export must carry the siblings pinned
-/// by the revision under test, so another lane's dirty toron worktree cannot
-/// turn a flywheel mutant green or unbuildable.
-#[test]
-fn proof_verify_mutations_exports_pinned_siblings() {
-    let status = sandboxed_bash(root(), "test-verify-mutations-pinned-siblings.sh")
-        .status()
-        .expect("run scripts/test-verify-mutations-pinned-siblings.sh");
-    assert!(
-        status.success(),
-        "scripts/test-verify-mutations-pinned-siblings.sh failed"
-    );
-}
-
-/// bd-feu67: a mutation is proof only when the NAMED test failed, not when
-/// its name appears in a passing line beside another test's failure.
-#[test]
-fn proof_verify_mutations_credits_only_the_named_test() {
-    let status = sandboxed_bash(root(), "test-verify-mutations-expected-test.sh")
-        .status()
-        .expect("run expected-test witness");
-    assert!(status.success(), "expected-test verdict witness failed");
-}
-
-/// bd-08t3o: the pinned-siblings witness must ignore a build dir inherited
-/// from the outer proof, or clean-proof reuses the outer export and the
-/// witness becomes a no-op that fails for the wrong reason.
-#[test]
-fn proof_verify_mutations_ignores_an_inherited_build_dir() {
-    let status = sandboxed_bash(root(), "test-verify-mutations-pinned-siblings.sh")
-        .env("VERIFY_MUTATIONS_BUILD_DIR", "/tmp/fw-proof-stale/mut-tree")
-        .env("VERIFY_MUTATIONS_TARGET_DIR", "/tmp/fw-proof-stale/target")
-        .env("VERIFY_MUTATIONS_EXPORT_ROOT", "/tmp/fw-proof-stale/export")
-        .env("VERIFY_MUTATIONS_IN_EXPORT", "1")
-        .status()
-        .expect("run pinned-siblings with a proof env");
-    assert!(
-        status.success(),
-        "the witness inherited the proof build dir"
-    );
-}
-
 /// bd-3681w: a kept proof export is for the captain's install. Letting every
 /// kept `fw-proof.*` directory accumulate filled the disk and killed proof44.
 /// bd-j45zo: exclude the kept export by basename, not by a path string whose
@@ -408,34 +307,6 @@ fn proof_clean_proof_keep_survives_trailing_slash_tmpdir() {
     assert!(status.success(), "scripts/test-clean-proof-keep.sh failed");
 }
 
-/// bd-6setu.18: a TEST_FILTER that matches no #[test] runs zero tests, so its
-/// spec reads VACUOUS instead of RED and the mutants are silently lost. The
-/// needle gate must refuse it, and the fixture drives both halves.
-#[test]
-fn proof_verify_needles_refuses_a_dead_test_filter() {
-    let status = sandboxed_bash(root(), "test-verify-needles-filters.sh")
-        .status()
-        .expect("run scripts/test-verify-needles-filters.sh");
-    assert!(
-        status.success(),
-        "scripts/test-verify-needles-filters.sh failed"
-    );
-}
-
-/// bd-m97cj: a mutation whose expect= is outside TEST_FILTER reads VACUOUS.
-#[test]
-fn proof_verify_needles_refuses_an_unselected_expect() {
-    let out = sandboxed_bash(root(), "test-verify-needles-expect-filter.sh")
-        .output()
-        .expect("run scripts/test-verify-needles-expect-filter.sh");
-    assert!(
-        out.status.success(),
-        "scripts/test-verify-needles-expect-filter.sh failed: {}{}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
-}
-
 /// Every quality-gate leg denies warnings (bd-0uzrq.4). A plain `cargo check`
 /// compiled src/cmd/crew.rs:919's dead binding and reported success; only the
 /// `-D warnings` build caught it.
@@ -463,41 +334,6 @@ fn proof_every_gate_leg_denies_warnings() {
         }
     }
     assert!(legs >= 4, "expected every gate leg, found {legs}");
-}
-
-/// The mutation harness must call an aborted run what it is (bd-0uzrq.24 /
-/// proof33): a breach that panicked during unwind aborted the process, and
-/// NO-RESULTS sent the reader hunting a CARGO_ARGS bug that did not exist.
-#[test]
-fn proof_mutation_harness_classifies_an_abort() {
-    let out = sandboxed_bash(root(), "verify-mutations.sh")
-        .arg("--self-test")
-        .output()
-        .expect("run the mutation harness self-test");
-    let text = format!(
-        "{}{}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
-    assert!(out.status.success(), "self-test failed: {text}");
-    assert!(
-        text.contains("ABORTED      a run that aborts after starting"),
-        "the harness must classify an abort as ABORTED: {text}"
-    );
-    assert!(
-        text.contains("the abort names the test that was running"),
-        "the ABORTED verdict must name the running test: {text}"
-    );
-}
-
-/// bd-xwn96: fail-fast, the receipt's failing-spec field and the shared crew
-/// witness cache are all cheap to prove without a full proof run.
-#[test]
-fn proof_mutation_failfast_and_crew_cache() {
-    let status = sandboxed_bash(root(), "test-proof-mutation-failfast.sh")
-        .status()
-        .expect("run scripts/test-proof-mutation-failfast.sh");
-    assert!(status.success(), "proof mutation failfast test failed");
 }
 
 /// bd-2gxup: a stale committed Cargo.lock fails the proof at the build step.

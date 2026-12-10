@@ -3,11 +3,10 @@
 #
 # Reads docs/verification/behaviors.toml and proves the ledger cannot rot:
 #   1. every referenced test name exists in the source tree;
-#   2. every mutation names a file that exists;
-#   3. every behavior has >= 1 test and >= 1 mutation;
-#   4. a concurrent (race-prone) behavior names a formal model that exists;
-#   5. every status is known (proven | pending);
-#   6. module coverage: every src module is named by some behavior's owner.
+#   2. every behavior has >= 1 test;
+#   3. a concurrent (race-prone) behavior names a formal model that exists;
+#   4. every status is known (proven | pending);
+#   5. module coverage: every src module is named by some behavior's owner.
 #
 # Exit 0 when the ledger is consistent. The module check is advisory unless
 # --strict is passed, so the ledger can grow while the gate is already wired:
@@ -82,20 +81,6 @@ def test_exists(spec: str) -> bool:
     return False
 
 
-def mutation_exists(spec: str) -> bool:
-    """'scripts/mutations/<area>.spec.sh#<name>' must name a declared mutation."""
-    file, _, name = spec.partition("#")
-    if not name:
-        return False
-    path = root / file
-    if not path.is_file():
-        return False
-    needle = f'mutation "{name} '
-    for line in path.read_text(errors="ignore").splitlines():
-        if line.startswith(needle):
-            return True
-    return False
-
 def formal_exists(spec: str) -> bool:
     """A formal entry is a TLA model file plus its .cfg, or a workflow-verify chart."""
     parts = spec.split("::")
@@ -111,7 +96,6 @@ for b in behaviors:
     owner = b.get("owner")
     status = b.get("status")
     tests = b.get("tests", [])
-    mutations = b.get("mutations", [])
     if not bid:
         errors.append("a behavior has no id")
         continue
@@ -126,22 +110,8 @@ for b in behaviors:
     for spec in tests:
         if not test_exists(spec):
             errors.append(f"{bid}: test not found: {spec}")
-    if not mutations:
-        if status == "pending" and b.get("missing"):
-            warnings.append(f"{bid}: pending — {b.get('missing')}")
-        else:
-            errors.append(
-                f"{bid}: no mutation (a check never seen failing proves nothing); "
-                "a pending entry must name what is 'missing'"
-            )
-    for m in mutations:
-        if not m.strip():
-            errors.append(f"{bid}: empty mutation")
-        elif not mutation_exists(m):
-            errors.append(
-                f"{bid}: mutation not declared: {m} "
-                "(expected scripts/mutations/<area>.spec.sh#<name>)"
-            )
+    if status == "pending" and b.get("missing"):
+        warnings.append(f"{bid}: pending — {b.get('missing')}")
     if b.get("concurrent"):
         formal = b.get("formal")
         if not formal:

@@ -2076,7 +2076,6 @@ mod tests {
         assert_eq!(decide_trigger_for("ce-resume"), Some("babysit"));
         assert_eq!(decide_trigger_for("ce-compound"), Some("reflect"));
         assert_eq!(decide_trigger_for("ce-retro"), Some("weekly-review"));
-        assert_eq!(decide_trigger_for("mutation-full"), None);
         assert_eq!(decide_trigger_for("plan-review"), None);
         assert_eq!(decide_trigger_for("phase-resolve"), None);
         assert_eq!(decide_trigger_for("wave-swarm"), None);
