@@ -758,6 +758,65 @@ impl<S: EngineStorage, J: JournalStore> Host<S, J> {
         if let Err(e) = crate::append_pending_fact(&self.env.state_dir, &project, text) {
             eprintln!("doorbell owner: captain fact for {project} failed: {e:#}");
         }
+        // The dispatcher is dead by the time it parks, so nobody drains the
+        // pending fact. Tell the captain directly (best effort, never fail
+        // the owner): a parked dispatcher that stays silent leaves every
+        // wake unrung with only a log line to show for it.
+        self.mail_captain_parked(&project, key, text);
+    }
+
+    /// Best-effort captain mail for a parked dispatcher. The owner has no
+    /// mailbox of its own; it shells out to the toron CLI the way the rest
+    /// of flywheel does. A missing captain, toron, or key only warns — the
+    /// pending fact above is the durable half of the notification.
+    fn mail_captain_parked(&self, project: &str, key: &WsKey, text: &str) {
+        let Some(captain) = crate::state::captain_pin(project, project) else {
+            eprintln!("doorbell owner: no captain for {project}, park mail skipped");
+            return;
+        };
+        if let Err(e) = mail_park_notice(
+            std::path::Path::new("toron"),
+            project,
+            &captain,
+            &format!("[doorbell] dispatcher parked: {}", key.id),
+            &format!("{text}\n(nudge the workspace or restart the dispatcher to revive it)"),
+        ) {
+            eprintln!("doorbell owner: park mail failed: {e:#} (fact kept on disk)");
+        }
+    }
+}
+
+/// One toron mail send naming a parked dispatcher. Free function so a fake
+/// toron on PATH proves the exact argv without standing up an owner.
+fn mail_park_notice(
+    toron_bin: &std::path::Path,
+    project: &str,
+    captain: &str,
+    subject: &str,
+    body: &str,
+) -> anyhow::Result<()> {
+    let status = std::process::Command::new(toron_bin)
+        .args([
+            "mail",
+            "send",
+            "--project",
+            project,
+            "--as",
+            captain,
+            "--to",
+            captain,
+            "--subject",
+            subject,
+            "--body",
+            body,
+        ])
+        .status()
+        .map_err(|e| anyhow::anyhow!("spawn {} mail send: {e:#}", toron_bin.display()))?;
+    if status.success() {
+        eprintln!("doorbell owner: mailed park notice to {captain}");
+        Ok(())
+    } else {
+        anyhow::bail!("toron mail send exited {status}");
     }
 }
 
@@ -1114,6 +1173,55 @@ mod tests {
             assert!(std::time::Instant::now() < deadline, "timed out: {what}");
             std::thread::sleep(Duration::from_millis(50));
         }
+    }
+
+    /// bd-0jaqn wake-A: a parked dispatcher must tell the captain. The park
+    /// notice goes out as toron mail with the workspace in the subject and
+    /// the attempts in the body; a fake toron proves the exact argv.
+    #[test]
+    fn park_notice_mails_the_captain_with_the_workspace_and_attempts() {
+        let dir = scratch("park-mail");
+        let log = dir.join("toron-argv.log");
+        let bin = dir.join("toron");
+        std::fs::write(
+            &bin,
+            format!(
+                "#!/usr/bin/env bash\nprintf '%s\\n' \"$*\" >> {}\nexit 0\n",
+                log.display()
+            ),
+        )
+        .expect("fake toron");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mut perms = std::fs::metadata(&bin).expect("meta").permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&bin, perms).expect("chmod");
+        }
+        super::mail_park_notice(
+            &bin,
+            "flywheel",
+            "SteadyHarbor",
+            "[doorbell] dispatcher parked: session:abc",
+            "doorbell for abc crashed 8 times and is parked until a nudge",
+        )
+        .expect("park notice sends");
+        let argv = std::fs::read_to_string(&log).expect("argv log");
+        for want in [
+            "mail",
+            "send",
+            "--project",
+            "flywheel",
+            "--as",
+            "SteadyHarbor",
+            "--to",
+            "SteadyHarbor",
+            "[doorbell] dispatcher parked: session:abc",
+            "crashed 8 times",
+        ] {
+            assert!(argv.contains(want), "park mail names {want}: {argv}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

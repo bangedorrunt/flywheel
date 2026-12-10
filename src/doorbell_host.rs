@@ -2288,7 +2288,13 @@ impl RtHost {
             importance: Some("urgent".into()),
             ..Default::default()
         };
-        if let Err(e) = crate::mail::block_on(mb.send_message(&args)) {
+        // This model runs on the dispatcher's async brain task: a raw
+        // block_on nests inside that runtime and panics ("cannot start a
+        // runtime from within a runtime"), crash-looping the dispatcher
+        // until the owner parks it. Off the runtime like scan_ack_sla.
+        if let Err(e) = crate::backend::run_mail_off_runtime_sync(|| {
+            crate::mail::block_on(mb.send_message(&args))
+        }) {
             eprintln!("flywheel: deferred escalation mail failed: {e:#}");
         }
     }
@@ -9329,5 +9335,57 @@ mod events_pump_arming_tests {
                 .any(|effect| matches!(effect, doorbell_rt::Effect::Prompt { .. })),
             "a lost answer must ring: {timed_out:?}"
         );
+    }
+
+    /// bd-0jaqn wake-A: a deferred wake with no live pane escalates to the
+    /// captain. The escalation mail rides off the runtime like scan_ack_sla —
+    /// inline it panics "Cannot start a runtime from within a runtime" and
+    /// crash-loops the dispatcher until the owner parks it. Driving the
+    /// expiry timeout inside a runtime proves the path is safe.
+    #[test]
+    fn escalation_with_no_live_pane_does_not_nest_block_on_inside_a_runtime() {
+        use doorbell_core::EVENTS_ACK_BOUND_US;
+
+        let _home = crate::config::test_state_home();
+        let _mail = crate::mail::Mail::from_config(None)
+            .expect("in-process mail")
+            .expect("some");
+        crate::state::save_captain_alias("esc-nowhere", "SlateHarbor").expect("captain");
+        let tmp = tempfile::tempdir().expect("temp state dir");
+        let (tx, _rx) = tokio::sync::mpsc::channel(64);
+        let mut host = super::RtHost::new(
+            crate::Config::default(),
+            "esc-nowhere",
+            "esc-nowhere-ws",
+            tx,
+        )
+        .expect("host")
+        .with_state_dir(tmp.path().to_path_buf());
+        let clock = std::sync::Arc::new(MovingClock::new(1_700_000_000_000_000));
+        host = host.with_clock(clock.clone());
+        // Old enough to be due on the first tick; nobody will ever have a
+        // pane, so the timeout escalates instead of ringing.
+        let old = 1_700_000_000_000_000 - EVENTS_ACK_BOUND_US as i64 - 1;
+        queue_wake(&mut host, "LostPin", "evt-esc-no-pane", Some(old));
+        let rt = tokio::runtime::Runtime::new().expect("rt");
+        rt.block_on(async {
+            let asks = host.expire_ack_deferrals(Some(vec!["SomebodyElse".into()]));
+            assert!(
+                asks.iter().any(|effect| matches!(
+                    effect,
+                    doorbell_rt::Effect::ReadToronCursor { pin } if pin == "LostPin"
+                )),
+                "the deadline must ask first: {asks:?}"
+            );
+            clock.advance(super::EXPIRY_CURSOR_TIMEOUT_US + 1);
+            let timed_out = host.expire_ack_deferrals(Some(Vec::new()));
+            assert!(
+                timed_out.iter().any(|effect| matches!(
+                    effect,
+                    doorbell_rt::Effect::Audit { kind, .. } if kind == "deferred_ack_expired_escalated"
+                )),
+                "a pane-less expiry must escalate, not panic: {timed_out:?}"
+            );
+        });
     }
 }

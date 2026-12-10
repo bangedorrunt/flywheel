@@ -1177,7 +1177,15 @@ fn on_authoritative(
         if key.plane != plane {
             continue;
         }
-        let present = ws.has_seat && ws.sessions.iter().any(|s| listed.contains(s));
+        // A workspace counts as present when a joined seat's session is
+        // listed, or when the plane lists live blocks in the workspace's own
+        // session anyway. The second arm is the stale-registry guard: seats
+        // that lost their join (ambiguous pin, cleaned-up project dir) must
+        // not let a live session look absent, or the owner retires a session
+        // someone is working in.
+        let live_here = seats.iter().any(|s| s.session == key.id);
+        let present = (ws.has_seat && ws.sessions.iter().any(|s| listed.contains(s)))
+            || (listed.contains(&key.id) && live_here);
         if present {
             ws.clear_absence();
         } else if ws.state == WsState::Retired {
@@ -1511,9 +1519,19 @@ fn join(registry: &Registry, seat: &Seat) -> Option<String> {
     if let Some(project) = &seat.project {
         return Some(project.clone());
     }
+    // bd-0jaqn wake-B: stale test registries never vote. A pin claimed by
+    // several live projects stays unjoined (ambiguous), but a project whose
+    // directory is gone is test debris — cleaned tmpdirs, dead runs — and
+    // joining it would retire a live session under a ghost project.
     match registry.pins.get(&seat.pin) {
-        Some(projects) if projects.len() == 1 => projects.iter().next().cloned(),
-        _ => None,
+        Some(projects) => {
+            let mut live = projects.iter().filter(|p| registry.dirs.contains_key(*p));
+            match (live.next(), live.next()) {
+                (Some(one), None) => Some(one.clone()),
+                _ => None,
+            }
+        }
+        None => None,
     }
 }
 
@@ -1604,8 +1622,13 @@ fn reconcile(m: &mut Model, out: &mut Vec<Effect>) {
     }
     for (key, ws) in m.workspaces.iter_mut() {
         if !groups.contains_key(key) {
+            // No joined seat claims this workspace: its project is stale.
+            // Clear it with the seats (a dead run's registry must not keep
+            // voting), so a live session is never retired under a ghost
+            // project it no longer belongs to.
             ws.has_seat = false;
             ws.sessions.clear();
+            ws.project = None;
         }
     }
     let both = keys_on_both_planes(&m.seats);

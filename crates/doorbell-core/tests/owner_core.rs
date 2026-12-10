@@ -435,8 +435,13 @@ mod owner_core {
         );
     }
 
+    /// bd-0jaqn wake-B: a project with no known directory is stale test
+    /// debris (cleaned tmpdirs, dead runs), never a vote. It cannot join,
+    /// so nothing spawns for it and there is nothing to explain with a
+    /// NoProjectDir — the seat stays audibly unjoined instead. Restoring
+    /// the directory re-joins and spawns: staleness is observed, not stuck.
     #[test]
-    fn a_joined_project_without_a_directory_says_why_it_does_not_start() {
+    fn a_project_without_a_directory_never_joins() {
         let mut reg = world_registry();
         reg.dirs.clear();
         let mut sim = Sim::new();
@@ -445,9 +450,8 @@ mod owner_core {
         sim.send(0, MsgBody::RegistrySnapshot(reg));
         let effects = sim.send(500, rex_snapshot(&[1]));
         assert!(spawns(&effects).is_empty());
-        assert_eq!(audits(&effects, AuditKind::NoProjectDir), 1, "{effects:?}");
-        let again = sim.send(600, MsgBody::Tick);
-        assert_eq!(audits(&again, AuditKind::NoProjectDir), 0, "noted once");
+        assert_eq!(audits(&effects, AuditKind::UnjoinedSeat), 1, "{effects:?}");
+        assert_eq!(audits(&effects, AuditKind::NoProjectDir), 0, "{effects:?}");
         let fixed = sim.send(700, MsgBody::RegistrySnapshot(world_registry()));
         assert_eq!(spawns(&fixed).len(), 1, "{fixed:?}");
     }
@@ -512,6 +516,7 @@ mod owner_core {
             .get_mut("BlueRidge")
             .expect("pin")
             .insert("delta".into());
+        reg.dirs.insert("delta".into(), "/work/delta".into());
         let mut sim = Sim::new();
         sim.send(0, boot_body(vec![]));
         sim.send(0, MsgBody::OwnerLease(OwnerLease::Held { epoch: 1 }));
@@ -519,6 +524,79 @@ mod owner_core {
         let effects = sim.send(500, rex_snapshot(&[1]));
         assert!(spawns(&effects).is_empty(), "{effects:?}");
         assert_eq!(audits(&effects, AuditKind::UnjoinedSeat), 1);
+    }
+
+    /// bd-0jaqn wake-B: a stale claim does not veto the live one. BlueRidge
+    /// is claimed by alpha (directory known) and delta (cleaned tmpdir):
+    /// delta is not a project, so alpha is the single project and the seat
+    /// joins it.
+    #[test]
+    fn a_stale_project_claim_does_not_block_the_live_one() {
+        let mut reg = world_registry();
+        reg.pins
+            .get_mut("BlueRidge")
+            .expect("pin")
+            .insert("delta".into());
+        let mut sim = Sim::new();
+        sim.send(0, boot_body(vec![]));
+        sim.send(0, MsgBody::OwnerLease(OwnerLease::Held { epoch: 1 }));
+        sim.send(0, MsgBody::RegistrySnapshot(reg));
+        let effects = sim.send(500, rex_snapshot(&[1]));
+        let started = spawns(&effects);
+        assert_eq!(started.len(), 1, "the live project wins: {effects:?}");
+        assert_eq!(started[0].project, "alpha");
+        assert_eq!(started[0].cwd, "/work/alpha");
+    }
+
+    /// bd-0jaqn wake-B: a live session is never retired for losing its join.
+    /// The registry rots (project dir cleaned) while the pane stays live:
+    /// absence must not accrue, the stale project is dropped, and no
+    /// Retiring effect fires. Identical session strings throughout:
+    /// production keeps seat.session == ws id.
+    #[test]
+    fn a_live_session_is_not_retired_when_its_seats_unjoin() {
+        fn live_session_snapshot(session: &str, pin: &str, block: &str) -> MsgBody {
+            MsgBody::PlaneSnapshot {
+                plane: REX,
+                result: Snapshot::Authoritative {
+                    seats: vec![SeatRow {
+                        session: session.into(),
+                        block: block.into(),
+                        pin: pin.into(),
+                        project: None,
+                        ws: session.into(),
+                    }],
+                    scanned: vec![session.into()],
+                    sessions: vec![session.into()],
+                },
+            }
+        }
+
+        let mut sim = started(&[1]);
+        let ws = rex_key(1);
+        assert_eq!(sim.state(&ws), WsState::Running);
+        // The project dir is cleaned: every pin mapping goes stale.
+        let mut reg = world_registry();
+        reg.dirs.clear();
+        sim.send(2_000, MsgBody::RegistrySnapshot(reg));
+        // Across the full absence window the session stays listed WITH a
+        // live block.
+        for at in [10_000, 55_000, 100_000] {
+            sim.send(at, live_session_snapshot("session:s1", "BlueRidge", "b1"));
+        }
+        let effects = sim.send(
+            101_000,
+            live_session_snapshot("session:s1", "BlueRidge", "b1"),
+        );
+        assert!(
+            !effects.iter().any(|e| matches!(
+                e,
+                Effect::StopChild { .. } | Effect::Journal(JournalOp::DeadLetter { .. })
+            )),
+            "a live session is never retired for unjoining: {effects:?}"
+        );
+        assert_eq!(sim.state(&ws), WsState::Running, "still live");
+        assert_eq!(sim.ws(&ws).project, None, "stale project dropped");
     }
 
     #[test]

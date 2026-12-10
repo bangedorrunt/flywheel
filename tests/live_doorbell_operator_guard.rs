@@ -455,6 +455,8 @@ mod send_door_tests {
 
     /// bd-oo7zi: flywheel names a rex pane by its BLOCK LABEL, so the harness
     /// must rename the throwaway block to the pin before `send --to PIN` works.
+    /// bd-0jaqn wake-B: the rename must first prove the block belongs to the
+    /// session this run just created — never relabel a stranger's pane.
     #[test]
     fn the_harness_names_the_throwaway_block_after_the_pin() {
         let script = include_str!(concat!(
@@ -464,6 +466,10 @@ mod send_door_tests {
         assert!(
             script.contains("block rename -s \"$SESSION\" \"$BLOCK_ID\" \"$PIN\""),
             "the block (not the window) must be renamed to the pin"
+        );
+        assert!(
+            script.contains("refusing to rename"),
+            "the rename must verify the block is ours first"
         );
     }
 

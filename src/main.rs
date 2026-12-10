@@ -2826,6 +2826,71 @@ fn registry_panes(project: &str) -> Vec<String> {
 /// Names follow the scheme `flywheel-<base>-<short>[N]`, so a short matches
 /// its numbered agents too (`oc` → oc, oc2, oc3) without catching unrelated
 /// kinds that merely share a prefix (`ocr`).
+///
+/// The pin is the identity: `resolve_want_token` maps each token through the
+/// spawn registry, and a stale registry pane id must not hide a seat whose
+/// pin is unique in the project (after a restart the live agent carries the
+/// pin as its name while the registry still points at the dead pane).
+fn resolve_want_token(
+    registry: &[state::SpawnEntry],
+    in_ws: &[AgentInfo],
+    project: &str,
+    token: &str,
+) -> WantToken {
+    let t = token.trim();
+    let live_name_hit = in_ws
+        .iter()
+        .any(|a| a.name.as_deref() == Some(t) || a.pane_id == t);
+    let entry = registry_entry_for_token(registry, project, t);
+    if entry.is_none() && live_name_hit && to_want_token(project, t).name != t {
+        // No registry row, but the token already names a live agent: match
+        // it exactly instead of mangling it through kind-short expansion.
+        return WantToken {
+            name: t.to_string(),
+            broaden: false,
+            short: None,
+            ordinal: 1,
+            pane: None,
+        };
+    }
+    let mut want = match &entry {
+        Some(e) => to_want_token(project, &e.name),
+        None => to_want_token(project, t),
+    };
+    if let Some(e) = entry {
+        if in_ws.iter().any(|a| a.pane_id == e.pane_id) {
+            want.pane = Some(e.pane_id.clone());
+        } else if let Some(pin) = unique_pin(registry, e) {
+            // The registry pane is dead: resolve by identity, not location.
+            // The seat lives on under a new pane, which carries the pin.
+            want = WantToken {
+                name: pin.to_string(),
+                broaden: false,
+                short: None,
+                ordinal: 1,
+                pane: None,
+            };
+        }
+    }
+    want
+}
+
+/// A row's mail identity, when it names the seat uniquely in this registry.
+/// A stale pane id must not hide such a seat.
+fn unique_pin<'a>(
+    registry: &'a [state::SpawnEntry],
+    entry: &'a state::SpawnEntry,
+) -> Option<&'a str> {
+    let pin = entry.mail_identity.as_deref().filter(|p| !p.is_empty())?;
+    registry
+        .iter()
+        .filter(|r| r.mail_identity.as_deref() == Some(pin))
+        .take(2)
+        .count()
+        .eq(&1)
+        .then_some(pin)
+}
+
 fn resolve_agents(c: &mut Client, ws_id: &str, project: &str, to: &str) -> Result<Vec<AgentInfo>> {
     let agents = c.agent_list()?;
     if !agents.iter().any(|a| a.workspace_id == ws_id) {
@@ -2852,18 +2917,7 @@ fn resolve_agents(c: &mut Client, ws_id: &str, project: &str, to: &str) -> Resul
             .collect()
     } else {
         to.split(',')
-            .map(|s| {
-                let t = s.trim();
-                let entry = registry_entry_for_token(&registry, project, t);
-                let name = entry
-                    .map(|e| e.name.clone())
-                    .unwrap_or_else(|| t.to_string());
-                let mut want = to_want_token(project, &name);
-                if let Some(e) = entry {
-                    want.pane = Some(e.pane_id.clone());
-                }
-                want
-            })
+            .map(|s| resolve_want_token(&registry, &in_ws, project, s))
             .collect()
     };
     let idx = match_indices(&in_ws, &want);
@@ -3075,18 +3129,7 @@ pub(crate) fn resolve_agents_dyn(
             .collect()
     } else {
         to.split(',')
-            .map(|s| {
-                let t = s.trim();
-                let entry = registry_entry_for_token(&registry, project, t);
-                let name = entry
-                    .map(|e| e.name.clone())
-                    .unwrap_or_else(|| t.to_string());
-                let mut want = to_want_token(project, &name);
-                if let Some(e) = entry {
-                    want.pane = Some(e.pane_id.clone());
-                }
-                want
-            })
+            .map(|s| resolve_want_token(&registry, &in_ws, project, s))
             .collect()
     };
     let idx = match_indices(&in_ws, &want);
@@ -3430,7 +3473,7 @@ fn main() {
             "swarm plan <project> [spawn flags] | swarm apply <project> [--patch <seat>.<field>=<value>] [--count <role>=<n>] [--yes] [--dry-run] [--json] | seat adopt <pin> --pane <block> [--session <id>] | seat resume [<pin>] [--dry-run] | seat resume --all [--project <p>] [--dry-run] | swarm status [<project>] [--json] (ADR-0022 rollout 6 + D7 remainder: plan prints the SAME flywheel-plan.v1 object as `spawn --dry-run --json`; apply is the one mechanism — patch/count -> pure reconciler -> the one `Ports::seat` interpreter, journal-first; fields harness|model|effort|mode|role (role only on apply; spawn rejects it); `--count role=+1` grows the fleet within crew.max; Spawn/InjectRole run live (InjectRole never for review/verify seats); `binding-rebind --model` routes here; status lists live seats with the plane's status; ADR-0022 D1: every apply is a plan EVENT first - the plan of record is the source of the desired seats, pending events fold in memory and land as ONE write only after every gate, and a planned SPAWN needs --yes)",
             "send interrupt view output watch attach kill",
             "prefer <role.field>=<value> [--project <p>] | prefer --list [--json] | prefer --forget <role.field> [--project <p>] (ADR-0022 D6: standing preferences — project beats always, exact role beats *; set also records a chie lesson)",
-            "crew preview|control|prompt|inbox --open [--pin <pin>]|done <brief-id> --receipt \"<sha + proof + test tail>\" (ADR-0010 D7: crew control <project> <pin> interrupt|exit|relaunch — no arbitrary-text entry; interrupt=Escape capability-gated, exit preserves reservations+dirty, relaunch=journaled rollback-on-launch-fail; control-plane prompts carry U+2063+FLYWHEEL_OP: marker; a dispatched crew prompt IS a brief and `crew done <brief> --receipt` closes it and wakes the captain, falling back to plane-P mail when the captain has no pane row (both paths dead is a typed error saying the captain heard NOTHING); a wake the pane already holds is not a failure — the mail is stored and the prompt exits 0 as queued)",
+            "crew preview|control|prompt|inbox --open [--pin <pin>]|done <brief-id> --receipt \"<sha + proof + test tail>\"|resume-all [--project <p>] [--dry-run] (ADR-0010 D7: crew control <project> <pin> interrupt|exit|relaunch — no arbitrary-text entry; interrupt=Escape capability-gated, exit preserves reservations+dirty, relaunch=journaled rollback-on-launch-fail; resume-all relaunches every seat whose pane dropped to a shell with its recorded session, never touching live harnesses; control-plane prompts carry U+2063+FLYWHEEL_OP: marker; a dispatched crew prompt IS a brief and `crew done <brief> --receipt` closes it and wakes the captain, falling back to plane-P mail when the captain has no pane row (both paths dead is a typed error saying the captain heard NOTHING); a wake the pane already holds is not a failure — the mail is stored and the prompt exits 0 as queued)",
             "peer intent|request-release|release-response|review-request (structured P2P directives with reactive ⟦p2p:<verb>⟧ wake dispatch)",
             "captain watch <project> [--interval N] [--json] [--as <pin>] [--stall --stall-minutes N] [--preflight --preflight-mode steer|loop|workflow|cron] [--stream] (bd-captain-watch-poll-exit-bbwm, bd-7ky1v: harness resume on the captain inbox. The push is escalate@1 mail from the supervisor. This command blocks on that inbox's water and exits with a preview when strictly-newer mail lands; --stall also exits 0 when every bead is closed, or exits 3 when no pane is working and no commit landed for the threshold with work remaining; an unreadable fleet never alarms; --preflight adds an arm that exits 4 with the FIRST failing check and its remedy line, checked at arm time and each poll. One shot: re-arm after each resume. --stream never exits on an event; it prints ONE line per mail/stall/preflight/proof event for a line-monitor to wake the captain; the one-shot default is unchanged)",
             "captain directory <project> [--json] (ADR-0019 D2/D4: read-only sessions, tiers, and per-pin addressability — ok <key> or err <code> — from the pure directory projection over an explicitly selected rex backend; never auto/hc on this path)",
@@ -14138,6 +14181,79 @@ mod bd_4pxy_tests {
         let mut blank = agent(Some("omp"), Some(""), "w6", false, AgentStatus::Idle);
         blank.pane_id = "w6:p1".into();
         assert_eq!(agent_display(&blank), "omp (w6:p1)");
+    }
+
+    fn pinned_row(pane: &str, name: &str, pin: &str) -> state::SpawnEntry {
+        state::SpawnEntry::with_mail_identity(pane, name, pin)
+    }
+
+    /// bd-0jaqn relaunch: the pin is the identity. A token matching a row's
+    /// mail identity resolves through that row, and a stale registry pane
+    /// must not hide a seat whose pin is unique in the project.
+    #[test]
+    fn stale_registry_pane_falls_back_to_the_unique_pin() {
+        // Registry points at a dead pane; the live agent carries the pin.
+        let registry = vec![pinned_row("block:dead", "flywheel-toron-oc", "CloudyPeak")];
+        let mut live = agent(None, Some("CloudyPeak"), "toron", false, AgentStatus::Idle);
+        live.pane_id = "block:live".into();
+        let agents = vec![live];
+        let want = resolve_want_token(&registry, &agents, "toron", "CloudyPeak");
+        assert_eq!(want.name, "CloudyPeak");
+        assert_eq!(want.pane, None, "a dead pane must not pin the match");
+        assert_eq!(match_indices(&agents, &[want]), vec![0]);
+    }
+
+    #[test]
+    fn live_registry_pane_still_pins_the_match() {
+        let registry = vec![pinned_row("block:live", "flywheel-toron-oc", "CloudyPeak")];
+        let mut live = agent(None, Some("CloudyPeak"), "toron", false, AgentStatus::Idle);
+        live.pane_id = "block:live".into();
+        let agents = vec![live];
+        let want = resolve_want_token(&registry, &agents, "toron", "CloudyPeak");
+        assert_eq!(want.pane, Some("block:live".to_string()));
+        assert_eq!(match_indices(&agents, &[want]), vec![0]);
+    }
+
+    #[test]
+    fn duplicated_pin_never_resolves_by_identity() {
+        // Two rows share the pin: identity is ambiguous, so no pin want.
+        let registry = vec![
+            pinned_row("block:dead-1", "flywheel-toron-oc", "CloudyPeak"),
+            pinned_row("block:dead-2", "flywheel-toron-oc2", "CloudyPeak"),
+        ];
+        let mut live = agent(None, Some("CloudyPeak"), "toron", false, AgentStatus::Idle);
+        live.pane_id = "block:live".into();
+        let agents = vec![live];
+        let want = resolve_want_token(&registry, &agents, "toron", "CloudyPeak");
+        assert_ne!(want.name, "CloudyPeak", "an ambiguous pin must not match");
+        assert!(match_indices(&agents, &[want]).is_empty());
+    }
+
+    #[test]
+    fn token_naming_a_live_agent_resolves_without_a_row() {
+        // No registry row at all, but the token already names a live agent:
+        // match it exactly instead of mangling it through kind expansion.
+        let agents = vec![{
+            let mut a = agent(None, Some("CloudyPeak"), "toron", false, AgentStatus::Idle);
+            a.pane_id = "block:live".into();
+            a
+        }];
+        let want = resolve_want_token(&[], &agents, "toron", "CloudyPeak");
+        assert_eq!(want.name, "CloudyPeak");
+        assert_eq!(match_indices(&agents, &[want]), vec![0]);
+    }
+
+    /// bd-0jaqn wake-B: rex auto-rename changes the block label under a
+    /// running seat. Identity is the pane id, so the pin still reaches it.
+    #[test]
+    fn relabelled_live_seat_still_reached_by_pane_id() {
+        let registry = vec![pinned_row("block:live", "flywheel-toron-oc", "CloudyPeak")];
+        let mut live = agent(None, Some("StackReview"), "toron", false, AgentStatus::Idle);
+        live.pane_id = "block:live".into();
+        let agents = vec![live];
+        let want = resolve_want_token(&registry, &agents, "toron", "CloudyPeak");
+        assert_eq!(want.pane, Some("block:live".to_string()));
+        assert_eq!(match_indices(&agents, &[want]), vec![0]);
     }
 
     #[test]

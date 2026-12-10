@@ -293,6 +293,14 @@ PY
 )" || die "cannot parse the created session: $created"
 SESSION_ID="${parsed%%$'\t'*}"
 BLOCK_ID="${parsed##*$'\t'}"
+# bd-0jaqn wake-B: only ever touch the session this run just created. A
+# stale or ambiguous id here would rename someone else's pane (a live
+# session's blocks keep their labels; relabeling one registers a foreign
+# pin and retires its dispatcher). Refuse unless the block we parsed is
+# listed in the session we just created — looked up by id, never by label.
+if ! "$REX_BIN" block ls -s "$SESSION_ID" --json 2>/dev/null | grep -q -F "$BLOCK_ID"; then
+    die "refusing to rename: $BLOCK_ID is not in freshly created $SESSION_ID"
+fi
 # bd-oo7zi: flywheel names a rex pane by its BLOCK LABEL, not the session or the
 # window. Rename the throwaway block to the pin so `flywheel send --to PIN`
 # resolves it. (The earlier --window attempt renamed the wrong object.)

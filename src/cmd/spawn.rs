@@ -3622,12 +3622,23 @@ the panes may still be live in hc; `--no-verify` skips this check in scripts"
                 continue;
             }
             let want = routable(e);
-            let unbound = agents_now.iter().any(|a| {
+            let agent = agents_now.iter().find(|a| {
                 a.pane_id == e.pane_id
                     && (a.name.as_deref().is_none_or(|n| n.is_empty())
                         || a.name.as_deref() != Some(want.as_str()))
             });
-            if unbound && let Err(err) = c.agent_rename(&e.pane_id, &want) {
+            let Some(agent) = agent else { continue };
+            // bd-0jaqn wake-B: only bind panes in the spawned workspace. A
+            // stale row can name a pane that now lives in another session;
+            // renaming it there would relabel someone else's seat.
+            if agent.workspace_id != ws.workspace_id {
+                eprintln!(
+                    "flywheel: GS-039 P0-4 name-bind skips foreign pane {} (not in {}): {want}",
+                    e.pane_id, ws.workspace_id
+                );
+                continue;
+            }
+            if let Err(err) = c.agent_rename(&e.pane_id, &want) {
                 eprintln!(
                     "flywheel: GS-039 P0-4 name-bind rename {} → {} failed: {err:#}",
                     e.pane_id, want
@@ -4577,10 +4588,21 @@ pub(crate) fn cmd_spawn_rex(
                 continue;
             }
             let routable = routable_label(e);
-            let unbound = agents_now
+            let agent = agents_now
                 .iter()
-                .any(|a| a.pane_id == e.pane_id && a.name.as_deref() != Some(routable.as_str()));
-            if unbound && let Err(err) = backend.agent_rename(&e.pane_id, Some(routable.as_str())) {
+                .find(|a| a.pane_id == e.pane_id && a.name.as_deref() != Some(routable.as_str()));
+            let Some(agent) = agent else { continue };
+            // bd-0jaqn wake-B: only bind panes in the spawned workspace. A
+            // stale row can name a pane that now lives in another session;
+            // renaming it there would relabel someone else's seat.
+            if agent.workspace_id != ws.workspace_id {
+                eprintln!(
+                    "flywheel: GS-039 P0-4 name-bind skips foreign pane {} (not in {}): {routable}",
+                    e.pane_id, ws.workspace_id
+                );
+                continue;
+            }
+            if let Err(err) = backend.agent_rename(&e.pane_id, Some(routable.as_str())) {
                 eprintln!(
                     "flywheel: GS-039 P0-4 name-bind rename {} → {routable} failed: {err:#}",
                     e.pane_id
