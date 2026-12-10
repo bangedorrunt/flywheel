@@ -344,9 +344,23 @@ pub fn agents_dir() -> PathBuf {
     state_dir().join("agents")
 }
 
-/// Find a registered seat by its mail pin across all projects. Used by the
-/// harness trampoline, which is account-wide and has no project argument.
+/// Find a registered seat by pin, name, or pane id across all projects.
+/// Used by the harness trampoline, which is account-wide and has no project
+/// argument. The pin is the identity: mail identity first, then the spawn
+/// name, then the pane id (a restart drops the pane to a shell under a new
+/// id while the registry still points at the old one — the seat is the row
+/// whose pane matches, live or stale).
 pub fn find_seat_by_pin(pin: &str) -> Option<(String, SpawnEntry)> {
+    find_seat_by_token(Some(pin), Some(pin), Some(pin))
+}
+
+/// Find a registered seat by pin, name, or pane id, each optional.
+/// Preference order is identity-first: mail identity, then name, then pane.
+pub fn find_seat_by_token(
+    pin: Option<&str>,
+    name: Option<&str>,
+    pane: Option<&str>,
+) -> Option<(String, SpawnEntry)> {
     let dir = agents_dir();
     for entry in std::fs::read_dir(dir).ok()?.flatten() {
         let path = entry.path();
@@ -359,10 +373,11 @@ pub fn find_seat_by_pin(pin: &str) -> Option<(String, SpawnEntry)> {
         let Ok(rows) = serde_json::from_str::<Vec<SpawnEntry>>(&raw) else {
             continue;
         };
-        if let Some(seat) = rows
-            .into_iter()
-            .find(|s| s.mail_identity.as_deref() == Some(pin))
-        {
+        if let Some(seat) = rows.into_iter().find(|s| {
+            pin.is_some_and(|p| s.mail_identity.as_deref() == Some(p))
+                || name.is_some_and(|n| !n.is_empty() && s.name == n)
+                || pane.is_some_and(|p| !p.is_empty() && s.pane_id == p)
+        }) {
             let project = path.file_stem()?.to_string_lossy().to_string();
             return Some((project, seat));
         }
@@ -528,7 +543,7 @@ pub fn find_resumable_by_pin(pin: &str) -> Option<(String, SpawnEntry)> {
         };
         if let Some(seat) = rows
             .into_iter()
-            .find(|s| s.mail_identity.as_deref() == Some(pin))
+            .find(|s| s.mail_identity.as_deref() == Some(pin) || s.name == pin || s.pane_id == pin)
         {
             return Some((path.file_stem()?.to_string_lossy().to_string(), seat));
         }

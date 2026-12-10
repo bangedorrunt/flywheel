@@ -95,6 +95,16 @@ pub(crate) enum CrewCmd {
         #[arg(long)]
         json: bool,
     },
+    /// Relaunch every seat whose pane dropped to a shell (e.g. after a rex
+    /// server restart) with its recorded session. Live harnesses are never
+    /// touched; panes with no seat row are reported and skipped.
+    ResumeAll {
+        /// project slug
+        project: String,
+        /// print the plan without typing or respawning
+        #[arg(long)]
+        dry_run: bool,
+    },
 }
 
 /// The three control verbs (postconditions asserted in src/control.rs).
@@ -192,6 +202,7 @@ pub(crate) fn cmd_crew(cfg: &Config, cmd: &CrewCmd) -> Result<()> {
             pin,
             json,
         } => cmd_crew_inbox(cfg, project, *open, pin.as_deref(), *json),
+        CrewCmd::ResumeAll { project, dry_run } => cmd_crew_resume_all(cfg, project, *dry_run),
     }
 }
 
@@ -302,13 +313,23 @@ fn relaunch_seat_on_rex(
     // `seat_project` is only the registry file stem (lookup key only).
     let state_dir = crate::config::state_dir();
     let edge = crate::seat_setup::gather_edge(&harness, &state_dir);
-    let setup = crate::seat_setup::setup_for_pin(
+    let mut setup = crate::seat_setup::setup_for_pin(
         &state_dir,
         &crate::state::effective_registry_root(),
         &seat_project,
         &seat,
         Some(project),
         &edge,
+    )?;
+    // A seat the hook never recorded a session for re-identifies its session
+    // from the harness instead of dying on "recorded no session id".
+    crate::seat_resume::ensure_harness_session(
+        cfg,
+        Some(&*backend),
+        Some(pane),
+        &setup.project_slug.clone(),
+        seat.mail_identity.as_deref().unwrap_or(pin),
+        &mut setup,
     )?;
     let build = crate::seat_resume::resume_launch_build(
         cfg,
@@ -333,16 +354,19 @@ fn relaunch_seat_on_rex(
                 if keys_sent > 0 {
                     println!("relaunched {name}: exited stale {harness} TUI first");
                 }
-                crate::cmd::swarm::seat_adopt(&seat_project, Some(pin), pane, None)?;
-                backend
-                    .pane_run(pane, &command)
-                    .with_context(|| format!("relaunch: pane_run failed for {name} ({pane})"))?;
-                println!("relaunched {name} ({pane}) with its recorded {harness} session");
-                crate::log(
-                    project,
-                    EventKind::Respawn,
-                    json!({ "op": "crew-control relaunch", "name": name, "pane_id": pane, "harness": harness }),
-                );
+                type_resume_into_shell(
+                    &*backend,
+                    &RetypeSpec {
+                        project,
+                        stem: &seat_project,
+                        pin,
+                        pane,
+                        name,
+                        harness: &harness,
+                        op: "crew-control relaunch",
+                    },
+                    &command,
+                )?;
                 return Ok(());
             }
             crate::seat_resume::RelaunchStep::Respawn => {
@@ -390,6 +414,263 @@ fn relaunch_seat_on_rex(
     bail!(
         "relaunch: {pin} never became ready on pane {pane} (screen tail:\n{screen}); refusing to type blind"
     );
+}
+
+/// Type the recorded resume command into a shelled pane: rebind the seat
+/// row, run the command, report. Shared by single-seat relaunch (the Retype
+/// arm) and crew resume-all, so both report identically.
+/// What a typed resume needs besides the command itself: identity,
+/// placement, and the reporting labels.
+struct RetypeSpec<'a> {
+    project: &'a str,
+    stem: &'a str,
+    pin: &'a str,
+    pane: &'a str,
+    name: &'a str,
+    harness: &'a str,
+    op: &'a str,
+}
+
+fn type_resume_into_shell(
+    backend: &dyn crate::backend::MultiplexerBackend,
+    spec: &RetypeSpec,
+    command: &str,
+) -> Result<()> {
+    crate::cmd::swarm::seat_adopt(spec.stem, Some(spec.pin), spec.pane, None)?;
+    backend.pane_run(spec.pane, command).with_context(|| {
+        format!(
+            "relaunch: pane_run failed for {} ({})",
+            spec.name, spec.pane
+        )
+    })?;
+    println!(
+        "relaunched {} ({}) with its recorded {} session",
+        spec.name, spec.pane, spec.harness
+    );
+    crate::log(
+        spec.project,
+        EventKind::Respawn,
+        json!({ "op": spec.op, "name": spec.name, "pane_id": spec.pane, "harness": spec.harness }),
+    );
+    Ok(())
+}
+
+/// `flywheel crew resume-all`: after a plane restart drops every pane to a
+/// shell, bring back each seat whose pane is still live but shell-owned, in
+/// place, with its recorded session. Live harnesses are never touched;
+/// seats with no live pane, no recorded session, or an ambiguous target
+/// are reported and skipped. A workspace with no live panes at all is not
+/// an error — those seats need fresh panes (`flywheel seat resume --all`).
+pub(crate) fn cmd_crew_resume_all(cfg: &Config, project: &str, dry_run: bool) -> Result<()> {
+    let backend = crate::backend::factory::multiplexer_backend(cfg)?;
+    let ws_id = match crate::find_workspace_dyn(&*backend, project) {
+        Ok(ws) => ws,
+        Err(e) => {
+            println!("crew resume-all: {e:#}");
+            println!(
+                "crew resume-all: seats with no live pane need fresh panes: flywheel seat resume --all --project {project}"
+            );
+            return Ok(());
+        }
+    };
+    let registry = crate::state::load_spawn_registry(project);
+    let pins: Vec<String> = registry
+        .iter()
+        .filter_map(|e| e.mail_identity.clone())
+        .filter(|p| !p.trim().is_empty())
+        .collect();
+    if pins.is_empty() {
+        println!("crew resume-all: no seats registered for {project}");
+        return Ok(());
+    }
+    let mut observed = Vec::new();
+    for pin in &pins {
+        let agents = match crate::resolve_agents_dyn(&*backend, &ws_id, project, pin) {
+            Ok(targets) if targets.len() == 1 => targets,
+            Ok(targets) => {
+                println!(
+                    "crew resume-all: skip {pin}: resolved {} live panes, need exactly one",
+                    targets.len()
+                );
+                continue;
+            }
+            Err(e) => {
+                println!("crew resume-all: skip {pin}: {e:#}");
+                continue;
+            }
+        };
+        let pane = agents[0].pane_id.clone();
+        let entry = registry
+            .iter()
+            .find(|e| e.mail_identity.as_deref() == Some(pin.as_str()))
+            .cloned();
+        let harness = entry
+            .as_ref()
+            .and_then(|e| e.harness.clone())
+            .unwrap_or_default();
+        let screen = match capture_pane_text(&*backend, &pane) {
+            Ok(s) => s,
+            Err(e) => {
+                println!("crew resume-all: skip {pin}: cannot read pane {pane} ({e:#})");
+                continue;
+            }
+        };
+        observed.push(ResumeSeat {
+            pin: pin.clone(),
+            pane: pane.clone(),
+            session: entry.as_ref().and_then(|e| e.harness_session.clone()),
+            foreground: crate::seat_resume::relaunch_foreground(&harness, &screen),
+            liveness: probe_pane_liveness(&*backend, &pane, &harness, pin),
+        });
+    }
+    let state_dir = crate::config::state_dir();
+    for action in resume_all_plan(observed) {
+        match action {
+            ResumeAllAction::Retype {
+                pin,
+                pane,
+                session: _,
+            } => {
+                let entry = registry
+                    .iter()
+                    .find(|e| e.mail_identity.as_deref() == Some(pin.as_str()));
+                let Some(entry) = entry else {
+                    println!("crew resume-all: skip {pin}: seat left the registry mid-sweep");
+                    continue;
+                };
+                if dry_run {
+                    println!("crew resume-all: {pin} on {pane} would resume its recorded session");
+                    continue;
+                }
+                let edge = crate::seat_setup::gather_edge(
+                    entry.harness.as_deref().unwrap_or(""),
+                    &state_dir,
+                );
+                let mut setup = match crate::seat_setup::setup_for_pin(
+                    &state_dir,
+                    &crate::state::effective_registry_root(),
+                    &crate::state::spawn_registry_key(project),
+                    entry,
+                    Some(project),
+                    &edge,
+                ) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        println!("crew resume-all: skip {pin}: cannot build launch setup ({e:#})");
+                        continue;
+                    }
+                };
+                if let Err(e) = crate::seat_resume::ensure_harness_session(
+                    cfg,
+                    Some(&*backend),
+                    Some(pane.as_str()),
+                    &setup.project_slug.clone(),
+                    entry.mail_identity.as_deref().unwrap_or(&entry.name),
+                    &mut setup,
+                ) {
+                    println!("crew resume-all: skip {pin}: {e:#}");
+                    continue;
+                }
+                let build = match crate::seat_resume::resume_launch_build(
+                    cfg,
+                    &crate::events_tokens::ToronTokenCli {
+                        bin: std::env::var("TORON_BIN").unwrap_or_else(|_| "toron".to_string()),
+                    },
+                    &setup,
+                ) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        println!(
+                            "crew resume-all: skip {pin}: cannot build relaunch command ({e:#})"
+                        );
+                        continue;
+                    }
+                };
+                if let Err(e) = type_resume_into_shell(
+                    &*backend,
+                    &RetypeSpec {
+                        project,
+                        stem: &crate::state::spawn_registry_key(project),
+                        pin: &pin,
+                        pane: &pane,
+                        name: &entry.name,
+                        harness: &setup.harness,
+                        op: "crew resume-all",
+                    },
+                    &build.command,
+                ) {
+                    println!("crew resume-all: {pin} failed: {e:#}");
+                }
+            }
+            ResumeAllAction::Skip { pin, why } => {
+                println!("crew resume-all: skip {pin}: {why}");
+            }
+        }
+    }
+    Ok(())
+}
+
+/// One seat's resume-all input: identity, placement, harness, and what the
+/// plane reports for the pane right now. A server restart drops panes to a
+/// shell while blocks (and their screen frames) survive; that is exactly
+/// the state this struct captures for the planner below.
+#[derive(Debug, Clone)]
+pub(crate) struct ResumeSeat {
+    pub pin: String,
+    pub pane: String,
+    pub session: Option<String>,
+    pub foreground: crate::seat_resume::RelaunchForeground,
+    pub liveness: crate::seat_resume::PaneLiveness,
+}
+
+/// One seat's resume-all decision: retype the recorded resume into the
+/// shelled pane, or leave it alone with the reason reported.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ResumeAllAction {
+    Retype {
+        pin: String,
+        pane: String,
+        session: String,
+    },
+    Skip {
+        pin: String,
+        why: String,
+    },
+}
+
+/// Pure plan for `flywheel crew resume-all`: every seat whose pane dropped
+/// to a shell comes back with its recorded session; live harnesses are
+/// never touched, and a seat with no recorded session is a loud skip, not
+/// a guessed resume. The shell test is the same decide rule single-seat
+/// relaunch uses (`RelaunchStep::Retype`), so the two doors cannot drift.
+pub(crate) fn resume_all_plan(seats: Vec<ResumeSeat>) -> Vec<ResumeAllAction> {
+    seats
+        .into_iter()
+        .map(|s| {
+            let dropped = matches!(
+                crate::seat_resume::relaunch_step(s.foreground, s.liveness),
+                crate::seat_resume::RelaunchStep::Retype
+            );
+            match (dropped, s.session.filter(|id| !id.trim().is_empty())) {
+                (true, Some(session)) => ResumeAllAction::Retype {
+                    pin: s.pin,
+                    pane: s.pane,
+                    session,
+                },
+                (true, None) => ResumeAllAction::Skip {
+                    pin: s.pin.clone(),
+                    why: format!(
+                        "seat {} dropped to a shell with no recorded session id; bind one explicitly: flywheel seat adopt {} --pane {} --session <id>",
+                        s.pin, s.pin, s.pane,
+                    ),
+                },
+                (false, _) => ResumeAllAction::Skip {
+                    pin: s.pin,
+                    why: "pane is not a dropped shell; left alone".to_string(),
+                },
+            }
+        })
+        .collect()
 }
 
 /// Read the pane's foreground program through the plane (bd-0jaqn gate 40):
@@ -2260,6 +2541,55 @@ mod bd_9nck5_tests {
 mod tests {
     use super::*;
     use clap::Parser;
+
+    use crate::seat_resume::{PaneLiveness, RelaunchForeground};
+
+    fn restart_seat(pin: &str, pane: &str, session: Option<&str>) -> ResumeSeat {
+        // A server restart drops every pane to a shell: the harness is gone
+        // but the block, its screen frame, and the recorded session survive.
+        ResumeSeat {
+            pin: pin.to_string(),
+            pane: pane.to_string(),
+            session: session.map(str::to_string),
+            foreground: RelaunchForeground::Shell,
+            liveness: PaneLiveness::Released,
+        }
+    }
+
+    /// bd-0jaqn relaunch: a whole-plane restart drops every pane to a shell.
+    /// Resume-all brings back every dropped seat with its recorded session
+    /// and touches nothing else: a live TUI is left alone, and a seat with
+    /// no recorded session is a loud skip, never a guessed resume.
+    #[test]
+    fn resume_all_brings_back_every_dropped_seat_with_its_recorded_session() {
+        let mut live = restart_seat("TopazCove", "block:1", Some("ses-topaz"));
+        live.foreground = RelaunchForeground::HarnessTui;
+        live.liveness = PaneLiveness::Owned;
+        let seats = vec![
+            restart_seat("BrightCliff", "block:2", Some("ses-bright")),
+            live,
+            restart_seat("CloudyPeak", "block:3", None),
+        ];
+        let actions = resume_all_plan(seats);
+        assert_eq!(
+            actions,
+            vec![
+                ResumeAllAction::Retype {
+                    pin: "BrightCliff".to_string(),
+                    pane: "block:2".to_string(),
+                    session: "ses-bright".to_string(),
+                },
+                ResumeAllAction::Skip {
+                    pin: "TopazCove".to_string(),
+                    why: "pane is not a dropped shell; left alone".to_string(),
+                },
+                ResumeAllAction::Skip {
+                    pin: "CloudyPeak".to_string(),
+                    why: "seat CloudyPeak dropped to a shell with no recorded session id; bind one explicitly: flywheel seat adopt CloudyPeak --pane block:3 --session <id>".to_string(),
+                },
+            ]
+        );
+    }
 
     /// A real capture of `toron mail send --json` from the reviewed toron rev.
     const SEND_ANSWER: &str = include_str!("../../tests/toron-mail-send-answer-captured.json");
