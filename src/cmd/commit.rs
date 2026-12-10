@@ -414,22 +414,17 @@ fn notify_holder(coord: &CoordinationCtx, holder: &str, paths: &[String]) {
     let mut sent = true;
     for to in [holder, coord.captain.as_str()] {
         let status = Command::new(&coord.mailer_bin)
-            .args([
-                "mail",
-                "send",
-                "--project",
+            .args(crate::toron_argv::mail_send(
                 &coord.project,
-                "--as",
                 &coord.requester,
-                "--to",
                 to,
-                "--subject",
                 &subject,
-                "--body",
                 &body,
-                "--wake",
-                "tasked",
-            ])
+                &crate::toron_argv::MailOpts {
+                    wake: Some("tasked"),
+                    ..Default::default()
+                },
+            ))
             .status();
         if !status.map(|s| s.success()).unwrap_or(false) {
             sent = false;
@@ -517,17 +512,7 @@ fn report_unclassifiable(paths: &[String], ctx: &ReservationCtx) {
     };
     for path in paths {
         let found = Command::new(&ctx.toron_bin)
-            .args([
-                "reserve",
-                "conflicts",
-                "--project",
-                project,
-                "--as",
-                pin,
-                "--paths",
-                path,
-                "--json",
-            ])
+            .args(crate::toron_argv::reserve_conflicts(project, pin, path))
             .output()
             .ok()
             .filter(|o| o.status.success())
@@ -581,17 +566,11 @@ fn guard_commit_reservations(repo: &Path, paths: &[String], ctx: &ReservationCtx
     let root = board_workspace_root();
     let check = reservation_paths(project, &root, repo, paths);
     let out = Command::new(&ctx.toron_bin)
-        .args([
-            "reserve",
-            "conflicts",
-            "--project",
+        .args(crate::toron_argv::reserve_conflicts(
             project,
-            "--as",
             pin,
-            "--paths",
             &check.join(","),
-            "--json",
-        ])
+        ))
         .output()
         .with_context(|| {
             format!("flywheel commit: cannot reach toron reserve conflicts; {RESERVATION_ESCAPE}")
@@ -609,18 +588,12 @@ fn guard_commit_reservations(repo: &Path, paths: &[String], ctx: &ReservationCtx
     })?;
     for path in &verdict.dead {
         let _ = Command::new(&ctx.toron_bin)
-            .args([
-                "reserve",
-                "force-release",
-                "--project",
+            .args(crate::toron_argv::reserve_force_release(
                 project,
-                "--as",
                 pin,
-                "--path",
                 path,
-                "--note",
                 "dead reservation holder",
-            ])
+            ))
             .status();
     }
     if let Some((holder, id)) = verdict.live.first() {
@@ -738,17 +711,11 @@ fn release_own_reservations(repo: &Path, paths: &[String], ctx: &ReservationCtx)
     let root = board_workspace_root();
     let release = reservation_paths(&project, &root, repo, paths);
     match Command::new(&ctx.toron_bin)
-        .args([
-            "reserve",
-            "release",
-            "--project",
+        .args(crate::toron_argv::reserve_release(
             &project,
-            "--as",
             pin,
-            "--paths",
             &release.join(","),
-            "--json",
-        ])
+        ))
         .output()
     {
         Ok(out) if out.status.success() => {}

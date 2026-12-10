@@ -2594,7 +2594,7 @@ fn live_reservation_doc_with(
     watchdog: std::time::Duration,
 ) -> Option<Value> {
     let mut cmd = Command::new(toron);
-    cmd.args(["reserve", "list", "--project", project, "--json"]);
+    cmd.args(crate::toron_argv::reserve_list(project));
     let out = toron_core::proc::run_bounded(&mut cmd, watchdog).ok()?;
     if !out.status.success() {
         return None;

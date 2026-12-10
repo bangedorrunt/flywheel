@@ -817,7 +817,7 @@ fn read_progress_section(cfg: &crate::config::Config, project: &str) -> (serde_j
 
 fn read_mail_counts(_project: &str) -> (MailCounts, bool) {
     let out = std::process::Command::new("toron")
-        .args(["receipt", "list", "--json"])
+        .args(crate::toron_argv::receipt_list())
         .output();
     let Ok(out) = out else {
         return (

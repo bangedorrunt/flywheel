@@ -1011,15 +1011,7 @@ fn busy_panes(snap: &crate::snapshot::Snapshot) -> BTreeSet<String> {
 /// message from another observer or from the pin's own pull.
 fn peek_batch(project: &str, pin: &str) -> Result<(Vec<Value>, u64)> {
     let out = std::process::Command::new("toron")
-        .args([
-            "next",
-            "--project",
-            project,
-            "--as",
-            pin,
-            "--peek",
-            "--json",
-        ])
+        .args(crate::toron_argv::next_peek(project, pin))
         .output()?;
     if !out.status.success() {
         anyhow::bail!(

@@ -26,15 +26,7 @@ pub fn due(last_tick_ms: Option<i64>, now_ms: i64) -> bool {
 /// nor Delivered, so the poller observes without stealing mail from the pin's
 /// own pull (bd-observers-peek; ADR-0019 D2).
 pub fn tick_argv(project: &str, pin: &str) -> Vec<String> {
-    vec![
-        "next".into(),
-        "--project".into(),
-        project.into(),
-        "--as".into(),
-        pin.into(),
-        "--peek".into(),
-        "--json".into(),
-    ]
+    crate::toron_argv::to_strings(crate::toron_argv::next_peek(project, pin))
 }
 
 /// Run one tick through an injected command runner. Returns the child's

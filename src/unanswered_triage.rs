@@ -597,7 +597,7 @@ pub fn liveness_from_whois(project: Option<&str>, pin: &str, toron_bin: &str) ->
         return Liveness::Unmeasured;
     };
     let out = std::process::Command::new(toron_bin)
-        .args(["mail", "whois", project, pin, "--json"])
+        .args(crate::toron_argv::mail_whois(project, pin))
         .output();
     let Ok(out) = out else {
         return Liveness::Unmeasured;

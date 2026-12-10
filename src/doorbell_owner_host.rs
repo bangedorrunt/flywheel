@@ -796,20 +796,14 @@ fn mail_park_notice(
     body: &str,
 ) -> anyhow::Result<()> {
     let status = std::process::Command::new(toron_bin)
-        .args([
-            "mail",
-            "send",
-            "--project",
+        .args(crate::toron_argv::mail_send(
             project,
-            "--as",
             captain,
-            "--to",
             captain,
-            "--subject",
             subject,
-            "--body",
             body,
-        ])
+            &Default::default(),
+        ))
         .status()
         .map_err(|e| anyhow::anyhow!("spawn {} mail send: {e:#}", toron_bin.display()))?;
     if status.success() {

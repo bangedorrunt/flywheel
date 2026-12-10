@@ -94,20 +94,15 @@ impl P2pDirective {
     }
 
     pub(crate) fn mail_args(&self, to: &str) -> Vec<String> {
-        vec![
-            "mail".to_string(),
-            "send".to_string(),
-            "--project".to_string(),
-            self.project.clone(),
-            "--as".to_string(),
-            self.sender.clone(),
-            "--to".to_string(),
-            to.to_string(),
-            "--subject".to_string(),
-            self.subject(),
-            "--body".to_string(),
-            serde_json::to_string(&self.body).unwrap_or_else(|_| "{}".to_string()),
-        ]
+        let body = serde_json::to_string(&self.body).unwrap_or_else(|_| "{}".to_string());
+        crate::toron_argv::to_strings(crate::toron_argv::mail_send(
+            &self.project,
+            &self.sender,
+            to,
+            &self.subject(),
+            &body,
+            &Default::default(),
+        ))
     }
 
     pub(crate) fn wake_line(&self, wm: u64) -> String {

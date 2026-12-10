@@ -66,7 +66,7 @@ pub(crate) fn parse_build_error(log: &str) -> Option<(String, String)> {
 
 fn holder_from_reservations(project: &str, file: &str) -> Option<String> {
     let out = Command::new("toron")
-        .args(["reserve", "list", "--project", project, "--json"])
+        .args(crate::toron_argv::reserve_list(project))
         .output()
         .ok()?;
     if !out.status.success() {
@@ -156,20 +156,14 @@ pub(crate) fn cmd_blocked_by(
             println!("blocked-by: would mail {owner}: {body}");
         } else {
             let status = Command::new("toron")
-                .args([
-                    "mail",
-                    "send",
-                    "--project",
+                .args(crate::toron_argv::mail_send(
                     project,
-                    "--as",
                     caller,
-                    "--to",
                     &owner,
-                    "--subject",
                     &format!("[build-break] {file}"),
-                    "--body",
                     &body,
-                ])
+                    &Default::default(),
+                ))
                 .status()?;
             if !status.success() {
                 bail!("failed to mail build-break holder {owner}");

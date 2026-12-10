@@ -154,6 +154,7 @@ mod test_env_contract;
 #[cfg(test)]
 mod test_source;
 mod timer_watch;
+mod toron_argv;
 mod unanswered_triage;
 mod upstream_parity;
 mod verdict;
@@ -8394,15 +8395,7 @@ fn ensure_and_join_channels(project: &str, channels: &[String], pins: &[String])
     };
     for ch in channels {
         let ensured = Command::new("toron")
-            .arg("channel")
-            .arg("create")
-            .arg("--name")
-            .arg(ch)
-            .arg("--project")
-            .arg(project)
-            .arg("--as")
-            .arg(captain)
-            .arg(ch)
+            .args(toron_argv::channel_create(ch, ch, project, captain))
             .output();
         match ensured {
             Ok(o) if o.status.success() => {}
@@ -8416,14 +8409,7 @@ fn ensure_and_join_channels(project: &str, channels: &[String], pins: &[String])
     for pin in pins {
         for ch in channels {
             let status = Command::new("toron")
-                .arg("channel")
-                .arg("join")
-                .arg(ch)
-                .arg("--project")
-                .arg(project)
-                .arg("--as")
-                .arg(pin)
-                .arg("--if-missing")
+                .args(toron_argv::channel_join(ch, project, pin, true))
                 .output();
             match status {
                 Ok(o) if o.status.success() => {}
@@ -8442,7 +8428,7 @@ fn ensure_and_join_channels(project: &str, channels: &[String], pins: &[String])
 /// the host OS username.
 fn channel_captain(project: &str) -> Option<String> {
     let out = Command::new("toron")
-        .args(["mail", "whois", project, "captain", "--json"])
+        .args(toron_argv::mail_whois(project, "captain"))
         .output()
         .ok()?;
     out.status
@@ -12953,7 +12939,7 @@ fn cmd_arrive(
         {
             // bd-wave2 residual: captain alias set has no facade equivalent yet.
             let status = std::process::Command::new("toron")
-                .args(["contact", "captain", "--project", project, "--pin", &pin])
+                .args(toron_argv::contact_captain(project, &pin))
                 .status();
             if let Err(e) = status {
                 eprintln!("flywheel: captain claim CLI failed: {e:#}");
@@ -19870,7 +19856,7 @@ fn boot_toron_server(port: u16) -> Result<()> {
         return Ok(());
     }
     let mut cmd = std::process::Command::new("toron");
-    cmd.args(["serve", "--mcp-http", &bind, "--no-color"]);
+    cmd.args(toron_argv::serve_mcp_http(&bind));
     cmd.stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());

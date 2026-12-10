@@ -111,16 +111,13 @@ pub fn release_all_fallback(project: &str, pin: &str) -> Result<()> {
         anyhow::bail!("pre-edit release needs a project (no seat, env or cwd resolved one)");
     }
     let status = Command::new("toron")
-        .args([
-            "reserve",
-            "release-by-reason",
-            "--project",
+        .args(crate::toron_argv::reserve_release_by_reason(
             project,
-            "--as",
             pin,
-            "--no-notify",
             &format!("pre-edit:{pin}"),
-        ])
+            true,
+            false,
+        ))
         .status()?;
     if !status.success() {
         bail!("release fallback pre-edit leases for {pin} failed");
@@ -146,22 +143,9 @@ pub fn block_exit_code(holder: &str) -> i32 {
 /// test can call it. `--queue` was removed from toron (ADR-0047); never add
 /// it back.
 pub fn acquire_argv(project: &str, pin: &str, path: &str, reason: Option<&str>) -> Vec<String> {
-    let mut argv = vec![
-        "reserve".to_string(),
-        "acquire".to_string(),
-        "--project".to_string(),
-        project.to_string(),
-        "--as".to_string(),
-        pin.to_string(),
-        "--paths".to_string(),
-        path.to_string(),
-        "--exclusive".to_string(),
-    ];
-    if let Some(reason) = reason.filter(|r| !r.is_empty()) {
-        argv.push("--reason".to_string());
-        argv.push(reason.to_string());
-    }
-    argv
+    crate::toron_argv::to_strings(crate::toron_argv::reserve_acquire(
+        project, pin, path, true, reason,
+    ))
 }
 
 /// One acquire, one hook result.

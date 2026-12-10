@@ -2909,18 +2909,12 @@ fn channel_guard_signals(project_key: &str, bead: &str, identity: &str) -> Vec<V
     ];
     for (room, require_mention) in rooms {
         let out_cmd = std::process::Command::new("toron")
-            .args([
-                "channel",
-                "read",
+            .args(crate::toron_argv::channel_read(
                 &room,
-                "--project",
                 project_key,
-                "--as",
                 identity,
-                "--json",
-                "--limit",
-                "100",
-            ])
+                100,
+            ))
             .output();
         let Ok(o) = out_cmd else { continue };
         if !o.status.success() {
@@ -4746,21 +4740,7 @@ pub(crate) fn tail_of(s: &str) -> String {
 /// itself stays a subprocess: it runs only when the embedded path has
 /// already failed, so routing it through the facade would recurse.
 pub(crate) fn mail_inbox_fallback_argv(pin: &str, project: &str, since: &str) -> Vec<String> {
-    [
-        "mail",
-        "inbox",
-        "--as",
-        pin,
-        "--project",
-        project,
-        "--since",
-        since,
-        "--limit",
-        "50",
-    ]
-    .iter()
-    .map(|s| s.to_string())
-    .collect()
+    crate::toron_argv::to_strings(crate::toron_argv::mail_inbox(pin, project, since))
 }
 
 fn acquire_cargo_slot(cfg: &Config, project: &str) {

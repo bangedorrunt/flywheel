@@ -60,15 +60,7 @@ struct PendingExpiryRead {
 /// `toron inbox cursor` for one pin, bounded; no answer is "unknown".
 fn read_toron_cursor_via(toron_bin: &str, project: &str, pin: &str) -> (Option<i64>, Vec<String>) {
     let output = output_within(
-        std::process::Command::new(toron_bin).args([
-            "inbox",
-            "cursor",
-            "--project",
-            project,
-            "--as",
-            pin,
-            "--json",
-        ]),
+        std::process::Command::new(toron_bin).args(crate::toron_argv::inbox_cursor(project, pin)),
         PROVIDER_CALL_LIMIT,
     );
     let Some(output) = output else {
@@ -990,15 +982,7 @@ impl RtHost {
             return reader(pin);
         }
         let output = std::process::Command::new(&self.toron_bin)
-            .args([
-                "inbox",
-                "cursor",
-                "--project",
-                &self.project,
-                "--as",
-                pin,
-                "--json",
-            ])
+            .args(crate::toron_argv::inbox_cursor(&self.project, pin))
             .output()
             .ok()?;
         if !output.status.success() {

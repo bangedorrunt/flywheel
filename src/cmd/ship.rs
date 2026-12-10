@@ -843,22 +843,17 @@ fn landed_mail_args(
     bead: &str,
     sha: &str,
 ) -> Vec<String> {
-    vec![
-        "mail".into(),
-        "send".into(),
-        "--project".into(),
-        project.into(),
-        "--as".into(),
-        as_pin.into(),
-        "--to".into(),
-        to_pin.into(),
-        "--subject".into(),
-        format!("[ship land] {bead} landed"),
-        "--body".into(),
-        format!("{bead} landed at {sha}."),
-        "--corr".into(),
-        bead.into(),
-    ]
+    crate::toron_argv::to_strings(crate::toron_argv::mail_send(
+        project,
+        as_pin,
+        to_pin,
+        &format!("[ship land] {bead} landed"),
+        &format!("{bead} landed at {sha}."),
+        &crate::toron_argv::MailOpts {
+            corr: Some(bead),
+            ..Default::default()
+        },
+    ))
 }
 
 /// bd-n21ml: results flow to the crew that can act on them. A replay of a land
@@ -1040,20 +1035,15 @@ pub(crate) fn ship_land(args: LandArgs<'_>) -> Result<()> {
 
     // 4. release this bead's reservations (idempotent).
     land_step(&plan, "release", || {
-        run_tool(
-            &dir,
-            "toron",
-            &[
-                "reserve",
-                "release-by-reason",
-                &plan.bead,
-                "--project",
-                &plan.project,
-                "--as",
-                &plan.pin,
-                "--json",
-            ],
-        )?;
+        let argv = crate::toron_argv::to_strings(crate::toron_argv::reserve_release_by_reason(
+            &plan.project,
+            &plan.pin,
+            &plan.bead,
+            false,
+            true,
+        ));
+        let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
+        run_tool(&dir, "toron", &refs)?;
         Ok(())
     })?;
 

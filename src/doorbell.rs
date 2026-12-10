@@ -3100,32 +3100,21 @@ pub fn introduce_steps(
     vec![
         IntroduceStep {
             verb: "contact",
-            argv: vec![
-                "contact".into(),
-                "request".into(),
-                "--to".into(),
-                pin.into(),
-                "--as".into(),
-                as_pin.into(),
-                "--project".into(),
-                project.into(),
-                "--reason".into(),
-                "introduce".into(),
-            ],
+            argv: crate::toron_argv::to_strings(crate::toron_argv::contact_request(
+                pin,
+                as_pin,
+                project,
+                "introduce",
+            )),
         },
         IntroduceStep {
             verb: "channel",
-            argv: vec![
-                "channel".into(),
-                "create".into(),
-                channel.into(),
-                "--name".into(),
-                format!("intro {pin}"),
-                "--project".into(),
-                project.into(),
-                "--as".into(),
-                as_pin.into(),
-            ],
+            argv: crate::toron_argv::to_strings(crate::toron_argv::channel_create(
+                channel,
+                &format!("intro {pin}"),
+                project,
+                as_pin,
+            )),
         },
         IntroduceStep {
             verb: "subscribe",

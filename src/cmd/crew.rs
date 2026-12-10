@@ -1030,29 +1030,18 @@ impl PromptDispatch {
     }
 
     pub(crate) fn mail_args(&self) -> Vec<String> {
-        let mut args = vec![
-            "mail".to_string(),
-            "send".to_string(),
-            "--project".to_string(),
-            self.project.clone(),
-            "--as".to_string(),
-            self.sender.clone(),
-            "--to".to_string(),
-            self.pin.clone(),
-            "--subject".to_string(),
-            self.subject(),
-            "--body".to_string(),
-            self.prompt.clone(),
-        ];
-        if self.urgent {
-            args.push("--importance".to_string());
-            args.push("urgent".to_string());
-        }
-        if let Some(bead) = &self.bead {
-            args.push("--corr".to_string());
-            args.push(bead.clone());
-        }
-        args
+        crate::toron_argv::to_strings(crate::toron_argv::mail_send(
+            &self.project,
+            &self.sender,
+            &self.pin,
+            &self.subject(),
+            &self.prompt,
+            &crate::toron_argv::MailOpts {
+                importance: self.urgent.then_some("urgent"),
+                corr: self.bead.as_deref(),
+                wake: None,
+            },
+        ))
     }
 
     pub(crate) fn wake_line(&self, wm: u64) -> String {

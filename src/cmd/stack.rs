@@ -194,7 +194,7 @@ fn toron_status() -> (Option<Value>, Option<String>) {
         Some(path) => Command::new(path),
         None => Command::new("toron"),
     };
-    match command.args(["daemon", "status", "--json"]).output() {
+    match command.args(crate::toron_argv::daemon_status()).output() {
         Ok(out) if out.status.success() => match serde_json::from_slice(&out.stdout) {
             Ok(value) => (Some(value), None),
             Err(err) => (None, Some(format!("toron status was not JSON: {err}"))),
