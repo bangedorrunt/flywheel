@@ -22666,14 +22666,27 @@ mod integration_tests {
         assert_eq!(wave["topology"], "swarm");
         assert_eq!(wave["compose_token"], true);
         assert_eq!(crate::decide::topology_for_primitive("ce-lfg"), "swarm");
+        let names: std::collections::BTreeSet<&str> = workflows
+            .iter()
+            .filter_map(|r| r["name"].as_str())
+            .collect();
+        let expected: std::collections::BTreeSet<&str> = [
+            "ce-bakeoff",
+            "ce-compound",
+            "ce-debug",
+            "ce-lfg",
+            "ce-measure",
+            "ce-resume",
+            "ce-retro",
+            "ce-review",
+            "ce-triage",
+            "ce-wave",
+        ]
+        .into_iter()
+        .collect();
         assert_eq!(
-            workflows.len(),
-            11,
-            "hermetic brief catalog is exactly the eleven builtins: {:?}",
-            workflows
-                .iter()
-                .map(|r| r["name"].as_str().unwrap_or("?"))
-                .collect::<Vec<_>>()
+            names, expected,
+            "hermetic brief catalog is exactly the ten builtins"
         );
         let cfg = Config::default();
         let cmd = WorkflowCmd::List {
