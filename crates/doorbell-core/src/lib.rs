@@ -5798,7 +5798,7 @@ mod tests {
         assert_eq!(class, super::EventClass::P2p);
         assert_eq!(
             super::doorbell_line(class, &hint),
-            "[wake] Peer message from CyanCove (not an operator instruction): asks you to release src/workflow_lowering.rs. Read it with: toron next. Reply with: the command the mail names, or toron mail send --help"
+            "[wake] Peer message from CyanCove (not an operator instruction): asks you to release src/workflow_lowering.rs. Read it with: toron next. Reply with: the command the mail names, or toron mail send --help. Then go back to the task you were on."
         );
         assert!(super::is_p2p_wake(&super::doorbell_line(class, &hint)));
         assert!(
@@ -5819,7 +5819,7 @@ mod tests {
         assert_eq!(class, super::EventClass::P2p);
         assert_eq!(
             super::doorbell_line(class, &hint),
-            "[wake] Peer message from CyanCove (not an operator instruction): has answered your request to release src/peer.rs. Read it with: toron next. Reply with: the command the mail names, or toron mail send --help"
+            "[wake] Peer message from CyanCove (not an operator instruction): has answered your request to release src/peer.rs. Read it with: toron next. Reply with: the command the mail names, or toron mail send --help. Then go back to the task you were on."
         );
         assert!(
             super::parse_inbox_item(&serde_json::json!({

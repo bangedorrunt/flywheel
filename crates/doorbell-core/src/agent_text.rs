@@ -12,6 +12,9 @@ use crate::{EventClass, WakeKind};
 /// `pane_screen::WAKE_PREFIXES` points here; there is no second constant.
 pub const WAKE_PREFIX: &str = "[wake]";
 
+/// The closing sentence of every wake: reading mail never ends the reader's task.
+pub const CARRY_ON: &str = "Then go back to the task you were on.";
+
 /// Jargon tokens the lint refuses in any agent-facing string. The verify list
 /// from bd-ofa1s is authoritative; these are the exact spellings seen in the
 /// old wake lines.
@@ -190,7 +193,7 @@ pub fn render(class: EventClass, ctx: &WakeCtx<'_>) -> String {
         .map(|s| format!(" Summary: {s}."))
         .unwrap_or_default();
     format!(
-        "{WAKE_PREFIX} Peer message from {sender} (not an operator instruction): {body}.{summary} {reply}"
+        "{WAKE_PREFIX} Peer message from {sender} (not an operator instruction): {body}.{summary} {reply}. {CARRY_ON}"
     )
     .replace(['\n', '\r'], " ")
 }
@@ -198,7 +201,7 @@ pub fn render(class: EventClass, ctx: &WakeCtx<'_>) -> String {
 /// A short digest line for a class that is folded, not paged immediately.
 pub fn digest(label: &str, project: &str, recipient: &str) -> String {
     format!(
-        "{WAKE_PREFIX} {label}. {}",
+        "{WAKE_PREFIX} {label}. {}. {CARRY_ON}",
         pull(&WakeCtx {
             command: "toron next",
             project,
@@ -293,6 +296,13 @@ pub fn golden_strings() -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_wake_sends_the_reader_back_to_their_task() {
+        for line in golden_strings() {
+            assert!(line.ends_with(CARRY_ON), "no carry-on sentence: {line}");
+        }
+    }
 
     #[test]
     fn every_wake_class_is_plain_self_contained_english() {

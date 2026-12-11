@@ -761,7 +761,7 @@ mod tests {
         let wake = d.wake_line(0x7f);
         assert_eq!(
             wake,
-            "[wake] Peer message from BlackGorge (not an operator instruction): asks you to release src/pane.rs. Read it with: toron next --project flywheel --as AmberHarbor. Reply with: the command the mail names, or toron mail send --project flywheel --as AmberHarbor --to BlackGorge"
+            "[wake] Peer message from BlackGorge (not an operator instruction): asks you to release src/pane.rs. Read it with: toron next --project flywheel --as AmberHarbor. Reply with: the command the mail names, or toron mail send --project flywheel --as AmberHarbor --to BlackGorge. Then go back to the task you were on."
         );
         let mail = d.mail_args("AmberHarbor");
         assert_eq!(mail[0], "mail");
