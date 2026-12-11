@@ -167,7 +167,11 @@ grep -q "launchctl bootout gui/.*/dev.flywheel.doorbell.e2e-live-five" "$TMP/shi
 pass "cleanup boots out and removes the throwaway doorbell unit"
 
 mkdir -p "$TMP/bin-survivor"
-printf '#!/usr/bin/env bash\n[ "$1" = list ] && echo "123 0 dev.flywheel.doorbell.e2e-live-five"\nexit 0\n' >"$TMP/bin-survivor/launchctl"
+cat >"$TMP/bin-survivor/launchctl" <<'SH'
+#!/usr/bin/env bash
+[ "$1" = list ] && echo "123 0 dev.flywheel.doorbell.e2e-live-five-${FLYWHEEL_RUN_ID:-self}"
+exit 0
+SH
 chmod +x "$TMP/bin-survivor/launchctl"
 if surv_out="$(HOME="$TMP/home" XDG_CONFIG_HOME="$TMP/xdg/config" XDG_DATA_HOME="$TMP/xdg/data" \
     XDG_STATE_HOME="$TMP/xdg/state" XDG_RUNTIME_DIR="$TMP/xdg/run" \
@@ -182,5 +186,57 @@ case "$surv_out" in
     *) fail "the survivor check must name the leftover unit: $surv_out" ;;
 esac
 pass "a unit that outlives teardown fails the run"
+
+# bd-selftest-sees-other-runs-15q4b: a survivor under ANOTHER run's fw-run root
+# is not ours; one under THIS run's root is.
+cat >"$TMP/bin/e2e-live-five-decoy" <<'SH'
+#!/bin/sh
+sleep 60
+SH
+chmod +x "$TMP/bin/e2e-live-five-decoy"
+self_run_id="run-id-$$"
+self_tmp="$TMP/self-run"
+other_root="$TMP/other-run/fw-run-other-$$"
+mkdir -p "$other_root" "$self_tmp/fw-run-$self_run_id"
+(cd "$other_root" && exec "$TMP/bin/e2e-live-five-decoy") &
+other_pid=$!
+sleep 0.2
+if out="$(HOME="$TMP/home" XDG_CONFIG_HOME="$TMP/xdg/config" XDG_DATA_HOME="$TMP/xdg/data" \
+    XDG_STATE_HOME="$TMP/xdg/state" XDG_RUNTIME_DIR="$TMP/xdg/run" \
+    E2E_DRY_SHIM_LOG="$TMP/shims.log" PATH="$TMP/bin:$PATH" \
+    FLYWHEEL_LAUNCHCTL=off FLYWHEEL_RUN_ID="$self_run_id" TMPDIR="$self_tmp" \
+    FLYWHEEL_LIVE_E2E=1 FLYWHEEL_LIVE_SESSION="self-session" TORON_BIN="$TMP/bin/cargo" \
+    bash "$ROOT/scripts/e2e-live-five.sh" --selftest 2>&1)"; then
+    :
+else
+    kill "$other_pid" 2>/dev/null || true
+    wait "$other_pid" 2>/dev/null || true
+    fail "a survivor under another run's root must not fail the selftest: $out"
+fi
+kill "$other_pid" 2>/dev/null || true
+wait "$other_pid" 2>/dev/null || true
+pass "a survivor under another run's root is not ours"
+
+mkdir -p "$self_tmp/fw-run-$self_run_id"
+(cd "$self_tmp/fw-run-$self_run_id" && exec "$TMP/bin/e2e-live-five-decoy") &
+own_pid=$!
+sleep 0.2
+if out="$(HOME="$TMP/home" XDG_CONFIG_HOME="$TMP/xdg/config" XDG_DATA_HOME="$TMP/xdg/data" \
+    XDG_STATE_HOME="$TMP/xdg/state" XDG_RUNTIME_DIR="$TMP/xdg/run" \
+    E2E_DRY_SHIM_LOG="$TMP/shims.log" PATH="$TMP/bin:$PATH" \
+    FLYWHEEL_LAUNCHCTL=off FLYWHEEL_RUN_ID="$self_run_id" TMPDIR="$self_tmp" \
+    FLYWHEEL_LIVE_E2E=1 FLYWHEEL_LIVE_SESSION="self-session" TORON_BIN="$TMP/bin/cargo" \
+    bash "$ROOT/scripts/e2e-live-five.sh" --selftest 2>&1)"; then
+    kill "$own_pid" 2>/dev/null || true
+    wait "$own_pid" 2>/dev/null || true
+    fail "a survivor under the run's own root must fail the selftest: $out"
+fi
+case "$out" in
+    *"survivors after teardown"*) ;;
+    *) kill "$own_pid" 2>/dev/null || true; wait "$own_pid" 2>/dev/null || true; fail "the own-root survivor must be listed: $out" ;;
+esac
+kill "$own_pid" 2>/dev/null || true
+wait "$own_pid" 2>/dev/null || true
+pass "a survivor under the run's own root fails the run"
 
 echo "ok"

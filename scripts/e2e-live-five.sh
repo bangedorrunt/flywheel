@@ -251,10 +251,12 @@ retire_throwaway_project() { # project
     fi
 }
 # Lists what this run left alive; waits briefly for kill to land first.
+# Only run-scoped markers: the throwaway project name is shared with a live
+# gate running beside this one (bd-selftest-sees-other-runs-15q4b).
 survivors() {
     local out="" attempt
     for attempt in 1 2 3 4 5; do
-        if out="$(bash "$ROOT/scripts/live-survivors.sh" "$PROJECT" "$SESSION" "$LIVE_WORKSPACE" "$FLYWHEEL_RUN_ID" 2>&1)"; then
+        if out="$(bash "$ROOT/scripts/live-survivors.sh" "$SESSION" "$LIVE_WORKSPACE" "$FLYWHEEL_RUN_ID" 2>&1)"; then
             return 0
         fi
         sleep 2
