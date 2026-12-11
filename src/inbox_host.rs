@@ -1335,7 +1335,16 @@ mod tests {
         );
         let ports_all = include_str!("inbox_ports.rs");
         let ports = &ports_all[..ports_all.find("#[cfg(test)]\nmod tests").unwrap()];
-        assert_eq!(ports.matches("pane_write::write(").count(), 3);
+        assert_eq!(
+            ports.matches("pane_write::write_guarded(").count(),
+            2,
+            "both typed wake writes go through the guard"
+        );
+        assert_eq!(
+            ports.matches("pane_write::write(").count(),
+            1,
+            "the only raw write left in inbox_ports is the interrupt (keys, not text)"
+        );
         assert!(ports.contains("!= line"), "ring compares the fold's line");
         assert!(!ports.contains("new work"));
         let (a, b) = (
