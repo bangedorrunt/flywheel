@@ -18,6 +18,7 @@ pub enum Delivery {
 }
 
 impl Delivery {
+    #[cfg(test)]
     pub fn as_str(self) -> &'static str {
         match self {
             Delivery::Queue => "queue",
@@ -183,9 +184,10 @@ impl HarnessApi for FakeApi {
     }
 }
 
-/// Real transport shells out to `opencode api`, which resolves the running
-/// service AND its password itself (the service.json password is never read or
-/// logged by flywheel). A non-zero exit is a typed failure -> Inject fallback.
+/// Real transport: antigravity's `agy agentapi` only (bd-7dh54). The
+/// opencode branch is gone: every opencode spawn is `--standalone`, so
+/// `opencode api` lands on the shared service and the seat never sees
+/// the turn. A non-zero exit is a typed failure -> Inject fallback.
 pub struct CliApi;
 
 impl HarnessApi for CliApi {
@@ -193,8 +195,8 @@ impl HarnessApi for CliApi {
         &self,
         session: &str,
         text: &str,
-        delivery: Delivery,
-        msg_id: &str,
+        _delivery: Delivery,
+        _msg_id: &str,
     ) -> anyhow::Result<()> {
         // bd-64qoy: antigravity's door is `agy agentapi send-message
         // <conversation> <text>`; `session` carries `agy:<conversation-id>`
@@ -218,67 +220,11 @@ impl HarnessApi for CliApi {
             }
             return Ok(());
         }
-        let body = serde_json::json!({
-            "text": text,
-            "id": msg_id,
-            "delivery": delivery.as_str(),
-        });
-        let mut cmd = std::process::Command::new("opencode");
-        // FLYWHEEL_OPENCODE_API_URL maps to the CLI's --server, never a
-        // hardcoded port. No password is read or logged.
-        if let Ok(server) = std::env::var("FLYWHEEL_OPENCODE_API_URL")
-            && !server.trim().is_empty()
-        {
-            cmd.args(["--server", server.trim()]);
-        }
-        let out = cmd
-            .args([
-                "api",
-                "POST",
-                &format!("/api/session/{session}/prompt"),
-                "--data",
-                &body.to_string(),
-            ])
-            .output()
-            .map_err(|e| anyhow::anyhow!("cannot run `opencode api`: {e}"))?;
-        if !out.status.success() {
-            anyhow::bail!(
-                "opencode api prompt failed: {}",
-                String::from_utf8_lossy(&out.stderr).trim()
-            );
-        }
-        Ok(())
+        anyhow::bail!("no opencode api route: standalone seats wake through the pane door")
     }
 
-    fn state(&self, session: &str) -> anyhow::Result<SessionState> {
-        if session.starts_with("agy:") {
-            anyhow::bail!("antigravity has no session status door");
-        }
-        let mut cmd = std::process::Command::new("opencode");
-        if let Ok(server) = std::env::var("FLYWHEEL_OPENCODE_API_URL")
-            && !server.trim().is_empty()
-        {
-            cmd.args(["--server", server.trim()]);
-        }
-        let out = cmd
-            .args(["api", "GET", &format!("/api/session/{session}")])
-            .output()
-            .map_err(|e| anyhow::anyhow!("cannot run `opencode api`: {e}"))?;
-        if !out.status.success() {
-            anyhow::bail!(
-                "opencode api status failed: {}",
-                String::from_utf8_lossy(&out.stderr).trim()
-            );
-        }
-        let value: serde_json::Value = serde_json::from_slice(&out.stdout)
-            .map_err(|e| anyhow::anyhow!("opencode api status is not JSON: {e}"))?;
-        let time = value
-            .pointer("/data/time")
-            .ok_or_else(|| anyhow::anyhow!("opencode api status has no data.time"))?;
-        Ok(SessionState {
-            busy: time.get("busy").and_then(serde_json::Value::as_u64),
-            idle: time.get("idle").and_then(serde_json::Value::as_u64),
-        })
+    fn state(&self, _session: &str) -> anyhow::Result<SessionState> {
+        anyhow::bail!("no opencode api route: standalone seats wake through the pane door")
     }
 
     fn turn_started(&self, session: &str, before: SessionState) -> bool {
@@ -597,6 +543,17 @@ mod tests {
             vec!["intent".to_string(), "outcome".to_string()],
             "{rows}"
         );
+    }
+
+    /// bd-7dh54: no production opencode seat can take the API door
+    /// (standalone seats route Inject), so the transport refuses
+    /// opencode sessions outright instead of shelling to the CLI.
+    #[test]
+    fn opencode_sessions_have_no_api_transport() {
+        let err = CliApi
+            .prompt("ses-nope", "wake", Delivery::Queue, "msg_1")
+            .unwrap_err();
+        assert!(err.to_string().contains("no opencode api route"), "{err}");
     }
 
     #[test]

@@ -4680,33 +4680,15 @@ fn main() {
                 harness_caps::installed_from_env(),
             );
             let msg = harness_api::msg_id(seed, pin);
-            // Report-only for non-Api routes: this probe never types into a
-            // pane. Driving the shared-service CLI for a standalone seat
-            // would run the turn headless and prove nothing about the seat
-            // (bd-wake-lost-idle-seat-n5ijh gate #5).
-            if !matches!(route, harness_caps::WakeRoute::Api { .. }) {
-                print_json(&json!({
-                    "ok": true, "route": format!("{route:?}"), "msg_id": msg, "pin": pin,
-                    "session": session_for_json
-                }));
-                Ok(())
-            } else {
-                let taken = harness_api::dispatch(&route, text, seed, pin, *urgent, || {
-                    anyhow::bail!("no inject fallback in __wake-api (API-only probe)")
-                });
-                match taken {
-                    Ok(t) => {
-                        print_json(&json!({
-                            "ok": true, "route": format!("{t:?}"), "msg_id": msg, "pin": pin,
-                            "session": session_for_json
-                        }));
-                        Ok(())
-                    }
-                    Err(e) => Err(anyhow::anyhow!(
-                        "{e} (kind={kind:?}, session={session_for_json:?}, route={route:?})"
-                    )),
-                }
-            }
+            // Report-only (bd-7dh54): this probe drives nothing — no
+            // shared-service CLI, no pane typing. It names the route a
+            // real wake would take and the seat's harness session.
+            let _ = (text, seed, urgent);
+            print_json(&json!({
+                "ok": true, "route": format!("{route:?}"), "msg_id": msg, "pin": pin,
+                "session": session_for_json
+            }));
+            Ok(())
         }
         Some(Commands::__EventsHarnessSpecs { json }) => {
             let harnesses = crate::events_proof::harness_proof_specs();
