@@ -84,7 +84,6 @@ Take ==
     /\ LET consumed == IF Bug = "fetch-highwater" THEN fetchPassed
                        ELSE IF Bug = "unanswered-consumed" THEN ~answered
                        ELSE IF Bug = "drop-id" THEN unreadOffset > 0
-                       ELSE IF Bug = "take-stamp" THEN unreadOffset > lastRung
                        ELSE IF ~answered THEN FALSE
                        ELSE unreadOffset = 0 \/ unreadOffset <= lastRung
        IN /\ IF consumed
@@ -93,7 +92,9 @@ Take ==
              ELSE /\ ringed' = TRUE
                   /\ lastRung' = unreadOffset
                   /\ UNCHANGED dropped
-          /\ UNCHANGED <<created, mailId, storedCreated, storedId, fetchPassed, unreadOffset, pulled, answered>>
+          /\ storedCreated' = IF Bug = "take-stamp" THEN TakeNow ELSE storedCreated
+          /\ storedId' = IF Bug = "drop-id" THEN "" ELSE storedId
+          /\ UNCHANGED <<created, mailId, fetchPassed, unreadOffset, pulled, answered>>
 
 Done ==
     /\ (dropped \/ ringed)
@@ -122,4 +123,11 @@ TypeOK ==
     /\ answered \in BOOLEAN
     /\ dropped \in BOOLEAN
     /\ ringed \in BOOLEAN
+
+\* The law: a deferral is dropped only after the recipient pulled that mail.
+NoLostWake == dropped => pulled
+\* The send-time reference survives the handoff and the take.
+StoredAtSend == storedCreated = 0 \/ storedCreated = created
+\* An inconclusive cursor read never drops an unpulled wake.
+UnansweredRings == ~answered /\ storedId /= "" /\ ~pulled /\ (dropped \/ ringed) => ringed
 ====
