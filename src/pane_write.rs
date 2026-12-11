@@ -502,6 +502,25 @@ mod tests {
     }
 
     #[test]
+    fn a_done_pane_with_an_empty_box_types() {
+        let r = Recorder::default();
+        write_guarded(
+            &r,
+            "w1:p1",
+            &PaneWrite::WakeLine {
+                wm: Wm(1),
+                urgency: Urgency::Normal,
+                project: "p".to_string(),
+                pin: "P".to_string(),
+            },
+            toron_plane::guard::ProgramStatus::Done,
+            toron_plane::guard::InputBox::Empty,
+        )
+        .expect("Done means at the prompt: the write lands");
+        assert_eq!(r.0.borrow().len(), 1, "one prompt for a Done pane");
+    }
+
+    #[test]
     fn every_pane_write_renders_a_constant_shape() {
         let all = [
             PaneWrite::WakeLine {
