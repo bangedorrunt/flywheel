@@ -7768,6 +7768,29 @@ const PRIME_ENTER_SETTLE: Duration = Duration::from_millis(100);
 /// retries Enter only — never re-types the text (no invent-green, no double
 /// paste). Callers that need honesty (doorbell / recipe send) must check the
 /// bool; boot-prime paths may still warn-and-continue.
+/// Confirm a typed prime actually submitted: probe until the box empties,
+/// re-sending Enter (at most `max_retries`) when it does not. A transport-ok
+/// Enter can still be lost by the TUI (the prime sits unsubmitted in the
+/// box), so success is the probe, never the send. Each retry is journaled.
+pub(crate) fn confirm_prime_submit(
+    probe: &mut dyn FnMut() -> bool,
+    enter: &mut dyn FnMut() -> bool,
+    max_retries: usize,
+    journal: &mut Vec<String>,
+) -> bool {
+    if probe() {
+        return true;
+    }
+    for attempt in 1..=max_retries {
+        journal.push(format!("prime Enter retry {attempt}/{max_retries}"));
+        enter();
+        if probe() {
+            return true;
+        }
+    }
+    false
+}
+
 fn prime_line_via_send_text(c: &mut Client, pane_id: &str, line: &str) -> bool {
     if c.agent_prompt(pane_id, line, None).is_ok() {
         return true;
@@ -7810,6 +7833,28 @@ fn prime_line_via_send_text(c: &mut Client, pane_id: &str, line: &str) -> bool {
     if let Err(e) = enter_res {
         eprintln!(
             "flywheel: warn: boot-prime Enter failed for {pane_id} after text landed ({e:#}) — not re-typing text"
+        );
+        return false;
+    }
+    // Transport-ok Enter can still be lost by the TUI: confirm the box
+    // emptied, re-send Enter at most twice, else warn loudly (seat named
+    // by its pane) instead of believing the prime landed.
+    let mut journal: Vec<String> = Vec::new();
+    let submitted = confirm_prime_submit(
+        &mut || {
+            crate::pane_read::gate(&crate::pane_read::HcReader(c), "", pane_id, "", Some(line))
+                .is_ok_and(|l| l == crate::pane_screen::InputLine::Empty)
+        },
+        &mut || c.pane_send_input(pane_id, &["Enter"]).is_ok(),
+        2,
+        &mut journal,
+    );
+    for entry in &journal {
+        eprintln!("flywheel: warn: boot-prime for {pane_id}: {entry}");
+    }
+    if !submitted {
+        eprintln!(
+            "flywheel: warn: boot-prime for {pane_id} never submitted (box still holds the prime after Enter retries) — seat may be idle with an unsubmitted prime"
         );
         return false;
     }
@@ -24507,6 +24552,50 @@ mod boot_prime_tests {
             !line.contains("wait for an assignment"),
             "an assigned crew must not be told to wait: {line}"
         );
+    }
+
+    /// bd-wake-lost-idle-seat-n5ijh: a fake plane drops the first Enter —
+    /// the prime sits in the box, the confirmer sends Enter again and the
+    /// second one lands.
+    #[test]
+    fn confirm_prime_resends_enter_when_the_first_is_dropped() {
+        let submitted = std::cell::Cell::new(false);
+        let mut enters = 0usize;
+        let mut journal: Vec<String> = Vec::new();
+        let ok = confirm_prime_submit(
+            &mut || submitted.get(),
+            &mut || {
+                enters += 1;
+                if enters == 2 {
+                    submitted.set(true);
+                }
+                true
+            },
+            2,
+            &mut journal,
+        );
+        assert!(ok, "second Enter lands the prime");
+        assert_eq!(enters, 2);
+        assert_eq!(journal.len(), 2, "each retry is journaled: {journal:?}");
+    }
+
+    /// Still stuck after the retries: report not-submitted so the caller
+    /// warns loudly instead of believing the prime landed.
+    #[test]
+    fn confirm_prime_gives_up_after_max_retries() {
+        let mut enters = 0usize;
+        let mut journal: Vec<String> = Vec::new();
+        let ok = confirm_prime_submit(
+            &mut || false,
+            &mut || {
+                enters += 1;
+                true
+            },
+            2,
+            &mut journal,
+        );
+        assert!(!ok);
+        assert_eq!(enters, 2);
     }
 
     /// Without one it instructs to WAIT — the old neutral line left crews to

@@ -326,6 +326,44 @@ use crate::{
 /// wait, foreground wait, integration preflight, send-text prime) are
 /// skipped: rex blocks report readiness via `agent_wait` and the prime
 /// rides `pane_run`.
+/// bd-wake-lost-idle-seat-n5ijh: confirm a rex prime submitted. `pane_run`
+/// pastes and presses Enter in one input call, but the Enter can still be
+/// lost by the TUI; probe the box empty, re-send Enter at most twice
+/// (journaled), else warn loudly naming the seat.
+fn confirm_rex_prime(
+    backend: &dyn crate::backend::MultiplexerBackend,
+    pane_id: &str,
+    kind: &str,
+    project: &str,
+    prime: &str,
+    name: &str,
+) {
+    let mut journal: Vec<String> = Vec::new();
+    let submitted = crate::confirm_prime_submit(
+        &mut || {
+            crate::pane_read::gate(
+                &crate::pane_read::PlaneReader(backend),
+                kind,
+                pane_id,
+                project,
+                Some(prime),
+            )
+            .is_ok_and(|l| l == crate::pane_screen::InputLine::Empty)
+        },
+        &mut || backend.agent_send_keys(pane_id, &["Enter"]).is_ok(),
+        2,
+        &mut journal,
+    );
+    for entry in &journal {
+        eprintln!("flywheel: warn: rex prime for {name} ({pane_id}): {entry}");
+    }
+    if !submitted {
+        eprintln!(
+            "flywheel: warn: rex prime for {name} ({pane_id}) never submitted (box still holds the prime after Enter retries) — seat may be idle with an unsubmitted prime"
+        );
+    }
+}
+
 /// The dispatcher's key for a workspace: the live session id, or the label
 /// only when the plane answered none.
 fn dispatcher_workspace<'a>(ws: &'a hc::WorkspaceInfo, label: &'a str) -> &'a str {
@@ -622,6 +660,8 @@ pub(crate) fn cmd_add_rex(
             let prime = crate::doorbell::identity_prime(&name, identity, project);
             if let Err(e) = backend.pane_run(&prev, &prime) {
                 eprintln!("flywheel: warn: rex prime for {name} ({prev}) failed: {e:#}");
+            } else {
+                confirm_rex_prime(&*backend, &prev, &kind, project, &prime, &name);
             }
             crate::bind_pane_mail_identity(cfg, project, &name, &prev, mail_identity.as_deref());
             record_added_seat(
@@ -4419,6 +4459,8 @@ pub(crate) fn cmd_spawn_rex(
             }
             if let Err(e) = backend.pane_run(&pane_id, &peer_args[0]) {
                 eprintln!("flywheel: warn: rex prime for {name} ({pane_id}) failed: {e:#}");
+            } else {
+                confirm_rex_prime(&*backend, &pane_id, &kind, project, &peer_args[0], &name);
             }
             bind_pane_mail_identity(cfg, project, &name, &pane_id, mail_identity.as_deref());
             note_role_bind_result(
