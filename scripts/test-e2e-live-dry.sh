@@ -106,6 +106,27 @@ pass "a dry run creates no session (rex was never called)"
 [ ! -s "$TMP/shims.log" ] || fail "a dry run reached launchctl/systemctl: $(cat "$TMP/shims.log")"
 pass "a dry run never reaches the supervisor tools"
 
+# bd-live-five-project-split-qwxvt: the plan must carry the run's project
+# everywhere it names one; the old literal e2e-live-five must not survive.
+plan_out="$(HOME="$TMP/home" XDG_CONFIG_HOME="$TMP/xdg/config" XDG_DATA_HOME="$TMP/xdg/data" \
+    XDG_STATE_HOME="$TMP/xdg/state" XDG_RUNTIME_DIR="$TMP/xdg/run" \
+    E2E_DRY_SHIM_LOG="$TMP/shims.log" PATH="$TMP/bin:$PATH" \
+    FLYWHEEL_LIVE_PROJECT="e2e-live-x" FLYWHEEL_LIVE_SESSION="dry-x-session" \
+    bash "$ROOT/scripts/e2e-live-five.sh" --dry-run 2>&1)" \
+    || fail "the project dry run must exit 0: $plan_out"
+for needle in "arrive e2e-live-x" "spawn e2e-live-x" "swarm status e2e-live-x"; do
+    case "$plan_out" in
+        *"$needle"*) ;;
+        *) fail "the plan must name the run project in '$needle': $plan_out" ;;
+    esac
+done
+for verb in "arrive" "spawn" "swarm status"; do
+    case "$plan_out" in
+        *"$verb e2e-live-five"*) fail "the plan still names the old literal project in $verb: $plan_out" ;;
+    esac
+done
+pass "the dry run names the run project in arrive, spawn and status, never the old literal"
+
 guard_witness
 
 

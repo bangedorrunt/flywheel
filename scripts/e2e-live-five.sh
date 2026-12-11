@@ -199,6 +199,9 @@ env:      FLYWHEEL_LIVE_E2E=1
           FLYWHEEL_LIVE_AS=$AS
           TORON_BIN=${TORON_BIN:-<resolve at run time>}
           FLYWHEEL_ROOT=<fresh temp dir, removed on exit>
+provision: arrive $PROJECT --captain <pin> --as <pin> --skip-preflight
+           spawn $PROJECT --oc 1 --model ${FLYWHEEL_LIVE_MODEL:-<resolve at run time>} --escape --yes --retire-orphans
+           swarm status $PROJECT --json
 tests:    (from a clean export of the sha: $CARGO_BIN test --test <file> -- --ignored --nocapture)
 EOF
     for t in "${TESTS[@]}"; do
@@ -227,8 +230,7 @@ run_guard_init || die "cannot create the run root"
 LIVE_WORKSPACE="$(mktemp -d "${TMPDIR:-/tmp}/e2e-live-five-ws.XXXXXX")" || die "cannot create the temp workspace root"
 LIVE_WORKSPACE="$(cd "$LIVE_WORKSPACE" && pwd -P)"
 export FLYWHEEL_ROOT="$LIVE_WORKSPACE"
-mkdir -p "$LIVE_WORKSPACE/$PROJECT" "$LIVE_WORKSPACE/$PROJECT-events" "$LIVE_WORKSPACE/$PROJECT-matrix" \
-    "$LIVE_WORKSPACE/e2e-live-five"
+mkdir -p "$LIVE_WORKSPACE/$PROJECT" "$LIVE_WORKSPACE/$PROJECT-events" "$LIVE_WORKSPACE/$PROJECT-matrix"
 # bd-833ya: spawn installs a per-project doorbell supervisor. Retiring the
 # seats alone leaves the project registered, and the next stack install boots
 # that supervisor back up. Drop both the registration and the unit.
@@ -401,22 +403,22 @@ export TORON_BIN
 # alias is absent, the first spawned seat becomes captain and swarm status
 # filters it out, so the guard leg cannot read its target's idle state.
 CAPTAIN_PIN="${AGENT_NAME:-$PIN}"
-"$FLYWHEEL_BIN" arrive e2e-live-five --captain "$CAPTAIN_PIN" --as "$CAPTAIN_PIN" --skip-preflight >/dev/null 2>&1 \
+"$FLYWHEEL_BIN" arrive "$PROJECT" --captain "$CAPTAIN_PIN" --as "$CAPTAIN_PIN" --skip-preflight >/dev/null 2>&1 \
     || die "flywheel arrive could not pin the throwaway captain"
 
 # bd-oo7zi: both live legs use a REAL opencode harness pane. The guard leg
 # clears its typed line on exit and the wake leg uses a short marker, so they
 # cannot contaminate each other. No pi, grok or antigravity seat is spawned.
-spawn_out="$("$FLYWHEEL_BIN" spawn e2e-live-five --oc 1 --model "$FLYWHEEL_LIVE_MODEL" --escape --yes --retire-orphans 2>&1)" \
+spawn_out="$("$FLYWHEEL_BIN" spawn "$PROJECT" --oc 1 --model "$FLYWHEEL_LIVE_MODEL" --escape --yes --retire-orphans 2>&1)" \
     || die "flywheel spawn failed: $spawn_out"
 # Read pins and panes from the spawn receipt, not swarm status: once kill
 # clears the captain alias, the first spawned seat (opencode) is the captain
 # and seat_rows filters it out. The receipt names every seat it created.
-seated="$(SPAWN_OUT="$spawn_out" "$PYTHON_BIN" - <<'PY'
+seated="$(SPAWN_OUT="$spawn_out" PROJECT="$PROJECT" "$PYTHON_BIN" - <<'PY'
 import os, re
 text = os.environ["SPAWN_OUT"]
 pins = {}
-for m in re.finditer(r"state=Settled subject=flywheel-e2e-live-five-(\S+) \(pin=([^)]+)\)", text):
+for m in re.finditer(rf"state=Settled subject=flywheel-{re.escape(os.environ['PROJECT'])}-(\S+) \(pin=([^)]+)\)", text):
     pins[m.group(1)] = m.group(2)
 blocks = {}
 for m in re.finditer(r"^\s+(\S+) \(block:([^)]+)\)", text, re.M):
@@ -438,7 +440,7 @@ SPAWNED_SESSION="$(printf '%s\n' "$spawn_out" | sed -nE 's/.*(session:[^ ]+) cre
 # refuses "not at a prompt". Poll ITS status until it is idle (up to 2 min).
 SPAWNED_STATE=""
 for _ready in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24; do
-    SPAWNED_STATE="$(STATUS_JSON="$("$FLYWHEEL_BIN" swarm status e2e-live-five --json 2>/dev/null)" STATUS_PIN="$SPAWNED_PIN" "$PYTHON_BIN" - <<'PY'
+    SPAWNED_STATE="$(STATUS_JSON="$("$FLYWHEEL_BIN" swarm status "$PROJECT" --json 2>/dev/null)" STATUS_PIN="$SPAWNED_PIN" "$PYTHON_BIN" - <<'PY'
 import json, os
 try:
     doc = json.loads(os.environ["STATUS_JSON"])
