@@ -58,10 +58,14 @@ if command -v lsof >/dev/null 2>&1; then
     done < <(lsof -a -d cwd -Fpn 2>/dev/null || true)
 fi
 
-# A test sandbox puts deny shims first on PATH; probing them trips the
-# harness Drop assertion, and `rex ls` would reach the host server.
-if [ "${FLYWHEEL_TEST_SANDBOX:-}" != 1 ]; then
-    if command -v launchctl >/dev/null 2>&1; then
+# A test sandbox marks its deny shims: FLYWHEEL_LAUNCHCTL=off skips the unit
+# probe, and a path names the fake a witness wants read. Never the deny shim.
+if [ "${FLYWHEEL_LAUNCHCTL:-}" != off ]; then
+    if [ -n "${FLYWHEEL_LAUNCHCTL:-}" ]; then
+        while IFS= read -r line; do
+            if mentions "$line"; then note "launchd: $line"; fi
+        done < <("$FLYWHEEL_LAUNCHCTL" list 2>/dev/null || true)
+    elif command -v launchctl >/dev/null 2>&1; then
         while IFS= read -r line; do
             if mentions "$line"; then note "launchd: $line"; fi
         done < <(launchctl list 2>/dev/null || true)
@@ -70,12 +74,13 @@ if [ "${FLYWHEEL_TEST_SANDBOX:-}" != 1 ]; then
             if mentions "$line"; then note "systemd: $line"; fi
         done < <(systemctl --user list-units --all --no-legend 2>/dev/null || true)
     fi
+fi
 
-    if command -v rex >/dev/null 2>&1; then
-        while IFS= read -r line; do
-            if mentions "$line"; then note "rex session: $line"; fi
-        done < <(rex ls 2>/dev/null || true)
-    fi
+# `rex ls` would reach the host server from a sandbox.
+if [ "${FLYWHEEL_TEST_SANDBOX:-}" != 1 ] && command -v rex >/dev/null 2>&1; then
+    while IFS= read -r line; do
+        if mentions "$line"; then note "rex session: $line"; fi
+    done < <(rex ls 2>/dev/null || true)
 fi
 
 [ "$found" -eq 0 ]

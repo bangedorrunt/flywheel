@@ -120,6 +120,7 @@ impl TestSandbox {
             .env("TORON_DATA_DIR", self.root().join("toron"))
             .env("TORON_MCP_DATA_DIR", self.root().join("toron"))
             .env("FLYWHEEL_TEST_SANDBOX", "1")
+            .env("FLYWHEEL_LAUNCHCTL", "off")
             .env("FLYWHEEL_SOURCE", self.root().join("src"))
             .env("CARGO_INSTALL_ROOT", self.root().join("cargo"));
         cmd
@@ -144,6 +145,7 @@ impl TestSandbox {
         set("TORON_DATA_DIR", self.root().join("toron").into());
         set("TORON_MCP_DATA_DIR", self.root().join("toron").into());
         set("FLYWHEEL_TEST_SANDBOX", "1".into());
+        set("FLYWHEEL_LAUNCHCTL", "off".into());
         for key in SCRUBBED {
             saved.push(((*key).to_string(), std::env::var_os(key)));
             unsafe { std::env::remove_var(key) };

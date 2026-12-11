@@ -120,6 +120,7 @@ printf '<plist/>\n' >"$TMP/home/Library/LaunchAgents/dev.flywheel.doorbell.e2e-l
 self_out="$(HOME="$TMP/home" XDG_CONFIG_HOME="$TMP/xdg/config" XDG_DATA_HOME="$TMP/xdg/data" \
     XDG_STATE_HOME="$TMP/xdg/state" XDG_RUNTIME_DIR="$TMP/xdg/run" \
     E2E_DRY_SHIM_LOG="$TMP/shims.log" PATH="$TMP/bin:$PATH" \
+    FLYWHEEL_LAUNCHCTL=off \
     FLYWHEEL_LIVE_E2E=1 FLYWHEEL_LIVE_SESSION="self-session" TORON_BIN="$TMP/bin/cargo" \
     bash "$ROOT/scripts/e2e-live-five.sh" --selftest 2>&1)" || fail "selftest must exit 0: $self_out"
 case "$self_out" in
@@ -150,6 +151,7 @@ chmod +x "$TMP/bin-survivor/launchctl"
 if surv_out="$(HOME="$TMP/home" XDG_CONFIG_HOME="$TMP/xdg/config" XDG_DATA_HOME="$TMP/xdg/data" \
     XDG_STATE_HOME="$TMP/xdg/state" XDG_RUNTIME_DIR="$TMP/xdg/run" \
     E2E_DRY_SHIM_LOG="$TMP/shims.log" PATH="$TMP/bin-survivor:$TMP/bin:$PATH" \
+    FLYWHEEL_LAUNCHCTL="$TMP/bin-survivor/launchctl" \
     FLYWHEEL_LIVE_E2E=1 FLYWHEEL_LIVE_SESSION="self-session" TORON_BIN="$TMP/bin/cargo" \
     bash "$ROOT/scripts/e2e-live-five.sh" --selftest 2>&1)"; then
     fail "a unit still loaded after teardown must fail the run: $surv_out"
