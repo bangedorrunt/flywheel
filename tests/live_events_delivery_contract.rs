@@ -81,6 +81,22 @@ fn e2e_live_five_runs_the_pump_and_restart_witness() {
     assert_runner_lists("tests/live_pump_and_restart.rs");
 }
 
+/// bd-llwf3: the gate runner must require every live check, so a skipped
+/// leg fails instead of passing silently.
+#[test]
+fn e2e_live_five_requires_all_live_checks() {
+    let runner = std::fs::read_to_string(format!("{}/scripts/e2e-live.sh", root()))
+        .expect("scripts/e2e-live.sh");
+    let five = runner
+        .find("--five)")
+        .expect("the runner must declare the --five branch");
+    let branch = &runner[five..];
+    assert!(
+        branch.contains("export FLYWHEEL_LIVE_REQUIRE_ALL=1"),
+        "the --five branch must export FLYWHEEL_LIVE_REQUIRE_ALL=1"
+    );
+}
+
 #[test]
 fn live_comms_matrix_is_gated_and_every_test_is_ignored() {
     assert_gated_and_ignored("tests/live_comms_matrix.rs");

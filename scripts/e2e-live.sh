@@ -55,6 +55,8 @@ while [ $# -gt 0 ]; do
       # bd-flp02: a driven run carries its own id in the project, session and
       # temp root; an explicit FLYWHEEL_LIVE_PROJECT still wins.
       export FLYWHEEL_LIVE_PROJECT="${FLYWHEEL_LIVE_PROJECT:-e2e-live-$FLYWHEEL_RUN_ID}"
+      # bd-llwf3: under the gate a skipped live check fails, never passes.
+      export FLYWHEEL_LIVE_REQUIRE_ALL=1
       dry=0
       for arg in "${@:2}"; do [ "$arg" = --dry-run ] && dry=1; done
       mkdir -p "$FLYWHEEL_RUN_ROOT" || { echo "e2e-live: cannot create $FLYWHEEL_RUN_ROOT" >&2; exit 2; }

@@ -1611,6 +1611,28 @@ struct MatrixDeliveryReceipt {
     cursor: Option<String>,
 }
 
+/// bd-llwf3: the gate (`scripts/e2e-live.sh --five`) sets this to `1`.
+/// Under it a skipped check fails the gate instead of passing silently;
+/// outside it the loud skip stays.
+fn live_require_all_value(value: Option<&str>) -> bool {
+    value == Some("1")
+}
+
+fn live_require_all() -> bool {
+    live_require_all_value(std::env::var("FLYWHEEL_LIVE_REQUIRE_ALL").ok().as_deref())
+}
+
+fn skip_decision(reason: &str, require_all: bool) {
+    if require_all {
+        panic!("{reason}");
+    }
+    eprintln!("skipped: {reason}");
+}
+
+fn skip_or_fail(reason: &str) {
+    skip_decision(reason, live_require_all());
+}
+
 fn opencode_plugin_kind(env: &MatrixEnv) -> Option<String> {
     let out = Command::new(&env.flywheel_bin)
         .args(["__events-harness-specs", "--json"])
@@ -1725,7 +1747,7 @@ struct S3Delivery {
 fn s3_crew_to_crew_mail(world: &MatrixWorld) -> Option<S3Delivery> {
     let env = &world.env;
     let Some(plugin_kind) = opencode_plugin_kind(env) else {
-        eprintln!("S3 skipped: opencode is not plugin-switched in this fleet");
+        skip_or_fail("S3 skipped: opencode is not plugin-switched in this fleet");
         return None;
     };
     let seat_dir = env
@@ -1798,7 +1820,7 @@ fn s3_kill_leg(world: &MatrixWorld, delivery: Option<&S3Delivery>) {
         return;
     };
     let Some(pid) = delivery.pid else {
-        eprintln!("S3 kill leg skipped: delivery receipt carries no client pid");
+        skip_or_fail("S3 kill leg skipped: delivery receipt carries no client pid");
         return;
     };
     let start = delivery.start;
@@ -2229,7 +2251,7 @@ fn cursor_covers(env: &MatrixEnv, pin: &str, event_id: &str) -> bool {
 fn s15_self_pull_never_redelivered(world: &MatrixWorld) {
     let env = &world.env;
     let Some(plugin_kind) = opencode_plugin_kind(env) else {
-        eprintln!("S15 skipped: opencode is not plugin-switched in this fleet");
+        skip_or_fail("S15 skipped: opencode is not plugin-switched in this fleet");
         return;
     };
     let seat_dir = crew_plugin_seat_dir(env, &world.crew_b_pin);
@@ -2289,7 +2311,7 @@ fn s15_self_pull_never_redelivered(world: &MatrixWorld) {
     }
 
     let Some(pid) = receipt.pid.filter(|&p| p > 0) else {
-        eprintln!("S15 kill leg skipped: delivery receipt carries no client pid");
+        skip_or_fail("S15 kill leg skipped: delivery receipt carries no client pid");
         return;
     };
     let status = Command::new("kill")
@@ -2467,7 +2489,7 @@ fn s16_urgent_preempts_held_wake(world: &MatrixWorld) {
 fn s17_reload_reads_bound_session(world: &MatrixWorld) {
     let env = &world.env;
     let Some(plugin_kind) = opencode_plugin_kind(env) else {
-        eprintln!("S17 skipped: opencode is not plugin-switched in this fleet");
+        skip_or_fail("S17 skipped: opencode is not plugin-switched in this fleet");
         return;
     };
     let seat_dir = crew_plugin_seat_dir(env, &world.crew_b_pin);
@@ -2861,14 +2883,43 @@ fn live_comms_matrix_s2_through_s10() {
 mod matrix_unit_tests {
     use super::{
         DeliveryRow, MatrixCollector, S17Verdict, find_journal_for_pin, find_seat_pane, live_model,
-        own_spawn_rows, parse_brief_id, pid_alive, read_delivery_rows, remove_supervisor_unit,
-        s17_verdict, seat_summaries, seats_all_idle, slice_rings_for_pin, swarm_rows,
-        wait_delivery_growth,
+        live_require_all_value, own_spawn_rows, parse_brief_id, pid_alive, read_delivery_rows,
+        remove_supervisor_unit, s17_verdict, seat_summaries, seats_all_idle, skip_decision,
+        slice_rings_for_pin, swarm_rows, wait_delivery_growth,
     };
     use std::time::Duration;
 
     const RING_ROW: &str = r#"{"actions":[{"Audit":{"detail":{"id":"evt-1"},"kind":"deferred_ack_expired"}},{"Prompt":{"line":"[wake] hello","pin":"GrayBluff"}}],"executed":{"stage":"sweep"},"msg":{"rt_kind":"Sweep"}}"#;
     const OTHER_ROW: &str = r#"{"actions":[{"Prompt":{"line":"[wake] hello","pin":"OtherPin"}}],"executed":{"stage":"sweep"},"msg":{"rt_kind":"Sweep"}}"#;
+
+    /// bd-llwf3: only the exact gate value requires every check.
+    #[test]
+    fn require_all_reads_only_the_gate_value() {
+        assert!(live_require_all_value(Some("1")));
+        assert!(!live_require_all_value(Some("0")));
+        assert!(!live_require_all_value(Some("")));
+        assert!(!live_require_all_value(Some("true")));
+        assert!(!live_require_all_value(None));
+    }
+
+    /// bd-llwf3: under REQUIRE_ALL a skip is a failure with the same reason.
+    #[test]
+    #[should_panic(expected = "S3 skipped: opencode is not plugin-switched in this fleet")]
+    fn a_required_skip_panics_with_its_reason() {
+        skip_decision(
+            "S3 skipped: opencode is not plugin-switched in this fleet",
+            true,
+        );
+    }
+
+    /// bd-llwf3: outside the gate the loud skip stays a print, not a panic.
+    #[test]
+    fn an_unrequired_skip_only_prints() {
+        skip_decision(
+            "S3 skipped: opencode is not plugin-switched in this fleet",
+            false,
+        );
+    }
 
     #[test]
     fn brief_id_parses_from_prompt_output() {
