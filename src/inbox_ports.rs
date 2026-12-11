@@ -779,6 +779,9 @@ pub(crate) fn ring_wake(
             crate::harness_api::RouteTaken::Api | crate::harness_api::RouteTaken::Inject => {
                 RingDone::Typed
             }
+            crate::harness_api::RouteTaken::Deferred => {
+                RingDone::Deferred("api wake did not start a turn")
+            }
             crate::harness_api::RouteTaken::NoDoor => RingDone::Deferred("api wake had no door"),
         });
     }

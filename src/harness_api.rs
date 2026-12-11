@@ -8,6 +8,7 @@
 
 #[cfg(test)]
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 /// How urgent a wake is: normal queues behind the current turn, urgent steers it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -53,6 +54,36 @@ pub struct PromptCall {
     pub msg_id: String,
 }
 
+/// The session's busy/idle timestamps. A turn in flight has `busy` newer than
+/// the last `idle`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SessionState {
+    pub busy: Option<u64>,
+    pub idle: Option<u64>,
+}
+
+impl SessionState {
+    fn idle(self) -> bool {
+        match (self.busy, self.idle) {
+            (None, _) => true,
+            (Some(busy), Some(idle)) => busy <= idle,
+            (Some(_), None) => false,
+        }
+    }
+
+    fn started_since(self, before: Self) -> bool {
+        match (before.busy, self.busy) {
+            (None, Some(_)) => true,
+            (Some(before), Some(after)) => after > before,
+            _ => false,
+        }
+    }
+}
+
+/// How long the API door waits for the seat to start a turn. A POST's 2xx is
+/// only an admission; the turn is the delivery.
+const TURN_CONFIRM_TIMEOUT: Duration = Duration::from_secs(3);
+
 /// The single transport port. Real = HTTP to the discovered service; fake = tests.
 pub trait HarnessApi: Send + Sync {
     fn prompt(
@@ -62,14 +93,34 @@ pub trait HarnessApi: Send + Sync {
         delivery: Delivery,
         msg_id: &str,
     ) -> anyhow::Result<()>;
+
+    /// The session's timestamps, for choosing a delivery and confirming a turn.
+    /// A transport with no status door (agy) errors; the caller skips the check.
+    fn state(&self, session: &str) -> anyhow::Result<SessionState>;
+
+    /// Whether the session started a turn after `before`, bounded.
+    fn turn_started(&self, session: &str, before: SessionState) -> bool;
 }
 
 /// In-memory transport for tests. Records calls; can be told to fail.
 #[cfg(test)]
-#[derive(Default)]
 pub struct FakeApi {
     calls: Arc<Mutex<Vec<PromptCall>>>,
     fail: Arc<Mutex<bool>>,
+    starts_turn: Arc<Mutex<bool>>,
+    busy: Arc<Mutex<bool>>,
+}
+
+#[cfg(test)]
+impl Default for FakeApi {
+    fn default() -> Self {
+        Self {
+            calls: Arc::default(),
+            fail: Arc::default(),
+            starts_turn: Arc::new(Mutex::new(true)),
+            busy: Arc::default(),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -80,6 +131,16 @@ impl FakeApi {
 
     pub fn fail_with(&self) {
         *self.fail.lock().expect("fail lock") = true;
+    }
+
+    /// The fake admits the POST with a 2xx and never runs a turn.
+    pub fn accept_without_turn(&self) {
+        *self.starts_turn.lock().expect("turn lock") = false;
+    }
+
+    /// The fake session already has a turn in flight.
+    pub fn mark_busy(&self) {
+        *self.busy.lock().expect("busy lock") = true;
     }
 }
 
@@ -102,6 +163,23 @@ impl HarnessApi for FakeApi {
             msg_id: msg_id.to_string(),
         });
         Ok(())
+    }
+
+    fn state(&self, _session: &str) -> anyhow::Result<SessionState> {
+        if *self.busy.lock().expect("busy lock") {
+            return Ok(SessionState {
+                busy: Some(2),
+                idle: Some(1),
+            });
+        }
+        Ok(SessionState {
+            busy: None,
+            idle: Some(1),
+        })
+    }
+
+    fn turn_started(&self, _session: &str, _before: SessionState) -> bool {
+        *self.starts_turn.lock().expect("turn lock")
     }
 }
 
@@ -171,6 +249,52 @@ impl HarnessApi for CliApi {
         }
         Ok(())
     }
+
+    fn state(&self, session: &str) -> anyhow::Result<SessionState> {
+        if session.starts_with("agy:") {
+            anyhow::bail!("antigravity has no session status door");
+        }
+        let mut cmd = std::process::Command::new("opencode");
+        if let Ok(server) = std::env::var("FLYWHEEL_OPENCODE_API_URL")
+            && !server.trim().is_empty()
+        {
+            cmd.args(["--server", server.trim()]);
+        }
+        let out = cmd
+            .args(["api", "GET", &format!("/api/session/{session}")])
+            .output()
+            .map_err(|e| anyhow::anyhow!("cannot run `opencode api`: {e}"))?;
+        if !out.status.success() {
+            anyhow::bail!(
+                "opencode api status failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+        }
+        let value: serde_json::Value = serde_json::from_slice(&out.stdout)
+            .map_err(|e| anyhow::anyhow!("opencode api status is not JSON: {e}"))?;
+        let time = value
+            .pointer("/data/time")
+            .ok_or_else(|| anyhow::anyhow!("opencode api status has no data.time"))?;
+        Ok(SessionState {
+            busy: time.get("busy").and_then(serde_json::Value::as_u64),
+            idle: time.get("idle").and_then(serde_json::Value::as_u64),
+        })
+    }
+
+    fn turn_started(&self, session: &str, before: SessionState) -> bool {
+        let deadline = Instant::now() + TURN_CONFIRM_TIMEOUT;
+        loop {
+            if let Ok(after) = self.state(session)
+                && after.started_since(before)
+            {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    }
 }
 
 /// Dispatch a wake whose route is already decided, using the real transport
@@ -207,6 +331,7 @@ pub fn dispatch(
 fn route_taken_tag(taken: RouteTaken) -> &'static str {
     match taken {
         RouteTaken::Api => "api",
+        RouteTaken::Deferred => "deferred (api admitted, no turn)",
         RouteTaken::Inject => "inject (api failed)",
         RouteTaken::NoDoor => "no-door",
     }
@@ -219,6 +344,14 @@ fn api_unavailable() -> impl HarnessApi {
     impl HarnessApi for Down {
         fn prompt(&self, _s: &str, _t: &str, _d: Delivery, _m: &str) -> anyhow::Result<()> {
             anyhow::bail!("no api route")
+        }
+
+        fn state(&self, _s: &str) -> anyhow::Result<SessionState> {
+            anyhow::bail!("no api route")
+        }
+
+        fn turn_started(&self, _s: &str, _b: SessionState) -> bool {
+            false
         }
     }
     Down
@@ -236,6 +369,8 @@ fn route_tag(route: &crate::harness_caps::WakeRoute) -> &'static str {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RouteTaken {
     Api,
+    /// The API admitted the POST but no turn started; the doorbell owns it.
+    Deferred,
     Inject,
     NoDoor,
 }
@@ -254,13 +389,25 @@ pub fn deliver(
 ) -> anyhow::Result<RouteTaken> {
     match route {
         crate::harness_caps::WakeRoute::Api { session } => {
-            let delivery = if urgent {
+            let before = api.state(session).ok();
+            let idle = before.is_some_and(SessionState::idle);
+            // A queued prompt on an idle seat waits for a turn that never
+            // comes; steer it so the POST starts the turn now.
+            let delivery = if urgent || idle {
                 Delivery::Steer
             } else {
                 Delivery::Queue
             };
             match api.prompt(session, text, delivery, id) {
-                Ok(()) => Ok(RouteTaken::Api),
+                Ok(()) => {
+                    if let Some(before) = before
+                        && before.idle()
+                        && !api.turn_started(session, before)
+                    {
+                        return Ok(RouteTaken::Deferred);
+                    }
+                    Ok(RouteTaken::Api)
+                }
                 Err(_) => {
                     inject()?;
                     Ok(RouteTaken::Inject)
@@ -311,6 +458,48 @@ mod tests {
         assert!(!typed, "an API wake must never type into the pane");
         assert_eq!(api.calls().len(), 1);
         assert_eq!(api.calls()[0].delivery, Delivery::Steer);
+    }
+
+    /// bd-wake-lost-idle-seat-n5ijh: a 2xx that never runs a turn is not a
+    /// delivery. The door reports Deferred and leaves the pane to the doorbell.
+    #[test]
+    fn an_api_that_accepts_and_never_runs_is_deferred() {
+        let api = FakeApi::default();
+        api.accept_without_turn();
+        let route = WakeRoute::Api {
+            session: "ses-abc".into(),
+        };
+        let mut typed = false;
+        let taken = deliver(&api, &route, "wake", "msg_1", false, || {
+            typed = true;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(taken, RouteTaken::Deferred);
+        assert!(
+            !typed,
+            "a deferred wake belongs to the doorbell, not the pane"
+        );
+        assert_eq!(api.calls().len(), 1);
+        assert_eq!(
+            api.calls()[0].delivery,
+            Delivery::Steer,
+            "an idle seat must steer so the POST starts a turn"
+        );
+    }
+
+    /// A busy seat has a turn to queue behind; the queue is the delivery and
+    /// the door does not wait for the current turn to end.
+    #[test]
+    fn a_busy_seat_queues_without_waiting_for_a_turn() {
+        let api = FakeApi::default();
+        api.mark_busy();
+        let route = WakeRoute::Api {
+            session: "ses-busy".into(),
+        };
+        let taken = deliver(&api, &route, "wake", "msg_2", false, || Ok(())).unwrap();
+        assert_eq!(taken, RouteTaken::Api);
+        assert_eq!(api.calls()[0].delivery, Delivery::Queue);
     }
 
     #[test]
