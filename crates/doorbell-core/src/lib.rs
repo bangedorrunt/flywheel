@@ -3253,6 +3253,153 @@ mod tests {
         );
     }
 
+    /// S3 live matrix, kill leg: the plugin delivered the first mail and then
+    /// died; the next mail arrives through the inbox fetch. At the ack bound
+    /// the fold asks for a fresh cursor and rings once when the mail is unread.
+    #[test]
+    fn s3_fallback_rings_once_after_the_ack_bound() {
+        let mut model = DoorbellModel {
+            project: "flywheel".into(),
+            ..Default::default()
+        };
+        model.statuses.insert("BlueRidge".into(), "working".into());
+        model.events_door_pins.insert("BlueRidge".into());
+        let created_us = 1_700_000_000_000_000i64;
+        let row = serde_json::json!({
+            "id": "msg-s3-2",
+            "created_ts_us": created_us,
+            "subject": "matrix-s3-2",
+            "importance": "normal",
+            "tags": [
+                ["toron-kind", "mail-delivered"],
+                ["from", "CrewA"],
+                ["mid", "msg-s3-2"],
+            ],
+        });
+        let (queued, arrival) = tick(
+            &model,
+            &DoorbellMsg::InboxRows {
+                rows: vec![row],
+                pin: "BlueRidge".into(),
+            },
+        );
+        assert!(
+            arrival
+                .iter()
+                .all(|a| !matches!(a, DoorbellAction::Prompt { .. })),
+            "the fallback stays silent during the ack window: {arrival:?}"
+        );
+        assert!(
+            queued
+                .queues
+                .get("BlueRidge")
+                .is_some_and(|queue| queue.iter().any(|w| w.created_us == Some(created_us))),
+            "the unacked mail is queued: {queued:?}"
+        );
+        let past = created_us as u64 + EVENTS_ACK_BOUND_US + 1;
+        let (parked, sweep) = tick(&queued, &DoorbellMsg::Sweep { now_us: past });
+        assert!(
+            sweep.iter().any(
+                |a| matches!(a, DoorbellAction::ReadToronCursor { pin } if pin == "BlueRidge")
+            ),
+            "past the ack bound the fold asks for a fresh cursor: {sweep:?}"
+        );
+        let (_, actions) = tick(
+            &parked,
+            &DoorbellMsg::ToronCursor {
+                pin: "BlueRidge".into(),
+                cursor_us: Some(0),
+                cursor_ids: Vec::new(),
+                read_at_secs: past / 1_000_000,
+            },
+        );
+        let prompts: Vec<_> = actions
+            .iter()
+            .filter(|a| matches!(a, DoorbellAction::Prompt { .. }))
+            .collect();
+        assert_eq!(prompts.len(), 1, "one fallback ring: {actions:?}");
+        assert!(
+            actions.iter().any(
+                |a| matches!(a, DoorbellAction::Audit { kind, .. } if kind == "events-ack-timeout")
+            ),
+            "the fallback ring is audited: {actions:?}"
+        );
+    }
+
+    /// bd-s3-fallback-no-ring-nelgv: the S3 live log — the plugin delivered
+    /// the first mail (reader cursor covers it), then its client died; a new
+    /// mail lands through the inbox fetch and must ring the doorbell once
+    /// after EVENTS_ACK_BOUND_US. The fold, not the pane, decides the ring.
+    #[test]
+    fn s3_killed_plugin_falls_back_to_one_ring() {
+        let npub = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
+        let mut index = SelfIndex::default();
+        index.insert_pin("BlueRidge".into(), Some(npub.into()));
+        let first_us = 1_700_000_000_000_000i64;
+        let second_us = first_us + 60_000_000;
+        let mut model = DoorbellModel {
+            index,
+            project: "flywheel".into(),
+            statuses: [("BlueRidge".into(), "working".into())].into(),
+            ..Default::default()
+        };
+        model.events_door_pins.insert("BlueRidge".into());
+        model.toron_cursor.insert(
+            "BlueRidge".into(),
+            ToronRead {
+                cursor_us: Some(first_us + 1),
+                cursor_ids: vec!["mail-1".into()],
+                read_at_secs: (first_us / 1_000_000) as u64,
+            },
+        );
+        let row = serde_json::json!({
+            "id": "mail-2",
+            "subject": "matrix-s3-2",
+            "created_ts_us": second_us,
+            "importance": "normal",
+            "tags": [["toron-kind", "mail-delivered"], ["mid", "mail-2"]],
+        });
+        let (queued, arrival) = tick(
+            &model,
+            &DoorbellMsg::InboxRows {
+                rows: vec![row],
+                pin: "BlueRidge".into(),
+            },
+        );
+        assert!(
+            arrival
+                .iter()
+                .all(|a| !matches!(a, DoorbellAction::Prompt { .. })),
+            "the plugin-death mail stays silent during the ack window: {arrival:?}"
+        );
+        let now_us = second_us as u64 + EVENTS_ACK_BOUND_US + 1;
+        let (parked, sweep) = tick(&queued, &DoorbellMsg::Sweep { now_us });
+        assert!(
+            sweep.iter().any(
+                |a| matches!(a, DoorbellAction::ReadToronCursor { pin } if pin == "BlueRidge")
+            ),
+            "past the ack bound the fallback asks for a fresh cursor: {sweep:?}"
+        );
+        let (_, actions) = tick(
+            &parked,
+            &DoorbellMsg::ToronCursor {
+                pin: "BlueRidge".into(),
+                cursor_us: Some(first_us + 1),
+                cursor_ids: vec!["mail-1".into()],
+                read_at_secs: now_us / 1_000_000,
+            },
+        );
+        let prompts: Vec<_> = actions
+            .iter()
+            .filter(|a| matches!(a, DoorbellAction::Prompt { pin, .. } if pin == "BlueRidge"))
+            .collect();
+        assert_eq!(
+            prompts.len(),
+            1,
+            "the killed plugin mail rings once: {actions:?}"
+        );
+    }
+
     /// bd-yc6jf: ONE message log. A mail watch with no usable toron read
     /// parks the ring and asks toron exactly once per burst; the answered
     /// read then decides by max(host cursor, toron cursor): covered mail

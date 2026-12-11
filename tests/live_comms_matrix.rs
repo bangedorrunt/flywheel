@@ -1778,7 +1778,18 @@ fn s3_crew_to_crew_mail(world: &MatrixWorld) -> Option<S3Delivery> {
     })
 }
 
-/// S3 kill leg: kill the plugin client, mail again, and the doorbell fallback
+/// Resume a paused client on every exit path, including a panic.
+struct Paused(u64);
+
+impl Drop for Paused {
+    fn drop(&mut self) {
+        let _ = Command::new("kill")
+            .args(["-CONT", &self.0.to_string()])
+            .status();
+    }
+}
+
+/// S3 kill leg: pause the plugin client, mail again, and the doorbell fallback
 /// rings exactly once. Needs the delivery above; the collector blocks it when
 /// that failed.
 fn s3_kill_leg(world: &MatrixWorld, delivery: Option<&S3Delivery>) {
@@ -1791,11 +1802,17 @@ fn s3_kill_leg(world: &MatrixWorld, delivery: Option<&S3Delivery>) {
         return;
     };
     let start = delivery.start;
+    // Pause the seat instead of killing it: the load-marker pid is the
+    // opencode process (the plugin runs in-process), so SIGKILL takes the pane
+    // and the fallback has nothing to ring. A stopped seat cannot deliver the
+    // mail; its pane stays live for the doorbell to ring. The guard resumes it
+    // on every exit path.
     let status = Command::new("kill")
-        .args(["-KILL", &pid.to_string()])
+        .args(["-STOP", &pid.to_string()])
         .status()
-        .expect("kill the plugin client");
-    assert!(status.success(), "S3: kill -KILL {pid} failed");
+        .expect("pause the plugin client");
+    assert!(status.success(), "S3: kill -STOP {pid} failed");
+    let _paused = Paused(pid);
 
     let marker2 = format!("{}-2", delivery.marker);
     run_ok(
@@ -1813,7 +1830,7 @@ fn s3_kill_leg(world: &MatrixWorld, delivery: Option<&S3Delivery>) {
             "--body",
             &marker2,
         ]),
-        "flywheel mail send crew A -> crew B after kill",
+        "flywheel mail send crew A -> crew B after pause",
     );
     let deadline = Instant::now() + Duration::from_micros(EVENTS_ACK_BOUND_US) + SWEEP_MARGIN;
     loop {
