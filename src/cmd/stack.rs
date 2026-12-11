@@ -200,6 +200,80 @@ fn stale_host_pids(health: &Value, installed_hash: &str) -> Vec<u64> {
     stale_host_pids_with_stamp(health, installed_hash, None)
 }
 
+/// A dispatcher started before the installed binary was written runs old
+/// bytes, even when `/health` has no host row for it.
+fn pre_binary_processes(processes: &[(u64, u64, String)], binary_mtime: u64) -> Vec<u64> {
+    processes
+        .iter()
+        .filter(|(pid, started, command)| {
+            *pid > 1 && *started < binary_mtime && is_dispatch_command(command)
+        })
+        .map(|(pid, _, _)| *pid)
+        .collect()
+}
+
+fn is_dispatch_command(command: &str) -> bool {
+    let tokens: Vec<&str> = command.split_whitespace().collect();
+    tokens
+        .windows(2)
+        .any(|pair| pair[0].ends_with("flywheel") && pair[1] == "__doorbell")
+        || tokens
+            .windows(2)
+            .any(|pair| pair[0] == "doorbell" && pair[1] == "own")
+}
+
+/// One `ps -axo pid=,lstart=,command=` row: pid, start epoch, command.
+fn parse_dispatcher_row(line: &str) -> Option<(u64, u64, String)> {
+    let mut fields = line.split_whitespace();
+    let pid = fields.next()?.parse::<u64>().ok()?;
+    let dow = fields.next()?;
+    let mon = fields.next()?;
+    let day = fields.next()?;
+    let time = fields.next()?;
+    let year = fields.next()?;
+    let command = fields.collect::<Vec<_>>().join(" ");
+    if command.is_empty() {
+        return None;
+    }
+    let stamp = format!("{dow} {mon} {day:0>2} {time} {year}");
+    let naive = chrono::NaiveDateTime::parse_from_str(&stamp, "%a %b %d %H:%M:%S %Y").ok()?;
+    use chrono::TimeZone;
+    let started = chrono::Local.from_local_datetime(&naive).single()?;
+    Some((pid, started.timestamp() as u64, command))
+}
+
+fn running_dispatchers() -> Vec<(u64, u64, String)> {
+    let out = Command::new("ps")
+        .args(["-axo", "pid=,lstart=,command="])
+        .output();
+    let Ok(out) = out else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(parse_dispatcher_row)
+        .collect()
+}
+
+fn stop_pre_binary_dispatchers() {
+    let Some(path) = find_bin("flywheel") else {
+        return;
+    };
+    let Some((mtime, _)) = crate::doorbell::binary_identity(&path) else {
+        return;
+    };
+    for pid in pre_binary_processes(&running_dispatchers(), mtime) {
+        if pid == u64::from(std::process::id()) || !is_live_pid(pid) {
+            continue;
+        }
+        println!("stopping pre-binary dispatcher pid {pid}");
+        let _ = Command::new("kill").arg(pid.to_string()).status();
+    }
+}
+
 fn is_live_pid(pid: u64) -> bool {
     Command::new("kill")
         .args(["-0", &pid.to_string()])
@@ -481,7 +555,7 @@ fn stack_status(cfg: &Config, json_output: bool, check: bool) -> Result<()> {
         && health_version != installed_doorbell_version;
     let flywheel_version_skew = !installed_flywheel_version.is_empty()
         && installed_flywheel_version != env!("CARGO_PKG_VERSION");
-    let stale_pids: Vec<u64> = health
+    let mut stale_pids: Vec<u64> = health
         .as_ref()
         .zip(installed_hash.as_deref())
         .map(|(health, hash)| {
@@ -491,6 +565,13 @@ fn stack_status(cfg: &Config, json_output: bool, check: bool) -> Result<()> {
                 .collect()
         })
         .unwrap_or_default();
+    if let Some((mtime, _)) = installed_stamp {
+        for pid in pre_binary_processes(&running_dispatchers(), mtime) {
+            if is_live_pid(pid) && !stale_pids.contains(&pid) {
+                stale_pids.push(pid);
+            }
+        }
+    }
     let (toron, toron_error) = toron_status();
     // bd-rrlo2: report events-door seats without a token file. Display
     // only: a missing token degrades a seat to the doorbell fallback, it
@@ -764,6 +845,9 @@ fn stack_install(
     if !status.success() {
         bail!("stack install failed");
     }
+    if !dry_run {
+        stop_pre_binary_dispatchers();
+    }
     // A fleet-wide binary change is a digest fact: every other pane is now
     // running different code than it booted with (bd-0uzrq.6).
     broadcast_install();
@@ -932,6 +1016,44 @@ mod tests {
             super::stale_host_pids_with_stamp(&health, "new", Some((200, 20))),
             vec![201]
         );
+    }
+
+    /// bd-stale-gen-by-build-5zv4n live rework: an identity-less dispatcher
+    /// still has a process start time; before the binary mtime means old code.
+    #[test]
+    fn a_dispatcher_started_before_the_binary_is_stale_without_a_host_row() {
+        let table = vec![
+            (
+                28693,
+                1_796_950_000,
+                "flywheel __doorbell --project flywheel --workspace session:old".to_string(),
+            ),
+            (
+                30000,
+                1_796_960_000,
+                "flywheel __doorbell --project flywheel --workspace session:new".to_string(),
+            ),
+            (40000, 1_796_950_000, "cargo build".to_string()),
+            (41000, 1_796_950_000, "flywheel doorbell own".to_string()),
+            (42000, 1_796_950_000, "vim src/__doorbell.rs".to_string()),
+        ];
+        assert_eq!(
+            super::pre_binary_processes(&table, 1_796_955_000),
+            vec![28693, 41000]
+        );
+    }
+
+    #[test]
+    fn ps_rows_parse_single_and_double_digit_days() {
+        let row = super::parse_dispatcher_row(
+            "28693 Fri Dec 11 14:10:00 2026 flywheel __doorbell --project flywheel",
+        )
+        .expect("row");
+        assert_eq!(row.0, 28693);
+        assert_eq!(row.2, "flywheel __doorbell --project flywheel");
+        let row = super::parse_dispatcher_row("7 Sat Dec  5 09:00:01 2026 flywheel doorbell own")
+            .expect("row");
+        assert_eq!(row.0, 7);
     }
 
     /// bd-rrlo2: tokenless reporting is a pin-set difference — a seat

@@ -184,6 +184,38 @@ binary_stamp() {
   stat -f '%m %z' "$1" 2>/dev/null || stat -c '%Y %s' "$1" 2>/dev/null
 }
 
+# Unix seconds for a pid's lstart (BSD date, then GNU).
+start_epoch() {
+  local s
+  s="$(ps -p "$1" -o lstart= 2>/dev/null | sed 's/^ *//;s/ *$//')"
+  [ -n "$s" ] || return 1
+  date -j -f '%a %b %e %T %Y' "$s" +%s 2>/dev/null \
+    || date -d "$s" +%s 2>/dev/null
+}
+
+# A dispatcher or owner started before the installed binary was written runs
+# old bytes, even when /health has no host row for it.
+recover_pre_binary_dispatchers() {
+  local bin mtime pid cmd start
+  bin="$(bin_dir)/flywheel"
+  [ -x "$bin" ] || return 0
+  mtime="$(binary_stamp "$bin" | awk '{print $1}')"
+  [ -n "$mtime" ] || return 0
+  ps -axo pid=,command= 2>/dev/null | while read -r pid cmd; do
+    case "$pid" in '' | *[!0-9]*) continue ;; esac
+    [ "$pid" -gt 1 ] || continue
+    case "$cmd" in
+      *"flywheel __doorbell"*) ;;
+      *"doorbell own"*) ;;
+      *) continue ;;
+    esac
+    start="$(start_epoch "$pid")" || continue
+    [ "$start" -lt "$mtime" ] || continue
+    echo "  stopping pre-binary dispatcher $pid ($cmd)"
+    kill "$pid" 2>/dev/null || true
+  done
+}
+
 stale_host_rows() {
   local health="$1"
   local hash="$2"
@@ -609,6 +641,7 @@ do_install() {
     # Keepalive needs a beat to bind and publish /health.
     sleep 2
     recover_stale_hosts
+    recover_pre_binary_dispatchers
     sleep 1
     if [ -n "$RESTART_FAILURES" ]; then
       echo "restart failures (doctor will decide): $RESTART_FAILURES" >&2

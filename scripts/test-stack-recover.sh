@@ -146,4 +146,37 @@ printf '%s\n' "$out" | grep -Fq "stopping stale host 4343" \
   || fail "case3: a hashless older stamp must be stopped: $out"
 pass "a pre-hash host is stale by its build stamp"
 
+# --- Case 4: an identity-less dispatcher started before the installed binary
+# is stale by its process start time, not by a /health row. ---
+cat >"$TMP/bin/ps" <<'SH'
+#!/usr/bin/env bash
+if [ "${1:-}" = "-axo" ]; then
+  echo "4343 flywheel __doorbell --project p"
+  exit 0
+fi
+if [ "${1:-}" = "-p" ]; then
+  echo "Thu Jan  1 00:00:01 1970"
+  exit 0
+fi
+exec /bin/ps "$@"
+SH
+chmod +x "$TMP/bin/ps"
+
+set +e
+out="$(
+  kill() {
+    echo "KILL $1"
+  }
+  . "$ROOT/scripts/stack.sh"
+  recover_pre_binary_dispatchers 2>&1
+)"
+rc=$?
+set -e
+[ "$rc" -eq 0 ] || fail "case4: expected rc 0, got $rc: $out"
+printf '%s\n' "$out" | grep -Fq "stopping pre-binary dispatcher 4343" \
+  || fail "case4: an old identity-less dispatcher must be stopped: $out"
+printf '%s\n' "$out" | grep -Fq "KILL 4343" \
+  || fail "case4: the old dispatcher must be killed: $out"
+pass "a pre-binary dispatcher is stale without a health row"
+
 echo "ok"
