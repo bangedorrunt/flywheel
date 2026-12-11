@@ -61,6 +61,10 @@ pub fn gate(
     Ok(line)
 }
 
+/// The peer-aware spawn prime, rendered at spawn into a fresh seat's box.
+/// Its scrolled tail is flywheel's own text, not the operator's.
+const PEER_PRIME_TEMPLATE: &str = include_str!("../integrations/peer-aware.md.tpl");
+
 /// The lines flywheel itself types into a seat's pane: the boot prime, the
 /// launch pointer, and the seat's identity prime. A box holding one of them is
 /// flywheel's own pending text, never the operator's.
@@ -76,13 +80,17 @@ fn own_text(project: &str, pane_id: &str, harness: &str) -> Vec<String> {
     if let Some(entry) = entry
         && let Some(pin) = entry.mail_identity.as_deref()
     {
-        // The head covers the peer-aware template too: it starts with the
-        // same sentence and diverges after it.
         ours.push(format!(
             "MODE crew. You are {}; your mail pin is {pin} (project {project}).",
             entry.name
         ));
         ours.push(crate::doorbell::identity_prime(&entry.name, pin, project));
+        ours.push(crate::peer_prompt_template(
+            PEER_PRIME_TEMPLATE,
+            &entry.name,
+            pin,
+            project,
+        ));
     }
     ours
 }
@@ -336,6 +344,44 @@ mod tests {
             "demo",
         )
         .expect("a visible window of our own prime is still ours");
+    }
+
+    /// Gate rerun on 90c4f748 (matrix S2/S18): a FRESH idle opencode seat's
+    /// box read as operator typing. Reproduced by capture: default spawn
+    /// (peer-aware on) types the long peer template, and the scrolled tail
+    /// left in the box is not a substring of the short identity prime or
+    /// its head sentence, so the guard refused the wake. The empty 2.5.1
+    /// box itself (no placeholder) classifies Empty — the prime is ours.
+    #[test]
+    fn a_scrolled_peer_prime_tail_is_not_operator_text() {
+        let _home = crate::config::test_state_home();
+        seed_seat("block:1", "flywheel-demo-oc", "TestPin");
+        let tpl = std::fs::read_to_string(format!(
+            "{}/integrations/peer-aware.md.tpl",
+            env!("CARGO_MANIFEST_DIR")
+        ))
+        .expect("peer template");
+        let prime = crate::peer_prompt_template(&tpl, "flywheel-demo-oc", "TestPin", "demo");
+        let tail: String = prime
+            .chars()
+            .skip(prime.chars().count().saturating_sub(160))
+            .collect();
+        for err in [
+            defer_if_operator_typing(
+                &Fixed(Ok(opencode_box_of(&tail))),
+                "opencode",
+                "block:1",
+                "demo",
+            ),
+            defer_if_operator_typing_strict(
+                &Fixed(Ok(opencode_box_of(&tail))),
+                "opencode",
+                "block:1",
+                "demo",
+            ),
+        ] {
+            err.expect("the scrolled peer prime tail is flywheel's own text");
+        }
     }
 
     /// The launch pointer and the boot prime are flywheel's text too.
