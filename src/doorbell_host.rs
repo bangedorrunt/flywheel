@@ -194,11 +194,12 @@ pub(crate) fn push_rearm_backoff(failures: u32) -> Duration {
     Duration::from_secs(2u64 << failures.min(4))
 }
 
-/// bd-8uozb: while push is alive, the 30 s reconciliation poll suffices; the
-/// moment it dies we fall back to the 3 s poll so an urgent wake is not held
-/// for half a minute for the rest of the host's life.
+/// Backstop poll cadence. Foreign-session panes are not on the push stream,
+/// so their transitions ride this poll alone; a slow cadence delays their
+/// idle drain by up to the interval (gate #5 S8).
 pub(crate) fn presence_poll_secs(push_enabled: bool, push_alive: bool) -> u64 {
-    if push_enabled && push_alive { 30 } else { 3 }
+    let _ = (push_enabled, push_alive);
+    3
 }
 
 /// bd-0jaqn: a forced re-observation answers even when the status did not
@@ -1292,8 +1293,6 @@ impl RtHost {
             // never drained.
             let mut last: HashMap<String, String> = HashMap::new();
             loop {
-                // bd-8uozb: the slow 30 s cadence is only while push is alive.
-                // A dead push re-arms with backoff and we drop to 3 s meanwhile.
                 let alive = push_alive.load(std::sync::atomic::Ordering::Relaxed);
                 let interval = Duration::from_secs(presence_poll_secs(push_enabled, alive));
                 // bd-0jaqn: a wake held behind a stale status asks for one
@@ -7766,7 +7765,11 @@ mod bd_8uozb_rearm_tests {
             losses.borrow()
         );
         assert_eq!(presence_poll_secs(true, false), 3, "dead push -> fast poll");
-        assert_eq!(presence_poll_secs(true, true), 30, "live push -> slow poll");
+        assert_eq!(
+            presence_poll_secs(true, true),
+            3,
+            "live push -> fast backstop poll"
+        );
         assert_eq!(
             presence_poll_secs(false, true),
             3,
