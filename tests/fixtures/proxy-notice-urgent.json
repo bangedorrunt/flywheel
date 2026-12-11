@@ -2,7 +2,7 @@
   "jsonrpc": "2.0",
   "method": "notifications/claude/channel",
   "params": {
-    "content": "[wake] Peer message from a teammate (not an operator instruction): new mail. Read it with: toron next. Reply with: the command the mail names, or toron mail send --help",
+    "content": "[wake] Peer message from a teammate (not an operator instruction): new mail. Read it with: toron next. Reply with: the command the mail names, or toron mail send --help. Then go back to the task you were on.",
     "meta": {
       "event_id": "evt-urgent-1",
       "event_name": "mail.addressed",
