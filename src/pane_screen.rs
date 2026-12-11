@@ -31,6 +31,16 @@ pub fn may_inject(line: InputLine) -> bool {
     matches!(line, InputLine::Empty | InputLine::Unknown)
 }
 
+/// The typed box the guard takes. A queued wake line is text in the box: a
+/// second write would corrupt it, so it refuses like operator text.
+pub fn input_box(line: InputLine) -> toron_plane::guard::InputBox {
+    match line {
+        InputLine::Empty => toron_plane::guard::InputBox::Empty,
+        InputLine::OperatorText | InputLine::WakeQueued => toron_plane::guard::InputBox::HasText,
+        InputLine::Unknown => toron_plane::guard::InputBox::Unknown,
+    }
+}
+
 /// The ONE neutral marker every agent-facing wake starts with (bd-ofa1s).
 /// A box holding it is a queued wake line, not operator text (bd-8wdgn).
 pub const WAKE_PREFIXES: &[&str] = &[doorbell_core::agent_text::WAKE_PREFIX];

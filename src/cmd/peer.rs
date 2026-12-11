@@ -474,12 +474,22 @@ fn deliver_p2p_wake_hc(
         crate::harness_caps::installed_from_env(),
     );
     let line = directive.wake_line(wm);
+    let input = crate::pane_read::gate(
+        &crate::pane_read::HcReader(&c),
+        &kind,
+        &target,
+        &directive.project,
+        None,
+    )
+    .unwrap_or(crate::pane_screen::InputLine::Unknown);
     if let Err(e) = crate::pane_write::write_p2p_wake(
         &crate::pane_write::HcPanes(&c),
         &target,
         &line,
         pin,
         route,
+        toron_plane::guard::ProgramStatus::from(a.agent_status),
+        crate::pane_screen::input_box(input),
     ) {
         crate::cmd::peer::defer_busy_p2p_wake(directive, pin, &line, &e)?;
     } else {
@@ -529,12 +539,22 @@ fn deliver_p2p_wake_rex(
         crate::harness_caps::installed_from_env(),
     );
     let line = directive.wake_line(wm);
+    let input = crate::pane_read::gate(
+        &crate::pane_read::PlaneReader(&*backend),
+        &kind,
+        &target,
+        &directive.project,
+        None,
+    )
+    .unwrap_or(crate::pane_screen::InputLine::Unknown);
     if let Err(e) = crate::pane_write::write_p2p_wake(
         &crate::pane_write::RexPanes(&*backend),
         &target,
         &line,
         pin,
         route,
+        toron_plane::guard::ProgramStatus::from(a.agent_status),
+        crate::pane_screen::input_box(input),
     ) {
         defer_busy_p2p_wake(directive, pin, &line, &e)?;
     } else {

@@ -164,8 +164,13 @@ pub fn write_p2p_wake(
     line: &str,
     pin: &str,
     route: crate::harness_caps::WakeRoute,
+    status: toron_plane::guard::ProgramStatus,
+    input_box: toron_plane::guard::InputBox,
 ) -> anyhow::Result<()> {
     use crate::harness_caps::WakeRoute;
+    if let Some(reason) = refusal(status, input_box) {
+        anyhow::bail!("guarded pane write refused: {reason:?}");
+    }
     match route {
         WakeRoute::Inject { .. } => typer.prompt(target, line),
         WakeRoute::Api { .. } => {
@@ -348,6 +353,31 @@ pub fn write(t: &dyn PaneTyper, target: &str, w: &PaneWrite) -> anyhow::Result<(
     }
 }
 
+/// The typed guard decision for one write, or `None` when it may land.
+pub fn refusal(
+    status: toron_plane::guard::ProgramStatus,
+    input_box: toron_plane::guard::InputBox,
+) -> Option<toron_plane::guard::RefuseReason> {
+    match toron_plane::guard::guard_input(status, input_box) {
+        toron_plane::guard::GuardDecision::Send => None,
+        toron_plane::guard::GuardDecision::Refuse(reason) => Some(reason),
+    }
+}
+
+/// One guarded write: the decision, then at most one sink call.
+pub fn write_guarded(
+    t: &dyn PaneTyper,
+    target: &str,
+    w: &PaneWrite,
+    status: toron_plane::guard::ProgramStatus,
+    input_box: toron_plane::guard::InputBox,
+) -> anyhow::Result<()> {
+    match refusal(status, input_box) {
+        None => write(t, target, w),
+        Some(reason) => anyhow::bail!("guarded pane write refused: {reason:?}"),
+    }
+}
+
 /// Source fence: the call shapes that type text into a pane.
 #[cfg(test)]
 pub(crate) const PANE_TEXT_CALLS: &[&str] = &[
@@ -449,6 +479,26 @@ mod tests {
             self.0.borrow_mut().push(format!("close {pane_id}"));
             Ok(())
         }
+    }
+
+    #[test]
+    fn has_text_box_refuses_the_write() {
+        let r = Recorder::default();
+        let err = write_guarded(
+            &r,
+            "w1:p1",
+            &PaneWrite::WakeLine {
+                wm: Wm(1),
+                urgency: Urgency::Normal,
+                project: "p".to_string(),
+                pin: "P".to_string(),
+            },
+            toron_plane::guard::ProgramStatus::Idle,
+            toron_plane::guard::InputBox::HasText,
+        )
+        .expect_err("a box with text must refuse");
+        assert!(format!("{err:#}").contains("OperatorTyping"), "{err:#}");
+        assert!(r.0.borrow().is_empty(), "a refused write types nothing");
     }
 
     #[test]

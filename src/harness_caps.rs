@@ -805,6 +805,7 @@ mod tests {
             toron_core::wake::Urgency::Urgent,
             route_for(Some(refusing), "opencode", false),
             crate::pane_screen::InputLine::Empty,
+            toron_plane::guard::ProgramStatus::Idle,
         )
         .expect("a no-door route is not a sink failure");
         assert_eq!(done, crate::inbox_ports::RingDone::NoDoor(no_door));
@@ -969,6 +970,7 @@ mod tests {
             toron_core::wake::Urgency::Urgent,
             wake_route("fake", true),
             crate::pane_screen::InputLine::Empty,
+            toron_plane::guard::ProgramStatus::Idle,
         )
         .unwrap();
         crate::inbox_ports::ring_wake(
@@ -987,6 +989,7 @@ mod tests {
             toron_core::wake::Urgency::Urgent,
             wake_route("pi", true),
             crate::pane_screen::InputLine::Empty,
+            toron_plane::guard::ProgramStatus::Idle,
         )
         .unwrap();
         let writes = pane.lines();

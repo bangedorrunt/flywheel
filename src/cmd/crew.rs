@@ -1265,12 +1265,24 @@ fn ring_prompt_wake(
     urgent: bool,
     route: crate::harness_caps::WakeRoute,
     probe: &dyn Fn(&str) -> Result<(String, bool)>,
+    status: toron_plane::guard::ProgramStatus,
     bound: Duration,
 ) -> Result<crate::inbox_ports::RingDone, String> {
     // bd-0uzrq.3: the pane belongs to whoever is typing in it. A captain-sent
     // prompt is still a prompt into a shared pane, and --urgent does not
     // override a half-typed line.
+    // bd-0uzrq.3: the pane belongs to whoever is typing in it. A captain-sent
+    // prompt is still a prompt into a shared pane, and --urgent does not
+    // override a half-typed line.
     crate::pane_read::defer_if_operator_typing(reader, harness, target, project)?;
+    let input = crate::pane_read::gate(reader, harness, target, project, None)
+        .unwrap_or(crate::pane_screen::InputLine::Unknown);
+    // The hand door keeps working on a plane that cannot read panes
+    // (bd-0uzrq.3); the background doors stay strict in ring_wake.
+    let input = match input {
+        crate::pane_screen::InputLine::Unknown => crate::pane_screen::InputLine::Empty,
+        other => other,
+    };
     let urgency = if urgent {
         toron_core::wake::Urgency::Urgent
     } else {
@@ -1291,15 +1303,7 @@ fn ring_prompt_wake(
     // trustworthy.
     let before = probe(target).ok().map(|(screen, _)| screen_digest(&screen));
     let done = crate::inbox_ports::ring_wake(
-        typer,
-        target,
-        wm,
-        project,
-        pin,
-        &fold,
-        urgency,
-        route,
-        crate::pane_screen::InputLine::Unknown,
+        typer, target, wm, project, pin, &fold, urgency, route, input, status,
     )?;
     if done != crate::inbox_ports::RingDone::Typed {
         return Ok(done);
@@ -1494,6 +1498,7 @@ fn deliver_prompt_wake_hc(
         urgent,
         route,
         &|pane| probe_hc(&c, pane),
+        toron_plane::guard::ProgramStatus::from(a.agent_status),
         crate::pane_write::WAKE_LANDING_BOUND,
     ) {
         Ok(crate::inbox_ports::RingDone::Typed) => {
@@ -1586,6 +1591,7 @@ fn deliver_prompt_wake_rex(
         urgent,
         route,
         &|pane| probe_rex(&*backend, pane),
+        toron_plane::guard::ProgramStatus::from(a.agent_status),
         crate::pane_write::WAKE_LANDING_BOUND,
     ) {
         Ok(crate::inbox_ports::RingDone::Typed) => {
@@ -2807,6 +2813,7 @@ mod tests {
             true,
             WakeRoute::Inject { interrupt: true },
             &landed_probe(),
+            toron_plane::guard::ProgramStatus::Idle,
             Duration::ZERO,
         )
         .expect("an urgent crew prompt must ring");
@@ -2841,6 +2848,7 @@ mod tests {
             false,
             WakeRoute::Inject { interrupt: true },
             &landed_probe(),
+            toron_plane::guard::ProgramStatus::Idle,
             Duration::ZERO,
         )
         .expect("a normal crew prompt must ring");
@@ -2868,6 +2876,7 @@ mod tests {
             false,
             WakeRoute::Inject { interrupt: true },
             &landed_probe(),
+            toron_plane::guard::ProgramStatus::Idle,
             Duration::ZERO,
         )
         .expect("a normal crew prompt must ring");
@@ -2909,6 +2918,7 @@ mod tests {
             true,
             WakeRoute::Inject { interrupt: true },
             &landed_probe(),
+            toron_plane::guard::ProgramStatus::Idle,
             Duration::ZERO,
         )
         .expect_err("operator text must defer, urgent or not");
@@ -2950,6 +2960,7 @@ mod tests {
             false,
             WakeRoute::Inject { interrupt: false },
             &|_| Ok(("welcome: Ask anything".to_string(), false)),
+            toron_plane::guard::ProgramStatus::Idle,
             Duration::ZERO,
         )
         .expect_err("a pane that never turns must not report a landed wake");
@@ -2993,6 +3004,7 @@ mod tests {
                     (format!("at the prompt: …/flywheel:adr-0021\n{line}"), false)
                 })
             },
+            toron_plane::guard::ProgramStatus::Idle,
             Duration::ZERO,
         )
         .expect("a typed line on screen is a delivered wake, turn or not");
@@ -3208,6 +3220,7 @@ mod tests {
             toron_core::wake::Urgency::Urgent,
             WakeRoute::Inject { interrupt: true },
             crate::pane_screen::InputLine::Empty,
+            toron_plane::guard::ProgramStatus::Idle,
         )
         .expect_err("the fold must name the normal line");
         assert!(err.contains("fold line differs"), "got: {err}");

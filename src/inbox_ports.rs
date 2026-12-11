@@ -342,6 +342,27 @@ impl FlywheelPorts {
         )
     }
 
+    /// The pane's program status for the guard. Unknown on any read failure
+    /// (fails closed).
+    fn program_status(&self, pane_id: &str) -> toron_plane::guard::ProgramStatus {
+        let panes = if !is_rex_block(pane_id) {
+            self.client()
+                .and_then(|c| c.pane_list().ok())
+                .unwrap_or_default()
+        } else {
+            crate::backend::multiplexer_backend(&self.cfg)
+                .ok()
+                .and_then(|b| b.pane_list(None).ok())
+                .unwrap_or_default()
+        };
+        panes
+            .iter()
+            .find(|p| p.pane_id == pane_id)
+            .map_or(toron_plane::guard::ProgramStatus::Unknown, |p| {
+                toron_plane::guard::ProgramStatus::from(p.agent_status)
+            })
+    }
+
     /// Pure: project a backend agent row onto the pane shape the wake rule
     /// folds. `agent_list` (unlike `pane_list`) classifies status through
     /// block records plus the process fallback; rex rows carry no stamped
@@ -643,6 +664,7 @@ pub(crate) fn ring_wake(
     urgency: Urgency,
     route: crate::harness_caps::WakeRoute,
     input: crate::pane_screen::InputLine,
+    status: toron_plane::guard::ProgramStatus,
 ) -> Result<RingDone, String> {
     use crate::harness_caps::WakeRoute;
     use crate::pane_write::{PaneWrite, Urgency as U, Wm};
@@ -660,18 +682,19 @@ pub(crate) fn ring_wake(
         WakeRoute::NoDoor(no_door) => return Ok(RingDone::NoDoor(*no_door)),
         WakeRoute::Api { .. } => false,
     };
+    let input_box = crate::pane_screen::input_box(input);
     // The pane-typing fallback. An API wake skips the operator-text guard; an
     // Inject wake honours it. Both share this one closure (bd-f888z).
     let inject = || -> anyhow::Result<()> {
-        if !is_api && !crate::pane_screen::may_inject(input) {
-            anyhow::bail!("operator text in input line");
+        if let Some(reason) = crate::pane_write::refusal(status, input_box) {
+            anyhow::bail!("guarded send refused: {reason:?}");
         }
         match urgency {
             Urgency::Urgent => {
                 if interrupt {
                     crate::pane_write::write(typer, pane_id, &PaneWrite::Interrupt)?;
                 }
-                crate::pane_write::write(
+                crate::pane_write::write_guarded(
                     typer,
                     pane_id,
                     &PaneWrite::WakeLine {
@@ -680,10 +703,12 @@ pub(crate) fn ring_wake(
                         project: project.to_string(),
                         pin: pin.to_string(),
                     },
+                    status,
+                    input_box,
                 )?;
             }
             Urgency::Normal => {
-                crate::pane_write::write(
+                crate::pane_write::write_guarded(
                     typer,
                     pane_id,
                     &PaneWrite::WakeLine {
@@ -692,6 +717,8 @@ pub(crate) fn ring_wake(
                         project: project.to_string(),
                         pin: pin.to_string(),
                     },
+                    status,
+                    input_box,
                 )?;
             }
         }
@@ -715,10 +742,21 @@ pub(crate) fn ring_wake(
             crate::harness_api::RouteTaken::NoDoor => RingDone::Deferred("api wake had no door"),
         });
     }
-    if !crate::pane_screen::may_inject(input) {
-        return Ok(RingDone::Deferred(
-            "operator text in the input line; the wake stays queued for the next idle edge",
-        ));
+    if let Some(reason) = crate::pane_write::refusal(status, input_box) {
+        use toron_plane::guard::RefuseReason;
+        let why = match reason {
+            RefuseReason::OperatorTyping => {
+                "operator text in the input line; the wake stays queued for the next idle edge"
+            }
+            RefuseReason::BoxUnknown => {
+                "input box unreadable; the wake stays queued for the next idle edge"
+            }
+            RefuseReason::Busy => "pane is busy; the wake stays queued for the next idle edge",
+            RefuseReason::StatusUnknown => {
+                "pane status unknown; the wake stays queued for the next idle edge"
+            }
+        };
+        return Ok(RingDone::Deferred(why));
     }
     inject().map_err(|e| e.to_string())?;
     Ok(RingDone::Typed)
@@ -873,6 +911,7 @@ impl Ports for FlywheelPorts {
         // read — a deferral is reported as a refusal, so the wake re-rings on
         // the next idle edge instead of a timer firing into their input.
         let input = self.pane_input_line(pane_id, &kind)?;
+        let status = self.program_status(pane_id);
         let route = crate::harness_caps::wake_route_for(
             &kind,
             session.as_deref(),
@@ -890,6 +929,7 @@ impl Ports for FlywheelPorts {
                 urgency,
                 route,
                 input,
+                status,
             )? {
                 RingDone::Typed => Ok(()),
                 RingDone::NoDoor(no_door) => Err(crate::harness_caps::no_door_line(&no_door)),
@@ -910,6 +950,7 @@ impl Ports for FlywheelPorts {
                 urgency,
                 route,
                 input,
+                status,
             )? {
                 RingDone::Typed => Ok(()),
                 RingDone::NoDoor(no_door) => Err(crate::harness_caps::no_door_line(&no_door)),
@@ -1158,6 +1199,7 @@ mod tests {
             Urgency::Normal,
             crate::harness_caps::WakeRoute::Inject { interrupt: false },
             crate::pane_screen::InputLine::OperatorText,
+            toron_plane::guard::ProgramStatus::Idle,
         )
         .expect("a deferral is not an error");
         assert!(
@@ -1187,6 +1229,7 @@ mod tests {
             Urgency::Normal,
             crate::harness_caps::WakeRoute::Inject { interrupt: false },
             crate::pane_screen::InputLine::Empty,
+            toron_plane::guard::ProgramStatus::Idle,
         )
         .expect("a qualified fold rings");
         assert!(matches!(done, RingDone::Typed), "got {done:?}");
@@ -1226,6 +1269,7 @@ mod tests {
             urgency_of_envelope(&urgent),
             interrupt.clone(),
             crate::pane_screen::InputLine::Empty,
+            toron_plane::guard::ProgramStatus::Idle,
         )
         .unwrap();
         ring_wake(
@@ -1238,6 +1282,7 @@ mod tests {
             urgency_of_envelope(&notify),
             interrupt,
             crate::pane_screen::InputLine::Empty,
+            toron_plane::guard::ProgramStatus::Idle,
         )
         .unwrap();
         let writes = pane.0.lock().unwrap().clone();
