@@ -1,7 +1,9 @@
-//! Live opencode-API-wake proof (bd-f888z), opt-in only. Non-vacuous: it needs
-//! a REAL opencode seat from the live-five runner, types operator text into its
-//! box, rings through `harness_api::dispatch`, and asserts the wake reached the
-//! session inbox while the pane box stayed byte-for-byte operator text.
+//! Live standalone-seat wake proof (bd-wake-lost-idle-seat-n5ijh), opt-in
+//! only. Non-vacuous: it needs a REAL opencode seat from the live-five
+//! runner, types operator text into its box, sends one real addressed mail,
+//! and asserts the events plugin delivered it (seat turns busy by plane
+//! status, marker in its session, no doorbell ring typed) while the box
+//! still holds exactly the operator text.
 //!
 //! Live carve-out: every test here is `#[ignore]`d and gated on FLYWHEEL_LIVE_E2E.
 //! With the gate on, a missing seat var is a FAIL naming the var — never a skip.
@@ -81,7 +83,7 @@ fn rex_out(args: &[&str]) -> String {
 
 #[ignore = "needs a live opencode seat from e2e-live-five and FLYWHEEL_LIVE_E2E=1"]
 #[test]
-fn live_opencode_wake_lands_via_api_without_touching_operator_text() {
+fn live_mail_to_standalone_opencode_seat_lands_via_events_without_typing() {
     if !enabled() {
         eprintln!("{LIVE_E2E} unset — live wake skipped");
         return;
@@ -105,44 +107,140 @@ fn live_opencode_wake_lands_via_api_without_touching_operator_text() {
         "operator text did not reach the box: {before}"
     );
 
-    let seed = format!("wm-live-{}", std::process::id());
-    let marker = format!("{seed}-marker");
-    let out = Command::new(flywheel())
+    // Production wake for a standalone seat: addressed mail -> the seat's
+    // events plugin delivers it. No probe types into this pane.
+    let toron_bin = std::env::var("TORON_BIN").unwrap_or_else(|_| "toron".to_string());
+    let sender = "CobaltRidge";
+    let boot = Command::new(&toron_bin)
+        .args(["agent", "bootstrap", "--project", &project, "--as", sender])
+        .output()
+        .expect("toron agent bootstrap");
+    assert!(
+        boot.status.success(),
+        "bootstrap {sender} failed: {} {}",
+        String::from_utf8_lossy(&boot.stdout),
+        String::from_utf8_lossy(&boot.stderr)
+    );
+
+    let state_dir = std::env::var_os("FLYWHEEL_LIVE_STATE_DIR")
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME").map(|h| {
+                std::path::PathBuf::from(h)
+                    .join(".local")
+                    .join("state")
+                    .join("flywheel")
+            })
+        })
+        .expect("state dir");
+    let sanitize = |raw: &str| {
+        raw.chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect::<String>()
+    };
+    let seat_dir = state_dir
+        .join("mcp-events")
+        .join(sanitize(&project))
+        .join(sanitize(&pin));
+
+    // Doorbell journal baseline: no Prompt ring to this pin may appear.
+    let status_out = Command::new(flywheel())
+        .arg("--robot-status")
+        .output()
+        .expect("flywheel --robot-status");
+    let status_doc: serde_json::Value =
+        serde_json::from_slice(&status_out.stdout).expect("robot-status JSON");
+    let workspace = status_doc["agents"]
+        .as_array()
+        .and_then(|rows| {
+            rows.iter()
+                .find(|a| a["pane_id"].as_str() == Some(block.as_str()))
+        })
+        .and_then(|a| a["workspace_id"].as_str())
+        .unwrap_or_else(|| panic!("no workspace_id for {block}: {status_doc}"))
+        .to_string();
+    let journal_path = doorbell_rt::FileStore::new(&state_dir).journal_file(&workspace);
+    let journal_baseline = std::fs::read_to_string(&journal_path)
+        .map(|s| s.lines().count())
+        .unwrap_or(0);
+
+    let marker = format!("mail-wake-{}-marker", std::process::id());
+    let sent = Command::new(flywheel())
+        .args([
+            "mail",
+            "send",
+            "--project",
+            &project,
+            "--as",
+            sender,
+            "--to",
+            &pin,
+            "--subject",
+            &marker,
+            "--body",
+            &marker,
+        ])
+        .output()
+        .expect("flywheel mail send");
+    assert!(
+        sent.status.success(),
+        "mail send failed: {} {}",
+        String::from_utf8_lossy(&sent.stdout),
+        String::from_utf8_lossy(&sent.stderr)
+    );
+
+    // The events plugin recorded the delivery for this seat.
+    let verify = Command::new(flywheel())
+        .args([
+            "__events-verify-delivery",
+            "--plugin",
+            "opencode_inline",
+            "--seat-dir",
+        ])
+        .arg(&seat_dir)
+        .arg("--require-cursor")
+        .output()
+        .expect("__events-verify-delivery");
+    assert!(
+        verify.status.success(),
+        "events plugin never recorded delivery: {} {}",
+        String::from_utf8_lossy(&verify.stdout),
+        String::from_utf8_lossy(&verify.stderr)
+    );
+    // The probe reports the seat route (Inject for standalone) and names
+    // the harness session; it drives nothing.
+    let probe = Command::new(flywheel())
         .args([
             "__wake-api",
             &project,
             &pin,
-            &format!("⟦toron⟧ live API wake {marker} — run: toron next"),
-            &seed,
+            "probe",
+            &format!("wm-live-{}", std::process::id()),
         ])
         .output()
         .expect("__wake-api");
-    let result = String::from_utf8_lossy(&out.stdout).to_string();
+    let probe_text = String::from_utf8_lossy(&probe.stdout).to_string();
     assert!(
-        out.status.success(),
-        "__wake-api failed: {result} {}",
-        String::from_utf8_lossy(&out.stderr)
+        probe.status.success(),
+        "__wake-api failed: {probe_text} {}",
+        String::from_utf8_lossy(&probe.stderr)
     );
-    let v: serde_json::Value = serde_json::from_str(&result).expect("wake result json");
-    assert_eq!(
-        v.get("ok").and_then(|b| b.as_bool()),
-        Some(true),
-        "{result}"
+    let probe_doc: serde_json::Value = serde_json::from_str(&probe_text).expect("probe JSON");
+    let route = probe_doc["route"].as_str().unwrap_or("");
+    assert!(
+        route.starts_with("Inject"),
+        "standalone seat route must be the seat route, not Api: {probe_text}"
     );
-    let route = v.get("route").and_then(|r| r.as_str()).unwrap_or("");
-    // bd-wake-lost-idle-seat-n5ijh gate #5: a standalone opencode seat has
-    // no reachable API door (the CLI lands on the shared service, which
-    // runs the turn headless). The wake must take the seat route.
-    assert_eq!(
-        route, "Inject",
-        "the wake for a standalone seat must take the seat route: {result}"
-    );
-    let msg_id = v.get("msg_id").and_then(|m| m.as_str()).unwrap_or("");
-    assert!(msg_id.starts_with("msg_"), "{result}");
-    let harness_session = v
-        .get("session")
-        .and_then(|s| s.as_str())
-        .expect("wake result has the resolved harness session");
+    let harness_session = probe_doc["session"]
+        .as_str()
+        .unwrap_or_else(|| panic!("probe named no session: {probe_text}"))
+        .to_string();
     assert!(
         harness_session.starts_with("ses-"),
         "seat has no minted opencode session: {harness_session}"
@@ -192,10 +290,24 @@ fn live_opencode_wake_lands_via_api_without_touching_operator_text() {
         rex_out(&["capture", "-s", &session_id, "-b", &block])
     );
 
+    // No doorbell ring was typed for this mail: no new Prompt action to
+    // this pin in the journal since the baseline.
+    let journal_now = std::fs::read_to_string(&journal_path).unwrap_or_default();
+    let rings: Vec<&str> = journal_now
+        .lines()
+        .skip(journal_baseline)
+        .filter(|line| line.contains("\"Prompt\"") && line.contains(&format!("\"pin\":\"{pin}\"")))
+        .collect();
+    assert!(
+        rings.is_empty(),
+        "doorbell typed a ring for {marker}: {rings:?}"
+    );
+
+    // The box still holds exactly the operator text — nothing appended.
     let settled = rex_out(&["capture", "-s", &session_id, "-b", &block]);
     assert!(
-        settled.contains(operator_text),
-        "the wake consumed the operator's box text: {settled}"
+        settled.lines().any(|line| line.trim() == operator_text),
+        "the box no longer holds exactly the operator text: {settled}"
     );
 }
 

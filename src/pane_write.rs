@@ -353,13 +353,6 @@ pub fn write(t: &dyn PaneTyper, target: &str, w: &PaneWrite) -> anyhow::Result<(
     }
 }
 
-/// Submit one caller-shaped prompt line through the pane boundary. The
-/// `__wake-api` probe's seat-route inject uses this with its own text;
-/// production wakes render a [`PaneWrite::WakeLine`] instead.
-pub fn prompt_text(t: &dyn PaneTyper, target: &str, text: &str) -> anyhow::Result<()> {
-    t.prompt(target, text)
-}
-
 /// The typed guard decision for one write, or `None` when it may land.
 pub fn refusal(
     status: toron_plane::guard::ProgramStatus,

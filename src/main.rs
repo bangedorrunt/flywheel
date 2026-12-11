@@ -4672,7 +4672,6 @@ fn main() {
                 .into_iter()
                 .find(|e| e.name.as_str() == pin.as_str() || e.mail_identity.as_deref() == Some(pin.as_str()));
             let kind = entry.as_ref().and_then(|e| e.harness.clone()).unwrap_or_default();
-            let _pane_id = entry.as_ref().map(|e| e.pane_id.clone());
             let session = entry.and_then(|e| e.harness_session);
             let session_for_json = session.clone();
             let route = harness_caps::wake_route_for_probe(
@@ -4681,46 +4680,32 @@ fn main() {
                 harness_caps::installed_from_env(),
             );
             let msg = harness_api::msg_id(seed, pin);
-            // Drive the seat route: Api rides the transport; Inject types
-            // through the pane door. Driving the shared-service CLI for a
-            // standalone seat would run the turn headless and prove
-            // nothing about the seat (bd-wake-lost-idle-seat-n5ijh gate #5).
-            let taken = harness_api::dispatch(
-                &route,
-                text,
-                seed,
-                pin,
-                *urgent,
-                || -> anyhow::Result<()> {
-                    #[cfg(feature = "backend-superlogical")]
-                    {
-                        let target = _pane_id
-                            .clone()
-                            .ok_or_else(|| anyhow::anyhow!("no pane for {pin}"))?;
-                        let backend = crate::backend::multiplexer_backend(&cfg)?;
-                        crate::pane_write::prompt_text(
-                            &crate::pane_write::RexPanes(&*backend),
-                            &target,
-                            text,
-                        )
+            // Report-only for non-Api routes: this probe never types into a
+            // pane. Driving the shared-service CLI for a standalone seat
+            // would run the turn headless and prove nothing about the seat
+            // (bd-wake-lost-idle-seat-n5ijh gate #5).
+            if !matches!(route, harness_caps::WakeRoute::Api { .. }) {
+                print_json(&json!({
+                    "ok": true, "route": format!("{route:?}"), "msg_id": msg, "pin": pin,
+                    "session": session_for_json
+                }));
+                Ok(())
+            } else {
+                let taken = harness_api::dispatch(&route, text, seed, pin, *urgent, || {
+                    anyhow::bail!("no inject fallback in __wake-api (API-only probe)")
+                });
+                match taken {
+                    Ok(t) => {
+                        print_json(&json!({
+                            "ok": true, "route": format!("{t:?}"), "msg_id": msg, "pin": pin,
+                            "session": session_for_json
+                        }));
+                        Ok(())
                     }
-                    #[cfg(not(feature = "backend-superlogical"))]
-                    {
-                        anyhow::bail!("no pane backend in __wake-api")
-                    }
-                },
-            );
-            match taken {
-                Ok(t) => {
-                    print_json(&json!({
-                        "ok": true, "route": format!("{t:?}"), "msg_id": msg, "pin": pin,
-                        "session": session_for_json
-                    }));
-                    Ok(())
+                    Err(e) => Err(anyhow::anyhow!(
+                        "{e} (kind={kind:?}, session={session_for_json:?}, route={route:?})"
+                    )),
                 }
-                Err(e) => Err(anyhow::anyhow!(
-                    "{e} (kind={kind:?}, session={session_for_json:?}, route={route:?})"
-                )),
             }
         }
         Some(Commands::__EventsHarnessSpecs { json }) => {
