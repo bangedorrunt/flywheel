@@ -127,6 +127,35 @@ for verb in "arrive" "spawn" "swarm status"; do
 done
 pass "the dry run names the run project in arrive, spawn and status, never the old literal"
 
+# --only narrows the plan to the named suites, so a failed suite reruns alone.
+only_env=(HOME="$TMP/home" XDG_CONFIG_HOME="$TMP/xdg/config" XDG_DATA_HOME="$TMP/xdg/data"
+    XDG_STATE_HOME="$TMP/xdg/state" XDG_RUNTIME_DIR="$TMP/xdg/run"
+    E2E_DRY_SHIM_LOG="$TMP/shims.log" PATH="$TMP/bin:$PATH"
+    FLYWHEEL_LIVE_PROJECT="e2e-live-x" FLYWHEEL_LIVE_SESSION="dry-only-session")
+only_out="$(env "${only_env[@]}" bash "$ROOT/scripts/e2e-live-five.sh" --dry-run \
+    --only tests/live_comms_matrix.rs --only tests/live_events_delivery.rs 2>&1)" \
+    || fail "the --only dry run must exit 0: $only_out"
+for needle in "tests/live_comms_matrix.rs" "tests/live_events_delivery.rs"; do
+    case "$only_out" in
+        *"$needle"*) ;;
+        *) fail "--only must keep $needle: $only_out" ;;
+    esac
+done
+case "$only_out" in
+    *"tests/live_collab_patterns.rs"*) fail "--only must drop the suites it does not name: $only_out" ;;
+esac
+pass "--only plans only the named suites"
+
+if bad_out="$(env "${only_env[@]}" bash "$ROOT/scripts/e2e-live-five.sh" --dry-run \
+    --only tests/live_no_such_suite.rs 2>&1)"; then
+    fail "--only with an unknown suite must fail: $bad_out"
+fi
+case "$bad_out" in
+    *"tests/live_no_such_suite.rs"*) ;;
+    *) fail "--only must name the unknown suite: $bad_out" ;;
+esac
+pass "--only refuses a suite the gate does not run"
+
 guard_witness
 
 

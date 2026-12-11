@@ -19,9 +19,10 @@
 #   FLYWHEEL_LIVE_AS           the identity the suites send mail as
 #   TORON_BIN                  the toron binary the suites shell out to
 #
-# Usage: scripts/e2e-live-five.sh [--dry-run] [--keep]
+# Usage: scripts/e2e-live-five.sh [--dry-run] [--keep] [--only <suite>]...
 #   --dry-run  print the session, env, commands and receipt path; create nothing
 #   --keep     leave the session alive on exit (debugging only)
+#   --only     run only this suite (repeatable), e.g. tests/live_comms_matrix.rs
 # Exit: 0 all five passed, 1 a test failed, 2 usage/tool error.
 set -euo pipefail
 
@@ -42,6 +43,7 @@ SELFTEST=0
 CHECK_TARGET=""
 CHECK_EXPORT=""
 TARGET_REV="HEAD"
+ONLY=()
 while [ $# -gt 0 ]; do
     case "$1" in
         --dry-run) DRY=1; shift ;;
@@ -49,6 +51,7 @@ while [ $# -gt 0 ]; do
         --selftest) SELFTEST=1; shift ;;
         --sha) [ $# -ge 2 ] || { echo "e2e-live-five: --sha needs a revision" >&2; exit 2; }; TARGET_REV="$2"; shift 2 ;;
         --head) TARGET_REV="HEAD"; shift ;;
+        --only) [ $# -ge 2 ] || { echo "e2e-live-five: --only needs a suite" >&2; exit 2; }; ONLY+=("$2"); shift 2 ;;
         --check-target) [ $# -ge 2 ] || { echo "e2e-live-five: --check-target needs a dir" >&2; exit 2; }; CHECK_TARGET="$2"; shift 2 ;;
         --check-export) [ $# -ge 2 ] || { echo "e2e-live-five: --check-export needs a dir" >&2; exit 2; }; CHECK_EXPORT="$2"; shift 2 ;;
         -h | --help) sed -n '2,26p' "$0"; exit 0 ;;
@@ -143,6 +146,19 @@ TESTS=(
     tests/live_pump_and_restart.rs
     tests/live_comms_matrix.rs
 )
+
+if [ ${#ONLY[@]} -gt 0 ]; then
+    picked=()
+    for want in "${ONLY[@]}"; do
+        found=0
+        for t in "${TESTS[@]}"; do
+            [ "$t" = "$want" ] && found=1
+        done
+        [ "$found" = 1 ] || { echo "e2e-live-five: --only $want: not a suite this gate runs" >&2; exit 2; }
+        picked+=("$want")
+    done
+    TESTS=("${picked[@]}")
+fi
 
 resolve_tool() {
     local name="$1" found
