@@ -215,31 +215,23 @@ fn cause_tag(cause: DeafCause) -> &'static str {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct DeafFrame {
-    pub head: u64,
-    pub cursor: u64,
-}
-
 pub(crate) fn deaf_step(
     role: &str,
     npub: &str,
     who: &str,
     role_pin: Option<&str>,
     cause: DeafCause,
-    frame: DeafFrame,
+    cursor: u64,
     seen: &std::collections::BTreeSet<String>,
 ) -> DeafStep {
-    let _ = frame.head;
-    let key = format!("deaf-{role}:{npub}:{}:{}", cause_tag(cause), frame.cursor);
+    let key = format!("deaf-{role}:{npub}:{}:{cursor}", cause_tag(cause));
+    if seen.contains(&key) {
+        return DeafStep::Already(key);
+    }
     if role_pin == Some(who) {
         return DeafStep::SelfOnly(key);
     }
-    if seen.contains(&key) {
-        DeafStep::Already(key)
-    } else {
-        DeafStep::Escalate(key)
-    }
+    DeafStep::Escalate(key)
 }
 
 impl FlywheelPorts {
@@ -1059,7 +1051,7 @@ impl Ports for FlywheelPorts {
             &who,
             sup.as_deref(),
             cause,
-            DeafFrame { head: wm, cursor },
+            cursor,
             &self.facts_seen,
         ) {
             DeafStep::Already(_) => return Ok(()),
@@ -1092,7 +1084,7 @@ impl Ports for FlywheelPorts {
             &who,
             cap.as_deref(),
             cause,
-            DeafFrame { head: wm, cursor },
+            cursor,
             &self.facts_seen,
         ) {
             DeafStep::Already(_) => return Ok(()),
@@ -1200,14 +1192,14 @@ mod tests {
     fn one_deaf_escalation_per_episode_even_as_the_head_rises() {
         let mut seen = std::collections::BTreeSet::new();
         let mut escalations = 0;
-        for head in 10..15 {
+        for _ in 10..15 {
             if let DeafStep::Escalate(key) = deaf_step(
                 "captain",
                 "npub",
                 "DeafPin",
                 Some("Cap"),
                 DeafCause::NoAnswer,
-                DeafFrame { head, cursor: 5 },
+                5,
                 &seen,
             ) {
                 escalations += 1;
@@ -1227,13 +1219,25 @@ mod tests {
                 "QuietWarden",
                 Some("QuietWarden"),
                 DeafCause::NoAnswer,
-                DeafFrame {
-                    head: 10,
-                    cursor: 5,
-                },
+                5,
                 &seen,
             );
             assert!(matches!(step, DeafStep::SelfOnly(_)), "{role}: {step:?}");
+        }
+        // A tick after the self fact landed prints nothing: Already wins.
+        for role in ["captain", "supervisor"] {
+            let mut seen = std::collections::BTreeSet::new();
+            seen.insert(format!("deaf-{role}:npub:no_answer:5"));
+            let step = deaf_step(
+                role,
+                "npub",
+                "QuietWarden",
+                Some("QuietWarden"),
+                DeafCause::NoAnswer,
+                5,
+                &seen,
+            );
+            assert!(matches!(step, DeafStep::Already(_)), "{role}: {step:?}");
         }
     }
 
@@ -1246,10 +1250,7 @@ mod tests {
             "DeafPin",
             Some("Cap"),
             DeafCause::NoAnswer,
-            DeafFrame {
-                head: 10,
-                cursor: 5,
-            },
+            5,
             &seen,
         ) else {
             panic!("the first episode must escalate");
@@ -1261,10 +1262,7 @@ mod tests {
             "DeafPin",
             Some("Cap"),
             DeafCause::NoAnswer,
-            DeafFrame {
-                head: 12,
-                cursor: 5,
-            },
+            5,
             &seen,
         );
         assert!(matches!(same, DeafStep::Already(_)), "{same:?}");
@@ -1274,10 +1272,7 @@ mod tests {
             "DeafPin",
             Some("Cap"),
             DeafCause::NoAnswer,
-            DeafFrame {
-                head: 12,
-                cursor: 9,
-            },
+            9,
             &seen,
         );
         assert!(
