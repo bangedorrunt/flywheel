@@ -46,6 +46,9 @@ pub struct FlywheelPorts {
     warned_store: bool,
     /// Unread urgency from the last `observe`, keyed by npub. `ring` reads it.
     urgencies: BTreeMap<String, Urgency>,
+    /// The reader cursor read by the same `observe` that judged unread mail;
+    /// `deaf_step` uses it so the ring and the deaf key share one read.
+    cursors: BTreeMap<String, u64>,
     /// ADR-0041/bd-4xthm: a pin's wake baseline (the tip at first sight), so a
     /// fresh pin or a restart never replays pre-registration backlog.
     baselines: BTreeMap<String, u64>,
@@ -246,6 +249,7 @@ impl FlywheelPorts {
             facts_seen: BTreeSet::new(),
             warned_store: false,
             urgencies: BTreeMap::new(),
+            cursors: BTreeMap::new(),
             baselines: BTreeMap::new(),
             baselines_dirty: false,
         };
@@ -856,12 +860,23 @@ impl Ports for FlywheelPorts {
                 self.baselines_dirty = true;
             }
             let cursor = effective_cursor(store_cursor, head, baseline);
+            self.cursors.insert(npub.clone(), cursor);
             let n3 = npub.clone();
             let store = self.store().expect("store read above").clone();
             let (urgency, _) =
                 crate::mail::block_on(
                     async move { urgency_of_unread(&store, &n3, head, cursor).await },
                 );
+            let n4 = npub.clone();
+            let store = self.store().expect("store read above").clone();
+            let oldest_unread = crate::mail::block_on(async move {
+                store
+                    .unread_head(&n4, cursor)
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(|h| h.offset.get())
+            });
             self.urgencies.insert(npub.clone(), urgency);
             let (state, bind) = Self::pane_observation(
                 &panes,
@@ -877,6 +892,7 @@ impl Ports for FlywheelPorts {
                 pin,
                 head,
                 cursor,
+                oldest_unread,
                 urgency,
                 pane: state,
                 bind,
@@ -1116,6 +1132,9 @@ impl Ports for FlywheelPorts {
 /// The reader's committed cursor, the deaf episode's boundary. Unknown
 /// (no store) is 0: one episode per cause until the store answers.
 fn deaf_cursor(ports: &mut FlywheelPorts, npub: &str) -> u64 {
+    if let Some(cursor) = ports.cursors.get(npub) {
+        return *cursor;
+    }
     let Some(store) = ports.store().cloned() else {
         return 0;
     };

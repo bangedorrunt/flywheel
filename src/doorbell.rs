@@ -2481,17 +2481,6 @@ pub fn wake_state_file(state_dir: &Path, workspace: &str) -> PathBuf {
 
 /// Missing or corrupt file → DEFAULT (never a crash): at-least-once
 /// degrades to re-delivery, which the `[doorbell]` line makes idempotent.
-/// Current inbox watermark for a pin, in unix micros, from the wake state the
-/// host maintains for its plane session. Used at ring time to tell "mail was
-/// pulled after this ring was queued" from "still owed a ring" (bd-fwt8r).
-pub fn pin_cursor_us(state_dir: &Path, workspace: &str, pin: &str) -> Option<u64> {
-    let st = load_wake_state(&wake_state_file(state_dir, workspace));
-    st.since_by_pin
-        .get(pin)
-        .and_then(|stamp| doorbell_core::parse_rfc3339_micros(stamp).ok())
-        .and_then(|us| u64::try_from(us).ok())
-}
-
 pub fn now_micros() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -3362,6 +3351,22 @@ mod tests {
         let tail = &src[a..a + 1800];
         assert!(tail.contains("if !comms_on\n        && cfg_url.is_some()"));
         assert!(tail.contains("if !comms_on\n        && matches!(\n            resolve_host("));
+    }
+
+    /// bd-doorbell-unread-head-g1pua: the ring decision reads toron's unread
+    /// head, so no doorbell path may move the reader cursor with --since last.
+    #[test]
+    fn no_doorbell_path_reads_mail_since_last() {
+        for (name, src) in [
+            ("doorbell.rs", include_str!("doorbell.rs")),
+            ("doorbell_host.rs", include_str!("doorbell_host.rs")),
+        ] {
+            let compact = src.split_whitespace().collect::<Vec<_>>().join(" ");
+            assert!(
+                !compact.contains("\"--since\", \"last\""),
+                "{name} still runs toron mail inbox --since last"
+            );
+        }
     }
 
     use super::*;
@@ -4572,7 +4577,14 @@ mod tests {
         for _ in 0..5 {
             let out = Command::new("flywheel")
                 .args([
-                    "mail", "inbox", proj, "--as", pin, "--since", "last", "--json",
+                    "mail",
+                    "inbox",
+                    proj,
+                    "--as",
+                    pin,
+                    "--since",
+                    "1970-01-01T00:00:00Z",
+                    "--json",
                 ])
                 .output()
                 .expect("flywheel CLI on PATH for live probe");

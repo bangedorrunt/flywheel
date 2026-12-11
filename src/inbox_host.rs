@@ -53,6 +53,8 @@ pub struct Seen {
     pub pin: String,
     pub head: u64,
     pub cursor: u64,
+    /// Oldest unread offset past the cursor; None = nothing unread.
+    pub oldest_unread: Option<u64>,
     pub urgency: Urgency,
     pub pane: PaneState,
     pub bind: Option<Bind>,
@@ -105,6 +107,9 @@ pub struct Budget {
     pub head: u64,
     pub cursor: u64,
     pub last_ring_wm: Option<u64>,
+    /// Offset the last ring covered; persisted before the ring runs.
+    #[serde(default)]
+    pub last_rung: Option<u64>,
     pub rings_since_advance: u32,
     pub deaf: Option<u64>,
     /// The pane the budget was spent on. A restored binding is UNVERIFIED and
@@ -174,6 +179,7 @@ impl Core {
                         head: r.head,
                         cursor: r.cursor,
                         last_ring_wm: r.last_ring_wm,
+                        last_rung: r.last_rung,
                         rings_since_advance: r.rings_since_advance,
                         deaf: r.deaf,
                         pane_id: r.binding.as_ref().map(|b| b.pane_id.clone()),
@@ -191,6 +197,7 @@ impl Core {
             r.head = b.head;
             r.cursor = b.cursor;
             r.last_ring_wm = b.last_ring_wm;
+            r.last_rung = b.last_rung;
             r.rings_since_advance = b.rings_since_advance;
             r.deaf = b.deaf;
             r.binding = b
@@ -232,6 +239,7 @@ impl Core {
             m.push(InboxMsg::Head {
                 recipient: s.npub.clone(),
                 head: s.head,
+                oldest_unread: s.oldest_unread,
                 urgency: s.urgency,
             });
             m.push(InboxMsg::Cursor {
@@ -748,6 +756,7 @@ mod tests {
             pin: "TealBirch".into(),
             head,
             cursor,
+            oldest_unread: (head > cursor).then_some(cursor + 1),
             urgency: Urgency::Normal,
             pane: PaneState::Idle,
             bind: Some(bind(verified)),
@@ -1372,6 +1381,7 @@ mod tests {
                     pin: "DustySparrow".to_string(),
                     head,
                     cursor,
+                    oldest_unread: (head > cursor).then_some(cursor + 1),
                     urgency: Urgency::Normal,
                     pane,
                     bind: Some(Bind {
@@ -1433,6 +1443,15 @@ mod tests {
     /// AshBadger mirror: unread (41>0), verified rex-label binding, idle
     /// pane, fresh budget. The first evaluated round must ring; then the
     /// backoff ladder, then deaf escalation with both notices.
+    #[test]
+    fn a_pulled_batch_never_rings_even_when_the_head_is_ahead() {
+        let mut ports = ScriptedPorts::viewing(41, 10, PaneState::Idle, true);
+        ports.seen[0].oldest_unread = None;
+        let mut core = Core::default();
+        let rep = round(&mut core, &mut ports, vec![], 1_000_000);
+        assert_eq!(rep.rings, 0, "nothing unread never rings");
+    }
+
     #[test]
     fn unread_verified_idle_recipient_rings_then_goes_deaf() {
         let mut ports = ScriptedPorts::viewing(41, 0, PaneState::Idle, true);

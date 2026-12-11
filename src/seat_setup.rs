@@ -101,20 +101,6 @@ impl SeatSetup {
             delivery_log: self.edge.delivery_log.clone(),
         }
     }
-
-    /// This seat's toron read cursor in micros, resolved through the setup's
-    /// own identity (pin) plus the host's workspace key. Never spends a
-    /// registry stem. Observed by the doorbell-cursor test; the sweep reads
-    /// the same value through `doorbell::pin_cursor_us`.
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub fn cursor_us(&self, state_dir: &Path, workspace: &str) -> Option<u64> {
-        let ws = self.workspace.as_deref().unwrap_or(workspace);
-        let st = crate::doorbell::load_wake_state(&wake_state_file(state_dir, ws));
-        st.since_by_pin
-            .get(&self.pin)
-            .and_then(|stamp| doorbell_core::parse_rfc3339_micros(stamp).ok())
-            .and_then(|us| u64::try_from(us).ok())
-    }
 }
 
 /// bd-0jaqn gate 45: a harness launch argv that only a SeatSetup can build.
@@ -869,39 +855,6 @@ mod tests {
             reloaded.edge.delivery_log.as_deref(),
             Some(log_path.as_path()),
             "relaunch keeps the spawn-time log path"
-        );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// bd-0jaqn: the seat's own cursor. The doorbell reads the pin's wake
-    /// cursor through the setup's identity, never a caller-derived path.
-    #[test]
-    fn doorbell_cursor_comes_from_setup_identity() {
-        let dir = tmp_root("cursor");
-        let entry = fixture_entry();
-        let edge = test_edge(&dir);
-        let mut setup = legacy(&entry, "seatproj", &dir, &edge).expect("legacy derive");
-        setup.workspace = Some("seatproj-ws".to_string());
-        let wake = serde_json::json!({
-            "since_by_pin": {"PinB": "2026-12-09T01:00:00.000000Z"}
-        });
-        std::fs::write(
-            wake_state_file(&dir, "seatproj-ws"),
-            serde_json::to_string(&wake).expect("wake json"),
-        )
-        .expect("write wake state");
-        assert_eq!(
-            wake_state_file(&dir, "seatproj-ws"),
-            crate::doorbell::wake_state_file(&dir, "seatproj-ws"),
-            "one owner for the wake-state path"
-        );
-        let got = setup
-            .cursor_us(&dir, "seatproj-ws")
-            .expect("cursor resolves through setup");
-        assert_eq!(
-            crate::doorbell::pin_cursor_us(&dir, "seatproj-ws", "PinB"),
-            Some(got),
-            "doorbell reads the same cursor the setup resolves"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
