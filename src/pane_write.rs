@@ -353,6 +353,12 @@ pub fn write(t: &dyn PaneTyper, target: &str, w: &PaneWrite) -> anyhow::Result<(
     }
 }
 
+/// One Enter keypress through the sink, for the boot-prime submit retry
+/// (bd-wake-lost-idle-seat-n5ijh). Text already landed; only Enter repeats.
+pub fn send_enter(t: &dyn PaneTyper, target: &str) -> anyhow::Result<()> {
+    t.keys(target, &["Enter"])
+}
+
 /// The typed guard decision for one write, or `None` when it may land.
 /// An unknown status with a readable empty box may land: the box is the
 /// operator-text guard, and some harnesses (pi) never leave Unknown, so

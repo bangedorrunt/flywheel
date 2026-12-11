@@ -7845,7 +7845,7 @@ fn prime_line_via_send_text(c: &mut Client, pane_id: &str, line: &str) -> bool {
             crate::pane_read::gate(&crate::pane_read::HcReader(c), "", pane_id, "", Some(line))
                 .is_ok_and(|l| l == crate::pane_screen::InputLine::Empty)
         },
-        &mut || c.pane_send_input(pane_id, &["Enter"]).is_ok(),
+        &mut || crate::pane_write::send_enter(&crate::pane_write::HcPanes(c), pane_id).is_ok(),
         2,
         &mut journal,
     );
