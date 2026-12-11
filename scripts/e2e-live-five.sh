@@ -149,6 +149,7 @@ TESTS=(
     tests/live_comms_matrix.rs
     tests/live_events_ring_once.rs
     tests/live_opencode_events.rs
+    tests/live_cross_pin_leak.rs
 )
 
 if [ ${#ONLY[@]} -gt 0 ]; then

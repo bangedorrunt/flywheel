@@ -108,6 +108,13 @@ fn e2e_live_five_runs_the_fresh_opencode_seat_witness() {
     assert_runner_lists("tests/live_opencode_events.rs");
 }
 
+/// bd-ith5e: the cross-pin leak witness must run in the gate.
+#[test]
+fn e2e_live_five_runs_the_cross_pin_leak_witness() {
+    assert_runner_lists("tests/live_cross_pin_leak.rs");
+    assert_gated_and_ignored("tests/live_cross_pin_leak.rs");
+}
+
 #[test]
 fn live_comms_matrix_is_gated_and_every_test_is_ignored() {
     assert_gated_and_ignored("tests/live_comms_matrix.rs");
