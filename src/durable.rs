@@ -1387,6 +1387,32 @@ fn parse_reservation_rows(v: &serde_json::Value) -> Vec<(String, String)> {
         .unwrap_or_default()
 }
 
+/// Renewal view of the board: `(path, reason, holder, expires_ts_us)`. A
+/// missing holder is empty, never inferred; an unnamed row cannot match a
+/// live pin and is never renewed.
+fn parse_reservation_rows_with_holder(
+    v: &serde_json::Value,
+) -> Vec<(String, String, String, Option<i64>)> {
+    v.get("reservations")
+        .and_then(serde_json::Value::as_array)
+        .map(|rows| {
+            rows.iter()
+                .filter_map(|r| {
+                    Some((
+                        r.get("path")?.as_str()?.to_string(),
+                        r.get("reason")?.as_str()?.to_string(),
+                        r.get("holder")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or_default()
+                            .to_string(),
+                        r.get("expires_ts_us").and_then(serde_json::Value::as_i64),
+                    ))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 /// bd-9tbb (leafReply): LIVE reservation-board read for the loop body —
 /// deliberately NOT a checkpointed leaf. A `ctx.run` board read replays its
 /// STORED result on every resume (durable checkpoint semantics), so a holder
@@ -1399,11 +1425,22 @@ fn parse_reservation_rows(v: &serde_json::Value) -> Vec<(String, String)> {
 /// for the degrade-to-empty path. Same watchdog + degrade-to-empty contract
 /// as the leaf: any failure logs and returns an empty board, never a crash.
 async fn reservation_board_live(project: &str) -> Vec<(String, String)> {
+    parse_reservation_rows(&reservation_board_json_live(project).await)
+}
+
+/// The renewal driver reads the holder too: a lease follows the live seat.
+async fn reservation_board_live_with_holder(
+    project: &str,
+) -> Vec<(String, String, String, Option<i64>)> {
+    parse_reservation_rows_with_holder(&reservation_board_json_live(project).await)
+}
+
+async fn reservation_board_json_live(project: &str) -> serde_json::Value {
     let exe = match self_exe() {
         Ok(e) => e,
         Err(e) => {
             eprintln!("flywheel: reservation board skipped (continuing): {e:#}");
-            return Vec::new();
+            return serde_json::Value::Null;
         }
     };
     let mut cmd = Command::new(&exe);
@@ -1412,7 +1449,7 @@ async fn reservation_board_live(project: &str) -> Vec<(String, String)> {
         Ok(o) => o,
         Err(e) => {
             eprintln!("flywheel: reservation board failed (continuing): {e:#}");
-            return Vec::new();
+            return serde_json::Value::Null;
         }
     };
     if !out.status.success() {
@@ -1420,11 +1457,10 @@ async fn reservation_board_live(project: &str) -> Vec<(String, String)> {
             "flywheel: reservation board failed (continuing): {}",
             String::from_utf8_lossy(&out.stderr).trim()
         );
-        return Vec::new();
+        return serde_json::Value::Null;
     }
     let raw = String::from_utf8_lossy(&out.stdout);
-    let v: serde_json::Value = serde_json::from_str(raw.trim()).unwrap_or_default();
-    parse_reservation_rows(&v)
+    serde_json::from_str(raw.trim()).unwrap_or_default()
 }
 
 /// Recent terminal text for one pane (`__read`), a LIVE read with the same
@@ -4144,13 +4180,17 @@ async fn diagnose_agent(args: DiagnoseArgs) -> anyhow::Result<Value> {
     }))
 }
 
-/// bd-bd79: filtered renewal — renew only leases whose reason matches an
-/// in_progress bead with a live assignee and that are near expiry.
-/// Checkpointed leaf; a failed renewal is surfaced as Err so the caller can
-/// log + increment the visible counter (bd-cy0s will add full event emission).
+/// bd-bd79: filtered renewal — renew only leases whose holder is a live pin
+/// and that are near expiry. Checkpointed leaf; a failed renewal is surfaced
+/// as Err so the caller can log + increment the visible counter (bd-cy0s will
+/// add full event emission).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RenewFilteredArgs {
     pub project: String,
+    /// The seat that holds the leases. Absent in pre-R6 journal entries; the
+    /// leaf then falls back to the orchestrator identity, as before.
+    #[serde(default)]
+    pub holder: String,
     pub paths: Vec<String>,
     pub extend_seconds: u64,
 }
@@ -4159,8 +4199,9 @@ pub struct RenewFilteredArgs {
 /// durable loop's async worker. Split out so the acceptance test can drive
 /// the real block through the bridge on a runtime
 /// (`loop_mode_durable_survives_reclaim`) instead of a copy of it.
-fn renew_filtered_sync(
+fn renew_with_agent_sync(
     project: &str,
+    agent: &str,
     paths: &[String],
     extend_seconds: u64,
 ) -> anyhow::Result<Value> {
@@ -4168,14 +4209,23 @@ fn renew_filtered_sync(
     let mail = crate::backend::mail_backend(&cfg).map_err(|e| anyhow::anyhow!("{e}"))?;
     let key = crate::utf8_path(&crate::project_dir(&cfg, project), "project path")?;
     let _ = crate::backend::run_mail(mail.ensure_project(&key));
+    let v = crate::backend::run_mail(mail.renew_reservations(&key, agent, paths, extend_seconds))
+        .map_err(|e| anyhow::anyhow!("mail backend: {e}"))?;
+    Ok(json!({ "renewed": v.renewed, "paths": paths, "holder": agent }))
+}
+
+fn renew_filtered_sync(
+    project: &str,
+    paths: &[String],
+    extend_seconds: u64,
+) -> anyhow::Result<Value> {
+    let cfg = Config::load()?;
     let agent = cfg
         .agent_mail
         .as_ref()
         .and_then(|m| m.name.clone())
         .unwrap_or_else(|| "flywheel".to_string());
-    let v = crate::backend::run_mail(mail.renew_reservations(&key, &agent, paths, extend_seconds))
-        .map_err(|e| anyhow::anyhow!("mail backend: {e}"))?;
-    Ok(json!({ "renewed": v.renewed, "paths": paths }))
+    renew_with_agent_sync(project, &agent, paths, extend_seconds)
 }
 
 async fn renew_filtered_leases(args: RenewFilteredArgs) -> anyhow::Result<Value> {
@@ -4187,8 +4237,13 @@ async fn renew_filtered_leases(args: RenewFilteredArgs) -> anyhow::Result<Value>
         args.paths.clone(),
         args.extend_seconds,
     );
+    let holder = args.holder.clone();
     crate::backend::run_mail_off_runtime(move || {
-        renew_filtered_sync(&project, &paths, extend_seconds)
+        if holder.trim().is_empty() {
+            renew_filtered_sync(&project, &paths, extend_seconds)
+        } else {
+            renew_with_agent_sync(&project, &holder, &paths, extend_seconds)
+        }
     })
     .await
 }
@@ -4222,50 +4277,29 @@ pub fn should_renew_lease(expires_ts_us: Option<i64>, now_us: i64, threshold_sec
     }
 }
 
-/// Pure: filter active leases to those that must be renewed this tick.
-///
-/// A lease qualifies iff:
-/// - its `reason` exactly matches an in_progress bead id,
-/// - that bead's assignee is Some and the assignee is live (present in
-///   `live_names`),
-/// - and the lease is near expiry (remaining <= threshold, or unknown expiry).
-///
-/// `leases` is (path, reason, expires_ts_us). Returns the (path, reason)
-/// pairs to renew. Unrelated leases are untouched by definition.
-pub fn leases_to_renew(
-    leases: &[(String, String, Option<i64>)],
-    in_progress: &[ReadyBead],
+/// R6 step (b): a lease belongs to the seat, not to a bead. The renewal
+/// driver renews every near-expiry lease whose holder is a live pin; expiry
+/// then means the seat is gone. Returns (path, reason, holder).
+pub fn leases_to_renew_by_live_holder(
+    leases: &[(String, String, String, Option<i64>)],
     live_names: &[String],
     now_us: i64,
     threshold_secs: u64,
-) -> Vec<(String, String)> {
+) -> Vec<(String, String, String)> {
     leases
         .iter()
-        .filter(|(_, reason, expires)| {
-            let live_match = in_progress.iter().any(|b| {
-                &b.id == reason
-                    && b.assignee
-                        .as_ref()
-                        .is_some_and(|a| live_names.iter().any(|l| l == a))
-            });
-            live_match && should_renew_lease(*expires, now_us, threshold_secs)
+        .filter(|(_, _, holder, expires)| {
+            live_names.iter().any(|live| live == holder)
+                && should_renew_lease(*expires, now_us, threshold_secs)
         })
-        .map(|(p, r, _)| (p.clone(), r.clone()))
+        .map(|(path, reason, holder, _)| (path.clone(), reason.clone(), holder.clone()))
         .collect()
 }
 
-/// Convenience overload for boards without expiry (treat as near-expiry).
-pub fn leases_to_renew_simple(
-    leases: &[(String, String)],
-    in_progress: &[ReadyBead],
-    live_names: &[String],
-) -> Vec<(String, String)> {
-    let with_none: Vec<(String, String, Option<i64>)> = leases
-        .iter()
-        .map(|(p, r)| (p.clone(), r.clone(), None))
-        .collect();
-    leases_to_renew(&with_none, in_progress, live_names, 0, 0)
-}
+/// Renew at a third of toron's default lease TTL (180s), so a live seat's
+/// lease never gets close enough to expiry for a reaper to read it as dead.
+pub const LEASE_RENEW_THRESHOLD_SECS: u64 =
+    toron_core::mailbox::reservations::DEFAULT_RESERVATION_TTL_SECS / 3;
 
 /// bd-cy0s: pane stall threshold. The threshold is a LoopParams field
 /// (resolved once at loop start, serialized for replay); this resolver is
@@ -8174,67 +8208,73 @@ async fn swarm_loop(
         clear_stale_landed_for_idle(&params.project, &params.invocation, &states);
         {
             let renew_extend = lease_renew_seconds(params.interval_secs);
-            let board: Vec<(String, String)> = reservation_board_live(&params.project).await;
-            let inprog_for_renew: Vec<ReadyBead> = if params.work {
-                match crate::elm::leaf::run_leaf_journaled(
-                    &params.project,
-                    "__inprogress",
-                    &[&params.project],
-                    &format!("inprogress:{}", params.project),
-                ) {
-                    Ok(v) => parse_bead_list(&v, "__inprogress").unwrap_or_default(),
-                    Err(_) => Vec::new(),
-                }
-            } else {
-                Vec::new()
-            };
+            let board = reservation_board_live_with_holder(&params.project).await;
             let live_names: Vec<String> = states.iter().map(|s| s.name.clone()).collect();
-            let to_renew: Vec<(String, String)> =
-                leases_to_renew_simple(&board, &inprog_for_renew, &live_names);
+            let to_renew = leases_to_renew_by_live_holder(
+                &board,
+                &live_names,
+                authority.now_unix() as i64 * 1_000_000,
+                LEASE_RENEW_THRESHOLD_SECS,
+            );
             if !to_renew.is_empty() {
-                let paths: Vec<String> = to_renew.iter().map(|(p, _)| p.clone()).collect();
-                match renew_filtered_leases(RenewFilteredArgs {
-                    project: params.project.clone(),
-                    paths: paths.clone(),
-                    extend_seconds: renew_extend,
-                })
-                .await
-                {
-                    Ok(v) => {
-                        let renewed = v.get("renewed").and_then(Value::as_u64).unwrap_or(0);
-                        if renewed > 0 {
-                            eprintln!("flywheel: renewed {renewed} lease(s) before dispatch");
+                let mut by_holder: BTreeMap<String, Vec<String>> = BTreeMap::new();
+                for (path, _, holder) in &to_renew {
+                    by_holder
+                        .entry(holder.clone())
+                        .or_default()
+                        .push(path.clone());
+                }
+                let mut renewed_total = 0u64;
+                let mut renew_err: Option<String> = None;
+                for (holder, paths) in by_holder {
+                    match renew_filtered_leases(RenewFilteredArgs {
+                        project: params.project.clone(),
+                        holder: holder.clone(),
+                        paths: paths.clone(),
+                        extend_seconds: renew_extend,
+                    })
+                    .await
+                    {
+                        Ok(v) => {
+                            let renewed = v.get("renewed").and_then(Value::as_u64).unwrap_or(0);
+                            renewed_total += renewed;
+                            if renewed > 0 {
+                                eprintln!("flywheel: renewed {renewed} lease(s) for {holder}");
+                            }
                         }
-                        update_mail_health(
-                            &params.project,
-                            true,
-                            "renew_leases",
-                            &format!("renewed {renewed}"),
-                            params.mail_health_escalate_at,
-                        );
-                    }
-                    Err(e) => {
-                        let err_str = e.to_string();
-                        eprintln!(
-                            "flywheel: lease renew failed before dispatch (continuing): {err_str}"
-                        );
-                        record_renew_failure("batch", "batch", &err_str);
-                        for (path, bead_id) in &to_renew {
-                            emit_lease_lapsed(
-                                &crate::config::state_dir(),
-                                &params.project,
-                                path,
-                                Some(bead_id),
+                        Err(e) => {
+                            let err_str = e.to_string();
+                            eprintln!(
+                                "flywheel: lease renew failed for {holder} (continuing): {err_str}"
                             );
+                            record_renew_failure(&paths.join(","), &holder, &err_str);
+                            renew_err.get_or_insert_with(|| err_str.clone());
+                            for path in &paths {
+                                emit_lease_lapsed(
+                                    &crate::config::state_dir(),
+                                    &params.project,
+                                    path,
+                                    None,
+                                );
+                            }
                         }
-                        update_mail_health(
-                            &params.project,
-                            false,
-                            "renew_leases",
-                            &err_str,
-                            params.mail_health_escalate_at,
-                        );
                     }
+                }
+                match renew_err {
+                    None => update_mail_health(
+                        &params.project,
+                        true,
+                        "renew_leases",
+                        &format!("renewed {renewed_total}"),
+                        params.mail_health_escalate_at,
+                    ),
+                    Some(err) => update_mail_health(
+                        &params.project,
+                        false,
+                        "renew_leases",
+                        &err,
+                        params.mail_health_escalate_at,
+                    ),
                 }
             }
         }
@@ -15538,49 +15578,6 @@ mod tests {
         );
     }
 
-    fn bead_inprog(id: &str, assignee: &str) -> ReadyBead {
-        ReadyBead {
-            id: id.into(),
-            title: format!("work {id}"),
-            assignee: Some(assignee.into()),
-            verify: Some("true".into()),
-            labels: vec![],
-            priority: 2,
-            principles: "principle — decision".into(),
-            updated_at: None,
-            ..Default::default()
-        }
-    }
-
-    #[test]
-    fn renew_tick_renews_lease_near_expiry_fake_clock() {
-        let now: i64 = 1_000_000_000_000;
-        let near_expiry: i64 = now + 100 * 1_000_000;
-        let far_expiry: i64 = now + 2000 * 1_000_000;
-        let leases = vec![
-            (
-                "src/durable.rs".to_string(),
-                "bd-renew-1".to_string(),
-                Some(near_expiry),
-            ),
-            (
-                "src/main.rs".to_string(),
-                "bd-renew-1".to_string(),
-                Some(far_expiry),
-            ),
-        ];
-        let inprog = vec![bead_inprog("bd-renew-1", "GoldCove")];
-        let live = vec!["GoldCove".to_string()];
-        let to_renew = leases_to_renew(&leases, &inprog, &live, now, 600);
-        assert_eq!(to_renew.len(), 1, "only near-expiry lease qualifies");
-        assert_eq!(to_renew[0].0, "src/durable.rs");
-        assert_eq!(to_renew[0].1, "bd-renew-1");
-        assert!(
-            !to_renew.iter().any(|(p, _)| p == "src/main.rs"),
-            "far-expiry lease must not be renewed"
-        );
-    }
-
     #[test]
     fn renew_failed_logs_and_increments_counter() {
         reset_renew_fail_count();
@@ -15597,58 +15594,42 @@ mod tests {
         assert_eq!(renew_fail_count(), 0);
     }
 
+    /// R6 step (b): renewal follows the live HOLDER, not a bead assignee.
     #[test]
-    fn renew_unrelated_leases_untouched() {
-        let now: i64 = 5_000_000_000;
+    fn renew_targets_the_live_holder_not_the_bead_assignee() {
+        let now: i64 = 1_000_000_000_000;
+        let near = Some(now + 30 * 1_000_000);
+        let far = Some(now + 120 * 1_000_000);
         let leases = vec![
             (
-                "src/durable.rs".to_string(),
-                "bd-renew-1".to_string(),
-                Some(now + 50 * 1_000_000),
+                "src/a.rs".to_string(),
+                "chore: hand edit".to_string(),
+                "GoldCove".to_string(),
+                near,
             ),
             (
-                "src/unrelated.rs".to_string(),
-                "bd-other".to_string(),
-                Some(now + 50 * 1_000_000),
+                "src/b.rs".to_string(),
+                "bd-x".to_string(),
+                "DeadAgent".to_string(),
+                near,
             ),
             (
-                "src/no-assignee.rs".to_string(),
-                "bd-renew-1".to_string(),
-                Some(now + 50 * 1_000_000),
+                "src/c.rs".to_string(),
+                "bd-x".to_string(),
+                "GoldCove".to_string(),
+                far,
             ),
         ];
-        let mut inprog = vec![bead_inprog("bd-renew-1", "GoldCove")];
-        inprog.push(ReadyBead {
-            id: "bd-other".into(),
-            title: "other".into(),
-            assignee: Some("DeadAgent".into()),
-            verify: Some("true".into()),
-            labels: vec![],
-            priority: 2,
-            principles: "p — d".into(),
-            updated_at: None,
-            ..Default::default()
-        });
-        let live = vec!["GoldCove".to_string()];
-        let to_renew = leases_to_renew(&leases, &inprog, &live, now, 600);
+        let to_renew = leases_to_renew_by_live_holder(&leases, &["GoldCove".to_string()], now, 60);
         assert_eq!(
-            to_renew.len(),
-            2,
-            "both leases with bd-renew-1 qualify (same reason, two paths) - but bd-other must not"
+            to_renew,
+            vec![(
+                "src/a.rs".to_string(),
+                "chore: hand edit".to_string(),
+                "GoldCove".to_string()
+            )],
+            "live holder renews even with no bead reason; a dead holder does not; far expiry waits"
         );
-        assert!(
-            !to_renew
-                .iter()
-                .any(|(p, r)| p == "src/unrelated.rs" && r == "bd-other"),
-            "unrelated lease with non-live assignee must be untouched"
-        );
-        let simple_leases = vec![
-            ("src/durable.rs".to_string(), "bd-renew-1".to_string()),
-            ("src/unrelated.rs".to_string(), "bd-unrelated".to_string()),
-        ];
-        let simple_renew = leases_to_renew_simple(&simple_leases, &inprog, &live);
-        assert_eq!(simple_renew.len(), 1);
-        assert_eq!(simple_renew[0].0, "src/durable.rs");
     }
 
     #[test]

@@ -565,27 +565,39 @@ fn guard_commit_reservations(repo: &Path, paths: &[String], ctx: &ReservationCtx
     // repo-relative ones.
     let root = board_workspace_root();
     let check = reservation_paths(project, &root, repo, paths);
-    let out = Command::new(&ctx.toron_bin)
-        .args(crate::toron_argv::reserve_conflicts(
-            project,
-            pin,
-            &check.join(","),
-        ))
-        .output()
-        .with_context(|| {
-            format!("flywheel commit: cannot reach toron reserve conflicts; {RESERVATION_ESCAPE}")
+    let mut verdict = ReservationVerdict {
+        live: Vec::new(),
+        dead: Vec::new(),
+    };
+    for path in &check {
+        let argv = match crate::pre_edit::remembered_epoch(project, pin, path) {
+            Some(epoch) => {
+                crate::toron_argv::reserve_conflicts_with_epoch(project, pin, path, epoch)
+            }
+            None => crate::toron_argv::reserve_conflicts(project, pin, path),
+        };
+        let out = Command::new(&ctx.toron_bin)
+            .args(argv)
+            .output()
+            .with_context(|| {
+                format!(
+                    "flywheel commit: cannot reach toron reserve conflicts; {RESERVATION_ESCAPE}"
+                )
+            })?;
+        // bd-ahkw1: a failed or unreadable answer is NEVER treated as no conflicts.
+        if !out.status.success() {
+            bail!(
+                "flywheel commit: toron reserve conflicts failed ({}); {RESERVATION_ESCAPE}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+        }
+        let raw = String::from_utf8_lossy(&out.stdout);
+        let part = parse_reservations(&raw).map_err(|e| {
+            anyhow!("flywheel commit: cannot read reservation answer ({e:#}); {RESERVATION_ESCAPE}")
         })?;
-    // bd-ahkw1: a failed or unreadable answer is NEVER treated as no conflicts.
-    if !out.status.success() {
-        bail!(
-            "flywheel commit: toron reserve conflicts failed ({}); {RESERVATION_ESCAPE}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        );
+        verdict.live.extend(part.live);
+        verdict.dead.extend(part.dead);
     }
-    let raw = String::from_utf8_lossy(&out.stdout);
-    let verdict = parse_reservations(&raw).map_err(|e| {
-        anyhow!("flywheel commit: cannot read reservation answer ({e:#}); {RESERVATION_ESCAPE}")
-    })?;
     for path in &verdict.dead {
         let _ = Command::new(&ctx.toron_bin)
             .args(crate::toron_argv::reserve_force_release(
@@ -1443,6 +1455,29 @@ mod tests {
         assert!(
             !calls.contains("reserve release"),
             "a refused commit freed a lease: {calls}"
+        );
+    }
+
+    /// bd-lease-lifecycle-hxv4m (d): the guard presents the epoch the
+    /// pre-edit acquire recorded. A seat without a receipt keeps the old
+    /// no-epoch call.
+    #[test]
+    fn the_commit_guard_presents_the_acquired_lease_epoch() {
+        let sandbox = flywheel_test_sandbox::TestSandbox::new();
+        let (ctx, log) = fake_toron(&sandbox, "soft");
+        let dir = scratch_repo("reserve-epoch");
+        fs::write(dir.join("x.rs"), "x\n").unwrap();
+        let key = reservation_paths("flywheel", &board_workspace_root(), &dir, &["x.rs".into()])
+            .into_iter()
+            .next()
+            .expect("one checked path");
+        crate::pre_edit::remember_epochs("flywheel", "ScarletCove", &[(key, 7)]);
+        commit_paths_checked(&dir, &["x.rs".into()], "epoch", false, false, false, &ctx)
+            .expect("the recorded epoch is current");
+        let calls = fs::read_to_string(&log).unwrap_or_default();
+        assert!(
+            calls.contains("reserve conflicts") && calls.contains("--epoch 7"),
+            "the commit guard must present the acquired epoch: {calls}"
         );
     }
 

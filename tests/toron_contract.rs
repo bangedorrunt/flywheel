@@ -62,6 +62,10 @@ fn rows() -> Vec<Row> {
             toron_argv::reserve_conflicts(PROJECT, PIN, "src/contract.rs,src/other.rs"),
         ),
         row(
+            "reserve conflicts --epoch",
+            toron_argv::reserve_conflicts_with_epoch(PROJECT, PIN, "src/contract.rs", 3),
+        ),
+        row(
             "reserve release",
             toron_argv::reserve_release(PROJECT, PIN, "src/contract.rs"),
         ),

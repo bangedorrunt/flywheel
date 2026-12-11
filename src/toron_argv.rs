@@ -89,6 +89,18 @@ pub fn reserve_conflicts(project: &str, pin: &str, paths: &str) -> Vec<OsString>
     ])
 }
 
+pub fn reserve_conflicts_with_epoch(
+    project: &str,
+    pin: &str,
+    paths: &str,
+    epoch: u64,
+) -> Vec<OsString> {
+    let mut out = reserve_conflicts(project, pin, paths);
+    out.push("--epoch".into());
+    out.push(epoch.to_string().into());
+    out
+}
+
 pub fn reserve_release(project: &str, pin: &str, paths: &str) -> Vec<OsString> {
     argv(&[
         "reserve",

@@ -148,6 +148,54 @@ pub fn acquire_argv(project: &str, pin: &str, path: &str, reason: Option<&str>) 
     ))
 }
 
+/// bd-lease-lifecycle-hxv4m step (d): the pre-edit acquire is the one place
+/// that learns the lease epoch. Keep it for the commit guard, which presents
+/// it and fails on a stale one. Best-effort: a seat without a receipt keeps
+/// the pre-epoch check.
+pub fn lease_epoch_path(project: &str, pin: &str) -> PathBuf {
+    crate::config::state_dir()
+        .join("lease-epochs")
+        .join(format!(
+            "{}-{}.json",
+            crate::slugify_label(project).0,
+            crate::slugify_label(pin).0
+        ))
+}
+
+pub fn remember_epochs(project: &str, pin: &str, granted: &[(String, u64)]) {
+    if granted.is_empty() {
+        return;
+    }
+    let path = lease_epoch_path(project, pin);
+    let mut map: std::collections::BTreeMap<String, u64> = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default();
+    for (pattern, epoch) in granted {
+        map.insert(pattern.clone(), *epoch);
+    }
+    let Some(dir) = path.parent() else {
+        return;
+    };
+    if std::fs::create_dir_all(dir).is_err() {
+        return;
+    }
+    let Ok(body) = serde_json::to_string(&map) else {
+        return;
+    };
+    let tmp = path.with_extension("json.tmp");
+    if std::fs::write(&tmp, body).is_ok() {
+        let _ = std::fs::rename(&tmp, &path);
+    }
+}
+
+pub fn remembered_epoch(project: &str, pin: &str, path: &str) -> Option<u64> {
+    let map: std::collections::BTreeMap<String, u64> =
+        serde_json::from_str(&std::fs::read_to_string(lease_epoch_path(project, pin)).ok()?)
+            .ok()?;
+    map.get(path).copied()
+}
+
 /// One acquire, one hook result.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AcquireOutcome {
@@ -213,6 +261,21 @@ pub fn acquire(project: &str, pin: &str, path: &str, reason: Option<&str>) -> Ac
         Ok(value) => value,
         Err(error) => return AcquireOutcome::Refused(format!("unreadable toron output: {error}")),
     };
+    let granted: Vec<(String, u64)> = value
+        .get("granted")
+        .and_then(serde_json::Value::as_array)
+        .map(|rows| {
+            rows.iter()
+                .filter_map(|row| {
+                    Some((
+                        row.get("path_pattern")?.as_str()?.to_string(),
+                        row.get("epoch")?.as_u64()?,
+                    ))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    remember_epochs(project, pin, &granted);
     let holder = value["conflicts"]
         .as_array()
         .and_then(|rows| rows.first())
