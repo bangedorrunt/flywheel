@@ -7,8 +7,11 @@
 //! With the gate on, a missing seat var is a FAIL naming the var — never a skip.
 
 use std::process::Command;
+use std::time::Duration;
 
 const LIVE_E2E: &str = "FLYWHEEL_LIVE_E2E";
+
+include!("seat_wait_helper.rs");
 
 fn enabled() -> bool {
     std::env::var(LIVE_E2E).ok().as_deref() == Some("1")
@@ -150,11 +153,23 @@ fn live_opencode_wake_lands_via_api_without_touching_operator_text() {
         "the API wake overwrote the operator's box text: before={before} after={after}"
     );
 
-    std::thread::sleep(std::time::Duration::from_secs(2));
-    let settled = rex_out(&["capture", "-s", &session_id, "-b", &block]);
+    let mut source = || {
+        let settled = rex_out(&["capture", "-s", &session_id, "-b", &block]);
+        Some(if settled.contains("toron next") || settled != before {
+            "acting".to_string()
+        } else {
+            "idle".to_string()
+        })
+    };
+    let outcome = wait_for_seat_act(
+        &mut source,
+        Duration::from_secs(90),
+        Duration::from_millis(250),
+    );
     assert!(
-        settled.contains("toron next") || settled != before,
-        "the seat did not act on the wake: {settled}"
+        outcome.is_ok(),
+        "the seat did not act on the wake: {outcome:?}; pane: {}",
+        rex_out(&["capture", "-s", &session_id, "-b", &block])
     );
 }
 
