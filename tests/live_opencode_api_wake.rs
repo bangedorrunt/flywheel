@@ -190,6 +190,41 @@ fn live_mail_to_standalone_opencode_seat_lands_via_events_without_typing() {
         .map(|s| s.lines().count())
         .expect("journal exists after readiness");
 
+    // Wait for the plugin to connect before sending (live_events_delivery
+    // shape): a mail sent before the watch subscribes can sit past the
+    // first verify and look lost.
+    let verify_runs = |require_cursor: bool| {
+        let mut cmd = Command::new(flywheel());
+        cmd.args([
+            "__events-verify-delivery",
+            "--plugin",
+            "opencode_inline",
+            "--seat-dir",
+        ])
+        .arg(&seat_dir);
+        if require_cursor {
+            cmd.arg("--require-cursor");
+        }
+        cmd.output().is_ok_and(|out| out.status.success())
+    };
+    let mut connected = || {
+        Some(if verify_runs(false) {
+            "ready".to_string()
+        } else {
+            "idle".to_string()
+        })
+    };
+    let plugin_ready = wait_for_seat_act(
+        &mut connected,
+        Duration::from_secs(90),
+        Duration::from_millis(500),
+    );
+    assert!(
+        plugin_ready.is_ok(),
+        "events plugin never connected at {}: {plugin_ready:?}",
+        seat_dir.display()
+    );
+
     let marker = format!("mail-wake-{}-marker", std::process::id());
     let sent = Command::new(flywheel())
         .args([
@@ -215,23 +250,24 @@ fn live_mail_to_standalone_opencode_seat_lands_via_events_without_typing() {
         String::from_utf8_lossy(&sent.stderr)
     );
 
-    // The events plugin recorded the delivery for this seat.
-    let verify = Command::new(flywheel())
-        .args([
-            "__events-verify-delivery",
-            "--plugin",
-            "opencode_inline",
-            "--seat-dir",
-        ])
-        .arg(&seat_dir)
-        .arg("--require-cursor")
-        .output()
-        .expect("__events-verify-delivery");
+    // The events plugin recorded the delivery for this seat (bounded poll,
+    // like wait_for_positive_delivery in live_events_delivery).
+    let mut delivered = || {
+        Some(if verify_runs(true) {
+            "ready".to_string()
+        } else {
+            "idle".to_string()
+        })
+    };
+    let delivery_ready = wait_for_seat_act(
+        &mut delivered,
+        Duration::from_secs(90),
+        Duration::from_millis(500),
+    );
     assert!(
-        verify.status.success(),
-        "events plugin never recorded delivery: {} {}",
-        String::from_utf8_lossy(&verify.stdout),
-        String::from_utf8_lossy(&verify.stderr)
+        delivery_ready.is_ok(),
+        "events plugin never recorded delivery at {}: {delivery_ready:?}",
+        seat_dir.display()
     );
     // The probe reports the seat route (Inject for standalone) and names
     // the harness session; it drives nothing.
