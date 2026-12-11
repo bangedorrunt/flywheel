@@ -106,12 +106,13 @@ fn live_opencode_wake_lands_via_api_without_touching_operator_text() {
     );
 
     let seed = format!("wm-live-{}", std::process::id());
+    let marker = format!("{seed}-marker");
     let out = Command::new(flywheel())
         .args([
             "__wake-api",
             &project,
             &pin,
-            "⟦toron⟧ live API wake — run: toron next",
+            &format!("⟦toron⟧ live API wake {marker} — run: toron next"),
             &seed,
         ])
         .output()
@@ -129,9 +130,12 @@ fn live_opencode_wake_lands_via_api_without_touching_operator_text() {
         "{result}"
     );
     let route = v.get("route").and_then(|r| r.as_str()).unwrap_or("");
+    // bd-wake-lost-idle-seat-n5ijh gate #5: a standalone opencode seat has
+    // no reachable API door (the CLI lands on the shared service, which
+    // runs the turn headless). The wake must take the seat route.
     assert_eq!(
-        route, "Api",
-        "the opencode wake must ride the API: {result}"
+        route, "Inject",
+        "the wake for a standalone seat must take the seat route: {result}"
     );
     let msg_id = v.get("msg_id").and_then(|m| m.as_str()).unwrap_or("");
     assert!(msg_id.starts_with("msg_"), "{result}");
@@ -144,19 +148,35 @@ fn live_opencode_wake_lands_via_api_without_touching_operator_text() {
         "seat has no minted opencode session: {harness_session}"
     );
 
-    // route == "Api" means the session.prompt POST returned 2xx with our msg_id
-    // (the transport only reports Api on success) — that IS delivery proof.
-
     let after = rex_out(&["capture", "-s", &session_id, "-b", &block]);
     assert!(
         after.contains(operator_text),
-        "the API wake overwrote the operator's box text: before={before} after={after}"
+        "the wake overwrote the operator's box text: before={before} after={after}"
     );
 
+    // Acting proof is the plane's word, not a pane-text diff: program_status
+    // leaves idle, then the wake marker is in the seat's own session.
     let mut source = || {
-        let settled = rex_out(&["capture", "-s", &session_id, "-b", &block]);
-        Some(if settled.contains("toron next") || settled != before {
-            "acting".to_string()
+        let out = Command::new("rex")
+            .args([
+                "block",
+                "call",
+                "-s",
+                &session_id,
+                "-b",
+                &block,
+                "program_status",
+            ])
+            .output()
+            .ok()?;
+        let text = String::from_utf8_lossy(&out.stdout).to_string();
+        let busy = text.contains("busy") || text.contains("working") || text.contains("running");
+        let messages = opencode_api(&[
+            "GET",
+            &format!("/api/session/{harness_session}/message?limit=20"),
+        ]);
+        Some(if busy && messages.contains(&marker) {
+            "busy".to_string()
         } else {
             "idle".to_string()
         })
@@ -168,8 +188,14 @@ fn live_opencode_wake_lands_via_api_without_touching_operator_text() {
     );
     assert!(
         outcome.is_ok(),
-        "the seat did not act on the wake: {outcome:?}; pane: {}",
+        "the seat never went busy with the wake marker landed: {outcome:?}; pane: {}",
         rex_out(&["capture", "-s", &session_id, "-b", &block])
+    );
+
+    let settled = rex_out(&["capture", "-s", &session_id, "-b", &block]);
+    assert!(
+        settled.contains(operator_text),
+        "the wake consumed the operator's box text: {settled}"
     );
 }
 
