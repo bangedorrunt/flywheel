@@ -362,6 +362,17 @@ pub fn wake_route_for(kind: &str, session: Option<&str>, hook_installed: bool) -
     route_for(r, kind, hook_installed)
 }
 
+/// The route for a real seat. A harness that runs its own server cannot be
+/// reached through the shared-service CLI: the CLI resolves the background
+/// service, boots a second runtime for the directory, and the seat's TUI never
+/// sees the turn. Those seats take the pane door instead.
+pub fn wake_route_for_seat(kind: &str, session: Option<&str>, hook_installed: bool) -> WakeRoute {
+    if crate::harness_registry::standalone_arg(kind).is_some() {
+        return route_for(row(kind), kind, hook_installed);
+    }
+    wake_route_for(kind, session, hook_installed)
+}
+
 /// The policy for one row, or for no row (see [`wake_route`]). Split out so a
 /// test can drive a refusing row without shipping one.
 pub fn route_for(row: Option<HarnessCaps>, kind: &str, hook_installed: bool) -> WakeRoute {
@@ -673,6 +684,28 @@ mod tests {
         assert_eq!(
             wake_route_for("pi", Some("ses-abc"), false),
             WakeRoute::Inject { interrupt: true }
+        );
+    }
+
+    /// bd-wake-lost-idle-seat-n5ijh: an opencode seat runs its own private
+    /// server, so `opencode api` cannot reach it; the shared service would
+    /// boot a second runtime and the seat would stay silent.
+    #[test]
+    fn a_standalone_seat_never_routes_to_the_shared_api() {
+        assert_eq!(
+            wake_route_for_seat("opencode", Some("ses-abc123"), false),
+            WakeRoute::Inject { interrupt: true }
+        );
+        assert_eq!(
+            wake_route_for_seat("oc", Some("ses-abc123"), false),
+            WakeRoute::Inject { interrupt: true }
+        );
+        // A harness that does not own a server keeps its API door.
+        assert_eq!(
+            wake_route_for_seat("agy", Some("agy:conv-1"), false),
+            WakeRoute::Api {
+                session: "agy:conv-1".into()
+            }
         );
     }
 

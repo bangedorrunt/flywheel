@@ -615,7 +615,7 @@ pub(crate) fn send_wake(kind: &str, hook_installed: bool) -> SendWake {
 /// bd-f888z: the API-aware policy. A recorded opencode session selects the API
 /// route (still a real Ring); otherwise the pane route decides.
 pub(crate) fn send_wake_for(kind: &str, session: Option<&str>, hook_installed: bool) -> SendWake {
-    match crate::harness_caps::wake_route_for(kind, session, hook_installed) {
+    match crate::harness_caps::wake_route_for_seat(kind, session, hook_installed) {
         crate::harness_caps::WakeRoute::Inject { .. } => SendWake::Ring,
         crate::harness_caps::WakeRoute::Api { .. } => SendWake::Ring,
         crate::harness_caps::WakeRoute::NoDoor(no_door) => {
@@ -833,7 +833,7 @@ pub fn send(cfg: &Config, req: Request<'_>) -> Result<Vec<SentRow>> {
                             SendWake::Skip(note) => note,
                             SendWake::Ring => {
                                 let panes = crate::pane_write::HcPanes(c);
-                                let route = Some(crate::harness_caps::wake_route_for(
+                                let route = Some(crate::harness_caps::wake_route_for_seat(
                                     &kind,
                                     session.as_deref(),
                                     crate::harness_caps::installed_from_env(),
@@ -956,7 +956,7 @@ fn wake_via_backend(
         SendWake::Skip(note) => note,
         SendWake::Ring => {
             let panes = crate::pane_write::RexPanes(&*backend);
-            let route = Some(crate::harness_caps::wake_route_for(
+            let route = Some(crate::harness_caps::wake_route_for_seat(
                 &kind,
                 session.as_deref(),
                 crate::harness_caps::installed_from_env(),

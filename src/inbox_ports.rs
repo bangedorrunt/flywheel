@@ -964,7 +964,7 @@ impl Ports for FlywheelPorts {
         // the next idle edge instead of a timer firing into their input.
         let input = self.pane_input_line(pane_id, &kind)?;
         let status = self.program_status(pane_id);
-        let route = crate::harness_caps::wake_route_for(
+        let route = crate::harness_caps::wake_route_for_seat(
             &kind,
             session.as_deref(),
             crate::harness_caps::installed_from_env(),

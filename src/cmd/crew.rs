@@ -1482,7 +1482,7 @@ fn deliver_prompt_wake_hc(
         kind
     };
     let session = harness_session_for_target(project, &a.pane_id, a.name.as_deref());
-    let route = crate::harness_caps::wake_route_for(
+    let route = crate::harness_caps::wake_route_for_seat(
         &kind,
         session.as_deref(),
         crate::harness_caps::installed_from_env(),
@@ -1575,7 +1575,7 @@ fn deliver_prompt_wake_rex(
         kind
     };
     let session = harness_session_for_target(project, &a.pane_id, a.name.as_deref());
-    let route = crate::harness_caps::wake_route_for(
+    let route = crate::harness_caps::wake_route_for_seat(
         &kind,
         session.as_deref(),
         crate::harness_caps::installed_from_env(),

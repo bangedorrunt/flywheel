@@ -468,7 +468,7 @@ fn deliver_p2p_wake_hc(
         kind = a.agent.as_deref().unwrap_or("").to_string();
     }
     let session = harness_session_for_target(&directive.project, &a.pane_id, a.name.as_deref());
-    let route = crate::harness_caps::wake_route_for(
+    let route = crate::harness_caps::wake_route_for_seat(
         &kind,
         session.as_deref(),
         crate::harness_caps::installed_from_env(),
@@ -533,7 +533,7 @@ fn deliver_p2p_wake_rex(
         kind = a.agent.as_deref().unwrap_or("").to_string();
     }
     let session = harness_session_for_target(&directive.project, &a.pane_id, a.name.as_deref());
-    let route = crate::harness_caps::wake_route_for(
+    let route = crate::harness_caps::wake_route_for_seat(
         &kind,
         session.as_deref(),
         crate::harness_caps::installed_from_env(),
