@@ -2555,8 +2555,9 @@ fn s17_reload_reads_bound_session(world: &MatrixWorld) {
 fn s18_respawn_keeps_arrive_binding_and_crew_done_still_wakes(world: &MatrixWorld) {
     let env = &world.env;
     let capt = world.capt_pin.as_str();
-    // One more crew seat: the merge must keep the arrive-bound captain row,
-    // and the spawn must still report ready with it present.
+    // A re-spawn into the live swarm joins instead of forking a second one
+    // (bd-fw-stale-workspace-panes-hgp); the arrive-bound captain row must
+    // survive the join.
     let model = live_model();
     run_ok(
         Command::new(&env.flywheel_bin).args([
@@ -2568,12 +2569,12 @@ fn s18_respawn_keeps_arrive_binding_and_crew_done_still_wakes(world: &MatrixWorl
             model.as_str(),
             "--escape",
             "--yes",
+            "--join",
         ]),
-        "flywheel spawn one more crew for S18",
+        "flywheel spawn --join a live swarm for S18",
     );
-    // The spawn rename step names every registry pane after its mail pin:
-    // the captain's foreign-session pane must still carry the captain pin,
-    // which proves the arrive row survived the re-spawn.
+    // The join must not steal a binding: the captain's foreign-session pane
+    // still carries the captain pin.
     let rename_deadline = Instant::now() + Duration::from_secs(60);
     loop {
         match robot_pane_name(env, &world.capt_block) {

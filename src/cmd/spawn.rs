@@ -6741,6 +6741,45 @@ mod workspace_origin_tests {
     }
 }
 
+/// bd-s18-spawn-zero-panes-i2lgo: `rex ls` carries no pane count, so the rex
+/// adapter's workspace row read 0 panes for a live swarm. The plane's block
+/// list is the count.
+#[cfg(all(test, feature = "backend-superlogical"))]
+mod workspace_pane_count_tests {
+    const FAKE_REX: &str = r#"#!/bin/sh
+printf '%s\n' "$*" >> @@LOG@@
+case "$*" in
+  *"server.version"*)
+    printf '%s\n' '{"rex_version":"1.0.2","api_revision":39}'
+    ;;
+  *"session.list_blocks"*)
+    printf '%s\n' '{"blocks":[{"block_id":"block:a","window_id":"window:1","label":"A"},{"block_id":"block:b","window_id":"window:1","label":"B"}]}'
+    ;;
+  *" ls "*)
+    printf '%s\n' '{"sessions":[{"session_id":"session:count-1","label":"flywheel-count"}]}'
+    ;;
+  *)
+    echo "unexpected $*" >&2
+    exit 1
+    ;;
+esac
+"#;
+
+    #[test]
+    fn a_live_workspace_counts_the_planes_blocks() {
+        let _guard = crate::backend::rex_test_guard::RexBinGuard::install(FAKE_REX);
+        use crate::backend::MultiplexerBackend as _;
+        let workspaces = toron_plane::backend::superlogical::SuperlogicalBackend
+            .workspace_list()
+            .expect("workspace list");
+        assert_eq!(workspaces.len(), 1);
+        assert_eq!(
+            workspaces[0].pane_count, 2,
+            "rex ls has no pane_count; the plane's blocks are the truth"
+        );
+    }
+}
+
 #[cfg(test)]
 mod launch_args_tests {
     fn body_of<'a>(src: &'a str, start: &str, end: &str) -> &'a str {
