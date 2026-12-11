@@ -330,6 +330,50 @@ fn read_event_ids(path: &Path) -> Vec<String> {
         .collect()
 }
 
+/// bd-uiyf7: the dispatcher child for this project must run against the
+/// sandbox store, or the no-ring assert below can never fail. Spawn writes
+/// the owner hint from its own env (which the test points at the sandbox);
+/// assert the newest hint for the project carries both sandbox vars.
+fn assert_sandbox_hint(state: &Path, project: &str, url: &str, data_dir: &Path) {
+    let dir = state.join("owner-hints");
+    let mut newest: Option<(std::time::SystemTime, serde_json::Value)> = None;
+    if let Ok(entries) = std::fs::read_dir(&dir) {
+        for entry in entries.flatten() {
+            let Ok(body) = std::fs::read_to_string(entry.path()) else {
+                continue;
+            };
+            let Ok(doc) = serde_json::from_str::<serde_json::Value>(&body) else {
+                continue;
+            };
+            if doc.get("project").and_then(serde_json::Value::as_str) != Some(project) {
+                continue;
+            }
+            let modified = entry
+                .metadata()
+                .and_then(|m| m.modified())
+                .unwrap_or(std::time::UNIX_EPOCH);
+            if newest.as_ref().is_none_or(|(at, _)| modified >= *at) {
+                newest = Some((modified, doc));
+            }
+        }
+    }
+    let hint = newest
+        .map(|(_, doc)| doc)
+        .unwrap_or_else(|| panic!("no owner hint for {project} under {}", dir.display()));
+    let env = hint.get("env").cloned().unwrap_or(serde_json::Value::Null);
+    assert_eq!(
+        env.get("TORON_MCP_URL").and_then(serde_json::Value::as_str),
+        Some(url),
+        "owner hint env must carry the sandbox TORON_MCP_URL: {env}"
+    );
+    assert_eq!(
+        env.get("TORON_DATA_DIR")
+            .and_then(serde_json::Value::as_str),
+        Some(&*data_dir.to_string_lossy()),
+        "owner hint env must carry the sandbox TORON_DATA_DIR: {env}"
+    );
+}
+
 /// Every watch in the seat's mcp-events state is `active` (and there is at
 /// least one). Status comes from the seat's own state file, never pane text.
 fn watches_all_active(seat_dir: &Path) -> bool {
@@ -566,6 +610,7 @@ fn toron_restart_with_idle_seats_brings_every_watch_back() {
 
     // Both seats idle and fully active before any restart.
     wait_all_active(&seat_dirs, 90, "initial connect");
+    assert_sandbox_hint(&state, &project, &url, &sb.data_dir());
 
     // Plane status sanity (never pane text): both panes read idle|done.
     let status_raw = run_ok(
@@ -616,10 +661,9 @@ fn toron_restart_with_idle_seats_brings_every_watch_back() {
     wait_all_active(&seat_dirs, 60, "after restart 2");
 
     // One addressed mail per seat: plugin delivery exactly once, no ring.
-    // NOTE: the per-project doorbell unit env does not carry the sandbox
-    // TORON_MCP_URL, so the doorbell host is blind to this sandbox store;
-    // the no-ring assert guards against a misdirected ring, and the
-    // exactly-once plugin delivery above is the load-bearing half.
+    // The sandbox hint assert above proves the dispatcher child runs
+    // against this sandbox store; the journal-mid poll below proves the
+    // host actually saw each mail before its silence counts as no-ring.
     let status_raw = run_ok(
         Command::new(&bin).arg("--robot-status"),
         "robot status (S21 journals)",
@@ -725,6 +769,23 @@ fn toron_restart_with_idle_seats_brings_every_watch_back() {
         assert_eq!(
             hits, 1,
             "plugin delivered {marker} to {pin} {hits}x, want exactly once"
+        );
+
+        // The doorbell host must have SEEN this mail (its id in a journal
+        // row past the slice start) before silence counts as no-ring. A
+        // blind host never writes the id, so this fails loud instead of
+        // passing vacuously.
+        let (_, journal, start_idx) = &journal_starts[i];
+        let saw_mail = poll_secs(ack_window.as_secs() + 30, || {
+            journal_lines(journal)
+                .iter()
+                .skip(*start_idx)
+                .any(|line| line.contains(&mail_id))
+        });
+        assert!(
+            saw_mail,
+            "doorbell journal {} never recorded mail {mail_id} for {pin}; no-ring check would be vacuous",
+            journal.display()
         );
     }
 

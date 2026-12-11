@@ -308,6 +308,99 @@ fn watches_all_active(seat_dir: &Path) -> bool {
             .all(|w| w.get("status").and_then(serde_json::Value::as_str) == Some("active"))
 }
 
+fn journal_lines(path: &Path) -> Vec<String> {
+    std::fs::read_to_string(path)
+        .map(|s| s.lines().map(str::to_string).collect())
+        .unwrap_or_default()
+}
+
+fn seat_journal_path(state: &Path, workspace: &str) -> PathBuf {
+    doorbell_rt::FileStore::new(state).journal_file(workspace)
+}
+
+fn slice_rings_for_pin(lines: &[String], start_idx: usize, pin: &str) -> Vec<String> {
+    lines
+        .iter()
+        .skip(start_idx)
+        .filter_map(|line| {
+            let doc = serde_json::from_str::<serde_json::Value>(line).ok()?;
+            let actions = doc.get("actions")?.as_array()?;
+            let effect = doc.pointer("/executed/effect");
+            let gated_out = effect.is_some_and(|e| {
+                e.get("allowed").and_then(serde_json::Value::as_u64) == Some(0)
+                    && e.get("gated")
+                        .and_then(serde_json::Value::as_u64)
+                        .is_some_and(|g| g > 0)
+            });
+            let rang = !gated_out
+                && actions.iter().any(|action| {
+                    action
+                        .get("Prompt")
+                        .and_then(|p| p.get("pin"))
+                        .and_then(serde_json::Value::as_str)
+                        == Some(pin)
+                });
+            rang.then(|| line.clone())
+        })
+        .collect()
+}
+
+fn read_event_ids(path: &Path) -> Vec<String> {
+    journal_lines(path)
+        .iter()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .filter_map(|doc| {
+            doc.get("event_id")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_string)
+        })
+        .collect()
+}
+
+/// bd-uiyf7: the dispatcher child for this project must run against the
+/// sandbox store, or the no-ring leg below can never fail. Spawn writes
+/// the owner hint from its own env (which the test points at the sandbox);
+/// assert the newest hint for the project carries both sandbox vars.
+fn assert_sandbox_hint(state: &Path, project: &str, url: &str, data_dir: &Path) {
+    let dir = state.join("owner-hints");
+    let mut newest: Option<(std::time::SystemTime, serde_json::Value)> = None;
+    if let Ok(entries) = std::fs::read_dir(&dir) {
+        for entry in entries.flatten() {
+            let Ok(body) = std::fs::read_to_string(entry.path()) else {
+                continue;
+            };
+            let Ok(doc) = serde_json::from_str::<serde_json::Value>(&body) else {
+                continue;
+            };
+            if doc.get("project").and_then(serde_json::Value::as_str) != Some(project) {
+                continue;
+            }
+            let modified = entry
+                .metadata()
+                .and_then(|m| m.modified())
+                .unwrap_or(std::time::UNIX_EPOCH);
+            if newest.as_ref().is_none_or(|(at, _)| modified >= *at) {
+                newest = Some((modified, doc));
+            }
+        }
+    }
+    let hint = newest
+        .map(|(_, doc)| doc)
+        .unwrap_or_else(|| panic!("no owner hint for {project} under {}", dir.display()));
+    let env = hint.get("env").cloned().unwrap_or(serde_json::Value::Null);
+    assert_eq!(
+        env.get("TORON_MCP_URL").and_then(serde_json::Value::as_str),
+        Some(url),
+        "owner hint env must carry the sandbox TORON_MCP_URL: {env}"
+    );
+    assert_eq!(
+        env.get("TORON_DATA_DIR")
+            .and_then(serde_json::Value::as_str),
+        Some(&*data_dir.to_string_lossy()),
+        "owner hint env must carry the sandbox TORON_DATA_DIR: {env}"
+    );
+}
+
 fn workspace_for_pane(doc: &serde_json::Value, pane_id: &str) -> Option<String> {
     doc.get("agents")?
         .as_array()?
@@ -546,6 +639,7 @@ fn lease_renews_frees_on_commit_and_holds_dirty_on_death() {
         .collect();
     let active = poll_secs(90, || seat_dirs.iter().all(|d| watches_all_active(d)));
     assert!(active, "S25 seats never reached all-active watches");
+    assert_sandbox_hint(&state, &project, &url, &sb.data_dir());
 
     let reserve = |args: &[&str]| sb.client_in(&tb, &project_dir, args, &url);
     let list_path = |path: &str| -> Option<(i64, bool)> {
@@ -748,6 +842,138 @@ fn lease_renews_frees_on_commit_and_holds_dirty_on_death() {
     assert!(
         dropped,
         "sandbox-ledger closed bead did not drop seat B's held-dirty lease"
+    );
+
+    // Leg 3 (bd-uiyf7): one addressed mail to the surviving seat A must be
+    // plugin-delivered exactly once, the sandbox-seeing doorbell host must
+    // have seen it (its id in the journal), and no ring may follow.
+    let status_raw = run_ok(
+        Command::new(&bin).arg("--robot-status"),
+        "robot status (S25 ring leg)",
+    );
+    let status_doc: serde_json::Value =
+        serde_json::from_slice(&status_raw).expect("robot status JSON");
+    let pane_a = status_doc["agents"]
+        .as_array()
+        .and_then(|rows| {
+            rows.iter()
+                .find(|a| a["name"].as_str() == Some(seat_a.as_str()))
+                .and_then(|a| a["pane_id"].as_str().map(str::to_string))
+        })
+        .unwrap_or_else(|| panic!("no pane for seat A {seat_a}"));
+    let workspace_a = workspace_for_pane(&status_doc, &pane_a)
+        .unwrap_or_else(|| panic!("no workspace for pane {pane_a}"));
+    let journal_a = seat_journal_path(&state, &workspace_a);
+    let journal_start = journal_lines(&journal_a).len();
+    assert!(
+        journal_lines(&journal_a)
+            .iter()
+            .any(|l| l.contains(&seat_a)),
+        "doorbell journal {} never recorded {seat_a}; no-ring check would be vacuous",
+        journal_a.display()
+    );
+
+    let marker = format!("s25-ring-{}", std::process::id());
+    let sent = sb.client_cmd(
+        &tb,
+        &[
+            "mail",
+            "send",
+            "--project",
+            &project,
+            "--as",
+            SENDER,
+            "--to",
+            &seat_a,
+            "--subject",
+            &marker,
+            "--body",
+            &marker,
+        ],
+        &url,
+    );
+    assert!(
+        sent.status.success(),
+        "ring-leg send to {seat_a}:\n{}",
+        text(&sent)
+    );
+    let mut mail_id: Option<String> = None;
+    let found = poll_secs(30, || {
+        let inbox = sb.client_cmd(
+            &tb,
+            &[
+                "mail",
+                "inbox",
+                "--project",
+                &project,
+                "--as",
+                &seat_a,
+                "--json",
+            ],
+            &url,
+        );
+        if !inbox.status.success() {
+            return false;
+        }
+        let body = String::from_utf8_lossy(&inbox.stdout).to_string();
+        let rows: Vec<serde_json::Value> = serde_json::from_str(&body).unwrap_or_default();
+        mail_id = rows.iter().find_map(|row| {
+            let subject = row.get("subject").and_then(serde_json::Value::as_str)?;
+            if subject.contains(&marker) {
+                row.get("id")?.as_str().map(str::to_string)
+            } else {
+                None
+            }
+        });
+        mail_id.is_some()
+    });
+    assert!(
+        found,
+        "mail {marker} never landed in {seat_a} sandbox inbox"
+    );
+    let mail_id = mail_id.expect("resolved above");
+    let delivery_path =
+        state
+            .join("delivery-logs")
+            .join(format!("{}-{}.jsonl", seg(&project), seg(&seat_a)));
+    let delivered = poll_secs(90, || {
+        read_event_ids(&delivery_path)
+            .iter()
+            .filter(|id| **id == mail_id)
+            .count()
+            >= 1
+    });
+    assert!(
+        delivered,
+        "plugin never delivered {marker} ({mail_id}) to {seat_a} within 90s; log={delivery_path:?}"
+    );
+    std::thread::sleep(Duration::from_secs(2));
+    let hits = read_event_ids(&delivery_path)
+        .iter()
+        .filter(|id| **id == mail_id)
+        .count();
+    assert_eq!(
+        hits, 1,
+        "plugin delivered {marker} to {seat_a} {hits}x, want exactly once"
+    );
+
+    let ack_window = Duration::from_micros(doorbell_core::EVENTS_ACK_BOUND_US);
+    let saw_mail = poll_secs(ack_window.as_secs() + 30, || {
+        journal_lines(&journal_a)
+            .iter()
+            .skip(journal_start)
+            .any(|line| line.contains(&mail_id))
+    });
+    assert!(
+        saw_mail,
+        "doorbell journal {} never recorded mail {mail_id} for {seat_a}; no-ring check would be vacuous",
+        journal_a.display()
+    );
+    std::thread::sleep(ack_window + Duration::from_secs(5));
+    let rings = slice_rings_for_pin(&journal_lines(&journal_a), journal_start, &seat_a);
+    assert!(
+        rings.is_empty(),
+        "doorbell rang {seat_a} for plugin-delivered mail: {rings:?}"
     );
 
     sb.assert_no_real_config_use(&[&log_path]);
