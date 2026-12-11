@@ -21,5 +21,5 @@ rev = "20f567cb8d862007b7d93854b9dba64424d76906"
 # bd-events-plugins-uniform-05zl7: unified mcp-events monorepo (all four harness adapters).
 [[sibling]]
 path = "../mcp-events"
-rev = "1681f7633103cff77280076a7d3f02956d86944c"
+rev = "abef7812114cc3bc99c2a296b7da8ebbb6d01ef9"
 
