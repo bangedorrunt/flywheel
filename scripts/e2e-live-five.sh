@@ -146,6 +146,8 @@ TESTS=(
     tests/live_compose_join_dispatch.rs
     tests/live_pump_and_restart.rs
     tests/live_comms_matrix.rs
+    tests/live_events_ring_once.rs
+    tests/live_opencode_events.rs
 )
 
 if [ ${#ONLY[@]} -gt 0 ]; then
@@ -502,6 +504,13 @@ for t in "${TESTS[@]}"; do
         export FLYWHEEL_LIVE_PIN="$SPAWNED_PIN"
         export FLYWHEEL_LIVE_BLOCK="$SPAWNED_PANE"
         export FLYWHEEL_LIVE_AS="$SPAWNED_PIN"
+    elif [ "$t" = "tests/live_events_ring_once.rs" ]; then
+        export FLYWHEEL_LIVE_SESSION="$SPAWNED_SESSION"
+        export FLYWHEEL_LIVE_PIN="$SPAWNED_PIN"
+        export FLYWHEEL_LIVE_BLOCK="$SPAWNED_PANE"
+        export FLYWHEEL_LIVE_AS="$SPAWNED_PIN"
+        export FLYWHEEL_LIVE_WORKSPACE="$SPAWNED_SESSION"
+        export FLYWHEEL_LIVE_SEAT_PIN="$SPAWNED_PIN"
     else
         export FLYWHEEL_LIVE_SESSION="$SESSION_ID"
         export FLYWHEEL_LIVE_PIN="$PIN"
