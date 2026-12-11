@@ -1381,7 +1381,10 @@ pub(crate) fn wake_is_busy(err: &str) -> bool {
 /// Both refusals mean the same thing to the caller — the mail is delivered and
 /// the ring is not on the pane yet — so both defer to the dispatcher.
 pub(crate) fn wake_is_deferrable(err: &str) -> bool {
-    wake_is_busy(err) || err.contains("wake line did not land") || wake_is_redundant(err)
+    wake_is_busy(err)
+        || err.contains("wake line did not land")
+        || err.contains("operator is typing")
+        || wake_is_redundant(err)
 }
 
 /// bd-8wdgn: the box already holds our own queued wake line. The mail is
@@ -3032,6 +3035,33 @@ mod tests {
                 .as_deref()
                 .is_some_and(|why| why.contains("already queued")),
             "and the journal names the wake line: {out:?}"
+        );
+        assert!(deferred, "the deferral is recorded for the dispatcher");
+    }
+
+    /// Gate rerun on 90c4f748 (matrix S2/S18): the recipient's box read as
+    /// operator typing, so the direct wake deferred — and `crew prompt`
+    /// exited 1 because the deferral classifier did not know that refusal.
+    /// The mail is already delivered and the error itself says it stays
+    /// queued, so this is the same success shape as an already-queued wake.
+    #[test]
+    fn an_operator_typing_deferral_succeeds_as_queued() {
+        let _g = crate::config::test_state_home();
+        let mut deferred = false;
+        let out = finish_prompt(
+            Err("wake line delivery to BlueRidge (block:p1) failed: deferred: operator is typing in BlueRidge; nothing was typed, and the mail stays queued for the next idle edge".to_string()),
+            || {
+                deferred = true;
+                Ok(())
+            },
+        )
+        .expect("an operator-typing deferral is not a failed send");
+        assert_eq!(out.0, QUEUED_WAKE, "the operator line says the mail landed");
+        assert!(
+            out.1
+                .as_deref()
+                .is_some_and(|why| why.contains("operator is typing")),
+            "and the journal names the deferral: {out:?}"
         );
         assert!(deferred, "the deferral is recorded for the dispatcher");
     }
