@@ -373,6 +373,14 @@ pub fn wake_route_for_seat(kind: &str, session: Option<&str>, hook_installed: bo
     wake_route_for(kind, session, hook_installed)
 }
 
+/// The route the `__wake-api` probe reports and drives. It must be the
+/// seat's route: a probe that rides the shared-service API for a standalone
+/// seat proves a turn on the wrong server (bd-wake-lost-idle-seat-n5ijh
+/// gate #5).
+pub fn wake_route_for_probe(kind: &str, session: Option<&str>, hook_installed: bool) -> WakeRoute {
+    wake_route_for_seat(kind, session, hook_installed)
+}
+
 /// The policy for one row, or for no row (see [`wake_route`]). Split out so a
 /// test can drive a refusing row without shipping one.
 pub fn route_for(row: Option<HarnessCaps>, kind: &str, hook_installed: bool) -> WakeRoute {
@@ -703,6 +711,23 @@ mod tests {
         // A harness that does not own a server keeps its API door.
         assert_eq!(
             wake_route_for_seat("agy", Some("agy:conv-1"), false),
+            WakeRoute::Api {
+                session: "agy:conv-1".into()
+            }
+        );
+    }
+
+    /// bd-wake-lost-idle-seat-n5ijh gate #5: the probe must not report an
+    /// API route for a standalone seat — the CLI would land on the shared
+    /// service, which runs the turn headless while the seat stays idle.
+    #[test]
+    fn the_wake_api_probe_takes_the_seat_route() {
+        assert_eq!(
+            wake_route_for_probe("opencode", Some("ses-abc123"), false),
+            WakeRoute::Inject { interrupt: true }
+        );
+        assert_eq!(
+            wake_route_for_probe("agy", Some("agy:conv-1"), false),
             WakeRoute::Api {
                 session: "agy:conv-1".into()
             }

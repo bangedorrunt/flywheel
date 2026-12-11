@@ -4674,26 +4674,38 @@ fn main() {
             let kind = entry.as_ref().and_then(|e| e.harness.clone()).unwrap_or_default();
             let session = entry.and_then(|e| e.harness_session);
             let session_for_json = session.clone();
-            let route = harness_caps::wake_route_for(
+            let route = harness_caps::wake_route_for_probe(
                 &kind,
                 session.as_deref(),
                 harness_caps::installed_from_env(),
             );
-            let taken = harness_api::dispatch(&route, text, seed, pin, *urgent, || {
-                anyhow::bail!("no inject fallback in __wake-api (API-only probe)")
-            });
             let msg = harness_api::msg_id(seed, pin);
-            match taken {
-                Ok(t) => {
-                    print_json(&json!({
-                        "ok": true, "route": format!("{t:?}"), "msg_id": msg, "pin": pin,
-                        "session": session_for_json
-                    }));
-                    Ok(())
+            // Only an Api seat route is driven here. Any other route is
+            // reported as-is: driving the shared-service CLI for a
+            // standalone seat would run the turn headless and prove
+            // nothing about the seat (bd-wake-lost-idle-seat-n5ijh gate #5).
+            if !matches!(route, harness_caps::WakeRoute::Api { .. }) {
+                print_json(&json!({
+                    "ok": true, "route": format!("{route:?}"), "msg_id": msg, "pin": pin,
+                    "session": session_for_json
+                }));
+                Ok(())
+            } else {
+                let taken = harness_api::dispatch(&route, text, seed, pin, *urgent, || {
+                    anyhow::bail!("no inject fallback in __wake-api (API-only probe)")
+                });
+                match taken {
+                    Ok(t) => {
+                        print_json(&json!({
+                            "ok": true, "route": format!("{t:?}"), "msg_id": msg, "pin": pin,
+                            "session": session_for_json
+                        }));
+                        Ok(())
+                    }
+                    Err(e) => Err(anyhow::anyhow!(
+                        "{e} (kind={kind:?}, session={session_for_json:?}, route={route:?})"
+                    )),
                 }
-                Err(e) => Err(anyhow::anyhow!(
-                    "{e} (kind={kind:?}, session={session_for_json:?}, route={route:?})"
-                )),
             }
         }
         Some(Commands::__EventsHarnessSpecs { json }) => {
