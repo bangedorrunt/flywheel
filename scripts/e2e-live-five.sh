@@ -144,6 +144,7 @@ TESTS=(
     tests/live_events_delivery.rs
     tests/live_events_restart.rs
     tests/live_events_lease.rs
+    tests/live_board_compaction.rs
     tests/live_compose_join_dispatch.rs
     tests/live_pump_and_restart.rs
     tests/live_comms_matrix.rs
