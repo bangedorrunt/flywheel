@@ -8,8 +8,10 @@
 #   (or empty) skips the check — nothing is pinned, nothing to verify.
 # Reads each pin's recorded opencode session from the spawn registry and asks
 # the seat's own server for its model (`opencode api GET /api/session/<id>`).
-# A seat with no recorded session cannot report: that fails loud too, since
-# an unverifiable seat is indistinguishable from an unpinned one.
+# A fresh seat records its session a moment after spawn, so the check waits up
+# to CHECK_LIVE_MODEL_WAIT_SECS (default 90) for it. A seat that still has no
+# recorded session cannot report: that fails loud, since an unverifiable seat
+# is indistinguishable from an unpinned one.
 # Exit 0 when every named seat reports the pinned model, 1 otherwise.
 set -euo pipefail
 
@@ -26,10 +28,12 @@ esac
 WANT_PROVIDER="${EXPECTED%%/*}"
 WANT_MODEL="${EXPECTED#*/}"
 
+WAIT_SECS="${CHECK_LIVE_MODEL_WAIT_SECS:-90}"
+
 fail() { echo "model not applied: $*" >&2; exit 1; }
 
-for pin in "$@"; do
-  session="$(STATE_DIR="$STATE_DIR" PIN="$pin" python3 - <<'PY'
+recorded_session() {
+  STATE_DIR="$STATE_DIR" PIN="$1" python3 - <<'PY'
 import glob, json, os
 for path in sorted(glob.glob(os.path.join(os.environ["STATE_DIR"], "flywheel", "agents", "*.json"))):
     try:
@@ -43,7 +47,15 @@ for path in sorted(glob.glob(os.path.join(os.environ["STATE_DIR"], "flywheel", "
             print(row.get("harness_session") or "")
             raise SystemExit
 PY
-)"
+}
+
+for pin in "$@"; do
+  deadline=$(( $(date +%s) + WAIT_SECS ))
+  session="$(recorded_session "$pin")"
+  while [ -z "$session" ] && [ "$(date +%s)" -lt "$deadline" ]; do
+    sleep 2
+    session="$(recorded_session "$pin")"
+  done
   [ -n "${session:-}" ] || fail "seat $pin has no recorded opencode session id; cannot verify model (bind one with: flywheel seat adopt $pin --pane <block> --session <id>)"
   doc="$(opencode api GET "/api/session/$session" 2>/dev/null)" \
     || fail "seat $pin: cannot read opencode session $session (is its server up?)"

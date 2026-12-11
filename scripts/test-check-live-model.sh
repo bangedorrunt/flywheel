@@ -60,12 +60,29 @@ echo "$out" | grep -q "FreeCrew" || fail "the failure must name the seat: $out"
 pass "a free-model seat fails loud with the cause"
 
 # 4. No recorded session: loud, with the adopt command.
-if out="$("$CHECK" "$TMP/state" 'opencode-go/muse-spark-1.3-contributor' NoSessionCrew 2>&1)"; then
+if out="$(CHECK_LIVE_MODEL_WAIT_SECS=1 "$CHECK" "$TMP/state" 'opencode-go/muse-spark-1.3-contributor' NoSessionCrew 2>&1)"; then
   fail "a seat with no session must fail"
 fi
 echo "$out" | grep -q "flywheel seat adopt NoSessionCrew" \
   || fail "the failure must give the exact adopt command: $out"
 pass "a session-less seat fails loud with the adopt command"
+
+# 4b. A fresh seat records its session a moment after spawn: the check waits
+# for it instead of failing on the race.
+cat >"$TMP/state/flywheel/agents/late.json" <<'JSON'
+[{"pane_id": "block:4", "name": "flywheel-e2e-oc4", "mail_identity": "LateCrew", "harness": "opencode"}]
+JSON
+( sleep 2
+  printf '%s\n' '[{"pane_id": "block:4", "name": "flywheel-e2e-oc4", "mail_identity": "LateCrew", "harness": "opencode", "harness_session": "ses-pinned"}]' \
+    >"$TMP/state/flywheel/agents/late.json.tmp"
+  mv "$TMP/state/flywheel/agents/late.json.tmp" "$TMP/state/flywheel/agents/late.json" ) &
+writer=$!
+out="$(CHECK_LIVE_MODEL_WAIT_SECS=20 "$CHECK" "$TMP/state" 'opencode-go/muse-spark-1.3-contributor' LateCrew 2>&1)" \
+  || { wait "$writer" || true; fail "a seat that records its session late must pass once it does: $out"; }
+wait "$writer" || true
+echo "$out" | grep -q "LateCrew runs opencode-go/muse-spark-1.3-contributor" \
+  || fail "the late seat's pass names the seat and model: $out"
+pass "the check waits for a session recorded after spawn"
 
 # 5. The driver wires the knob into spawn and runs the gate before scenarios.
 grep -q -- '--model "$FLYWHEEL_LIVE_MODEL"' "$ROOT/scripts/e2e-live-five.sh" \
