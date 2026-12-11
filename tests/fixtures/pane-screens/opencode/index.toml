@@ -64,6 +64,14 @@ expect = "empty"
 file = "new-typed-footer.txt"
 expect = "operator-text"
 
+# bd-opencode-false-typing-0eiu1: REAL capture of an idle scrolled seat. The
+# bare "auto <model> · <effort>" status row sits inside the box; a long model
+# name pushed it past the footer word bound, so the guard read the box as
+# typed and refused the wake.
+[[screen]]
+file = "false-typing-footer.txt"
+expect = "empty"
+
 # An empty box above a doorbell bubble in history classifies empty.
 [[screen]]
 file = "boldcliff-deaf-empty-box.txt"

@@ -208,6 +208,10 @@ fn is_input_footer(text: &str) -> bool {
     if text.starts_with("Build ") || text.contains("shift+tab") {
         return true;
     }
+    // The current opencode status row can omit "Build": "auto <model> · <effort>".
+    if text.starts_with("auto ") && text.contains('·') && text.chars().count() <= 80 {
+        return true;
+    }
     let parts: Vec<&str> = text.split('·').map(str::trim).collect();
     parts.len() > 1
         && parts
