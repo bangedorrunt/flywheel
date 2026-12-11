@@ -383,11 +383,15 @@ fn launchd_spawn_failed(print_output: &str) -> bool {
 /// one. launchd starts the job with no PATH, so this is the only way the
 /// daemon can find rex.
 fn toron_unit_rex_dir(plist: &str) -> Option<PathBuf> {
-    let key = "<key>REX_BIN_DIR</key>";
-    let rest = &plist[plist.find(key)? + key.len()..];
+    plist_env_value(plist, "REX_BIN_DIR").map(PathBuf::from)
+}
+
+fn plist_env_value(plist: &str, name: &str) -> Option<String> {
+    let key = format!("<key>{name}</key>");
+    let rest = &plist[plist.find(&key)? + key.len()..];
     let start = rest.find("<string>")? + "<string>".len();
     let end = rest[start..].find("</string>")? + start;
-    Some(PathBuf::from(&rest[start..end]))
+    Some(rest[start..end].to_string())
 }
 
 /// A host that can see rex but whose toron unit cannot is the bug: the unit
@@ -402,7 +406,13 @@ fn toron_unit_cannot_find_rex(
     if !host_has_rex || !matches!(configured, "auto" | "rex" | "superlogical") {
         return false;
     }
-    toron_unit_rex_dir(plist).is_none_or(|dir| !rex_exists(&dir.join("rex")))
+    // Mirror the daemon resolver: a set REX_BIN_DIR is the only candidate;
+    // without it, PATH entries are probed in order.
+    if let Some(dir) = toron_unit_rex_dir(plist) {
+        return !rex_exists(&dir.join("rex"));
+    }
+    plist_env_value(plist, "PATH")
+        .is_none_or(|path| !std::env::split_paths(&path).any(|dir| rex_exists(&dir.join("rex"))))
 }
 
 fn installed_toron_plist() -> Option<String> {
@@ -825,7 +835,7 @@ fn stack_status(cfg: &Config, json_output: bool, check: bool) -> Result<()> {
             }
             if toron_unit_missing_rex {
                 println!(
-                    "com.toron.serve: no REX_BIN_DIR the daemon can use; auto falls back to hc (re-run `toron daemon install`)"
+                    "com.toron.serve: the daemon cannot resolve rex from its unit env (REX_BIN_DIR/PATH); auto falls back to hc (re-run `toron daemon install`)"
                 );
             }
         }
@@ -975,6 +985,20 @@ mod tests {
         ));
         // A pin to hc never needs rex.
         assert!(!super::toron_unit_cannot_find_rex(without, "hc", true, rex));
+        // The check proves what the daemon resolves: REX_BIN_DIR wins with
+        // no PATH fall-through; without it, a PATH entry carrying rex passes.
+        let path_only = "<dict><key>PATH</key><string>/opt/rex/bin:/usr/bin:/bin</string></dict>";
+        let stale_plus_path = "<dict><key>REX_BIN_DIR</key><string>/old/rex/bin</string>\
+             <key>PATH</key><string>/opt/rex/bin:/usr/bin</string></dict>";
+        assert!(!super::toron_unit_cannot_find_rex(
+            path_only, "auto", true, rex
+        ));
+        assert!(super::toron_unit_cannot_find_rex(
+            stale_plus_path,
+            "auto",
+            true,
+            rex
+        ));
     }
 
     /// bd-i4edn: a job launchd cannot spawn (new binary signature after an
