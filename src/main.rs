@@ -10565,6 +10565,22 @@ fn pane_takes_hc_stamp(pane_id: &str) -> bool {
     !crate::inbox_ports::is_rex_block(pane_id)
 }
 
+/// How a bound pane gets its routable name on the plane: hc panes take the
+/// label stamp; rex blocks are renamed (their plane name is the block label).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PaneNameAction {
+    HcStamp,
+    RexRename,
+}
+
+fn pane_name_action(pane_id: &str) -> PaneNameAction {
+    if crate::inbox_ports::is_rex_block(pane_id) {
+        PaneNameAction::RexRename
+    } else {
+        PaneNameAction::HcStamp
+    }
+}
+
 pub(crate) fn bind_pane_mail_identity(
     cfg: &Config,
     project: &str,
@@ -10582,7 +10598,7 @@ pub(crate) fn bind_pane_mail_identity(
         if let Err(e) = backend::run_mail(mail.write_pane_identity(&key, pane_id, pin)) {
             eprintln!("flywheel: mail write_pane_identity failed for {name} on {pane_id}: {e}");
         }
-        if pane_takes_hc_stamp(pane_id) {
+        if pane_name_action(pane_id) == PaneNameAction::HcStamp {
             match toron_plane::backend::hc::HcBackend::connect(None) {
                 Ok(backend) => {
                     let npub = backend::run_mail(mail.whois(&key, pin))
@@ -10619,6 +10635,10 @@ pub(crate) fn bind_pane_mail_identity(
                     )
                 }
             }
+        } else if let Ok(backend) = backend::multiplexer_backend(cfg)
+            && let Err(e) = backend.agent_rename(pane_id, Some(pin))
+        {
+            eprintln!("flywheel: pane mail-identity rename failed for {name} on {pane_id}: {e}");
         }
     }
     let current = match state::load_spawn_registry_strict(project) {
@@ -17147,6 +17167,18 @@ mod wake_identity_tests {
             "and the rule is the registry's order, not the pane id: reversing the \
              rows reverses the answer"
         );
+    }
+
+    /// S18: a rex block bound by arrive must be RENAMED to the pin (its
+    /// plane name is the block label); skipping the rename leaves the
+    /// pane named `shell` even though the registry binding is correct.
+    #[test]
+    fn rex_block_binding_renames_the_pane_to_the_pin() {
+        assert_eq!(
+            pane_name_action("block:01a17136-a780-714f-9211-b78766ffd515"),
+            PaneNameAction::RexRename
+        );
+        assert_eq!(pane_name_action("w6:p1"), PaneNameAction::HcStamp);
     }
 
     /// Rex block stamp gate: a `block:` id is a rex block, not an hc
