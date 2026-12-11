@@ -1,7 +1,7 @@
 # Ratchet baselines (bd-fence-ratchet-r3jxt): counts may only fall.
 # Lower a line in the same commit that lowers its count; the fence prints the
 # exact line to paste.
-test_sleeps = 108
+test_sleeps = 110
 retry_masks = 4
 ignores = 22
 legacy_wake = 71

@@ -1836,6 +1836,12 @@ fn decide_workspaces(m: &mut Model, out: &mut Vec<Effect>) {
             continue;
         };
         let healthy = active && trusted(plane);
+        // A fresh start needs the workspace's session in the last
+        // authoritative snapshot. Registry seats alone never spawn: an
+        // aborted run's dead workspaces otherwise come back forever.
+        // Backoff restarts keep the older rule and retire by absence.
+        let listed = ws.sessions.iter().any(|s| plane.known_sessions.contains(s))
+            || plane.known_sessions.contains(&key.id);
         if healthy && may_retire(ws.state) {
             let basis = if absence_met(ws, &m.policy) {
                 Some(RetireBasis::Snapshots)
@@ -1909,9 +1915,15 @@ fn decide_workspaces(m: &mut Model, out: &mut Vec<Effect>) {
                     }
                 }
             }
-            WsState::Discovered if hosts_project => {
-                start(key, ws, healthy, now, &m.owner.exe, &m.policy, out)
-            }
+            WsState::Discovered if hosts_project => start(
+                key,
+                ws,
+                healthy && listed,
+                now,
+                &m.owner.exe,
+                &m.policy,
+                out,
+            ),
             WsState::Backoff if ws.until_ms.is_some_and(|t| t <= now) => {
                 if let Some(reason) = ws_refusal(m.no_ensure, key, ws, &both) {
                     ws.state = WsState::Refused(reason);
@@ -1983,13 +1995,13 @@ fn project_hosts(workspaces: &BTreeMap<WsKey, Ws>) -> BTreeMap<String, WsKey> {
 fn start(
     key: &WsKey,
     ws: &mut Ws,
-    healthy: bool,
+    may_start: bool,
     now: Ms,
     exe: &str,
     policy: &Policy,
     out: &mut Vec<Effect>,
 ) {
-    if !healthy || !ws.has_seat {
+    if !may_start || !ws.has_seat {
         return;
     }
     let Some(project) = ws.project.clone() else {

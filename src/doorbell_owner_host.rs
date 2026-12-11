@@ -1090,6 +1090,106 @@ mod tests {
         }
     }
 
+    /// A plane whose authoritative snapshot lists only `session:other`
+    /// (empty), while a creation hint and a blocks listing still report a
+    /// seat in the registered workspace's (dead) session — the sole host
+    /// for its project, as an aborted gate run leaves behind.
+    struct GhostPlanes {
+        saw_blocks: Arc<AtomicBool>,
+    }
+
+    impl Planes for GhostPlanes {
+        fn stream(&self, plane: obs::Plane, sink: &Sink, stop: &AtomicBool) {
+            if plane == obs::Plane::Hc {
+                return sink.unavailable(plane);
+            }
+            sink.opened(plane);
+            sink.hint(
+                plane,
+                obs::Hint::SessionCreated {
+                    session: SESSION.into(),
+                },
+            );
+            while !stop.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+
+        fn sessions(&self, plane: obs::Plane, _: &RegistryIndex) -> obs::PlaneObservation {
+            match plane {
+                obs::Plane::Rex => obs::rex_observation(
+                    vec![obs::SessionRow {
+                        plane,
+                        session: "session:other".into(),
+                        label: "elsewhere".into(),
+                    }],
+                    Vec::new(),
+                ),
+                obs::Plane::Hc => obs::PlaneObservation::Unreadable {
+                    plane,
+                    reason: "no hc".into(),
+                },
+            }
+        }
+
+        fn blocks(
+            &self,
+            session: &str,
+            index: &RegistryIndex,
+        ) -> Result<Vec<obs::SeatRow>, String> {
+            if session != SESSION {
+                return Ok(Vec::new());
+            }
+            self.saw_blocks.store(true, Ordering::SeqCst);
+            let block = RexBlock {
+                block_id: "block:b1".into(),
+                label: PIN.into(),
+                creator_name: "term".into(),
+                window_id: "window:w1".into(),
+            };
+            Ok(obs::rex_seats(session, &[block], index))
+        }
+
+        fn probe(&self, _: obs::Plane, _: &str) -> obs::SessionProbe {
+            obs::SessionProbe::Present
+        }
+    }
+
+    /// bd-mh6mq: the owner must not start (or restart) a child for a
+    /// registered workspace whose session the last authoritative snapshot
+    /// does not list — an aborted run's throwaway projects kept coming
+    /// back after `doorbell stop`.
+    #[test]
+    fn doorbell_owner_never_starts_a_child_for_an_unlisted_session() {
+        let dir = scratch("ghost");
+        let children = FakeChildren::running("sleep 30");
+        let stop = Arc::new(AtomicBool::new(false));
+        let saw_blocks = Arc::new(AtomicBool::new(false));
+        let host = start_with_planes(
+            &dir,
+            env(&dir),
+            children.clone(),
+            stop.clone(),
+            Arc::new(GhostPlanes {
+                saw_blocks: saw_blocks.clone(),
+            }),
+        );
+        wait_for("the dead session's blocks listing", 20, || {
+            saw_blocks.load(Ordering::SeqCst)
+        });
+        std::thread::sleep(Duration::from_secs(1));
+        assert!(
+            children.spawned().is_empty(),
+            "no child may start for unlisted {}: {:?}",
+            SESSION,
+            children.spawned()
+        );
+        stop.store(true, Ordering::SeqCst);
+        assert_eq!(host.join().expect("host"), 0);
+        children.reap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[derive(Default)]
     struct FakeChildren {
         script: &'static str,
@@ -1134,6 +1234,16 @@ mod tests {
         children: Arc<FakeChildren>,
         stop: Arc<AtomicBool>,
     ) -> std::thread::JoinHandle<i32> {
+        start_with_planes(dir, env, children, stop, Arc::new(FakePlanes))
+    }
+
+    fn start_with_planes(
+        dir: &Path,
+        env: HostEnv,
+        children: Arc<FakeChildren>,
+        stop: Arc<AtomicBool>,
+        planes: Arc<dyn Planes>,
+    ) -> std::thread::JoinHandle<i32> {
         let db = dir.join("index.sqlite");
         let runs = dir.join("runs.json");
         std::thread::spawn(move || {
@@ -1152,7 +1262,7 @@ mod tests {
             Host::new(
                 env,
                 Arc::new(system_clock_ms),
-                Arc::new(FakePlanes),
+                planes,
                 children,
                 store,
                 stop,
