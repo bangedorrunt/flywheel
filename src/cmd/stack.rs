@@ -154,10 +154,14 @@ fn probe_bin(name: &'static str) -> BinaryProbe {
     }
 }
 
-/// The generation hash is SHA-1 over the first 8 KiB of the flywheel binary
-/// (`doorbell::binary_hash`); only live hosts with a different non-empty hash
-/// need replacement.
-fn stale_host_pids(health: &Value, installed_hash: &str) -> Vec<u64> {
+/// The installed binary's generation identity: a different non-empty hash
+/// marks a live host stale, and a pre-hash host falls back to its build stamp
+/// (mtime, len). A host that reports neither stays ignored.
+fn stale_host_pids_with_stamp(
+    health: &Value,
+    installed_hash: &str,
+    installed_stamp: Option<(u64, u64)>,
+) -> Vec<u64> {
     health
         .get("hosts")
         .and_then(Value::as_array)
@@ -165,14 +169,35 @@ fn stale_host_pids(health: &Value, installed_hash: &str) -> Vec<u64> {
         .flatten()
         .filter(|host| host.get("state").and_then(Value::as_str) == Some("live"))
         .filter(|host| {
-            host.get("generation")
+            let generation = host.get("generation");
+            let hash = generation
                 .and_then(|generation| generation.get("binary_hash"))
                 .and_then(Value::as_str)
-                .is_some_and(|hash| !hash.is_empty() && hash != installed_hash)
+                .unwrap_or("");
+            if !hash.is_empty() {
+                return hash != installed_hash;
+            }
+            let stamp = generation
+                .and_then(|generation| generation.get("binary_mtime_unix"))
+                .and_then(Value::as_u64)
+                .zip(
+                    generation
+                        .and_then(|generation| generation.get("binary_len"))
+                        .and_then(Value::as_u64),
+                );
+            match (stamp, installed_stamp) {
+                (Some(stamp), Some(installed)) => stamp != installed,
+                _ => false,
+            }
         })
         .filter_map(|host| host.get("pid").and_then(Value::as_u64))
         .filter(|pid| *pid > 1)
         .collect()
+}
+
+#[cfg(test)]
+fn stale_host_pids(health: &Value, installed_hash: &str) -> Vec<u64> {
+    stale_host_pids_with_stamp(health, installed_hash, None)
 }
 
 fn is_live_pid(pid: u64) -> bool {
@@ -421,6 +446,10 @@ fn stack_status(cfg: &Config, json_output: bool, check: bool) -> Result<()> {
         .path
         .as_deref()
         .and_then(crate::doorbell::binary_hash);
+    let installed_stamp = binaries[0]
+        .path
+        .as_deref()
+        .and_then(crate::doorbell::binary_identity);
     let health_result = doorbell_url()
         .as_deref()
         .map(crate::doorbell::daemon_health_probe);
@@ -456,7 +485,7 @@ fn stack_status(cfg: &Config, json_output: bool, check: bool) -> Result<()> {
         .as_ref()
         .zip(installed_hash.as_deref())
         .map(|(health, hash)| {
-            stale_host_pids(health, hash)
+            stale_host_pids_with_stamp(health, hash, installed_stamp)
                 .into_iter()
                 .filter(|pid| is_live_pid(*pid))
                 .collect()
@@ -883,6 +912,26 @@ mod tests {
             ]
         });
         assert!(super::stale_host_pids(&health, "new").is_empty());
+    }
+
+    /// bd-stale-gen-by-build-5zv4n: a pre-hash host reports the same crate
+    /// version but an older build stamp; the stamp alone must class it stale.
+    #[test]
+    fn same_version_older_build_stamp_is_stale_without_a_hash() {
+        let health = json!({
+            "hosts": [
+                {"state": "live", "pid": 201,
+                 "generation": {"binary_mtime_unix": 100, "binary_len": 10},
+                 "build": {"version": "0.10.6"}},
+                {"state": "live", "pid": 202,
+                 "generation": {"binary_mtime_unix": 200, "binary_len": 20},
+                 "build": {"version": "0.10.6"}}
+            ]
+        });
+        assert_eq!(
+            super::stale_host_pids_with_stamp(&health, "new", Some((200, 20))),
+            vec![201]
+        );
     }
 
     /// bd-rrlo2: tokenless reporting is a pin-set difference — a seat

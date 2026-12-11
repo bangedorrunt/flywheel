@@ -179,15 +179,31 @@ restart_label() {
   fi
 }
 
+# The installed binary's build stamp: (mtime, len) in BSD then GNU stat form.
+binary_stamp() {
+  stat -f '%m %z' "$1" 2>/dev/null || stat -c '%Y %s' "$1" 2>/dev/null
+}
+
 stale_host_rows() {
   local health="$1"
   local hash="$2"
-  jq -r --arg h "$hash" '
+  local stamp="$3"
+  local mtime len
+  read -r mtime len <<<"${stamp:-0 0}"
+  jq -r --arg h "$hash" --arg mtime "$mtime" --arg len "$len" '
     .hosts[]?
     | select(.state == "live")
     | select((.pid // 0) > 1)
-    | select(.generation.binary_hash != null and .generation.binary_hash != "")
-    | select(.generation.binary_hash != $h)
+    | select(
+        ( .generation.binary_hash != null and .generation.binary_hash != ""
+          and .generation.binary_hash != $h )
+        or
+        ( (.generation.binary_hash == null or .generation.binary_hash == "")
+          and (.generation.binary_mtime_unix != null)
+          and (.generation.binary_len != null)
+          and ( (.generation.binary_mtime_unix | tonumber) != ($mtime | tonumber)
+                or (.generation.binary_len | tonumber) != ($len | tonumber) ) )
+      )
     | "\(.pid)\t\(.project // "")\t\(.workspace // "")"
   ' <<<"$health" | while IFS=$'\t' read -r pid project workspace; do
     [ -n "$pid" ] || continue
@@ -223,7 +239,7 @@ host_replacement_ready() {
 }
 
 recover_stale_hosts() {
-  local health hash rows original_rows pid project workspace label
+  local health hash rows original_rows stamp pid project workspace label
   local waited=0 killed=0
   if [ -z "${DOORBELL_URL:-}" ]; then
     echo "DOORBELL_URL unset; no health endpoint to check, nothing to replace"
@@ -240,7 +256,8 @@ recover_stale_hosts() {
   [ -x "$(bin_dir)/flywheel" ] || return 1
   hash="$(dd if="$(bin_dir)/flywheel" bs=8192 count=1 2>/dev/null | shasum -a 1 | awk '{print $1}')"
   [ -n "$hash" ] || return 1
-  rows="$(stale_host_rows "$health" "$hash")"
+  stamp="$(binary_stamp "$(bin_dir)/flywheel")"
+  rows="$(stale_host_rows "$health" "$hash" "$stamp")"
   [ -n "$rows" ] || return 0
   original_rows="$rows"
 
@@ -308,6 +325,7 @@ show_status() {
   local bad=0
   local health=""
   local current_hash=""
+  local current_stamp=""
   local stale=0
   local bin path version dir health_version installed_version toron_json
   dir="$(bin_dir)"
@@ -374,7 +392,8 @@ show_status() {
         if command -v shasum >/dev/null 2>&1 && [ -x "$dir/flywheel" ]; then
           # Host generations hash the first 8 KiB with SHA-1 (WatcherGen::capture).
           current_hash="$(dd if="$dir/flywheel" bs=8192 count=1 2>/dev/null | shasum -a 1 | awk '{print $1}')"
-          stale="$(stale_host_rows "$health" "$current_hash" | grep -c . || true)"
+          current_stamp="$(binary_stamp "$dir/flywheel")"
+          stale="$(stale_host_rows "$health" "$current_hash" "$current_stamp" | grep -c . || true)"
           if [ "$stale" -gt 0 ]; then
             echo "stale live hosts: $stale generation(s) differ from $dir/flywheel"
           fi

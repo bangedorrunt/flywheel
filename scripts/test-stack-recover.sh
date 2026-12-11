@@ -120,4 +120,30 @@ printf '%s\n' "$out" | grep -Fq "stopping for replacement" \
   || fail "case2: missing stop message: $out"
 pass "reachable daemon with unreplaced stale host returns failure"
 
+# --- Case 3: a pre-hash host reports no binary_hash but an older build
+# stamp; the unchanged crate version must not save it. ---
+cat >"$TMP/bin/curl" <<'SH'
+#!/usr/bin/env bash
+cat <<'JSON'
+{"hosts":[{"pid":4343,"project":"p","workspace":"/ws-stamp","state":"live","generation":{"binary_mtime_unix":1,"binary_len":1},"build":{"version":"0.10.6"},"last_seen_age_s":1}]}
+JSON
+SH
+chmod +x "$TMP/bin/curl"
+
+set +e
+out="$(
+  kill() {
+    if [ "${1:-}" = "-0" ]; then return 0; fi
+    return 0
+  }
+  . "$ROOT/scripts/stack.sh"
+  recover_stale_hosts 2>&1
+)"
+rc=$?
+set -e
+[ "$rc" -ne 0 ] || fail "case3: expected nonzero rc, got 0: $out"
+printf '%s\n' "$out" | grep -Fq "stopping stale host 4343" \
+  || fail "case3: a hashless older stamp must be stopped: $out"
+pass "a pre-hash host is stale by its build stamp"
+
 echo "ok"
