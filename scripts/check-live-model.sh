@@ -3,7 +3,7 @@
 # harness default burns free quota and fails later as a wake failure instead
 # of the real cause, so the gate fails loud here with "model not applied".
 #
-# Usage: check-live-model.sh <state-dir> <expected-model> <pin>...
+# Usage: check-live-model.sh <flywheel-state-dir> <expected-model> <pin>...
 #   <expected-model> is provider/model (FLYWHEEL_LIVE_MODEL); "harness-default"
 #   (or empty) skips the check — nothing is pinned, nothing to verify.
 # Reads each pin's recorded opencode session from the spawn registry and asks
@@ -15,8 +15,8 @@
 # Exit 0 when every named seat reports the pinned model, 1 otherwise.
 set -euo pipefail
 
-STATE_DIR="${1:?usage: check-live-model.sh <state-dir> <expected-model> <pin>...}"
-EXPECTED="${2:?usage: check-live-model.sh <state-dir> <expected-model> <pin>...}"
+STATE_DIR="${1:?usage: check-live-model.sh <flywheel-state-dir> <expected-model> <pin>...}"
+EXPECTED="${2:?usage: check-live-model.sh <flywheel-state-dir> <expected-model> <pin>...}"
 shift 2
 [ "$#" -gt 0 ] || { echo "check-live-model: no seats to check" >&2; exit 2; }
 
@@ -35,7 +35,7 @@ fail() { echo "model not applied: $*" >&2; exit 1; }
 recorded_session() {
   STATE_DIR="$STATE_DIR" PIN="$1" python3 - <<'PY'
 import glob, json, os
-for path in sorted(glob.glob(os.path.join(os.environ["STATE_DIR"], "flywheel", "agents", "*.json"))):
+for path in sorted(glob.glob(os.path.join(os.environ["STATE_DIR"], "agents", "*.json"))):
     try:
         rows = json.load(open(path))
     except (OSError, ValueError):

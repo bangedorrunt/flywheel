@@ -39,20 +39,20 @@ JSON
 CHECK="$ROOT/scripts/check-live-model.sh"
 
 # 1. Nothing pinned: the check is a no-op, not a failure.
-out="$("$CHECK" "$TMP/state" harness-default PinnedCrew 2>&1)" \
+out="$("$CHECK" "$TMP/state/flywheel" harness-default PinnedCrew 2>&1)" \
   || fail "harness-default must skip: $out"
 echo "$out" | grep -q "nothing pinned" || fail "skip must say so: $out"
 pass "harness-default skips the check"
 
 # 2. Pinned and matching: green.
-out="$(FLYWHEEL_LIVE_MODEL=opencode-go/muse-spark-1.3-contributor "$CHECK" "$TMP/state" 'opencode-go/muse-spark-1.3-contributor' PinnedCrew 2>&1)" \
+out="$(FLYWHEEL_LIVE_MODEL=opencode-go/muse-spark-1.3-contributor "$CHECK" "$TMP/state/flywheel" 'opencode-go/muse-spark-1.3-contributor' PinnedCrew 2>&1)" \
   || fail "a pinned seat must pass: $out"
 echo "$out" | grep -q "PinnedCrew runs opencode-go/muse-spark-1.3-contributor" \
   || fail "the pass names the seat and model: $out"
 pass "a pinned seat on the pinned model passes"
 
 # 3. Pinned but the seat runs free: loud "model not applied".
-if out="$("$CHECK" "$TMP/state" 'opencode-go/muse-spark-1.3-contributor' FreeCrew 2>&1)"; then
+if out="$("$CHECK" "$TMP/state/flywheel" 'opencode-go/muse-spark-1.3-contributor' FreeCrew 2>&1)"; then
   fail "a free-model seat must fail"
 fi
 echo "$out" | grep -q "model not applied" || fail "the failure must name the cause: $out"
@@ -60,7 +60,7 @@ echo "$out" | grep -q "FreeCrew" || fail "the failure must name the seat: $out"
 pass "a free-model seat fails loud with the cause"
 
 # 4. No recorded session: loud, with the adopt command.
-if out="$(CHECK_LIVE_MODEL_WAIT_SECS=1 "$CHECK" "$TMP/state" 'opencode-go/muse-spark-1.3-contributor' NoSessionCrew 2>&1)"; then
+if out="$(CHECK_LIVE_MODEL_WAIT_SECS=1 "$CHECK" "$TMP/state/flywheel" 'opencode-go/muse-spark-1.3-contributor' NoSessionCrew 2>&1)"; then
   fail "a seat with no session must fail"
 fi
 echo "$out" | grep -q "flywheel seat adopt NoSessionCrew" \
@@ -77,7 +77,7 @@ JSON
     >"$TMP/state/flywheel/agents/late.json.tmp"
   mv "$TMP/state/flywheel/agents/late.json.tmp" "$TMP/state/flywheel/agents/late.json" ) &
 writer=$!
-out="$(CHECK_LIVE_MODEL_WAIT_SECS=20 "$CHECK" "$TMP/state" 'opencode-go/muse-spark-1.3-contributor' LateCrew 2>&1)" \
+out="$(CHECK_LIVE_MODEL_WAIT_SECS=20 "$CHECK" "$TMP/state/flywheel" 'opencode-go/muse-spark-1.3-contributor' LateCrew 2>&1)" \
   || { wait "$writer" || true; fail "a seat that records its session late must pass once it does: $out"; }
 wait "$writer" || true
 echo "$out" | grep -q "LateCrew runs opencode-go/muse-spark-1.3-contributor" \
