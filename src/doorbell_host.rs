@@ -2047,12 +2047,10 @@ impl RtHost {
             if self.pending_expiry_reads.contains_key(pin) {
                 continue;
             }
-            let busy = self
-                .model
-                .doorbell
-                .statuses
-                .get(pin)
-                .is_some_and(|status| status != "idle" && status != "done");
+            let busy =
+                self.model.doorbell.statuses.get(pin).is_some_and(|status| {
+                    status != "idle" && status != "done" && status != "unknown"
+                });
             let mut keep = Vec::new();
             for wake in wakes.drain(..) {
                 let key = expiry_key(pin, &wake);
@@ -8805,6 +8803,54 @@ mod events_pump_arming_tests {
         );
     }
 
+    /// bd-s3-fallback-no-ring-nelgv (gate #5 pi leg): a pane whose status
+    /// never leaves `unknown` (pi emits no idle record) must not busy-hold
+    /// its ack-expiry fallback for the whole cap — the expiry cursor answer
+    /// is the arbiter, and the ring refusal still gates the actual type.
+    #[test]
+    fn an_unknown_status_pane_expires_at_the_ack_bound() {
+        use crate::authority::Clock;
+        use doorbell_core::EVENTS_ACK_BOUND_US;
+
+        let (mut host, _tmp) = ack_host();
+        let clock = std::sync::Arc::new(MovingClock::new(1_700_000_000_000_000));
+        host = host.with_clock(clock.clone());
+        host = host.with_live_pins(&["SunnyDune"]);
+        host.model
+            .doorbell
+            .events_door_pins
+            .insert("SunnyDune".into());
+        host.model
+            .doorbell
+            .statuses
+            .insert("SunnyDune".into(), "unknown".into());
+        let mid = "d".repeat(64);
+        doorbell_rt::Host::tick(
+            &mut host,
+            &doorbell_rt::BrainMsg::InboxFetched {
+                pin: "SunnyDune".into(),
+                rows: vec![serde_json::json!({
+                    "id": mid, "created_ts_us": clock.now_micros(),
+                    "tags": [["mid", mid]], "importance": "normal", "subject": "done"
+                })],
+            },
+        );
+        clock.advance(EVENTS_ACK_BOUND_US as i64 + 1);
+        let due = doorbell_rt::Host::tick(
+            &mut host,
+            &doorbell_rt::BrainMsg::EventsAckDeadline {
+                now_us: clock.now_unix(),
+            },
+        );
+        assert!(
+            due.iter().any(|e| matches!(
+                e,
+                doorbell_rt::Effect::ReadToronCursor { pin } if pin == "SunnyDune"
+            )),
+            "unknown status must not busy-hold the expiry ask: {due:?}"
+        );
+    }
+
     #[test]
     fn a_pane_that_stays_busy_cannot_hold_a_wake_past_the_cap() {
         use crate::authority::Clock;
@@ -8821,7 +8867,7 @@ mod events_pump_arming_tests {
         host.model
             .doorbell
             .statuses
-            .insert("SunnyDune".into(), "unknown".into());
+            .insert("SunnyDune".into(), "working".into());
         let mid = "f".repeat(64);
         doorbell_rt::Host::tick(
             &mut host,
