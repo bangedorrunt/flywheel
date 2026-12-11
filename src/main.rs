@@ -4672,7 +4672,7 @@ fn main() {
                 .into_iter()
                 .find(|e| e.name.as_str() == pin.as_str() || e.mail_identity.as_deref() == Some(pin.as_str()));
             let kind = entry.as_ref().and_then(|e| e.harness.clone()).unwrap_or_default();
-            let pane_id = entry.as_ref().map(|e| e.pane_id.clone());
+            let _pane_id = entry.as_ref().map(|e| e.pane_id.clone());
             let session = entry.and_then(|e| e.harness_session);
             let session_for_json = session.clone();
             let route = harness_caps::wake_route_for_probe(
@@ -4694,7 +4694,7 @@ fn main() {
                 || -> anyhow::Result<()> {
                     #[cfg(feature = "backend-superlogical")]
                     {
-                        let target = pane_id
+                        let target = _pane_id
                             .clone()
                             .ok_or_else(|| anyhow::anyhow!("no pane for {pin}"))?;
                         let backend = crate::backend::multiplexer_backend(&cfg)?;
