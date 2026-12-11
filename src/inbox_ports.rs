@@ -198,6 +198,50 @@ pub fn deaf_text(pin: &str, wm: u64, cause: DeafCause) -> String {
     )
 }
 
+/// One deaf episode's escalation decision: self-directed facts never mail,
+/// and the key is the reader's committed cursor, so a head rise from the
+/// escalation itself does not open a new episode.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum DeafStep {
+    Escalate(String),
+    SelfOnly(String),
+    Already(String),
+}
+
+fn cause_tag(cause: DeafCause) -> &'static str {
+    match cause {
+        DeafCause::NoAnswer => "no_answer",
+        DeafCause::Unbound => "unbound",
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct DeafFrame {
+    pub head: u64,
+    pub cursor: u64,
+}
+
+pub(crate) fn deaf_step(
+    role: &str,
+    npub: &str,
+    who: &str,
+    role_pin: Option<&str>,
+    cause: DeafCause,
+    frame: DeafFrame,
+    seen: &std::collections::BTreeSet<String>,
+) -> DeafStep {
+    let _ = frame.head;
+    let key = format!("deaf-{role}:{npub}:{}:{}", cause_tag(cause), frame.cursor);
+    if role_pin == Some(who) {
+        return DeafStep::SelfOnly(key);
+    }
+    if seen.contains(&key) {
+        DeafStep::Already(key)
+    } else {
+        DeafStep::Escalate(key)
+    }
+}
+
 impl FlywheelPorts {
     pub fn new(cfg: &Config, project: &str, workspace: &str) -> Self {
         let mut p = Self {
@@ -1006,12 +1050,29 @@ impl Ports for FlywheelPorts {
     }
 
     fn notify_supervisor(&mut self, npub: &str, wm: u64, cause: DeafCause) -> Result<(), String> {
-        let key = format!("deaf-supervisor:{npub}:{wm}");
-        if self.facts_seen.contains(&key) {
-            return Ok(());
-        }
         let who = self.pin_of_npub(npub);
-        let Some(sup) = self.role_pin(&["supervisor", "lead"]) else {
+        let sup = self.role_pin(&["supervisor", "lead"]);
+        let cursor = deaf_cursor(self, npub);
+        let key = match deaf_step(
+            "supervisor",
+            npub,
+            &who,
+            sup.as_deref(),
+            cause,
+            DeafFrame { head: wm, cursor },
+            &self.facts_seen,
+        ) {
+            DeafStep::Already(_) => return Ok(()),
+            DeafStep::SelfOnly(key) => {
+                eprintln!("flywheel inbox: SUPERVISOR: {}", deaf_text(&who, wm, cause));
+                return self.fact(
+                    &key,
+                    json!({"kind": "deaf-self", "to": sup, "role": "supervisor"}),
+                );
+            }
+            DeafStep::Escalate(key) => key,
+        };
+        let Some(sup) = sup else {
             return Err("no supervisor, lead or captain pin bound".into());
         };
         self.notify_pin(&sup, deaf_text(&who, wm, cause), &key)?;
@@ -1022,14 +1083,31 @@ impl Ports for FlywheelPorts {
     }
 
     fn notify_captain(&mut self, npub: &str, wm: u64, cause: DeafCause) -> Result<(), String> {
-        let key = format!("deaf-captain:{npub}:{wm}");
-        if self.facts_seen.contains(&key) {
-            return Ok(());
-        }
         let who = self.pin_of_npub(npub);
+        let cap = crate::state::load_captain_alias(&self.project);
+        let cursor = deaf_cursor(self, npub);
+        let key = match deaf_step(
+            "captain",
+            npub,
+            &who,
+            cap.as_deref(),
+            cause,
+            DeafFrame { head: wm, cursor },
+            &self.facts_seen,
+        ) {
+            DeafStep::Already(_) => return Ok(()),
+            DeafStep::SelfOnly(key) => {
+                eprintln!("flywheel inbox: CAPTAIN: {}", deaf_text(&who, wm, cause));
+                return self.fact(
+                    &key,
+                    json!({"kind": "deaf-self", "to": cap, "role": "captain"}),
+                );
+            }
+            DeafStep::Escalate(key) => key,
+        };
         let text = deaf_text(&who, wm, cause);
         eprintln!("flywheel inbox: CAPTAIN: {text}");
-        let Some(cap) = crate::state::load_captain_alias(&self.project) else {
+        let Some(cap) = cap else {
             return self.fact(
                 &key,
                 json!({"kind": "notified", "to": null, "role": "captain"}),
@@ -1041,6 +1119,16 @@ impl Ports for FlywheelPorts {
             json!({"kind": "notified", "to": cap, "role": "captain"}),
         )
     }
+}
+
+/// The reader's committed cursor, the deaf episode's boundary. Unknown
+/// (no store) is 0: one episode per cause until the store answers.
+fn deaf_cursor(ports: &mut FlywheelPorts, npub: &str) -> u64 {
+    let Some(store) = ports.store().cloned() else {
+        return 0;
+    };
+    let n = npub.to_string();
+    crate::mail::block_on(async move { head_and_cursor(&store, &n).await.1 })
 }
 
 /// The host session for a workspace arg: labels and session ids both name
@@ -1106,6 +1194,96 @@ mod tests {
             .insert("CalmFalcon".to_string(), "npub1abc".to_string());
         assert_eq!(ports.pin_of_npub("npub1abc"), "CalmFalcon");
         assert_eq!(ports.pin_of_npub("npub1missing"), "");
+    }
+
+    #[test]
+    fn one_deaf_escalation_per_episode_even_as_the_head_rises() {
+        let mut seen = std::collections::BTreeSet::new();
+        let mut escalations = 0;
+        for head in 10..15 {
+            if let DeafStep::Escalate(key) = deaf_step(
+                "captain",
+                "npub",
+                "DeafPin",
+                Some("Cap"),
+                DeafCause::NoAnswer,
+                DeafFrame { head, cursor: 5 },
+                &seen,
+            ) {
+                escalations += 1;
+                seen.insert(key);
+            }
+        }
+        assert_eq!(escalations, 1, "one episode, one escalation");
+    }
+
+    #[test]
+    fn a_deaf_captain_is_never_escalated_to_itself() {
+        let seen = std::collections::BTreeSet::new();
+        for role in ["captain", "supervisor"] {
+            let step = deaf_step(
+                role,
+                "npub",
+                "QuietWarden",
+                Some("QuietWarden"),
+                DeafCause::NoAnswer,
+                DeafFrame {
+                    head: 10,
+                    cursor: 5,
+                },
+                &seen,
+            );
+            assert!(matches!(step, DeafStep::SelfOnly(_)), "{role}: {step:?}");
+        }
+    }
+
+    #[test]
+    fn a_cursor_advance_starts_a_new_deaf_episode() {
+        let mut seen = std::collections::BTreeSet::new();
+        let DeafStep::Escalate(key) = deaf_step(
+            "captain",
+            "npub",
+            "DeafPin",
+            Some("Cap"),
+            DeafCause::NoAnswer,
+            DeafFrame {
+                head: 10,
+                cursor: 5,
+            },
+            &seen,
+        ) else {
+            panic!("the first episode must escalate");
+        };
+        seen.insert(key);
+        let same = deaf_step(
+            "captain",
+            "npub",
+            "DeafPin",
+            Some("Cap"),
+            DeafCause::NoAnswer,
+            DeafFrame {
+                head: 12,
+                cursor: 5,
+            },
+            &seen,
+        );
+        assert!(matches!(same, DeafStep::Already(_)), "{same:?}");
+        let next = deaf_step(
+            "captain",
+            "npub",
+            "DeafPin",
+            Some("Cap"),
+            DeafCause::NoAnswer,
+            DeafFrame {
+                head: 12,
+                cursor: 9,
+            },
+            &seen,
+        );
+        assert!(
+            matches!(next, DeafStep::Escalate(_)),
+            "a read opens a new episode: {next:?}"
+        );
     }
 
     #[test]
