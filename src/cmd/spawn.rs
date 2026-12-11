@@ -6780,6 +6780,50 @@ esac
     }
 }
 
+/// bd-s18-spawn-zero-panes-i2lgo: relaunch read a live opencode TUI as dead
+/// because its foreground process is a wrapper, not the harness binary. The
+/// harness's own program_status report is the plane fact that decides.
+#[cfg(all(test, feature = "backend-superlogical"))]
+mod relaunch_liveness_tests {
+    const FAKE_REX: &str = r#"#!/bin/sh
+case "$*" in
+  *"server.version"*)
+    printf '%s\n' '{"rex_version":"1.0.2","api_revision":39}'
+    ;;
+  *"target.resolve"*)
+    printf '%s\n' '{"results":[{"query":"block:probe","status":"resolved","target":{"kind":"block","session_id":"session:probe","window_id":"window:1","block_id":"block:probe","label":"Pin"}}]}'
+    ;;
+  *"session.list_blocks"*)
+    printf '%s\n' '{"blocks":[{"block_id":"block:probe","window_id":"window:1","label":"Pin"}]}'
+    ;;
+  *"program_status"*)
+    printf '%s\n' '{"records":[{"state":"idle","app":"opencode"}]}'
+    ;;
+  *" process"*)
+    printf '%s\n' '{"foreground":{"name":"node","pid":11}}'
+    ;;
+  *)
+    echo "unexpected $*" >&2
+    exit 1
+    ;;
+esac
+"#;
+
+    #[test]
+    fn a_wrapped_live_harness_is_alive_from_program_status() {
+        let _guard = crate::backend::rex_test_guard::RexBinGuard::install(FAKE_REX);
+        use crate::backend::MultiplexerBackend as _;
+        let alive = toron_plane::backend::superlogical::SuperlogicalBackend
+            .agent_alive("block:probe", "opencode")
+            .expect("agent_alive");
+        assert_eq!(
+            alive,
+            Some(true),
+            "a wrapped foreground is not dead when the harness reports a live state"
+        );
+    }
+}
+
 #[cfg(test)]
 mod launch_args_tests {
     fn body_of<'a>(src: &'a str, start: &str, end: &str) -> &'a str {

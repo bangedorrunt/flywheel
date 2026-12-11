@@ -3265,6 +3265,51 @@ mod tests {
         assert_eq!(probe(Err("boom")), PaneLiveness::Unknown);
     }
 
+    /// bd-s18-spawn-zero-panes-i2lgo: opencode runs under a node wrapper, so
+    /// its foreground name is not the harness. The plane's program_status
+    /// still reports it live; the probe must own the pane and relaunch it in
+    /// place (exit keys then retype), never respawn it into a fresh pane.
+    #[test]
+    fn a_wrapped_live_harness_is_owned_from_program_status() {
+        const FAKE_REX: &str = r#"#!/bin/sh
+case "$*" in
+  *"server.version"*)
+    printf '%s\n' '{"rex_version":"1.0.2","api_revision":39}'
+    ;;
+  *"target.resolve"*)
+    printf '%s\n' '{"results":[{"query":"block:probe","status":"resolved","target":{"kind":"block","session_id":"session:probe","window_id":"window:1","block_id":"block:probe","label":"Pin"}}]}'
+    ;;
+  *"session.list_blocks"*)
+    printf '%s\n' '{"blocks":[{"block_id":"block:probe","window_id":"window:1","label":"Pin"}]}'
+    ;;
+  *"program_status"*)
+    printf '%s\n' '{"records":[{"state":"idle","app":"opencode"}]}'
+    ;;
+  *" process"*)
+    printf '%s\n' '{"foreground":{"name":"node","pid":11}}'
+    ;;
+  *)
+    echo "unexpected $*" >&2
+    exit 1
+    ;;
+esac
+"#;
+        let _rex = crate::backend::rex_test_guard::RexBinGuard::install(FAKE_REX);
+        let backend = toron_plane::backend::superlogical::SuperlogicalBackend;
+        assert_eq!(
+            super::probe_pane_liveness(&backend, "block:probe", "opencode", "Pin"),
+            crate::seat_resume::PaneLiveness::Owned
+        );
+        assert_eq!(
+            crate::seat_resume::relaunch_step(
+                crate::seat_resume::RelaunchForeground::HarnessTui,
+                crate::seat_resume::PaneLiveness::Owned,
+            ),
+            crate::seat_resume::RelaunchStep::ExitKeys,
+            "an owned TUI is quit and retyped in its own pane, never respawned"
+        );
+    }
+
     struct FakeMint;
     impl crate::events_tokens::TokenCli for FakeMint {
         fn mint(&self, pin: &str, _project: &str, _ttl: u64) -> Result<String, String> {
