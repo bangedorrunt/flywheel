@@ -1881,6 +1881,8 @@ pub(crate) fn provision_seat_before_launch<C: crate::events_tokens::TokenCli>(
 pub(crate) struct SeatEventsSpec {
     pub project: String,
     pub pin: String,
+    /// The opencode/claude session flywheel minted for this seat, when it has one.
+    pub harness_session: Option<String>,
     pub client: crate::harness_registry::EventsClient,
     pub state_dir: std::path::PathBuf,
     pub data_home: std::path::PathBuf,
@@ -2202,6 +2204,12 @@ pub(crate) fn plan_seat_events(spec: &SeatEventsSpec) -> Vec<SeatEventsEffect> {
             key: "FLYWHEEL_MCP_PIN",
             value: spec.pin.clone(),
         });
+        if let Some(session) = &spec.harness_session {
+            effects.push(SeatEventsEffect::SetEnv {
+                key: "FLYWHEEL_SESSION_ID",
+                value: session.clone(),
+            });
+        }
     }
     effects
 }
@@ -11117,6 +11125,7 @@ mod prepare_seat_events_tests {
         SeatEventsSpec {
             project: "proj".to_string(),
             pin: pin.to_string(),
+            harness_session: None,
             client,
             state_dir: state_dir.to_path_buf(),
             data_home: PathBuf::from("/data"),
@@ -11265,6 +11274,28 @@ mod prepare_seat_events_tests {
         assert!(
             plan_seat_events(&test_spec(&state, "SeatOne", EventsClient::None)).is_empty(),
             "no door means no env"
+        );
+    }
+
+    /// bd-events-cross-pin-leak-oo2f0: the door carries the session flywheel
+    /// minted, so the plugin resolves its own session instead of guessing.
+    #[test]
+    fn seat_events_plan_exports_the_seat_session_for_the_door() {
+        use crate::harness_registry::EventsPlugin;
+        let state = PathBuf::from("/state");
+        let mut spec = test_spec(
+            &state,
+            "SeatOne",
+            EventsClient::Plugin(EventsPlugin::OpencodeInline),
+        );
+        spec.harness_session = Some("ses_123".to_string());
+        let fx = plan_seat_events(&spec);
+        assert!(
+            fx.contains(&SeatEventsEffect::SetEnv {
+                key: "FLYWHEEL_SESSION_ID",
+                value: "ses_123".to_string(),
+            }),
+            "a seated door names its session: {fx:?}"
         );
     }
 

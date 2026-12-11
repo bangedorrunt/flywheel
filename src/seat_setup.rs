@@ -91,6 +91,7 @@ impl SeatSetup {
         crate::cmd::spawn::SeatEventsSpec {
             project: self.project_slug.clone(),
             pin: self.pin.clone(),
+            harness_session: self.harness_session.clone(),
             client: crate::harness_registry::events_client(&self.harness),
             state_dir: self.edge.state_dir.clone(),
             data_home: self.edge.data_home.clone(),
