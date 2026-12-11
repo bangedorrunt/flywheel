@@ -536,6 +536,39 @@ fn kill_pid(pid: u64) {
     assert!(status.success(), "kill -KILL {pid} failed");
 }
 
+/// In-process plugins (opencode/pi/claude) run inside the seat: SIGKILL takes
+/// the pane with the client, so the fallback has nothing to type into. Pause
+/// the seat instead and resume on every exit; agy's bridge is a separate
+/// process and is still killed.
+fn pause_pid(pid: u64) {
+    let status = Command::new("kill")
+        .args(["-STOP", &pid.to_string()])
+        .status()
+        .expect("pause connected MCP client");
+    assert!(status.success(), "kill -STOP {pid} failed");
+}
+
+struct PauseGuard(Vec<u64>);
+
+impl PauseGuard {
+    fn new(pids: &[u64]) -> Self {
+        for pid in pids {
+            pause_pid(*pid);
+        }
+        Self(pids.to_vec())
+    }
+}
+
+impl Drop for PauseGuard {
+    fn drop(&mut self) {
+        for pid in &self.0 {
+            let _ = Command::new("kill")
+                .args(["-CONT", &pid.to_string()])
+                .status();
+        }
+    }
+}
+
 /// Gate 45: the model every live spawn uses. FLYWHEEL_LIVE_MODEL comes from
 /// the gate env (a paid model); default keeps harness-default. Blank counts
 /// as unset.
@@ -829,8 +862,11 @@ fn verify_one_harness(env: &LiveEnv, row: &HarnessProofRow) {
         seat_dir.display()
     );
     for pid in &kill_pids {
-        kill_pid(*pid);
+        if plugin_kind == "agy_bridge" {
+            kill_pid(*pid);
+        }
     }
+    let pause = (plugin_kind != "agy_bridge").then(|| PauseGuard::new(&kill_pids));
 
     let before_mail2 = journal_lines_checked(&journal_path, &pin).len();
     let marker2 = format!("pos-{}-{}-2", profile.spawn_kind, std::process::id());
@@ -904,6 +940,7 @@ fn verify_one_harness(env: &LiveEnv, row: &HarnessProofRow) {
         fell_back,
         "{plugin_kind}: doorbell failed to type fallback within ack bound + sweep after client kill ({marker2}), and the recipient never pulled it either"
     );
+    drop(pause);
 
     // 4. After the client restarts, count the plugin's own delivery log:
     // zero repeats (bd-mzap5). All four adapters persist seen ids per watch,
