@@ -379,6 +379,39 @@ fn launchd_spawn_failed(print_output: &str) -> bool {
         .any(|line| line.trim() == "job state = spawn failed")
 }
 
+/// bd-launchd-rex-path-vf0n2: the toron unit's `REX_BIN_DIR`, if it carries
+/// one. launchd starts the job with no PATH, so this is the only way the
+/// daemon can find rex.
+fn toron_unit_rex_dir(plist: &str) -> Option<PathBuf> {
+    let key = "<key>REX_BIN_DIR</key>";
+    let rest = &plist[plist.find(key)? + key.len()..];
+    let start = rest.find("<string>")? + "<string>".len();
+    let end = rest[start..].find("</string>")? + start;
+    Some(PathBuf::from(&rest[start..end]))
+}
+
+/// A host that can see rex but whose toron unit cannot is the bug: the unit
+/// falls back to hc while every flywheel pane call rides rex. A host without
+/// rex keeps the intended hc fallback and is not a failure.
+fn toron_unit_cannot_find_rex(
+    plist: &str,
+    configured: &str,
+    host_has_rex: bool,
+    rex_exists: impl Fn(&Path) -> bool,
+) -> bool {
+    if !host_has_rex || !matches!(configured, "auto" | "rex" | "superlogical") {
+        return false;
+    }
+    toron_unit_rex_dir(plist).is_none_or(|dir| !rex_exists(&dir.join("rex")))
+}
+
+fn installed_toron_plist() -> Option<String> {
+    dirs::home_dir()
+        .map(|home| home.join("Library/LaunchAgents/com.toron.serve.plist"))
+        .filter(|path| path.is_file())
+        .and_then(|path| std::fs::read_to_string(path).ok())
+}
+
 fn flywheel_job_labels<'a>(plist_names: impl Iterator<Item = &'a str>) -> Vec<String> {
     let mut labels: Vec<String> = plist_names
         .filter_map(|name| name.strip_suffix(".plist"))
@@ -594,6 +627,16 @@ fn stack_status(cfg: &Config, json_output: bool, check: bool) -> Result<()> {
         .unwrap_or(0);
 
     let unspawnable_jobs = flywheel_jobs_unable_to_spawn();
+    let host_has_rex =
+        toron_plane::backend::plane::RexCli::detect(cfg.rex_bin_dir().as_deref()).is_present();
+    let toron_unit_missing_rex = installed_toron_plist().is_some_and(|plist| {
+        toron_unit_cannot_find_rex(
+            &plist,
+            &crate::backend::resolve_backend_name(cfg),
+            host_has_rex,
+            Path::is_file,
+        )
+    });
     let required_binaries_bad = binaries[0].error.is_some() || binaries[2].error.is_some();
     let bad = required_binaries_bad
         || !unspawnable_jobs.is_empty()
@@ -603,6 +646,7 @@ fn stack_status(cfg: &Config, json_output: bool, check: bool) -> Result<()> {
         || toron.is_none()
         || toron_restart_required
         || !toron_reachable_now
+        || toron_unit_missing_rex
         || logrotate_plist_invalid();
 
     if json_output {
@@ -774,10 +818,15 @@ fn stack_status(cfg: &Config, json_output: bool, check: bool) -> Result<()> {
             }
         }
 
-        if !unspawnable_jobs.is_empty() {
+        if !unspawnable_jobs.is_empty() || toron_unit_missing_rex {
             println!("\n== launchd ==");
             for label in &unspawnable_jobs {
                 println!("{label}: spawn failed (re-register: launchctl bootout + bootstrap)");
+            }
+            if toron_unit_missing_rex {
+                println!(
+                    "com.toron.serve: no REX_BIN_DIR the daemon can use; auto falls back to hc (re-run `toron daemon install`)"
+                );
             }
         }
 
@@ -785,6 +834,11 @@ fn stack_status(cfg: &Config, json_output: bool, check: bool) -> Result<()> {
     }
 
     if check && bad {
+        if toron_unit_missing_rex {
+            bail!(
+                "stack is not current: com.toron.serve cannot find rex (re-run `toron daemon install`)"
+            );
+        }
         if let Some(label) = unspawnable_jobs.first() {
             bail!("stack is not current: launchd cannot spawn {label}");
         }
@@ -896,6 +950,32 @@ pub(crate) fn installed_flywheel_version() -> String {
 #[cfg(test)]
 mod tests {
     use serde_json::json;
+
+    /// bd-launchd-rex-path-vf0n2: a host that can see rex must not install a
+    /// toron unit that cannot, or every pane call in the daemon rides hc.
+    #[test]
+    fn a_toron_unit_without_rex_is_a_failure() {
+        let with = "<dict><key>REX_BIN_DIR</key><string>/opt/rex/bin</string></dict>";
+        let stale = "<dict><key>REX_BIN_DIR</key><string>/old/rex/bin</string></dict>";
+        let without = "<dict><key>RUST_LOG</key><string>warn</string></dict>";
+        let rex = |path: &std::path::Path| path == std::path::Path::new("/opt/rex/bin/rex");
+        assert!(!super::toron_unit_cannot_find_rex(with, "auto", true, rex));
+        assert!(super::toron_unit_cannot_find_rex(
+            without, "auto", true, rex
+        ));
+        assert!(super::toron_unit_cannot_find_rex(
+            stale,
+            "superlogical",
+            true,
+            rex
+        ));
+        // A host without rex keeps the intended hc fallback.
+        assert!(!super::toron_unit_cannot_find_rex(
+            without, "auto", false, rex
+        ));
+        // A pin to hc never needs rex.
+        assert!(!super::toron_unit_cannot_find_rex(without, "hc", true, rex));
+    }
 
     /// bd-i4edn: a job launchd cannot spawn (new binary signature after an
     /// install) must fail the check, not read as ok.
