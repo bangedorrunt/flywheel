@@ -354,10 +354,18 @@ pub fn write(t: &dyn PaneTyper, target: &str, w: &PaneWrite) -> anyhow::Result<(
 }
 
 /// The typed guard decision for one write, or `None` when it may land.
+/// An unknown status with a readable empty box may land: the box is the
+/// operator-text guard, and some harnesses (pi) never leave Unknown, so
+/// refusing on status alone would defer their wakes forever.
 pub fn refusal(
     status: toron_plane::guard::ProgramStatus,
     input_box: toron_plane::guard::InputBox,
 ) -> Option<toron_plane::guard::RefuseReason> {
+    if matches!(status, toron_plane::guard::ProgramStatus::Unknown)
+        && matches!(input_box, toron_plane::guard::InputBox::Empty)
+    {
+        return None;
+    }
     match toron_plane::guard::guard_input(status, input_box) {
         toron_plane::guard::GuardDecision::Send => None,
         toron_plane::guard::GuardDecision::Refuse(reason) => Some(reason),

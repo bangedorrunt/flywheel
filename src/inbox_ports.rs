@@ -723,15 +723,10 @@ pub(crate) fn ring_wake(
         WakeRoute::Api { .. } => false,
     };
     let input_box = crate::pane_screen::input_box(input);
-    // An unknown status with a readable empty box still types: the box is
-    // the operator-text guard, and some harnesses (pi) never leave Unknown,
-    // so refusing on status alone would defer their wakes forever.
-    let unknown_empty = matches!(status, toron_plane::guard::ProgramStatus::Unknown)
-        && matches!(input_box, toron_plane::guard::InputBox::Empty);
     // The pane-typing fallback. An API wake skips the operator-text guard; an
     // Inject wake honours it. Both share this one closure (bd-f888z).
     let inject = || -> anyhow::Result<()> {
-        if !unknown_empty && let Some(reason) = crate::pane_write::refusal(status, input_box) {
+        if let Some(reason) = crate::pane_write::refusal(status, input_box) {
             anyhow::bail!("guarded send refused: {reason:?}");
         }
         match urgency {
@@ -739,58 +734,32 @@ pub(crate) fn ring_wake(
                 if interrupt {
                     crate::pane_write::write(typer, pane_id, &PaneWrite::Interrupt)?;
                 }
-                if unknown_empty {
-                    crate::pane_write::write(
-                        typer,
-                        pane_id,
-                        &PaneWrite::WakeLine {
-                            wm: Wm(wm),
-                            urgency: U::Urgent,
-                            project: project.to_string(),
-                            pin: pin.to_string(),
-                        },
-                    )?;
-                } else {
-                    crate::pane_write::write_guarded(
-                        typer,
-                        pane_id,
-                        &PaneWrite::WakeLine {
-                            wm: Wm(wm),
-                            urgency: U::Urgent,
-                            project: project.to_string(),
-                            pin: pin.to_string(),
-                        },
-                        status,
-                        input_box,
-                    )?;
-                }
+                crate::pane_write::write_guarded(
+                    typer,
+                    pane_id,
+                    &PaneWrite::WakeLine {
+                        wm: Wm(wm),
+                        urgency: U::Urgent,
+                        project: project.to_string(),
+                        pin: pin.to_string(),
+                    },
+                    status,
+                    input_box,
+                )?;
             }
             Urgency::Normal => {
-                if unknown_empty {
-                    crate::pane_write::write(
-                        typer,
-                        pane_id,
-                        &PaneWrite::WakeLine {
-                            wm: Wm(wm),
-                            urgency: U::Normal,
-                            project: project.to_string(),
-                            pin: pin.to_string(),
-                        },
-                    )?;
-                } else {
-                    crate::pane_write::write_guarded(
-                        typer,
-                        pane_id,
-                        &PaneWrite::WakeLine {
-                            wm: Wm(wm),
-                            urgency: U::Normal,
-                            project: project.to_string(),
-                            pin: pin.to_string(),
-                        },
-                        status,
-                        input_box,
-                    )?;
-                }
+                crate::pane_write::write_guarded(
+                    typer,
+                    pane_id,
+                    &PaneWrite::WakeLine {
+                        wm: Wm(wm),
+                        urgency: U::Normal,
+                        project: project.to_string(),
+                        pin: pin.to_string(),
+                    },
+                    status,
+                    input_box,
+                )?;
             }
         }
         Ok(())
@@ -818,21 +787,19 @@ pub(crate) fn ring_wake(
     }
     if let Some(reason) = crate::pane_write::refusal(status, input_box) {
         use toron_plane::guard::RefuseReason;
-        if !(unknown_empty && matches!(reason, RefuseReason::StatusUnknown)) {
-            let why = match reason {
-                RefuseReason::OperatorTyping => {
-                    "operator text in the input line; the wake stays queued for the next idle edge"
-                }
-                RefuseReason::BoxUnknown => {
-                    "input box unreadable; the wake stays queued for the next idle edge"
-                }
-                RefuseReason::Busy => "pane is busy; the wake stays queued for the next idle edge",
-                RefuseReason::StatusUnknown => {
-                    "pane status unknown; the wake stays queued for the next idle edge"
-                }
-            };
-            return Ok(RingDone::Deferred(why));
-        }
+        let why = match reason {
+            RefuseReason::OperatorTyping => {
+                "operator text in the input line; the wake stays queued for the next idle edge"
+            }
+            RefuseReason::BoxUnknown => {
+                "input box unreadable; the wake stays queued for the next idle edge"
+            }
+            RefuseReason::Busy => "pane is busy; the wake stays queued for the next idle edge",
+            RefuseReason::StatusUnknown => {
+                "pane status unknown; the wake stays queued for the next idle edge"
+            }
+        };
+        return Ok(RingDone::Deferred(why));
     }
     inject().map_err(|e| e.to_string())?;
     Ok(RingDone::Typed)
