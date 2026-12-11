@@ -166,9 +166,29 @@ fn live_mail_to_standalone_opencode_seat_lands_via_events_without_typing() {
         .unwrap_or_else(|| panic!("no workspace_id for {block}: {status_doc}"))
         .to_string();
     let journal_path = doorbell_rt::FileStore::new(&state_dir).journal_file(&workspace);
+    // The no-ring check is vacuous on a missing journal: require the file
+    // to exist and hold this seat's boot rows before taking the baseline.
+    let mut ready = || {
+        let text = std::fs::read_to_string(&journal_path).unwrap_or_default();
+        Some(if text.contains(&pin) {
+            "ready".to_string()
+        } else {
+            "idle".to_string()
+        })
+    };
+    let journal_ready = wait_for_seat_act(
+        &mut ready,
+        Duration::from_secs(90),
+        Duration::from_millis(250),
+    );
+    assert!(
+        journal_ready.is_ok(),
+        "no doorbell journal rows for {workspace} at {}: {journal_ready:?}",
+        journal_path.display()
+    );
     let journal_baseline = std::fs::read_to_string(&journal_path)
         .map(|s| s.lines().count())
-        .unwrap_or(0);
+        .expect("journal exists after readiness");
 
     let marker = format!("mail-wake-{}-marker", std::process::id());
     let sent = Command::new(flywheel())
