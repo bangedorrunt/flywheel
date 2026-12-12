@@ -1,4 +1,6 @@
 //! bd-9idgs: verify-formal discovers models, cfgs and traces from file names.
+//! bd-82tyn.5: verify-spock discovers specs and traces the same way (the
+//! script also keeps the everystate checks until the captain deletes them).
 
 use flywheel_test_sandbox::TestSandbox;
 

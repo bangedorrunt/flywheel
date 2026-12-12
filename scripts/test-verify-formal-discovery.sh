@@ -56,4 +56,78 @@ printf '%s\n' "$good" | grep -q 'PASS  Fixture (Fixture.broken-off)' || fail "br
 printf '%s\n' "$good" | grep -q 'PASS  conform Fixture.recorded.jsonl' || fail "recorded trace not discovered: $good"
 printf '%s\n' "$good" | grep -q 'PASS  conform Fixture.doctored-extra.jsonl' || fail "doctored trace not discovered: $good"
 pass "a new model, cfg and traces need no script edit"
+
+# bd-82tyn.5: verify-spock discovers specs and traces from file names too.
+SPOCK_SPEC="$TMP/spock-spec"
+mkdir -p "$SPOCK_SPEC/fleet" "$SPOCK_SPEC/traces"
+cat >"$SPOCK_SPEC/fleet/fixture.spock" <<'SPOCK'
+type Bug =
+    | NoBug
+    | Bad
+
+const BUG: Bug;
+
+struct State {
+    x: 0..=1,
+}
+
+impl State {
+    action init() -> State {
+        State { x: 0 }
+    }
+
+    action step_x(self) -> State {
+        require self.x == 0;
+        Self { ..self, x: 1 }
+    }
+
+    action jump(self) -> State {
+        require BUG == Bad;
+        require self.x == 0;
+        Self { ..self, x: 1 }
+    }
+
+    action next(self) -> State {
+        any { self.step_x(), self.jump() }
+    }
+
+    fn type_ok(self) -> Bool { self.x >= 0 }
+}
+
+model fixed {
+    const BUG = NoBug;
+    init = State::init;
+    next = State::next;
+    invariants = [State::type_ok];
+    deadlock = false;
+}
+SPOCK
+printf '{"state":{"x":0}}\n{"action":"step_x","state":{"x":1}}\n' \
+  >"$SPOCK_SPEC/traces/Fixture.recorded.jsonl"
+printf '{"state":{"x":0}}\n{"action":"jump","state":{"x":1}}\n' \
+  >"$SPOCK_SPEC/traces/Fixture.jump.jsonl"
+
+run_spock() { FLYWHEEL_SPOCK_SPEC_DIR="$SPOCK_SPEC" FLYWHEEL_SPOCK_TRACES_DIR="$SPOCK_SPEC/traces" \
+  FLYWHEEL_SPOCK_SKIP_TEAR=1 bash "$ROOT/scripts/verify-spock.sh" 2>&1; }
+
+set +e
+sgood="$(run_spock)"; sgood_rc=$?
+set -e
+[ "$sgood_rc" -eq 0 ] || fail "the spock discovery run must pass: $sgood"
+printf '%s\n' "$sgood" | grep -q 'PASS spock check' || fail "spock check not run: $sgood"
+printf '%s\n' "$sgood" | grep -q 'PASS trace Fixture.recorded.jsonl (exit 0)' || fail "recorded spock trace not discovered: $sgood"
+printf '%s\n' "$sgood" | grep -q 'PASS trace Fixture.jump.jsonl (exit 14)' || fail "negative spock trace not discovered: $sgood"
+pass "a new spec and traces need no verify-spock edit"
+
+printf '{"state":{"x":0}}\n{"action":"step_x","state":{"x":0}}\n' \
+  >"$SPOCK_SPEC/traces/Fixture.recorded.jsonl"
+set +e
+sbad="$(run_spock)"; sbad_rc=$?
+set -e
+[ "$sbad_rc" -ne 0 ] || fail "a doctored recorded trace must make verify-spock fail"
+case "$sbad" in
+  *"Fixture.recorded.jsonl"*) ;;
+  *) fail "the doctored trace must be named: $sbad" ;;
+esac
+pass "a doctored recorded trace fails and names the fixture"
 echo "ok"

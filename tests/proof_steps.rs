@@ -287,6 +287,27 @@ fn proof_reservation_board_model_fences_the_grant() {
             "the {broken} fixture must name {invariant} on its first line"
         );
     }
+
+    // bd-82tyn.5: the spock port fences the same grant, and verify-spock
+    // discovers its traces from file names (the everystate checks above
+    // stay until the captain deletes them).
+    let spock_model =
+        std::fs::read_to_string(format!("{}/spec/journal/reservation_board.spock", root()))
+            .expect("spec/journal/reservation_board.spock");
+    assert!(
+        spock_model.contains("v.status == Complete && v.seen.len() == 0"),
+        "the spock grant guard must need a complete, empty view"
+    );
+    let spock_script = std::fs::read_to_string(format!("{}/scripts/verify-spock.sh", root()))
+        .expect("scripts/verify-spock.sh");
+    assert!(
+        spock_script.contains(r#"for trace in "$TRACES"/*.jsonl"#),
+        "traces must be discovered in verify-spock"
+    );
+    assert!(
+        spock_script.contains("*.recorded.jsonl"),
+        "recorded traces must be classified in verify-spock"
+    );
 }
 
 /// bd-3681w: a kept proof export is for the captain's install. Letting every
