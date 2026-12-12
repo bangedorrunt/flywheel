@@ -692,6 +692,30 @@ fn toron_restart_with_idle_seats_brings_every_watch_back() {
             "doorbell journal {} never recorded {pin}; no-ring check would be vacuous",
             journal.display()
         );
+        // Precondition (gate #11 flake): the host must demonstrably be
+        // ticking AND watching this pin after the restarts before any
+        // mail goes out — a fresh journal row naming the pin past the
+        // snapshot above, bounded. Gate #11's journal stopped entirely
+        // after seq20 while the child lived until retire; without this
+        // wait the mid poll below cannot tell a sleeping host from a
+        // blind one.
+        let baseline = lines.len();
+        let watching = poll_secs(90, || {
+            let now = journal_lines(&journal);
+            now.len() > baseline && now.iter().skip(baseline).any(|l| l.contains(pin))
+        });
+        assert!(
+            watching,
+            "doorbell journal {} stopped ticking for {pin} after the restarts; tail: {}",
+            journal.display(),
+            journal_lines(&journal)
+                .iter()
+                .rev()
+                .take(5)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
         journal_starts.push((pin.clone(), journal, lines.len()));
     }
 
@@ -786,7 +810,7 @@ fn toron_restart_with_idle_seats_brings_every_watch_back() {
         // blind host never writes the id, so this fails loud instead of
         // passing vacuously.
         let (_, journal, start_idx) = &journal_starts[i];
-        let saw_mail = poll_secs(ack_window.as_secs() + 30, || {
+        let saw_mail = poll_secs(ack_window.as_secs() + 90, || {
             journal_lines(journal)
                 .iter()
                 .skip(*start_idx)
@@ -794,8 +818,15 @@ fn toron_restart_with_idle_seats_brings_every_watch_back() {
         });
         assert!(
             saw_mail,
-            "doorbell journal {} never recorded mail {mail_id} for {pin}; no-ring check would be vacuous",
-            journal.display()
+            "doorbell journal {} never recorded mail {mail_id} for {pin}; no-ring check would be vacuous; tail: {}",
+            journal.display(),
+            journal_lines(journal)
+                .iter()
+                .skip(*start_idx)
+                .take(12)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join("\n")
         );
     }
 
