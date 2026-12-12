@@ -74,8 +74,7 @@ fn one_self_sent_mail_rings_once_across_wake_sock_and_events() {
 
     init_throwaway_project(&sandbox, bin, &project);
 
-    let spawned = sandbox
-        .command(bin)
+    let spawned = live_spawn_cmd(&sandbox, bin)
         .args([
             "spawn", &project, "--oc", "1", "--model", &model, "--escape", "--yes",
         ])
@@ -83,8 +82,7 @@ fn one_self_sent_mail_rings_once_across_wake_sock_and_events() {
         .expect("spawn a throwaway opencode seat");
     assert!(spawned.status.success(), "spawn failed: {}", text(&spawned));
 
-    let status = sandbox
-        .command(bin)
+    let status = live_spawn_cmd(&sandbox, bin)
         .args(["swarm", "status", &project, "--json"])
         .output()
         .expect("swarm status");
@@ -96,8 +94,7 @@ fn one_self_sent_mail_rings_once_across_wake_sock_and_events() {
         .expect("a spawned seat row");
     let pin = seat["pin"].as_str().expect("seat pin").to_string();
 
-    let robot = sandbox
-        .command(bin)
+    let robot = live_spawn_cmd(&sandbox, bin)
         .arg("--robot-status")
         .output()
         .expect("robot-status");
@@ -125,9 +122,7 @@ fn one_self_sent_mail_rings_once_across_wake_sock_and_events() {
     }
     impl Drop for Retire<'_> {
         fn drop(&mut self) {
-            let _ = self
-                .sandbox
-                .command(self.bin)
+            let _ = live_spawn_cmd(self.sandbox, self.bin)
                 .args([
                     "retire",
                     &self.pin,
@@ -147,8 +142,7 @@ fn one_self_sent_mail_rings_once_across_wake_sock_and_events() {
 
     let marker = format!("ae6-witness-{}", std::process::id());
     let journal = doorbell_rt::FileStore::new(&state_dir).journal_file(&workspace);
-    let sent = sandbox
-        .command(bin)
+    let sent = live_spawn_cmd(&sandbox, bin)
         .args(["send", &project, &marker, "--to", &pin])
         .output()
         .expect("flywheel send");

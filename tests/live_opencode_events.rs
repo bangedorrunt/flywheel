@@ -68,8 +68,7 @@ fn a_fresh_opencode_seat_receives_one_addressed_mail_natively() {
 
     // Spawn a throwaway seat. The pane env gets the per-pane events config
     // (experimental.mcp_events + the 0600 token path) from the spawn path.
-    let spawned = sandbox
-        .command(bin)
+    let spawned = live_spawn_cmd(&sandbox, bin)
         .args([
             "spawn", &project, "--oc", "1", "--model", &model, "--escape", "--yes",
         ])
@@ -77,8 +76,7 @@ fn a_fresh_opencode_seat_receives_one_addressed_mail_natively() {
         .expect("spawn a throwaway opencode seat");
     assert!(spawned.status.success(), "spawn failed: {}", text(&spawned));
 
-    let status = sandbox
-        .command(bin)
+    let status = live_spawn_cmd(&sandbox, bin)
         .args(["swarm", "status", &project, "--json"])
         .output()
         .expect("swarm status");
@@ -103,9 +101,7 @@ fn a_fresh_opencode_seat_receives_one_addressed_mail_natively() {
     }
     impl Drop for Retire<'_> {
         fn drop(&mut self) {
-            let _ = self
-                .sandbox
-                .command(self.bin)
+            let _ = live_spawn_cmd(self.sandbox, self.bin)
                 .args([
                     "retire",
                     &self.pin,
@@ -124,8 +120,7 @@ fn a_fresh_opencode_seat_receives_one_addressed_mail_natively() {
     };
 
     // Send one addressed mail to the seat's pin.
-    let sent = sandbox
-        .command(bin)
+    let sent = live_spawn_cmd(&sandbox, bin)
         .args(["send", &project, &marker, "--to", &pin])
         .output()
         .expect("send addressed mail");

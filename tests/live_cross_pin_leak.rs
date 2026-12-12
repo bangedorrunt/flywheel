@@ -109,8 +109,7 @@ fn mail_to_one_seat_never_reaches_another_after_relaunch() {
     // init creates the dir, then fails on its br step in a sandbox PATH.
     init_throwaway_project(&sandbox, bin, &project);
 
-    let spawned = sandbox
-        .command(bin)
+    let spawned = live_spawn_cmd(&sandbox, bin)
         .env("FLYWHEEL_TEST_DELIVERY_LOG_DIR", &delivery_dir)
         .args([
             "spawn", &project, "--oc", "2", "--model", &model, "--escape", "--yes",
@@ -119,8 +118,7 @@ fn mail_to_one_seat_never_reaches_another_after_relaunch() {
         .expect("spawn two throwaway opencode seats");
     run_ok(&spawned, "spawn two seats");
 
-    let status = sandbox
-        .command(bin)
+    let status = live_spawn_cmd(&sandbox, bin)
         .args(["swarm", "status", &project, "--json"])
         .output()
         .expect("swarm status");
@@ -151,9 +149,7 @@ fn mail_to_one_seat_never_reaches_another_after_relaunch() {
     impl Drop for Retire<'_> {
         fn drop(&mut self) {
             for pin in &self.pins {
-                let _ = self
-                    .sandbox
-                    .command(self.bin)
+                let _ = live_spawn_cmd(self.sandbox, self.bin)
                     .args(["retire", pin, "--project", self.project, "--force-working"])
                     .output();
             }
@@ -168,8 +164,7 @@ fn mail_to_one_seat_never_reaches_another_after_relaunch() {
 
     // Relaunch B: the relaunched seat must rebind to its own session, not
     // inherit A's (the bd-events-cross-pin-leak-oo2f0 stale-binding shape).
-    let relaunched = sandbox
-        .command(bin)
+    let relaunched = live_spawn_cmd(&sandbox, bin)
         .args(["crew", "control", &project, &pin_b, "relaunch"])
         .output()
         .expect("crew control relaunch B");
@@ -182,8 +177,7 @@ fn mail_to_one_seat_never_reaches_another_after_relaunch() {
             .join(sanitize_seg(pin))
     };
     let verify_ok = |pin: &str| {
-        sandbox
-            .command(bin)
+        live_spawn_cmd(&sandbox, bin)
             .args([
                 "__events-verify-delivery",
                 "--plugin",
@@ -222,8 +216,7 @@ fn mail_to_one_seat_never_reaches_another_after_relaunch() {
         } else {
             &pin_b
         };
-        let sent = sandbox
-            .command(bin)
+        let sent = live_spawn_cmd(&sandbox, bin)
             .args(["send", &project, marker, "--to", to])
             .output()
             .expect("send addressed mail");
@@ -295,8 +288,7 @@ fn mail_to_one_seat_never_reaches_another_after_relaunch() {
         (&pin_a, &markers_a, &markers_b),
         (&pin_b, &markers_b, &markers_a),
     ] {
-        let probe = sandbox
-            .command(bin)
+        let probe = live_spawn_cmd(&sandbox, bin)
             .args(["__wake-api", &project, pin, "probe", "ith5e-probe"])
             .output()
             .expect("__wake-api probe");
