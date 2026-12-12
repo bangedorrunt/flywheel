@@ -415,10 +415,12 @@ impl CoreReducer {
                 event_id,
                 pin,
                 line,
+                mid,
             } => DoorbellMsg::EventsHint {
                 event_id: event_id.clone(),
                 pin: pin.clone(),
                 line: line.clone(),
+                mid: mid.clone(),
             },
             BrainMsg::EventsGap { pin } => DoorbellMsg::EventsGap { pin: pin.clone() },
             BrainMsg::ToronCursor {

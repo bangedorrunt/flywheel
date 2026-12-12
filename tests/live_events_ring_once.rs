@@ -140,7 +140,7 @@ fn one_self_sent_mail_rings_once_across_wake_sock_and_events() {
     let mut model = doorbell_core::DoorbellModel::default();
     model.index.insert_pin(pin.clone(), None);
     model.statuses.insert(pin.clone(), "idle".into());
-    model.rung.insert(event_id.clone()); // wake.sock already journaled it
+    model.rung.insert(format!("{pin}:{event_id}")); // wake.sock already journaled it
 
     let line = doorbell_core::doorbell_line(doorbell_core::EventClass::PlanePMail, "toron next");
     let (_, actions) = doorbell_core::tick(
@@ -149,6 +149,7 @@ fn one_self_sent_mail_rings_once_across_wake_sock_and_events() {
             event_id,
             pin,
             line,
+            mid: None,
         },
     );
     let rings = actions

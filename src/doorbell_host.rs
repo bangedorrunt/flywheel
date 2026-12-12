@@ -2544,11 +2544,13 @@ impl Host for RtHost {
                 event_id,
                 pin,
                 line,
+                mid,
             } => (
                 workspace::Msg::EventsHint {
                     event_id: event_id.clone(),
                     pin: pin.clone(),
                     line: line.clone(),
+                    mid: mid.clone(),
                 },
                 false,
             ),

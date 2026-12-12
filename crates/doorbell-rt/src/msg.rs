@@ -63,6 +63,7 @@ pub enum BrainMsg {
         event_id: String,
         pin: String,
         line: String,
+        mid: Option<String>,
     },
     /// The events source lost track: one digest wake, never a prompt storm.
     EventsGap { pin: String },

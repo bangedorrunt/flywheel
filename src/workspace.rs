@@ -725,6 +725,8 @@ pub enum Msg {
         event_id: String,
         pin: String,
         line: String,
+        #[serde(default)]
+        mid: Option<String>,
     },
     /// The events source lost track: one digest wake, never a prompt storm.
     EventsGap {
@@ -2023,6 +2025,7 @@ pub fn tick(model: &WorkspaceModel, msg: &Msg) -> (WorkspaceModel, Vec<Cmd>) {
             event_id,
             pin,
             line,
+            mid,
         } => {
             let (dm, c) = doorbell_slice(
                 &model.doorbell,
@@ -2030,6 +2033,7 @@ pub fn tick(model: &WorkspaceModel, msg: &Msg) -> (WorkspaceModel, Vec<Cmd>) {
                     event_id: event_id.clone(),
                     pin: pin.clone(),
                     line: line.clone(),
+                    mid: mid.clone(),
                 },
             );
             next.doorbell = dm;

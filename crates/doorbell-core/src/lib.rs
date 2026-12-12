@@ -1097,6 +1097,10 @@ pub enum DoorbellMsg {
         event_id: String,
         pin: String,
         line: String,
+        /// The delivered mail's id (bd-ith5e): the identity both sources
+        /// share when their bus event ids differ.
+        #[serde(default)]
+        mid: Option<String>,
     },
     /// The events source lost track: one digest wake, not a prompt storm.
     EventsGap {
@@ -1851,19 +1855,18 @@ pub fn tick(model: &DoorbellModel, msg: &DoorbellMsg) -> (DoorbellModel, Vec<Doo
             event_id,
             pin,
             line,
+            mid,
         } => {
-            route_or_queue(
-                &mut next,
-                &mut actions,
-                MailFoldInput::new(
-                    pin,
-                    event_id.clone(),
-                    None,
-                    line.clone(),
-                    Some(event_id.clone()),
-                    None,
-                ),
+            let mut input = MailFoldInput::new(
+                pin,
+                event_id.clone(),
+                None,
+                line.clone(),
+                Some(event_id.clone()),
+                None,
             );
+            input.mid = mid.clone();
+            route_or_queue(&mut next, &mut actions, input);
         }
         DoorbellMsg::EventsGap { pin } => {
             // A gap is ONE digest wake, never a prompt storm (U8).
@@ -2279,6 +2282,7 @@ struct MailFoldInput {
     line: String,
     event_id: Option<String>,
     created_us: Option<i64>,
+    mid: Option<String>,
 }
 
 impl MailFoldInput {
@@ -2297,6 +2301,7 @@ impl MailFoldInput {
             line,
             event_id,
             created_us,
+            mid: None,
         }
     }
 }
@@ -2313,9 +2318,10 @@ fn defer_events_door_mail(
         line,
         event_id,
         created_us,
+        mid,
     } = input;
     let project = next.project.clone();
-    if rung_hit(&next.rung, &pin, &key, event_id.as_deref(), None) {
+    if rung_hit(&next.rung, &pin, &key, event_id.as_deref(), mid.as_deref()) {
         actions.push(DoorbellAction::Audit {
             kind: "already_rung".into(),
             pin: pin.to_string(),
@@ -2442,6 +2448,7 @@ fn route_or_queue(
         line,
         event_id,
         created_us,
+        mid,
     } = input;
     let project = next.project.clone();
     let status = next
@@ -2449,7 +2456,7 @@ fn route_or_queue(
         .get(&pin)
         .map(String::as_str)
         .unwrap_or("unknown");
-    if rung_hit(&next.rung, &pin, &key, event_id.as_deref(), None) {
+    if rung_hit(&next.rung, &pin, &key, event_id.as_deref(), mid.as_deref()) {
         actions.push(DoorbellAction::Audit {
             kind: "already_rung".into(),
             pin: pin.to_string(),
@@ -2460,7 +2467,13 @@ fn route_or_queue(
     if should_inject(status) {
         match inject_gate_for_plane(status, is_act_now_line(&line)) {
             InjectGate::Inject => {
-                rung_mark(&mut next.rung, &pin, &key, event_id.as_deref(), None);
+                rung_mark(
+                    &mut next.rung,
+                    &pin,
+                    &key,
+                    event_id.as_deref(),
+                    mid.as_deref(),
+                );
                 actions.push(DoorbellAction::Prompt {
                     pin: pin.to_string(),
                     line,
@@ -2468,7 +2481,13 @@ fn route_or_queue(
                 });
             }
             InjectGate::Digest(reason) => {
-                rung_mark(&mut next.rung, &pin, &key, event_id.as_deref(), None);
+                rung_mark(
+                    &mut next.rung,
+                    &pin,
+                    &key,
+                    event_id.as_deref(),
+                    mid.as_deref(),
+                );
                 actions.push(DoorbellAction::Digest {
                     pin: pin.to_string(),
                     line: format!("{line} [{reason}]"),
@@ -2507,7 +2526,13 @@ fn route_or_queue(
             inject_gate_for_plane(status, is_act_now_line(&line)),
             InjectGate::Inject
         ) {
-            rung_mark(&mut next.rung, &pin, &key, event_id.as_deref(), None);
+            rung_mark(
+                &mut next.rung,
+                &pin,
+                &key,
+                event_id.as_deref(),
+                mid.as_deref(),
+            );
             actions.push(DoorbellAction::Prompt {
                 pin: pin.to_string(),
                 line,
@@ -5864,6 +5889,7 @@ mod tests {
                 event_id: "bus-e1".into(),
                 pin: "AmberProbe".into(),
                 line,
+                mid: None,
             },
         );
         assert!(
@@ -5871,6 +5897,32 @@ mod tests {
                 .iter()
                 .all(|a| !matches!(a, super::DoorbellAction::Prompt { .. })),
             "a seat reached by both rings must not ring twice: {actions:?}"
+        );
+    }
+
+    /// bd-ith5e: the two sources name one mail by different bus ids
+    /// (wake.sock kind-9 wake id vs toron-events fact id). Dedupe must
+    /// join on the mail id both arms carry, or the seat rings twice.
+    #[test]
+    fn the_same_mail_rings_once_across_sources_with_different_bus_ids() {
+        let mut model = events_model();
+        // wake.sock already rang this mail under its mail id.
+        model.rung.insert(rung_key("AmberProbe", "mid-1"));
+        let line = super::doorbell_line(super::EventClass::PlanePMail, "toron next");
+        let (_, actions) = super::tick(
+            &model,
+            &super::DoorbellMsg::EventsHint {
+                event_id: "bus-2".into(),
+                pin: "AmberProbe".into(),
+                line,
+                mid: Some("mid-1".into()),
+            },
+        );
+        assert!(
+            actions
+                .iter()
+                .all(|a| !matches!(a, super::DoorbellAction::Prompt { .. })),
+            "one mail across two sources must ring once: {actions:?}"
         );
     }
 

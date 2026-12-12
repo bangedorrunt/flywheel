@@ -39,6 +39,9 @@ pub struct BridgeEvent {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ChannelNotice {
     pub hint: String,
+    /// The delivered mail's id from the occurrence payload (bd-ith5e):
+    /// the identity the doorbell wake carries for the same mail.
+    pub mail_id: Option<String>,
     /// bd-cdite: carried to the plugin as meta.importance so urgency is typed
     /// end to end, never inferred from the hint's words.
     pub importance: Option<String>,
@@ -75,6 +78,14 @@ pub fn event_to_notice(event: &BridgeEvent, project: &str, pin: &str) -> Option<
     }
     Some(ChannelNotice {
         hint: hint_for(project, pin),
+        mail_id: serde_json::from_str::<serde_json::Value>(&event.payload)
+            .ok()
+            .and_then(|v| {
+                v.get("data")
+                    .and_then(|d| d.get("mailId"))?
+                    .as_str()
+                    .map(str::to_string)
+            }),
         event_id: event.id.clone(),
         event_name: event.kind.clone(),
         importance: event.importance.clone(),
@@ -111,6 +122,7 @@ pub fn coalesce(notices: Vec<ChannelNotice>) -> Option<ChannelNotice> {
 pub fn gap_notice(next_cursor: &str, project: &str, pin: &str) -> ChannelNotice {
     ChannelNotice {
         hint: hint_for(project, pin),
+        mail_id: None,
         event_id: format!("gap:{next_cursor}"),
         event_name: "gap".to_string(),
         importance: None,

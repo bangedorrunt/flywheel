@@ -257,10 +257,12 @@ pub fn replay_msg(v: &serde_json::Value) -> Option<crate::workspace::Msg> {
                 event_id,
                 pin,
                 line,
+                mid,
             } => Msg::EventsHint {
                 event_id,
                 pin,
                 line,
+                mid,
             },
             crate::doorbell_tick::DoorbellMsg::EventsGap { pin } => Msg::EventsGap { pin },
             crate::doorbell_tick::DoorbellMsg::WatchNdjson { line } => Msg::WatchNdjson { line },

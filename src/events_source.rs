@@ -43,6 +43,7 @@ pub fn cmd_to_brain_for(project: &str, pin: &str, cmd: &BridgeCmd) -> Option<Bra
                     event_id: notice.event_id.clone(),
                     pin: pin.to_string(),
                     line: mail_line_for(project, pin),
+                    mid: notice.mail_id.clone(),
                 })
             }
         }
@@ -252,6 +253,7 @@ mod tests {
                 event_name: "mail.addressed".into(),
                 hint: "hint".into(),
                 importance: None,
+                mail_id: Some("mid-777".into()),
                 count: 1,
             }),
         )
@@ -323,6 +325,7 @@ mod tests {
             event_id: "e9".into(),
             event_name: "mail.addressed".into(),
             importance: None,
+            mail_id: None,
             count: 1,
         });
         assert!(matches!(

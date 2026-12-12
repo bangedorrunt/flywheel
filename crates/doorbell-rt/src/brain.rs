@@ -703,12 +703,14 @@ impl<H: Host> Brain<H> {
                 event_id,
                 pin,
                 line,
+                mid,
             } => {
                 self.on_events(
                     &BrainMsg::EventsHint {
                         event_id,
                         pin,
                         line,
+                        mid,
                     },
                     "events-hint",
                 )
@@ -2605,6 +2607,7 @@ mod tests {
                 event_id: "lost-id".into(),
                 pin: "p".into(),
                 line: "wake".into(),
+                mid: None,
             })
             .await;
         assert_lost_claim_gate(&brain, &sent, "events-arm");

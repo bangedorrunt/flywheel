@@ -1802,10 +1802,12 @@ pub(crate) fn cmd_doorbell_why(
                     event_id,
                     pin,
                     line,
+                    mid,
                 } => workspace::Msg::EventsHint {
                     event_id,
                     pin,
                     line,
+                    mid,
                 },
                 doorbell_tick::DoorbellMsg::EventsGap { pin } => workspace::Msg::EventsGap { pin },
                 doorbell_tick::DoorbellMsg::WatchNdjson { line } => {

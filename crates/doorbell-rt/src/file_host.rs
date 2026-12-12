@@ -1908,6 +1908,7 @@ impl Host for FileHost {
                 event_id,
                 pin,
                 line,
+                mid,
             } => {
                 let (next, actions) = doorbell_core::tick(
                     &self.reducer.model,
@@ -1915,6 +1916,7 @@ impl Host for FileHost {
                         event_id: event_id.clone(),
                         pin: pin.clone(),
                         line: line.clone(),
+                        mid: mid.clone(),
                     },
                 );
                 self.reducer.model = next;
