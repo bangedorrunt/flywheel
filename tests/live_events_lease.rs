@@ -806,14 +806,17 @@ fn lease_renews_frees_on_commit_and_holds_dirty_on_death() {
     let _ = closed;
 
     // Past expiry with dirty edits and a dead holder: seat A stays blocked
-    // (held-dirty joins the hard-conflict tier), holder not live.
+    // (held-dirty joins the hard-conflict tier). holder_live is NOT the
+    // death evidence: it is 30-minute presence staleness (STALE_AFTER_SECS),
+    // so it stays true long after the kill. Expiry + the acquire probe
+    // deciding held-dirty is the check.
     let held_dirty = poll_secs(60, || match list_path(path_b) {
-        Some((exp, live)) => {
+        Some((exp, _live)) => {
             let now_us = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_micros() as i64)
                 .unwrap_or(0);
-            if exp > now_us || live {
+            if exp > now_us {
                 return false;
             }
             let probe = acquire(&seat_a, path_b, "9", "s25-probe-b");
@@ -916,7 +919,14 @@ fn lease_renews_frees_on_commit_and_holds_dirty_on_death() {
             return false;
         }
         let body = String::from_utf8_lossy(&inbox.stdout).to_string();
-        let rows: Vec<serde_json::Value> = serde_json::from_str(&body).unwrap_or_default();
+        let rows: Vec<serde_json::Value> = serde_json::from_str::<serde_json::Value>(&body)
+            .map(|doc| {
+                doc.get("messages")
+                    .and_then(serde_json::Value::as_array)
+                    .cloned()
+                    .unwrap_or_default()
+            })
+            .unwrap_or_default();
         mail_id = rows.iter().find_map(|row| {
             let subject = row.get("subject").and_then(serde_json::Value::as_str)?;
             if subject.contains(&marker) {

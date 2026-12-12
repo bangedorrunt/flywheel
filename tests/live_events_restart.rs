@@ -736,7 +736,14 @@ fn toron_restart_with_idle_seats_brings_every_watch_back() {
                 return false;
             }
             let body = String::from_utf8_lossy(&inbox.stdout).to_string();
-            let rows: Vec<serde_json::Value> = serde_json::from_str(&body).unwrap_or_default();
+            let rows: Vec<serde_json::Value> = serde_json::from_str::<serde_json::Value>(&body)
+                .map(|doc| {
+                    doc.get("messages")
+                        .and_then(serde_json::Value::as_array)
+                        .cloned()
+                        .unwrap_or_default()
+                })
+                .unwrap_or_default();
             mail_id = rows.iter().find_map(|row| {
                 let subject = row.get("subject").and_then(serde_json::Value::as_str)?;
                 if subject.contains(&marker) {
