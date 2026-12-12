@@ -76,17 +76,9 @@ fn a_fresh_opencode_seat_receives_one_addressed_mail_natively() {
         .expect("spawn a throwaway opencode seat");
     assert!(spawned.status.success(), "spawn failed: {}", text(&spawned));
 
-    let status = live_spawn_cmd(&sandbox, bin)
-        .args(["swarm", "status", &project, "--json"])
-        .output()
-        .expect("swarm status");
-    assert!(status.status.success(), "status failed: {}", text(&status));
-    let doc: serde_json::Value = serde_json::from_slice(&status.stdout).expect("status JSON");
-    let seat = doc
-        .get("seats")
-        .and_then(serde_json::Value::as_array)
-        .and_then(|rows| rows.first())
-        .expect("a spawned seat row");
+    // Spawn can exit before its registry row lists (gate #12); poll.
+    let seat_rows = wait_for_seats(&sandbox, bin, &project, 1);
+    let seat = &seat_rows[0];
     let pin = json_field(seat, &["pin"]).expect("seat pin");
     let pane_id = json_field(seat, &["pane_id"])
         .or_else(|| json_field(seat, &["pane"]))

@@ -86,16 +86,9 @@ fn one_self_sent_mail_rings_once_across_wake_sock_and_events() {
         .expect("spawn a throwaway opencode seat");
     assert!(spawned.status.success(), "spawn failed: {}", text(&spawned));
 
-    let status = live_spawn_cmd(&sandbox, bin)
-        .args(["swarm", "status", &project, "--json"])
-        .output()
-        .expect("swarm status");
-    assert!(status.status.success(), "status failed: {}", text(&status));
-    let doc: serde_json::Value = serde_json::from_slice(&status.stdout).expect("status JSON");
-    let seat = doc["seats"]
-        .as_array()
-        .and_then(|rows| rows.first())
-        .expect("a spawned seat row");
+    // Spawn can exit before its registry row lists (gate #12); poll.
+    let seat_rows = wait_for_seats(&sandbox, bin, &project, 1);
+    let seat = &seat_rows[0];
     let pin = seat["pin"].as_str().expect("seat pin").to_string();
 
     let robot = live_spawn_cmd(&sandbox, bin)
