@@ -58,9 +58,10 @@
 //!   FLYWHEEL_BIN / TORON_BIN the CLIs under test (export builds)
 //!   FLYWHEEL_LIVE_STATE_DIR  the doorbell state dir (defaults like the rest)
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use doorbell_core::EVENTS_ACK_BOUND_US;
 
@@ -209,24 +210,54 @@ fn journal_lines_checked(path: &Path, pin: &str) -> Vec<String> {
 /// pin, whatever session its pane lives in, and journals in ITS workspace —
 /// so a per-seat workspace path misses out-of-swarm panes entirely. Fails
 /// loud after the bound (the pin never observed, or the host never started).
+/// (path, byte length, mtime) for every journal file already holding a
+/// row for `pin` (bd-0hkqh picker inputs).
+fn journal_candidates(dir: &Path, pin: &str) -> Vec<(PathBuf, u64, SystemTime)> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    entries
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("doorbell-journal-") && n.ends_with(".jsonl"))
+        })
+        .filter(|p| journal_lines(p).iter().any(|line| line.contains(pin)))
+        .filter_map(|p| {
+            let meta = std::fs::metadata(&p).ok()?;
+            Some((p, meta.len(), meta.modified().ok()?))
+        })
+        .collect()
+}
+
+/// bd-0hkqh: pin names repeat across runs in the shared state dir, so a
+/// stale journal from a previous run matches the pin instantly and the
+/// old lexicographic pick returned it before this run's journal held a
+/// row — S8 then waited on a file nothing appends to. Only a file that
+/// GREW since the snapshot (or appeared after it) can be this run's
+/// journal; newest mtime wins among those.
+fn pick_growing_journal(
+    candidates: &[(PathBuf, u64, SystemTime)],
+    snapshot: &HashMap<PathBuf, u64>,
+) -> Option<PathBuf> {
+    candidates
+        .iter()
+        .filter(|(path, len, _)| snapshot.get(path).is_none_or(|old| len > old))
+        .max_by(|a, b| a.2.cmp(&b.2).then_with(|| a.0.cmp(&b.0)))
+        .map(|(path, _, _)| path.clone())
+}
+
 fn find_journal_for_pin(state_dir: &Path, pin: &str, timeout: Duration) -> PathBuf {
     let dir = state_dir.join("journals");
+    let snapshot: HashMap<PathBuf, u64> = journal_candidates(&dir, pin)
+        .into_iter()
+        .map(|(path, len, _)| (path, len))
+        .collect();
     let deadline = Instant::now() + timeout;
     loop {
-        if let Ok(entries) = std::fs::read_dir(&dir) {
-            let mut hits: Vec<PathBuf> = entries
-                .filter_map(|e| e.ok().map(|e| e.path()))
-                .filter(|p| {
-                    p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
-                        n.starts_with("doorbell-journal-") && n.ends_with(".jsonl")
-                    })
-                })
-                .filter(|p| journal_lines(p).iter().any(|line| line.contains(pin)))
-                .collect();
-            hits.sort();
-            if let Some(path) = hits.pop() {
-                return path;
-            }
+        if let Some(path) = pick_growing_journal(&journal_candidates(&dir, pin), &snapshot) {
+            return path;
         }
         if Instant::now() >= deadline {
             panic!(
@@ -1129,14 +1160,62 @@ fn pane_screen(session_id: &str, block: &str) -> String {
 fn wait_new_rings(journal: &Path, pin: &str, start_idx: usize, timeout: Duration) -> Vec<String> {
     let deadline = Instant::now() + timeout;
     loop {
-        let rings = slice_rings_for_pin(&journal_lines_checked(journal, pin), start_idx, pin, None);
+        let lines = journal_lines_checked(journal, pin);
+        let rings = slice_rings_for_pin(&lines, start_idx, pin, None);
         if !rings.is_empty() {
             return rings;
         }
         if Instant::now() >= deadline {
-            panic!("no ring for {pin} within {timeout:?} (journal non-vacuous)");
+            // bd-0hkqh: on failure print what the wait actually saw —
+            // file, start index, and every Prompt row for the pin from
+            // the top — so a wrong-file or wrong-index miss is visible
+            // in the panic instead of a bare timeout.
+            let all_prompts = slice_rings_for_pin(&lines, 0, pin, None);
+            panic!(
+                "no ring for {pin} within {timeout:?} (journal non-vacuous): \
+                 journal={} start_idx={start_idx} lines={} prompt_rows_from_0={:?}",
+                journal.display(),
+                lines.len(),
+                all_prompts.iter().take(3).collect::<Vec<_>>()
+            );
         }
         std::thread::sleep(Duration::from_secs(2));
+    }
+}
+
+#[cfg(test)]
+mod journal_picker_tests {
+    use super::{PathBuf, SystemTime, pick_growing_journal};
+    use std::collections::HashMap;
+    use std::time::Duration;
+
+    fn at(secs: u64) -> SystemTime {
+        SystemTime::UNIX_EPOCH + Duration::from_secs(secs)
+    }
+
+    #[test]
+    fn a_stale_static_journal_is_never_picked() {
+        let stale = PathBuf::from("doorbell-journal-session:old.jsonl");
+        let snapshot = HashMap::from([(stale.clone(), 100)]);
+        let candidates = vec![(stale, 100, at(10))];
+        assert_eq!(pick_growing_journal(&candidates, &snapshot), None);
+    }
+
+    #[test]
+    fn a_growing_journal_wins_over_a_stale_one() {
+        let stale = PathBuf::from("doorbell-journal-session:old.jsonl");
+        let live = PathBuf::from("doorbell-journal-session:new.jsonl");
+        let snapshot = HashMap::from([(stale.clone(), 100), (live.clone(), 50)]);
+        let candidates = vec![(stale, 100, at(10)), (live.clone(), 80, at(20))];
+        assert_eq!(pick_growing_journal(&candidates, &snapshot), Some(live));
+    }
+
+    #[test]
+    fn a_journal_appearing_after_the_snapshot_is_picked() {
+        let live = PathBuf::from("doorbell-journal-session:new.jsonl");
+        let snapshot = HashMap::new();
+        let candidates = vec![(live.clone(), 10, at(30))];
+        assert_eq!(pick_growing_journal(&candidates, &snapshot), Some(live));
     }
 }
 
