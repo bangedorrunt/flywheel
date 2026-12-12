@@ -1,0 +1,777 @@
+// MCP Events seen-persistence on one seat (bd-events-plugins-uniform-05zl7).
+// Core correspondence (../mcp-events packages/core/src/state/store.ts, state/types.ts, docs/state-layout.md):
+// model dNextSeq/pSeq = pending.json nextSeq + in-memory nextSeq (computeNextSeq max+1; missing legacy seq treated as 0)
+// model dCursorCur/dCursorSeq = cursors.json per-watch {cursor, seq} (missing seq treated as -1 in core, 0 in model; first seq advances in both)
+// model dClaim = per-bridge claims (core pending.json inflight list; max 1 item each so two bridges can hold claims at once)
+// Rust/TS correspondence (../mcp-events packages/core/src/state/store.ts, docs/state-layout.md):
+//   store-before-ack         storeBeforeAck: write pending,seen, then cursor under lock (Store/CursorWrite)
+//   seq roll-forward         rollForwardPendingCursors: item.seq > cursors[w].seq => set {cursor,seq}; never compare opaque cursors
+//   ack roll-forward         acknowledgePending: seq roll-forward before dropping acked items; write cursor then pending
+//   reload/init roll-forward initialize/reloadCheckpointsLocked: roll-forward over pending
+//   seen bounded FIFO        seen.json bounded FIFO; evict oldest when over max
+//   claim before delivery    claimPending({owner,max,ceilingMs,watchKey}) under lock; pending.inflight list; skip claimed; stale release
+//   seat-shared lock         lock+seen prevent redelivery across bridges on one seat
+//   shared seen, per-watch   seen shared across watches; cursors per watch {cursor,seq}
+// Boundary: small ordered event ids, crash/restart. Transport, fsync errors, cursor encoding
+// abstracted; seen FIFO bounded by MaxSeen. Server streams in order per watch from durable
+// cursor (reconnect at cursor). Bridges never skip events in watch stream; protocol gaps out
+// of scope. Crash allowed between Store(seen+pending,seq assigned) and CursorWrite(cursor) in
+// same lock hold. Pending items carry seq and cursor.
+
+type Bridge;
+
+type Watch = 1..=WATCHES_N;
+
+type Ev = 1..=EVENTS_MAX;
+
+const EVENTS_MAX: Int;
+const WATCHES_N: Int;
+// Events at or below W1_MAX belong to watch 1, the rest to watch 2 (the
+// .cfg partitions are ranges in every fixture). Single-watch fixtures set
+// W1_MAX = EVENTS_MAX.
+const W1_MAX: Int;
+const MAX_SEEN: Int;
+const MAX_SEQ: Int = 2 * EVENTS_MAX + 2;
+// 0 = none; 1 = ack-before-store; 2 = no-lock; 3 = no-cursor-check;
+// 4 = no-rollforward; 5 = newest-wins; 6 = cas-equality; 7 = no-claim;
+// 8 = claim-overwrite.
+const BUG: Int;
+
+type Pc =
+    | Idle
+    | Fetch
+    | Fetched
+    | Stored
+    | CursorWritten
+    | StoredAfterCw
+    | Delivered
+    | DonePhase
+    | Claimed
+
+struct State {
+    seen_q: Seq<Ev>,
+    pending: Set<Ev>,
+    crash_pending: Set<Ev>,
+    p_seq: Map<Ev, Int>,
+    p_cur: Map<Ev, Int>,
+    p_prev: Map<Ev, Int>,
+    cursor_cur: Map<Watch, Int>,
+    cursor_seq: Map<Watch, Int>,
+    next_seq: Int,
+    pc: Map<Bridge, Pc>,
+    ev: Map<Bridge, Int>,
+    bw: Map<Bridge, Watch>,
+    delivered: Set<Ev>,
+    repeat: Bool,
+    host_ack_window: Int,
+    cursor_regressed: Bool,
+    lock: Option<Bridge>,
+    sp: Map<Bridge, Int>,
+    claim: Map<Bridge, Set<Ev>>,
+}
+
+fn watch_of(e: Ev) -> Watch {
+    if e <= W1_MAX { 1 } else { 2 }
+}
+
+fn append_bounded(q: Seq<Ev>, e: Ev) -> Seq<Ev> {
+    let s1 = if exists i in 0..q.len() {
+        q[i] == e
+    } {
+        q
+    } else {
+        q.push(e)
+    };
+    if s1.len() > MAX_SEEN { s1.tail() } else { s1 }
+}
+
+fn max_set(s: Set<Int>) -> Int {
+    if s.len() == 0 { 0 } else { s.max() }
+}
+
+impl State {
+    action init() -> State {
+        State {
+            seen_q: [],
+            pending: {},
+            crash_pending: {},
+            p_seq: {e -> 0 for e: Ev},
+            p_cur: {e -> 0 for e: Ev},
+            p_prev: {e -> 0 for e: Ev},
+            cursor_cur: {w -> 0 for w: Watch},
+            cursor_seq: {w -> 0 for w: Watch},
+            next_seq: 1,
+            pc: {b -> Idle for b: Bridge},
+            ev: {b -> 0 for b: Bridge},
+            bw: {b -> 1 for b: Bridge},
+            delivered: {},
+            repeat: false,
+            host_ack_window: 0,
+            cursor_regressed: false,
+            lock: None,
+            sp: {b -> 0 for b: Bridge},
+            claim: {b -> {} for b: Bridge},
+        }
+    }
+
+    fn in_seen(self, e: Ev) -> Bool {
+        exists i in 0..self.seen_q.len() {
+            self.seen_q[i] == e
+        }
+    }
+
+    fn can_enter(self, b: Bridge) -> Bool {
+        BUG == 2 || self.lock == None || self.lock == Some(b)
+    }
+
+    fn live_claims(self) -> Set<Ev> {
+        {e for b: Bridge, e in self.claim[b]}
+    }
+
+    // Seq roll-forward for one watch: fold pending in ascending seq order,
+    // advancing only where the item's seq beats the cursor's.
+    fn roll_forward_seq(self, w: Watch, pend: Set<Ev>) -> (Int, Int) {
+        let pend_w = {e for e in pend if watch_of(e) == w};
+        if pend_w.len() == 0 {
+            (self.cursor_cur[w], self.cursor_seq[w])
+        } else {
+            let e_max = choose e in pend_w {
+                all x in pend_w {
+                    self.p_seq[e] >= self.p_seq[x]
+                }
+            };
+            if BUG == 4 || BUG == 5 || BUG == 6 {
+                (self.cursor_cur[w], self.cursor_seq[w])
+            } else if self.p_seq[e_max] > self.cursor_seq[w] {
+                (self.p_cur[e_max], self.p_seq[e_max])
+            } else {
+                (self.cursor_cur[w], self.cursor_seq[w])
+            }
+        }
+    }
+
+    fn roll_forward_cur(self, w: Watch, pend: Set<Ev>) -> Int {
+        let pend_w = {e for e in pend if watch_of(e) == w};
+        if BUG == 4 {
+            self.cursor_cur[w]
+        } else if BUG == 5 {
+            max_set({self.cursor_cur[w]} | {self.p_cur[e] for e in pend_w})
+        } else if BUG == 6 {
+            self.roll_cas(self.cursor_cur[w], pend_w)
+        } else {
+            self.roll_forward_seq(w, pend).0
+        }
+    }
+
+    fn roll_forward_seq_only(self, w: Watch, pend: Set<Ev>) -> Int {
+        if BUG == 4 || BUG == 5 || BUG == 6 {
+            self.cursor_seq[w]
+        } else {
+            self.roll_forward_seq(w, pend).1
+        }
+    }
+
+    fn roll_cas(self, cur: Int, pend_w: Set<Ev>) -> Int {
+        if pend_w.len() == 0 {
+            cur
+        } else {
+            let e1 = choose e in pend_w {
+                all x in pend_w {
+                    self.p_seq[e] <= self.p_seq[x]
+                }
+            };
+            let stepped = if cur == self.p_prev[e1] { self.p_cur[e1] } else { cur };
+            self.roll_cas(stepped, pend_w - {e1})
+        }
+    }
+
+    // Acquire lock and connect stream for a watch at its durable cursor.
+    action acquire(self, b: Bridge, w: Watch) -> State {
+        require self.pc[b] == Idle;
+        require self.can_enter(b);
+        Self {
+            ..self,
+            lock: if BUG == 2 { self.lock } else { Some(b) },
+            bw: self.bw.update(b, w),
+            sp: self.sp.update(b, if BUG == 3 { 0 } else { self.cursor_cur[w] }),
+            pc: self.pc.update(b, Fetch),
+        }
+    }
+
+    fn fetch_end_pc_lock(self, b: Bridge, e: Ev) -> (Pc, Option<Bridge>) {
+        if e >= EVENTS_MAX {
+            (Idle, if BUG == 2 || self.lock != Some(b) { self.lock } else { None })
+        } else {
+            (Fetch, self.lock)
+        }
+    }
+
+    // Fetch next in-order event for bridge's watch, not durably seen or pending.
+    action fetch(self, b: Bridge, e: Ev) -> State {
+        require self.pc[b] == Fetch;
+        require self.can_enter(b);
+        require self.ev[b] == 0;
+        require e == self.sp[b] + 1;
+        require watch_of(e) == self.bw[b];
+        require !self.in_seen(e);
+        require !(e in self.pending);
+        Self {
+            ..self,
+            ev: self.ev.update(b, e),
+            sp: self.sp.update(b, e),
+            pc: self.pc.update(b, Fetched),
+        }
+    }
+
+    // Skip an event not belonging to this watch.
+    action fetch_skip(self, b: Bridge, e: Ev) -> State {
+        require self.pc[b] == Fetch;
+        require self.can_enter(b);
+        require self.ev[b] == 0;
+        require e == self.sp[b] + 1;
+        require watch_of(e) != self.bw[b];
+        let (pc, lock) = self.fetch_end_pc_lock(b, e);
+        Self {
+            ..self,
+            sp: self.sp.update(b, e),
+            pc: self.pc.update(b, pc),
+            lock: lock,
+        }
+    }
+
+    // Already-seen or already-pending in-order event: advance stream past it.
+    action fetch_drop_seen(self, b: Bridge, e: Ev) -> State {
+        require self.pc[b] == Fetch;
+        require self.can_enter(b);
+        require self.ev[b] == 0;
+        require e == self.sp[b] + 1;
+        require watch_of(e) == self.bw[b];
+        require self.in_seen(e) || e in self.pending;
+        let (pc, lock) = self.fetch_end_pc_lock(b, e);
+        Self {
+            ..self,
+            sp: self.sp.update(b, e),
+            pc: self.pc.update(b, pc),
+            lock: lock,
+        }
+    }
+
+    action fetch_end(self, b: Bridge) -> State {
+        require self.pc[b] == Fetch;
+        require self.can_enter(b);
+        require self.ev[b] == 0;
+        require self.sp[b] >= EVENTS_MAX;
+        Self {
+            ..self,
+            pc: self.pc.update(b, Idle),
+            lock: if BUG == 2 || self.lock != Some(b) { self.lock } else { None },
+        }
+    }
+
+    // Store: persist seen+pending+seq under lock (before cursor write).
+    action store(self, b: Bridge) -> State {
+        require self.pc[b] == Fetched;
+        require self.can_enter(b);
+        require self.ev[b] != 0;
+        require self.next_seq <= MAX_SEQ;
+        let e = self.ev[b];
+        Self {
+            ..self,
+            seen_q: append_bounded(self.seen_q, e),
+            pending: self.pending | {e},
+            p_seq: self.p_seq.update(e, self.next_seq),
+            p_cur: self.p_cur.update(e, e),
+            p_prev: self.p_prev.update(e, self.cursor_cur[self.bw[b]]),
+            next_seq: self.next_seq + 1,
+            pc: self.pc.update(b, Stored),
+        }
+    }
+
+    // CursorWrite: durable cursor advances by seq rule in same lock hold.
+    action cursor_write(self, b: Bridge) -> State {
+        require self.ev[b] != 0;
+        require self.can_enter(b);
+        require if BUG == 1 { self.pc[b] == Fetched } else { self.pc[b] == Stored };
+        let e = self.ev[b];
+        let w = self.bw[b];
+        let nc = if BUG == 4 {
+            (self.cursor_cur[w], self.cursor_seq[w])
+        } else if BUG == 5 || BUG == 1 {
+            (if e > self.cursor_cur[w] { e } else { self.cursor_cur[w] }, self.cursor_seq[w])
+        } else if BUG == 6 {
+            (self.roll_cas(self.cursor_cur[w], {e}), self.cursor_seq[w])
+        } else if self.p_seq[e] > self.cursor_seq[w] {
+            (self.p_cur[e], self.p_seq[e])
+        } else {
+            (self.cursor_cur[w], self.cursor_seq[w])
+        };
+        Self {
+            ..self,
+            cursor_cur: self.cursor_cur.update(w, nc.0),
+            cursor_seq: self.cursor_seq.update(w, nc.1),
+            cursor_regressed: self.cursor_regressed || nc.0 < self.cursor_cur[w],
+            pc: self.pc.update(b, CursorWritten),
+        }
+    }
+
+    action store_after_cursor_write(self, b: Bridge) -> State {
+        require BUG == 1;
+        require self.pc[b] == CursorWritten;
+        require self.can_enter(b);
+        require self.ev[b] != 0;
+        require self.next_seq <= MAX_SEQ;
+        let e = self.ev[b];
+        Self {
+            ..self,
+            seen_q: append_bounded(self.seen_q, e),
+            pending: self.pending | {e},
+            p_seq: self.p_seq.update(e, self.next_seq),
+            p_cur: self.p_cur.update(e, e),
+            p_prev: self.p_prev.update(e, self.cursor_cur[self.bw[b]]),
+            next_seq: self.next_seq + 1,
+            pc: self.pc.update(b, StoredAfterCw),
+        }
+    }
+
+    fn deliver_effects(self, b: Bridge, e: Ev) -> State {
+        let is_redelivery = e in self.delivered;
+        let is_host_ack_window = is_redelivery && e in self.crash_pending;
+        Self {
+            ..self,
+            repeat: self.repeat || (is_redelivery && !is_host_ack_window),
+            host_ack_window:
+                self.host_ack_window + (
+                    if is_host_ack_window && self.host_ack_window < MAX_SEQ {
+                        1
+                    } else {
+                        0
+                    }
+                ),
+            delivered: self.delivered | {e},
+            pc: self.pc.update(b, Delivered),
+        }
+    }
+
+    // Deliver to consumer (no-claim bug path).
+    action deliver(self, b: Bridge) -> State {
+        require BUG == 7 || BUG == 2;
+        require self.pc[b] == Stored || self.pc[b] == CursorWritten || self.pc[b] == StoredAfterCw;
+        require self.ev[b] != 0;
+        self.deliver_effects(b, self.ev[b])
+    }
+
+    // ClaimPending: claim one unclaimed pending item under lock (max 1).
+    action claim_pending(self, b: Bridge) -> State {
+        require BUG != 7 && BUG != 2;
+        require self.pc[b] == Idle;
+        require self.can_enter(b);
+        require self.claim[b].len() == 0;
+        let avail = {e for e in self.pending if !(e in self.live_claims())};
+        require avail.len() > 0;
+        let e = one_of(avail);
+        Self {
+            ..self,
+            claim:
+                if BUG == 8 {
+                    {x -> if x == b { {e} } else { {} } for x: Bridge}
+                } else {
+                    self.claim.update(b, {e})
+                },
+            pc: self.pc.update(b, Claimed),
+        }
+    }
+
+    // Deliver a claimed pending item (outside the lock; the claim is the guard).
+    action deliver_claimed(self, b: Bridge, e: Ev) -> State {
+        require BUG != 7 && BUG != 2;
+        require self.pc[b] == Claimed;
+        require e in self.claim[b];
+        require e in self.pending;
+        let stepped = self.deliver_effects(b, e);
+        Self {
+            ..stepped,
+            bw: self.bw.update(b, watch_of(e)),
+            ev: self.ev.update(b, e),
+        }
+    }
+
+    // Release stale/orphan claim: items redeliver once (host-ack window).
+    action release_claim(self, b: Bridge) -> State {
+        require self.claim[b].len() > 0;
+        Self {
+            ..self,
+            claim: self.claim.update(b, {}),
+            crash_pending: self.crash_pending | self.claim[b],
+        }
+    }
+
+    // Owner death: bridge b crashes while holding a claim.
+    action bridge_crash(self, b: Bridge) -> State {
+        require self.claim[b].len() > 0;
+        Self {
+            ..self,
+            pc: self.pc.update(b, Idle),
+            ev: self.ev.update(b, 0),
+            sp: self.sp.update(b, 0),
+            crash_pending: self.crash_pending | self.claim[b],
+            claim: self.claim.update(b, {}),
+            lock: if self.lock == Some(b) { None } else { self.lock },
+        }
+    }
+
+    // AckPending: seq advance from acked item before dropping it; clear claim.
+    action ack_pending(self, b: Bridge) -> State {
+        require self.pc[b] == Delivered;
+        require self.can_enter(b);
+        require self.ev[b] != 0;
+        let e = self.ev[b];
+        let w = watch_of(e);
+        let acked_cur = if self.p_seq[e] > self.cursor_seq[w] {
+            self.p_cur[e]
+        } else {
+            self.cursor_cur[w]
+        };
+        let acked_seq = if self.p_seq[e] > self.cursor_seq[w] {
+            self.p_seq[e]
+        } else {
+            self.cursor_seq[w]
+        };
+        let nc_cur = if BUG == 4 {
+            self.cursor_cur[w]
+        } else if BUG == 6 {
+            self.roll_cas(self.cursor_cur[w], {e})
+        } else {
+            acked_cur
+        };
+        let nc_seq = if BUG == 4 || BUG == 5 || BUG == 6 { self.cursor_seq[w] } else { acked_seq };
+        let nc_cur2 = if BUG == 5 { self.p_cur[e] } else { nc_cur };
+        Self {
+            ..self,
+            lock: if BUG == 2 { self.lock } else { Some(b) },
+            pending: self.pending - {e},
+            crash_pending: self.crash_pending - {e},
+            cursor_cur: self.cursor_cur.update(w, nc_cur2),
+            cursor_seq: self.cursor_seq.update(w, nc_seq),
+            cursor_regressed: self.cursor_regressed || nc_cur2 < self.cursor_cur[w],
+            claim: self.claim.update(b, self.claim[b] - {e}),
+            pc: self.pc.update(b, DonePhase),
+            ev: self.ev.update(b, 0),
+        }
+    }
+
+    // Drain deliver (no-claim bug path): direct pending delivery without claim.
+    action drain_deliver(self, b: Bridge, e: Ev) -> State {
+        require BUG == 7 || BUG == 2;
+        require self.pc[b] == Idle;
+        require e in self.pending;
+        require self.can_enter(b);
+        let stepped = self.deliver_effects(b, e);
+        Self {
+            ..stepped,
+            lock: if BUG == 2 { self.lock } else { Some(b) },
+            bw: self.bw.update(b, watch_of(e)),
+            ev: self.ev.update(b, e),
+        }
+    }
+
+    action release_lock(self, b: Bridge) -> State {
+        require self.pc[b] == Stored || self.pc[b] == CursorWritten || self.pc[b] == StoredAfterCw;
+        require self.lock == Some(b);
+        if BUG == 7 || BUG == 2 {
+            Self {
+                ..self,
+                lock: None,
+            }
+        } else {
+            Self {
+                ..self,
+                lock: None,
+                pc: self.pc.update(b, Idle),
+                ev: self.ev.update(b, 0),
+            }
+        }
+    }
+
+    action abandon_claim(self, b: Bridge) -> State {
+        require self.pc[b] == Claimed;
+        require self.claim[b].len() == 0;
+        require self.ev[b] == 0;
+        Self {
+            ..self,
+            pc: self.pc.update(b, Idle),
+        }
+    }
+
+    action release(self, b: Bridge) -> State {
+        require self.pc[b] == DonePhase;
+        Self {
+            ..self,
+            pc: self.pc.update(b, Idle),
+            ev: self.ev.update(b, 0),
+            lock: if BUG == 2 || self.lock != Some(b) { self.lock } else { None },
+        }
+    }
+
+    // Crash/restart: volatile state lost; durable seen/cursors/pending/seq
+    // survive. Roll-forward from durable pending on restart.
+    action crash(self) -> State {
+        let nc_cur_map = {w -> self.roll_forward_cur(w, self.pending) for w: Watch};
+        let nc_seq_map = {w -> self.roll_forward_seq_only(w, self.pending) for w: Watch};
+        Self {
+            ..self,
+            pc: {b -> Idle for b: Bridge},
+            ev: {b -> 0 for b: Bridge},
+            lock: None,
+            sp: {b -> 0 for b: Bridge},
+            crash_pending: self.pending | self.live_claims(),
+            cursor_cur: nc_cur_map,
+            cursor_seq: nc_seq_map,
+            cursor_regressed:
+                self.cursor_regressed
+                || exists w: Watch {
+                    nc_cur_map[w] < self.cursor_cur[w]
+                },
+            claim: {b -> {} for b: Bridge},
+        }
+    }
+
+    action acquire_any(self) -> State {
+        any b: Bridge,
+        w: Watch {
+            self.acquire(b, w)
+        }
+    }
+
+    action fetch_any(self) -> State {
+        any b: Bridge,
+        e: Ev {
+            self.fetch(b, e),
+            self.fetch_skip(b, e),
+            self.fetch_drop_seen(b, e),
+            self.deliver_claimed(b, e),
+            self.drain_deliver(b, e),
+        }
+    }
+
+    action bridge_any(self) -> State {
+        any b: Bridge {
+            self.fetch_end(b),
+            self.store(b),
+            self.cursor_write(b),
+            self.store_after_cursor_write(b),
+            self.deliver(b),
+            self.claim_pending(b),
+            self.release_claim(b),
+            self.bridge_crash(b),
+            self.ack_pending(b),
+            self.release_lock(b),
+            self.abandon_claim(b),
+            self.release(b),
+        }
+    }
+
+    action next(self) -> State {
+        any { self.acquire_any(), self.fetch_any(), self.bridge_any(), self.crash() }
+    }
+
+    fn type_ok(self) -> Bool {
+        self.seen_q.len() <= MAX_SEEN
+        && self.next_seq >= 1
+        && self.next_seq <= MAX_SEQ + 1
+        && all e: Ev {
+            self.p_seq[e] >= 0
+            && self.p_seq[e] <= MAX_SEQ
+            && self.p_cur[e] >= 0
+            && self.p_cur[e] <= EVENTS_MAX
+            && self.p_prev[e] >= 0
+            && self.p_prev[e] <= EVENTS_MAX
+        }
+        && all w: Watch {
+            self.cursor_cur[w] >= 0
+            && self.cursor_cur[w] <= EVENTS_MAX
+            && self.cursor_seq[w] >= 0
+            && self.cursor_seq[w] <= MAX_SEQ
+        }
+        && all b: Bridge {
+            self.claim[b].len() <= 1 && self.sp[b] >= 0 && self.sp[b] <= EVENTS_MAX
+        }
+        && self.host_ack_window >= 0
+        && self.host_ack_window <= MAX_SEQ
+    }
+
+    // No event delivered twice, except HostAckWindow redelivery.
+    fn no_repeat(self) -> Bool {
+        !self.repeat
+    }
+
+    // Every event covered by its watch's durable cursor was delivered or
+    // is durably pending.
+    fn no_loss(self) -> Bool {
+        all e: Ev {
+            !(e <= self.cursor_cur[watch_of(e)]) || e in self.delivered || e in self.pending
+        }
+    }
+
+    // Watch cursor never moves backwards.
+    fn cursor_monotonic(self) -> Bool {
+        !self.cursor_regressed
+    }
+
+    // Witness (should be unreachable): an event stored, crashed before
+    // CursorWrite, delivered from pending, then evicted by B traffic while
+    // A cursor still 0; A reconnect refetches.
+    fn witness_two_watch_eviction(self) -> Bool {
+        WATCHES_N < 2
+        || !exists e: Ev {
+            watch_of(e) == 1
+            && e in self.delivered
+            && !self.in_seen(e)
+            && self.cursor_cur[1] < e
+            && !(e in self.pending)
+        }
+    }
+}
+
+model fixed {
+    type Bridge = {b1, b2};
+    const EVENTS_MAX = 2;
+    const WATCHES_N = 1;
+    const W1_MAX = 2;
+    const MAX_SEEN = 2;
+    const BUG = 0;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::type_ok,
+        State::no_repeat,
+        State::no_loss,
+    ];
+    deadlock = false;
+}
+
+// Positive: two pending items on one watch, acked out of order; seq
+// roll-forward keeps the cursor monotonic and prevents repeats.
+model cas_rollforward {
+    ..fixed;
+    invariants = [
+        State::type_ok,
+        State::no_repeat,
+        State::no_loss,
+        State::cursor_monotonic,
+    ];
+}
+
+// Positive: same model at seen capacity 1.
+model eviction {
+    ..fixed;
+    const MAX_SEEN = 1;
+}
+
+// Positive: two watches, one event each.
+model two_watch {
+    ..fixed;
+    const WATCHES_N = 2;
+    const W1_MAX = 1;
+}
+
+// Positive: two watches at seen capacity 1.
+model two_watch_eviction {
+    ..fixed;
+    const WATCHES_N = 2;
+    const W1_MAX = 1;
+    const MAX_SEEN = 1;
+}
+
+// Positive witness: the dangerous eviction state is unreachable under
+// roll-forward.
+model witness_two_watch_eviction_model {
+    ..fixed;
+    const WATCHES_N = 2;
+    const W1_MAX = 1;
+    const MAX_SEEN = 1;
+    invariants = [State::witness_two_watch_eviction];
+}
+
+// Negative fixture: cursor checkpoint written before durable seen+pending
+// store; a crash in that window loses the event while the cursor covers it.
+model bug_ack_before_store {
+    ..fixed;
+    const BUG = 1;
+    invariants = [State::no_loss];
+    expect = invariant(State::no_loss);
+}
+
+// Negative fixture: strict prevCursor equality CAS strands the cursor on
+// out-of-order ack; the stranded event is evicted, refetched, redelivered.
+model bug_cas_equality {
+    ..fixed;
+    const BUG = 6;
+    const EVENTS_MAX = 3;
+    const W1_MAX = 3;
+    const MAX_SEEN = 1;
+    invariants = [State::no_repeat];
+    expect = invariant(State::no_repeat);
+}
+
+// Negative fixture: a new claim replaces the whole claim list; the wiped
+// bridge's item redelivers outside any host-ack window.
+model bug_claim_overwrite {
+    ..fixed;
+    const BUG = 8;
+    invariants = [State::no_repeat];
+    expect = invariant(State::no_repeat);
+}
+
+// Negative fixture: newest pCur wins, so out-of-order ack moves the cursor
+// backwards.
+model bug_newest_wins {
+    ..fixed;
+    const BUG = 5;
+    const EVENTS_MAX = 3;
+    const W1_MAX = 3;
+    const MAX_SEEN = 3;
+    invariants = [State::cursor_monotonic];
+    expect = invariant(State::cursor_monotonic);
+}
+
+// Negative fixture: no claim before delivery; two bridges drain-deliver
+// the same pending item.
+model bug_no_claim {
+    ..fixed;
+    const BUG = 7;
+    invariants = [State::no_repeat];
+    expect = invariant(State::no_repeat);
+}
+
+// Negative fixture: reconnect ignores the durable cursor, so after FIFO
+// seen eviction a pre-cursor event replays and delivers again.
+model bug_no_cursor_check {
+    ..fixed;
+    const BUG = 3;
+    const EVENTS_MAX = 3;
+    const W1_MAX = 3;
+    const MAX_SEEN = 2;
+    invariants = [State::no_repeat];
+    expect = invariant(State::no_repeat);
+}
+
+// Negative fixture: two bridges enter the critical section without a lock.
+model bug_no_lock {
+    ..fixed;
+    const BUG = 2;
+    invariants = [State::no_repeat];
+    expect = invariant(State::no_repeat);
+}
+
+// Negative fixture: no cursor roll-forward; restart drain after a
+// crash-in-window redelivers an evicted event.
+model bug_no_rollforward {
+    ..fixed;
+    const BUG = 4;
+    const EVENTS_MAX = 4;
+    const WATCHES_N = 2;
+    const W1_MAX = 1;
+    const MAX_SEEN = 2;
+    invariants = [State::no_repeat];
+    expect = invariant(State::no_repeat);
+}
