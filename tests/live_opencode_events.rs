@@ -117,12 +117,8 @@ fn a_fresh_opencode_seat_receives_one_addressed_mail_natively() {
         sandbox: &sandbox,
     };
 
-    // Send one addressed mail to the seat's pin.
-    let sent = live_spawn_cmd(&sandbox, bin)
-        .args(["send", &project, &marker, "--to", &pin])
-        .output()
-        .expect("send addressed mail");
-    assert!(sent.status.success(), "send failed: {}", text(&sent));
+    // Send one addressed mail to the seat's pin (never typed into the pane).
+    send_addressed_mail(&sandbox, bin, &project, &pin, &marker);
 
     // Poll the real pane capture until the hint appears; count one ring.
     let deadline = Instant::now() + Duration::from_secs(120);

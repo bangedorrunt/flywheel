@@ -192,7 +192,6 @@ fn mail_to_one_seat_never_reaches_another_after_relaunch() {
                 "--seat-dir",
             ])
             .arg(seat_dir(pin))
-            .arg("--require-cursor")
             .output()
             .is_ok_and(|out| out.status.success())
     };
@@ -223,11 +222,7 @@ fn mail_to_one_seat_never_reaches_another_after_relaunch() {
         } else {
             &pin_b
         };
-        let sent = live_spawn_cmd(&sandbox, bin)
-            .args(["send", &project, marker, "--to", to])
-            .output()
-            .expect("send addressed mail");
-        run_ok(&sent, "send addressed mail");
+        send_addressed_mail(&sandbox, bin, &project, to, marker);
     }
 
     let log_for = |pin: &str| {

@@ -6,6 +6,62 @@ include!("seat_wait_helper.rs");
 /// captain, so a 1-seat spawn lists 0 crew rows forever. Robot-status
 /// lists every agent, captain included. Workspace parsed from the
 /// spawn receipt (`workspace session:... created`).
+/// Send one addressed mail to `pin` (live_events_delivery shape):
+/// bootstrap the sender once per call, then `flywheel mail send`.
+/// Never `flywheel send`, which types a prompt into the pane.
+/// Returns the send stdout for event-id extraction.
+#[allow(dead_code)]
+fn send_addressed_mail(
+    sandbox: &flywheel_test_sandbox::TestSandbox,
+    bin: &str,
+    project: &str,
+    pin: &str,
+    marker: &str,
+) -> String {
+    let toron = std::env::var("TORON_BIN").unwrap_or_else(|_| "toron".to_string());
+    let boot = live_spawn_cmd(sandbox, &toron)
+        .args([
+            "agent",
+            "bootstrap",
+            "--project",
+            project,
+            "--as",
+            "CobaltRidge",
+        ])
+        .output()
+        .expect("toron agent bootstrap sender");
+    assert!(
+        boot.status.success(),
+        "bootstrap CobaltRidge failed: {} {}",
+        String::from_utf8_lossy(&boot.stdout),
+        String::from_utf8_lossy(&boot.stderr)
+    );
+    let sent = live_spawn_cmd(sandbox, bin)
+        .args([
+            "mail",
+            "send",
+            "--project",
+            project,
+            "--as",
+            "CobaltRidge",
+            "--to",
+            pin,
+            "--subject",
+            marker,
+            "--body",
+            marker,
+        ])
+        .output()
+        .expect("flywheel mail send");
+    assert!(
+        sent.status.success(),
+        "mail send failed: {} {}",
+        String::from_utf8_lossy(&sent.stdout),
+        String::from_utf8_lossy(&sent.stderr)
+    );
+    String::from_utf8_lossy(&sent.stdout).to_string()
+}
+
 #[allow(dead_code)]
 fn wait_for_seats(
     sandbox: &flywheel_test_sandbox::TestSandbox,

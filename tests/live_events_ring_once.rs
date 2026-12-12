@@ -129,16 +129,11 @@ fn one_self_sent_mail_rings_once_across_wake_sock_and_events() {
 
     let marker = format!("ae6-witness-{}", std::process::id());
     let journal = doorbell_rt::FileStore::new(&state_dir).journal_file(&workspace);
-    let sent = live_spawn_cmd(&sandbox, bin)
-        .args(["send", &project, &marker, "--to", &pin])
-        .output()
-        .expect("flywheel send");
-    assert!(
-        sent.status.success(),
-        "flywheel send failed: {}",
-        text(&sent)
-    );
-    let rows = wait_for_mail(&journal, &marker);
+    let sent_stdout = send_addressed_mail(&sandbox, bin, &project, &pin, &marker);
+    // Journal rows carry the bus event id, not the marker text: wait on
+    // the id parsed from the send receipt.
+    let sent_id = bus_event_id(&[sent_stdout]);
+    let rows = wait_for_mail(&journal, &sent_id);
     let event_id = bus_event_id(&rows);
 
     // Both sources now carry the SAME bus event id through the one core fold.
