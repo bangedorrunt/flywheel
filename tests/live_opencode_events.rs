@@ -68,7 +68,12 @@ fn a_fresh_opencode_seat_receives_one_addressed_mail_natively() {
 
     // Spawn a throwaway seat. The pane env gets the per-pane events config
     // (experimental.mcp_events + the 0600 token path) from the spawn path.
+    // Delivery-log dir on spawn, exactly as cross_pin does (gate #17):
+    // without it no log file exists under the state delivery-logs dir.
+    let delivery_dir = live_state_dir().join("delivery-logs");
+    std::fs::create_dir_all(&delivery_dir).expect("delivery log dir");
     let spawned = live_env_cmd(bin)
+        .env("FLYWHEEL_TEST_DELIVERY_LOG_DIR", &delivery_dir)
         .args([
             "spawn", &project, "--oc", "1", "--model", &model, "--escape", "--yes",
         ])
