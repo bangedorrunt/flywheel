@@ -1,0 +1,552 @@
+// bd-svw08 / ADR-0024: claim intent before the O_EXCL marker, owner-tagged
+// marker, owed re-emission through the gate, one terminal row per intent.
+// Rust correspondence:
+//   intent row + resume fold + terminal rows  crates/doorbell-rt/src/brain.rs
+//   claim_wake owner                          crates/doorbell-rt/src/host.rs
+//   O_EXCL marker                             src/wake_rung.rs
+//   foreign claim (wx)                        extensions/pi-flywheel-events/src/claim.ts
+// Assumption: enqueue and the Sent row are one atomic step in this model.
+
+type Wid;
+
+type Phase =
+    | Free
+    | Intent
+    | Claimed
+    | Decided
+    | Durable
+    | Queued
+    | Owed
+    | Crashed
+    | DonePhase
+
+type OwnerKind =
+    | Unowned
+    | Ours
+    | Foreign
+
+type Terminal =
+    | NoTerminal
+    | Delivered
+    | Shed
+    | Released
+    | Expired
+
+const MAX_AGE: Int = 2;
+const MAX_RING: Int = 2;
+// 0 = none; 1 = no-claim-intent; 2 = ignore-owner; 3 = no-sent-row;
+// 4 = no-expiry; 5 = terminal-before-fallback-ring; 6 = fallback-owner-check.
+const BUG: Int;
+
+struct State {
+    phase: Map<Wid, Phase>,
+    owner: Map<Wid, OwnerKind>,
+    had_intent: Map<Wid, Bool>,
+    sent: Map<Wid, Bool>,
+    terminal: Map<Wid, Terminal>,
+    age: Map<Wid, Int>,
+    ring: Map<Wid, Int>,
+    our_ring: Map<Wid, Bool>,
+    their_ring: Map<Wid, Bool>,
+    fallback: Map<Wid, Bool>,
+    ack_timed_out: Map<Wid, Bool>,
+    cursor_unread: Map<Wid, Bool>,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            phase: {i -> Free for i: Wid},
+            owner: {i -> Unowned for i: Wid},
+            had_intent: {i -> false for i: Wid},
+            sent: {i -> false for i: Wid},
+            terminal: {i -> NoTerminal for i: Wid},
+            age: {i -> 0 for i: Wid},
+            ring: {i -> 0 for i: Wid},
+            our_ring: {i -> false for i: Wid},
+            their_ring: {i -> false for i: Wid},
+            fallback: {i -> false for i: Wid},
+            ack_timed_out: {i -> false for i: Wid},
+            cursor_unread: {i -> false for i: Wid},
+        }
+    }
+
+    action watch_intent(self, i: Wid) -> State {
+        require BUG != 1;
+        require self.phase[i] == Free;
+        Self {
+            ..self,
+            phase: self.phase.update(i, Intent),
+            had_intent: self.had_intent.update(i, true),
+        }
+    }
+
+    // The only change: mark the marker without journaling the intent.
+    action watch_no_intent(self, i: Wid) -> State {
+        require BUG == 1;
+        require self.phase[i] == Free;
+        Self {
+            ..self,
+            phase: self.phase.update(i, Claimed),
+            owner: self.owner.update(i, Ours),
+        }
+    }
+
+    action foreign_claim(self, i: Wid) -> State {
+        require self.phase[i] == Free;
+        Self {
+            ..self,
+            phase: self.phase.update(i, Claimed),
+            owner: self.owner.update(i, Foreign),
+        }
+    }
+
+    // The intent row survives while the marker is still free.
+    action release_intent(self, i: Wid) -> State {
+        require self.phase[i] == Intent;
+        Self {
+            ..self,
+            phase: self.phase.update(i, Free),
+        }
+    }
+
+    action claim(self, i: Wid) -> State {
+        require self.phase[i] == Intent;
+        Self {
+            ..self,
+            phase: self.phase.update(i, Claimed),
+            owner: self.owner.update(i, Ours),
+        }
+    }
+
+    action journal(self, i: Wid) -> State {
+        require self.phase[i] == Claimed;
+        require self.owner[i] != Foreign;
+        Self {
+            ..self,
+            phase: self.phase.update(i, Decided),
+        }
+    }
+
+    action fsync(self, i: Wid) -> State {
+        require self.phase[i] == Decided;
+        Self {
+            ..self,
+            phase: self.phase.update(i, Durable),
+        }
+    }
+
+    // The only change: no Sent row after enqueue.
+    action queue(self, i: Wid) -> State {
+        require self.phase[i] == Durable;
+        require self.owner[i] != Foreign;
+        require self.ring[i] == 0;
+        Self {
+            ..self,
+            phase: self.phase.update(i, Queued),
+            sent: self.sent.update(i, BUG != 3),
+        }
+    }
+
+    action our_ring_act(self, i: Wid) -> State {
+        require self.phase[i] == Queued;
+        require self.owner[i] != Foreign || BUG == 2;
+        require self.ring[i] < MAX_RING;
+        require self.ring[i] == 0 || (BUG == 3 && !self.sent[i]);
+        require !(self.terminal[i] == Delivered && self.sent[i]);
+        Self {
+            ..self,
+            ring: self.ring.update(i, self.ring[i] + 1),
+            our_ring: self.our_ring.update(i, true),
+        }
+    }
+
+    action record_delivered(self, i: Wid) -> State {
+        require self.phase[i] == Queued;
+        require self.ring[i] > 0;
+        Self {
+            ..self,
+            phase: self.phase.update(i, DonePhase),
+            terminal: self.terminal.update(i, Delivered),
+        }
+    }
+
+    action their_ring(self, i: Wid) -> State {
+        require self.phase[i] == Claimed;
+        require self.owner[i] == Foreign;
+        Self {
+            ..self,
+            their_ring: self.their_ring.update(i, true),
+            phase: self.phase.update(i, DonePhase),
+            terminal: self.terminal.update(i, Delivered),
+        }
+    }
+
+    action shed(self, i: Wid) -> State {
+        require self.phase[i] == Queued;
+        Self {
+            ..self,
+            phase: self.phase.update(i, DonePhase),
+            owner: self.owner.update(i, Unowned),
+            terminal: self.terminal.update(i, Shed),
+        }
+    }
+
+    action crash(self, i: Wid) -> State {
+        require self.phase[i] == Intent
+        || self.phase[i] == Claimed
+        || self.phase[i] == Decided
+        || self.phase[i] == Durable
+        || self.phase[i] == Queued
+        || self.phase[i] == Owed;
+        Self {
+            ..self,
+            phase: self.phase.update(i, Crashed),
+        }
+    }
+
+    // The ring happened but its terminal row did not reach the journal.
+    action crash_after_ring(self, i: Wid) -> State {
+        require self.phase[i] == Queued;
+        require self.ring[i] > 0;
+        require self.terminal[i] == NoTerminal;
+        Self {
+            ..self,
+            phase: self.phase.update(i, Crashed),
+        }
+    }
+
+    // The only change: the owner check is dropped, so a foreign marker is
+    // replayed.
+    action resume_owed(self, i: Wid) -> State {
+        require self.phase[i] == Crashed;
+        require self.had_intent[i];
+        require self.ring[i] == 0;
+        require !self.sent[i];
+        require self.owner[i] == Ours || BUG == 2;
+        Self {
+            ..self,
+            phase: self.phase.update(i, Owed),
+        }
+    }
+
+    // No intent row exists, so the resume closes the wake without a ring.
+    action resume_no_intent(self, i: Wid) -> State {
+        require self.phase[i] == Crashed;
+        require !self.had_intent[i];
+        require self.owner[i] != Foreign;
+        Self {
+            ..self,
+            phase: self.phase.update(i, DonePhase),
+        }
+    }
+
+    action resume_foreign(self, i: Wid) -> State {
+        require self.phase[i] == Crashed;
+        require self.owner[i] == Foreign;
+        require BUG != 2;
+        Self {
+            ..self,
+            phase: self.phase.update(i, DonePhase),
+            terminal: self.terminal.update(i, Released),
+        }
+    }
+
+    action resume_sent(self, i: Wid) -> State {
+        require self.phase[i] == Crashed;
+        require self.ring[i] > 0;
+        require self.sent[i];
+        Self {
+            ..self,
+            phase: self.phase.update(i, DonePhase),
+        }
+    }
+
+    // With no Sent row a ring is not evidence, so a crashed wake is replayed.
+    action replay_unsent(self, i: Wid) -> State {
+        require BUG == 3;
+        require self.phase[i] == Crashed;
+        require self.ring[i] > 0;
+        require !self.sent[i];
+        require self.had_intent[i];
+        Self {
+            ..self,
+            phase: self.phase.update(i, Owed),
+        }
+    }
+
+    action queue_owed(self, i: Wid) -> State {
+        require self.phase[i] == Owed;
+        require !self.sent[i];
+        require self.ring[i] < MAX_RING;
+        require self.owner[i] != Foreign || BUG == 2;
+        Self {
+            ..self,
+            phase: self.phase.update(i, Queued),
+            sent: self.sent.update(i, BUG != 3),
+        }
+    }
+
+    action tick(self, i: Wid) -> State {
+        require self.phase[i] == Owed;
+        require self.age[i] < if BUG == 4 { MAX_AGE + 1 } else { MAX_AGE };
+        Self {
+            ..self,
+            age: self.age.update(i, self.age[i] + 1),
+        }
+    }
+
+    // The only change: stale owed intents are not expired.
+    action sweep(self, i: Wid) -> State {
+        require self.phase[i] == Owed;
+        require self.age[i] == MAX_AGE;
+        require BUG != 4;
+        Self {
+            ..self,
+            phase: self.phase.update(i, DonePhase),
+            terminal: self.terminal.update(i, Expired),
+        }
+    }
+
+    // Ack timed out and a fresh toron cursor read shows the mail unread.
+    action ack_timeout(self, i: Wid) -> State {
+        require self.phase[i] == Claimed || self.phase[i] == Owed;
+        require !self.ack_timed_out[i];
+        Self {
+            ..self,
+            ack_timed_out: self.ack_timed_out.update(i, true),
+        }
+    }
+
+    action cursor_unread(self, i: Wid) -> State {
+        require !self.cursor_unread[i];
+        Self {
+            ..self,
+            cursor_unread: self.cursor_unread.update(i, true),
+        }
+    }
+
+    // The fallback rings even with a foreign marker and writes no terminal
+    // row before the ring; a receipt closes it afterwards.
+    action fallback_ring(self, i: Wid) -> State {
+        require BUG != 5;
+        require self.phase[i] == Claimed || self.phase[i] == Owed;
+        require self.ack_timed_out[i];
+        require self.cursor_unread[i];
+        require self.ring[i] < MAX_RING;
+        Self {
+            ..self,
+            phase: self.phase.update(i, Queued),
+            fallback: self.fallback.update(i, true),
+            ring: self.ring.update(i, self.ring[i] + 1),
+            our_ring: self.our_ring.update(i, true),
+        }
+    }
+
+    // The broken arm closes the wake before it rings.
+    action fallback_terminal_before_ring(self, i: Wid) -> State {
+        require BUG == 5;
+        require self.phase[i] == Claimed || self.phase[i] == Owed;
+        require self.ack_timed_out[i];
+        require self.cursor_unread[i];
+        Self {
+            ..self,
+            phase: self.phase.update(i, DonePhase),
+            fallback: self.fallback.update(i, true),
+        }
+    }
+
+    // The fallback intent is journaled before the ring.
+    action fallback_intent(self, i: Wid) -> State {
+        require self.phase[i] == Claimed || self.phase[i] == Owed;
+        require self.ack_timed_out[i];
+        require self.cursor_unread[i];
+        require !self.fallback[i];
+        Self {
+            ..self,
+            fallback: self.fallback.update(i, true),
+        }
+    }
+
+    action fallback_intent_crash(self, i: Wid) -> State {
+        require self.phase[i] == Claimed || self.phase[i] == Owed;
+        require self.fallback[i];
+        require self.ring[i] == 0;
+        Self {
+            ..self,
+            phase: self.phase.update(i, Crashed),
+        }
+    }
+
+    action resume_fallback(self, i: Wid) -> State {
+        require BUG != 6;
+        require self.phase[i] == Crashed;
+        require self.fallback[i];
+        require self.had_intent[i];
+        require self.ring[i] == 0;
+        require !self.sent[i];
+        Self {
+            ..self,
+            phase: self.phase.update(i, Queued),
+            ring: self.ring.update(i, self.ring[i] + 1),
+            our_ring: self.our_ring.update(i, true),
+        }
+    }
+
+    // Keeping the owner check on fallbacks closes the wake with neither a
+    // ring nor a real receipt.
+    action resume_fallback_owner_checked(self, i: Wid) -> State {
+        require BUG == 6;
+        require self.phase[i] == Crashed;
+        require self.fallback[i];
+        require self.had_intent[i];
+        require self.ring[i] == 0;
+        Self {
+            ..self,
+            phase: self.phase.update(i, DonePhase),
+        }
+    }
+
+    action step(self, i: Wid) -> State {
+        any {
+            self.watch_intent(i),
+            self.watch_no_intent(i),
+            self.foreign_claim(i),
+            self.release_intent(i),
+            self.claim(i),
+            self.journal(i),
+            self.fsync(i),
+            self.queue(i),
+            self.our_ring_act(i),
+            self.record_delivered(i),
+            self.their_ring(i),
+            self.shed(i),
+            self.crash(i),
+            self.crash_after_ring(i),
+            self.resume_owed(i),
+            self.resume_no_intent(i),
+            self.resume_foreign(i),
+            self.resume_sent(i),
+            self.replay_unsent(i),
+            self.queue_owed(i),
+            self.tick(i),
+            self.sweep(i),
+            self.ack_timeout(i),
+            self.cursor_unread(i),
+            self.fallback_ring(i),
+            self.fallback_terminal_before_ring(i),
+            self.fallback_intent(i),
+            self.fallback_intent_crash(i),
+            self.resume_fallback(i),
+            self.resume_fallback_owner_checked(i),
+        }
+    }
+
+    action next(self) -> State {
+        any i: Wid {
+            self.step(i)
+        }
+    }
+
+    fn type_ok(self) -> Bool {
+        all i: Wid {
+            self.age[i] >= 0
+            && self.age[i] <= MAX_AGE + 1
+            && self.ring[i] >= 0
+            && self.ring[i] <= MAX_RING
+        }
+    }
+
+    // A closed wake has a ring or a terminal row; an intent without either
+    // is lost.
+    fn no_lost_wake(self) -> Bool {
+        all i: Wid {
+            self.phase[i] != DonePhase
+            || self.our_ring[i]
+            || self.their_ring[i]
+            || self.terminal[i] != NoTerminal
+        }
+    }
+
+    // A fallback wake rings past a foreign marker; every other ring still
+    // refuses a marker owned by another claimer.
+    fn no_foreign_ring(self) -> Bool {
+        all i: Wid {
+            self.fallback[i] || self.owner[i] != Foreign || !self.our_ring[i]
+        }
+    }
+
+    // One ring per wake; a Sent row with Delivered must not be followed by
+    // another.
+    fn no_replay_after_delivery(self) -> Bool {
+        all i: Wid {
+            self.ring[i] <= 1
+        }
+    }
+
+    // An owed intent is closed by the sweep at MaxAge.
+    fn bounded_owed(self) -> Bool {
+        all i: Wid {
+            self.phase[i] != Owed || self.age[i] <= MAX_AGE
+        }
+    }
+}
+
+model fixed {
+    type Wid = {w1, w2};
+    const BUG = 0;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::type_ok,
+        State::no_lost_wake,
+        State::no_foreign_ring,
+        State::no_replay_after_delivery,
+        State::bounded_owed,
+    ];
+    symmetry = [Wid];
+    deadlock = false;
+}
+
+// Negative fixture: claiming before the intent row leaves no resume witness.
+model bug_no_claim_intent {
+    ..fixed;
+    const BUG = 1;
+    expect = invariant(State::no_lost_wake);
+}
+
+// Negative fixture: re-emitting without the owner check rings a foreign wake.
+model bug_ignore_owner {
+    ..fixed;
+    const BUG = 2;
+    expect = invariant(State::no_foreign_ring);
+}
+
+// Negative fixture: without a Sent row the resume fold replays a rung wake.
+model bug_no_sent_row {
+    ..fixed;
+    const BUG = 3;
+    expect = invariant(State::no_replay_after_delivery);
+}
+
+// Negative fixture: without the sweep an owed intent never expires.
+model bug_no_expiry {
+    ..fixed;
+    const BUG = 4;
+    expect = invariant(State::bounded_owed);
+}
+
+// Negative fixture: the fallback arm closes the intent before the ring.
+model bug_terminal_before_fallback_ring {
+    ..fixed;
+    const BUG = 5;
+    expect = invariant(State::no_lost_wake);
+}
+
+// Negative fixture: replay keeps the owner check for a fallback whose
+// claim went to a foreign owner.
+model bug_fallback_owner_check {
+    ..fixed;
+    const BUG = 6;
+    expect = invariant(State::no_lost_wake);
+}
