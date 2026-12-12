@@ -192,6 +192,16 @@ struct DaemonGuard {
 }
 
 impl DaemonGuard {
+    /// True while the daemon child runs. A bind failure or crash exits it
+    /// within milliseconds, before any probe could pass against a foreign
+    /// listener left on the same port by an earlier suite.
+    fn alive(&mut self) -> bool {
+        match self.child.as_mut() {
+            Some(child) => child.try_wait().is_ok_and(|status| status.is_none()),
+            None => false,
+        }
+    }
+
     fn stop(&mut self) {
         if let Some(mut child) = self.child.take() {
             let _ = child.kill();
@@ -306,7 +316,13 @@ fn board_numbers_survive_compaction_and_reply_by_number() {
     let tb = toron();
     let sb = Sandbox::setup(&tb);
 
-    let port: u16 = 17300 + (std::process::id() % 400) as u16;
+    // Bind port 0 and take the assigned port: a derived port can collide
+    // with a lingering sandbox daemon from an earlier suite, and the
+    // probe then passes against that foreign listener (gate #10).
+    let port: u16 = std::net::TcpListener::bind("127.0.0.1:0")
+        .and_then(|listener| listener.local_addr())
+        .map(|addr| addr.port())
+        .unwrap_or_else(|_| 17300 + (std::process::id() % 400) as u16);
     assert_ne!(port, 18080, "never use the live daemon port");
     let addr = format!("127.0.0.1:{port}");
     let url = format!("http://{addr}/mcp");
@@ -321,8 +337,17 @@ fn board_numbers_survive_compaction_and_reply_by_number() {
     };
 
     let project = format!("s26-board-{}", std::process::id() % 100_000);
-    let daemon_up = |sb: &Sandbox, tb: &str, url: &str, project: &str| {
+    fn daemon_up(
+        daemon: &mut DaemonGuard,
+        sb: &Sandbox,
+        tb: &str,
+        url: &str,
+        project: &str,
+    ) -> bool {
         poll_secs(20, || {
+            if !daemon.alive() {
+                return false;
+            }
             let probe = sb.client_cmd(
                 tb,
                 &[
@@ -341,23 +366,28 @@ fn board_numbers_survive_compaction_and_reply_by_number() {
             );
             probe.status.success()
         })
-    };
+    }
     assert!(
-        daemon_up(&sb, &tb, &url, &project),
+        daemon_up(&mut daemon, &sb, &tb, &url, &project),
         "sandbox daemon never came up on {addr}:\n{}",
         log_tail(&log1)
     );
 
     for author in [AUTHOR_A, AUTHOR_B] {
-        let boot = sb.client_cmd(
-            &tb,
-            &["agent", "bootstrap", "--project", &project, "--as", author],
-            &url,
-        );
+        let mut boot_text = String::new();
+        let booted = poll_secs(10, || {
+            let boot = sb.client_cmd(
+                &tb,
+                &["agent", "bootstrap", "--project", &project, "--as", author],
+                &url,
+            );
+            boot_text = text(&boot);
+            boot.status.success()
+        });
         assert!(
-            boot.status.success(),
-            "bootstrap {author}:\n{}",
-            text(&boot)
+            booted,
+            "bootstrap {author}: {boot_text}\ndaemon log:\n{}",
+            log_tail(&log1)
         );
     }
 
@@ -459,7 +489,7 @@ fn board_numbers_survive_compaction_and_reply_by_number() {
 
     daemon.start(&sb, &tb, &addr, &log2);
     assert!(
-        daemon_up(&sb, &tb, &url, &project),
+        daemon_up(&mut daemon, &sb, &tb, &url, &project),
         "sandbox daemon did not restart on {addr}:\n{}",
         log_tail(&log2)
     );
