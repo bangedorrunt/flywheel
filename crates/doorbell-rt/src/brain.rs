@@ -282,6 +282,8 @@ pub struct Brain<H: Host> {
     /// Pins handed to the off-loop fetch whose `InboxFetched` has not been
     /// dispatched yet, with the unix second they were handed out.
     fetch_inflight: std::collections::BTreeMap<String, u64>,
+    /// Delivery-log mail ids already fed as rung facts, per pin (bd-qcnuo).
+    plugin_fed: std::collections::BTreeMap<String, BTreeSet<String>>,
     /// Fetched batches waiting for their detached cursor read to answer.
     pending_fetch: std::collections::BTreeMap<String, Vec<serde_json::Value>>,
     /// bd-adms: the last ack-SLA expiry set `toron ack-sla` reported. A corr
@@ -474,6 +476,7 @@ impl<H: Host> Brain<H> {
             watch_seen,
             watch_seen_set,
             fetch_inflight: std::collections::BTreeMap::new(),
+            plugin_fed: std::collections::BTreeMap::new(),
             pending_fetch: std::collections::BTreeMap::new(),
             sla_seen: BTreeSet::new(),
             liveness: std::sync::Arc::new(BrainLiveness::new()),
@@ -733,6 +736,7 @@ impl<H: Host> Brain<H> {
                 }
             }
             BrainMsg::InboxFetched { pin, rows } => self.on_inbox_fetched(pin, rows).await,
+            BrainMsg::PluginDelivered { pin, mid } => self.on_plugin_delivered(pin, mid).await,
             BrainMsg::SlaFired { posts } => self.on_sla_fired(posts).await,
             BrainMsg::Degraded { source, reason } => {
                 self.stats.degraded += 1;
@@ -1468,6 +1472,7 @@ impl<H: Host> Brain<H> {
             self.unroutable_park.remove(&pin);
             self.unroutable_reported.remove(&pin);
         }
+        let pin_for_feed = pin.clone();
         if fetched || is_decision(&effects) {
             self.journal(
                 &serde_json::json!({"rt_kind": "InboxFetched", "pin": pin}),
@@ -1477,6 +1482,39 @@ impl<H: Host> Brain<H> {
             );
         }
         self.deliver(effects, "inbox").await;
+        self.feed_plugin_deliveries(&pin_for_feed).await;
+    }
+
+    /// bd-qcnuo: feed each new plugin delivery-log id for this pin as a
+    /// rung fact keyed by mail id, whether or not the unread fetch still
+    /// shows the mail. Deduped per pin for the life of the brain.
+    async fn feed_plugin_deliveries(&mut self, pin: &str) {
+        let mut fresh = Vec::new();
+        {
+            let fed = self.plugin_fed.entry(pin.to_string()).or_default();
+            for mid in self.host.plugin_deliveries(pin) {
+                if fed.insert(mid.clone()) {
+                    fresh.push(mid);
+                }
+            }
+        }
+        for mid in fresh {
+            self.on_plugin_delivered(pin.to_string(), mid).await;
+        }
+    }
+
+    async fn on_plugin_delivered(&mut self, pin: String, mid: String) {
+        let effects = self.host.tick(&BrainMsg::PluginDelivered {
+            pin: pin.clone(),
+            mid: mid.clone(),
+        });
+        self.journal(
+            &serde_json::json!({"rt_kind": "PluginDelivered", "pin": pin, "mid": mid}),
+            &effects,
+            serde_json::json!({"stage": "executed"}),
+            &[pin],
+        );
+        self.deliver(effects, "plugin-delivered").await;
     }
 
     fn fetch_targets(&mut self, now_unix: u64) -> Vec<(String, String)> {
@@ -2179,6 +2217,7 @@ fn brain_msg_label(msg: &BrainMsg) -> &'static str {
         BrainMsg::EventsAckDeadline { .. } => "events-ack-deadline",
         BrainMsg::Presence { .. } => "presence",
         BrainMsg::InboxFetched { .. } => "inbox-fetched",
+        BrainMsg::PluginDelivered { .. } => "plugin-delivered",
         BrainMsg::SlaFired { .. } => "sla-fired",
         BrainMsg::ToronCursor { .. } => "toron-cursor",
         BrainMsg::Degraded { .. } => "degraded",
@@ -4318,6 +4357,53 @@ mod tests {
         assert!(
             brain.host.tick_log[2].starts_with("InboxFetched"),
             "rows re-enter as InboxFetched: {:?}",
+            brain.host.tick_log
+        );
+    }
+
+    /// bd-qcnuo: a plugin delivery the unread fetch never saw (empty rows,
+    /// because the seat already pulled it) must still reach the brain as a
+    /// rung fact keyed by mail id, exactly once per id.
+    #[tokio::test]
+    async fn empty_fetch_feeds_plugin_delivery_rung_fact_once() {
+        let (mut brain, _rx, _tx) = test_brain("plugin-rung", vec![vec![], vec![], vec![]]);
+        brain.host.pin_list = vec!["p".into()];
+        brain.host.scripted_plugin_deliveries = vec!["m1".into()];
+        brain
+            .dispatch(BrainMsg::InboxFetched {
+                pin: "p".into(),
+                rows: vec![],
+            })
+            .await;
+        assert!(
+            brain
+                .host
+                .tick_log
+                .iter()
+                .any(|t| t.starts_with("PluginDelivered")),
+            "empty fetch must still feed the delivery-log rung fact: {:?}",
+            brain.host.tick_log
+        );
+        assert!(
+            journal_kinds("plugin-rung").contains(&"PluginDelivered".to_string()),
+            "the rung fact must be journaled: {:?}",
+            journal_kinds("plugin-rung")
+        );
+        brain
+            .dispatch(BrainMsg::InboxFetched {
+                pin: "p".into(),
+                rows: vec![],
+            })
+            .await;
+        assert_eq!(
+            brain
+                .host
+                .tick_log
+                .iter()
+                .filter(|t| t.starts_with("PluginDelivered"))
+                .count(),
+            1,
+            "a second empty fetch must not re-feed the same delivery: {:?}",
             brain.host.tick_log
         );
     }

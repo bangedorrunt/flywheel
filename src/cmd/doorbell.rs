@@ -1810,6 +1810,9 @@ pub(crate) fn cmd_doorbell_why(
                     mid,
                 },
                 doorbell_tick::DoorbellMsg::EventsGap { pin } => workspace::Msg::EventsGap { pin },
+                doorbell_tick::DoorbellMsg::PluginDelivered { pin, mid } => {
+                    workspace::Msg::PluginDelivered { pin, mid }
+                }
                 doorbell_tick::DoorbellMsg::WatchNdjson { line } => {
                     workspace::Msg::WatchNdjson { line }
                 }

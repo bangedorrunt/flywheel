@@ -121,6 +121,13 @@ pub trait Host: Send {
             .filter(|(_, rows)| !rows.is_empty())
             .collect()
     }
+    /// Mail ids this pin's plugin logged as delivered (bd-qcnuo): the
+    /// delivery-log rung facts the brain feeds back after a fetch fold,
+    /// keyed by mail id whether or not the unread inbox still shows them.
+    /// Default: no plugin deliveries (hosts without a plugin seam).
+    fn plugin_deliveries(&self, _pin: &str) -> Vec<String> {
+        Vec::new()
+    }
     /// Scan the ack-SLA and hand the overdue ids to the brain. Same
     /// contract as [`Host::fetch_inbox_detached`]: returned INLINE by
     /// default, or delivered later as
@@ -226,6 +233,8 @@ pub struct MockHost {
     pub unroutable: std::collections::BTreeSet<String>,
     /// Pin → npub, for hear-tracker seeding (`Host::pin_npub`).
     pub npubs: std::collections::BTreeMap<String, String>,
+    /// Scripted plugin delivery-log ids for `plugin_deliveries` (bd-qcnuo tests).
+    pub scripted_plugin_deliveries: Vec<String>,
     /// Scripted toron cursor answer for `read_toron_cursor` (bd-yc6jf tests).
     /// None models toron not answering (fail-open: ring anyway).
     pub toron_cursor: Option<i64>,
@@ -265,6 +274,7 @@ impl MockHost {
             statuses: Default::default(),
             unroutable: Default::default(),
             npubs: Default::default(),
+            scripted_plugin_deliveries: Vec::new(),
             toron_cursor: None,
             toron_cursor_ids: Vec::new(),
             detach_cursor_reads: false,
@@ -340,6 +350,10 @@ impl Host for MockHost {
             .unwrap_or_default()
     }
 
+    fn plugin_deliveries(&self, _pin: &str) -> Vec<String> {
+        self.scripted_plugin_deliveries.clone()
+    }
+
     fn read_toron_cursor(&self, _pin: &str) -> (Option<i64>, Vec<String>) {
         if self.detach_cursor_reads {
             panic!("a detached host must not be read inline");
@@ -387,6 +401,10 @@ impl CoreReducer {
     pub fn tick_effects(&mut self, msg: &BrainMsg) -> Vec<Effect> {
         use doorbell_core::{DoorbellAction, DoorbellMsg};
         let core_msg = match msg {
+            BrainMsg::PluginDelivered { pin, mid } => DoorbellMsg::PluginDelivered {
+                pin: pin.clone(),
+                mid: mid.clone(),
+            },
             BrainMsg::Watch(line) => DoorbellMsg::WatchNdjson { line: line.clone() },
             BrainMsg::PlaneStatus {
                 pin,

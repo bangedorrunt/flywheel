@@ -34,6 +34,10 @@ pub enum BrainMsg {
         pin: String,
         rows: Vec<serde_json::Value>,
     },
+    /// A plugin delivery-log rung fact re-enters here (bd-qcnuo): the
+    /// plugin delivered this mail id to this pin, whether or not the
+    /// unread inbox fetch still shows it. The core marks rung by mid.
+    PluginDelivered { pin: String, mid: String },
     /// Ack-SLA scan results re-enter here (pipe pattern).
     SlaFired { posts: Vec<String> },
     /// A toron pull-cursor read re-enters here (pipe pattern): the pin's

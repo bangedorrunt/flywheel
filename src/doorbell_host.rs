@@ -2397,6 +2397,12 @@ impl Host for RtHost {
         }))
     }
 
+    /// bd-qcnuo: delivery-log mail ids for this pin, read through the
+    /// same seam expiry resolution uses (plugin_delivery_mail_ids).
+    fn plugin_deliveries(&self, pin: &str) -> Vec<String> {
+        Self::plugin_delivery_mail_ids(&self.state_dir, &self.project, pin)
+    }
+
     fn claim_wake(&self, id: Option<&str>) -> bool {
         match id {
             Some(id) => crate::wake_rung::claim(&self.state_dir, id),
@@ -2605,6 +2611,13 @@ impl Host for RtHost {
                 false,
             ),
             BrainMsg::EventsGap { pin } => (workspace::Msg::EventsGap { pin: pin.clone() }, false),
+            BrainMsg::PluginDelivered { pin, mid } => (
+                workspace::Msg::PluginDelivered {
+                    pin: pin.clone(),
+                    mid: mid.clone(),
+                },
+                false,
+            ),
             BrainMsg::Degraded { .. }
             | BrainMsg::Delivered { .. }
             | BrainMsg::Ask { .. }
@@ -8633,6 +8646,185 @@ mod events_pump_arming_tests {
         assert!(is_ack_ring(&effects), "ack expiry must ring: {effects:?}");
         assert!(is_audit(&effects, "deferred_ack_expired"));
         assert!(expire_and_answer(&mut host, Some(vec!["GoldBluff".into()])).is_empty());
+    }
+
+    /// bd-cwlp0 (live S8): a wake held for a working pane rings exactly
+    /// once on the idle edge, through the host tick composition (fold,
+    /// expiry scan, cursor answers) — never stranded, never twice.
+    #[test]
+    fn a_wake_held_for_a_busy_pane_rings_once_when_the_pane_idles() {
+        use crate::authority::Clock;
+        let (mut host, _tmp) = ack_host();
+        let clock = std::sync::Arc::new(MovingClock::new(1_700_000_000_000_000));
+        host = host.with_clock(clock.clone());
+        host.model
+            .doorbell
+            .events_door_pins
+            .insert("GoldBluff".into());
+        let t0 = 1_700_000_000_000_000i64;
+        queue_wake(&mut host, "GoldBluff", "evt-s8", Some(t0 - 31_000_000));
+        let mut prompts = 0usize;
+        let drive = |host: &mut super::RtHost, msg: doorbell_rt::BrainMsg, prompts: &mut usize| {
+            let fx = doorbell_rt::Host::tick(host, &msg);
+            *prompts += fx
+                .iter()
+                .filter(|e| matches!(e, doorbell_rt::Effect::Prompt { .. }))
+                .count();
+            fx
+        };
+        let _ = drive(
+            &mut host,
+            doorbell_rt::BrainMsg::PlaneStatus {
+                pin: "GoldBluff".into(),
+                status: "working".into(),
+                now_us: t0 as u64,
+            },
+            &mut prompts,
+        );
+        clock.advance(40_000_000);
+        let _ = drive(
+            &mut host,
+            doorbell_rt::BrainMsg::Sweep {
+                now: clock.now_unix(),
+            },
+            &mut prompts,
+        );
+        let _ = drive(
+            &mut host,
+            doorbell_rt::BrainMsg::ToronCursor {
+                pin: "GoldBluff".into(),
+                cursor_us: Some(t0 - 32_000_000),
+                cursor_ids: Vec::new(),
+                read_at_secs: clock.now_unix(),
+            },
+            &mut prompts,
+        );
+        clock.advance(40_000_000);
+        let _ = drive(
+            &mut host,
+            doorbell_rt::BrainMsg::Sweep {
+                now: clock.now_unix(),
+            },
+            &mut prompts,
+        );
+        let _ = drive(
+            &mut host,
+            doorbell_rt::BrainMsg::ToronCursor {
+                pin: "GoldBluff".into(),
+                cursor_us: Some(t0 - 32_000_000),
+                cursor_ids: Vec::new(),
+                read_at_secs: clock.now_unix(),
+            },
+            &mut prompts,
+        );
+        assert_eq!(prompts, 0, "a working pane must not be rung yet");
+        let _ = drive(
+            &mut host,
+            doorbell_rt::BrainMsg::PlaneStatus {
+                pin: "GoldBluff".into(),
+                status: "idle".into(),
+                now_us: clock.now_micros() as u64,
+            },
+            &mut prompts,
+        );
+        let _ = drive(
+            &mut host,
+            doorbell_rt::BrainMsg::ToronCursor {
+                pin: "GoldBluff".into(),
+                cursor_us: Some(t0 - 32_000_000),
+                cursor_ids: Vec::new(),
+                read_at_secs: clock.now_unix(),
+            },
+            &mut prompts,
+        );
+        clock.advance(40_000_000);
+        let _ = drive(
+            &mut host,
+            doorbell_rt::BrainMsg::Sweep {
+                now: clock.now_unix(),
+            },
+            &mut prompts,
+        );
+        let _ = drive(
+            &mut host,
+            doorbell_rt::BrainMsg::ToronCursor {
+                pin: "GoldBluff".into(),
+                cursor_us: Some(t0 - 32_000_000),
+                cursor_ids: Vec::new(),
+                read_at_secs: clock.now_unix(),
+            },
+            &mut prompts,
+        );
+        assert_eq!(
+            prompts, 1,
+            "the held wake must ring exactly once after the pane idles"
+        );
+    }
+
+    /// bd-cwlp0 variant: the idle-edge cursor answer lands on a status
+    /// older than itself, so the host parks it for one fresh observation;
+    /// the forced refresh replays it and the parked slot must ring.
+    #[test]
+    fn a_parked_cursor_answer_decides_the_idle_edge_slot_after_replay() {
+        let (mut host, _tmp) = ack_host();
+        let clock = std::sync::Arc::new(MovingClock::new(1_700_000_000_900_000));
+        host = host.with_clock(clock.clone());
+        let (refresh_tx, _refresh_rx) = std::sync::mpsc::channel::<String>();
+        host.status_refresh = Some(refresh_tx);
+        host.model
+            .doorbell
+            .events_door_pins
+            .insert("GoldBluff".into());
+        let t0 = 1_700_000_000_000_000i64;
+        queue_wake(&mut host, "GoldBluff", "evt-s8park", Some(t0 - 31_000_000));
+        host.model
+            .doorbell
+            .statuses
+            .insert("GoldBluff".into(), "working".into());
+        let idle_effects = doorbell_rt::Host::tick(
+            &mut host,
+            &doorbell_rt::BrainMsg::PlaneStatus {
+                pin: "GoldBluff".into(),
+                status: "idle".into(),
+                now_us: 1_700_000_000_900_000,
+            },
+        );
+        assert!(
+            idle_effects
+                .iter()
+                .any(|e| matches!(e, doorbell_rt::Effect::ReadToronCursor { .. })),
+            "idle edge parks and asks: {idle_effects:?}"
+        );
+        let parked = doorbell_rt::Host::tick(
+            &mut host,
+            &doorbell_rt::BrainMsg::ToronCursor {
+                pin: "GoldBluff".into(),
+                cursor_us: Some(t0 - 32_000_000),
+                cursor_ids: Vec::new(),
+                read_at_secs: 1_700_000_001,
+            },
+        );
+        assert!(
+            parked.iter().any(|e| matches!(
+                e,
+                doorbell_rt::Effect::Audit { kind, .. } if kind == "cursor_answer_parked"
+            )),
+            "the answer parks for a fresh status: {parked:?}"
+        );
+        let replayed = doorbell_rt::Host::tick(
+            &mut host,
+            &doorbell_rt::BrainMsg::PlaneStatus {
+                pin: "GoldBluff".into(),
+                status: "idle".into(),
+                now_us: 1_700_000_002_000_000,
+            },
+        );
+        assert!(
+            replayed
+                .iter()
+                .any(|e| matches!(e, doorbell_rt::Effect::Prompt { .. })),
+            "the replayed answer must ring the held wake: {replayed:?}"
+        );
     }
 
     #[test]

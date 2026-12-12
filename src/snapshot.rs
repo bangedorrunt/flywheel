@@ -265,6 +265,9 @@ pub fn replay_msg(v: &serde_json::Value) -> Option<crate::workspace::Msg> {
                 mid,
             },
             crate::doorbell_tick::DoorbellMsg::EventsGap { pin } => Msg::EventsGap { pin },
+            crate::doorbell_tick::DoorbellMsg::PluginDelivered { pin, mid } => {
+                Msg::PluginDelivered { pin, mid }
+            }
             crate::doorbell_tick::DoorbellMsg::WatchNdjson { line } => Msg::WatchNdjson { line },
             // bd-cursor-reask: internal refold step; replay as the fresh
             // watch it decided from (see cmd/doorbell.rs).

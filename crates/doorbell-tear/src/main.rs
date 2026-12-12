@@ -77,6 +77,11 @@ enum Act {
         covers: Option<u8>,
         plugin_delivered: bool,
     },
+    /// bd-cwlp0: pane idles, every bound passes, uncovered cursor answers
+    /// land. After Settle, every mail sent to the pin must be rung or read.
+    Settle {
+        pin: String,
+    },
 }
 
 struct Doorbell {
@@ -150,6 +155,7 @@ impl Doorbell {
                 read_at_secs: self.now_secs,
             },
             Act::Sweep { .. } => DoorbellMsg::Sweep { now_us },
+            Act::Settle { .. } => DoorbellMsg::AckSlaTick { now: self.now_secs },
             Act::AckTick => DoorbellMsg::AckSlaTick { now: self.now_secs },
             Act::AckExpired {
                 mail,
@@ -157,40 +163,97 @@ impl Doorbell {
                 answered,
                 covers,
                 plugin_delivered,
-            } => DoorbellMsg::AckExpired(Box::new(AckExpiredMsg {
-                pin: pin.clone(),
-                key: mid(*mail),
-                event_id: Some(hex("e5", *mail)),
-                mid: Some(mid(*mail)),
-                line: format!("[wake] new mail for {pin}. Read it with: toron next"),
-                created_us: Some(created_us(*mail)),
-                age_us: (now_us as i64).saturating_sub(created_us(*mail)),
-                clock_source: "created_us".into(),
-                reason: if *answered {
-                    "fresh-cursor-unread".into()
-                } else {
-                    "cursor-answer-timeout".into()
-                },
-                answered: *answered,
-                cursor_us: if *answered {
-                    Some(covers.map_or(created_us(0) - 1_000_000, created_us))
-                } else {
-                    None
-                },
-                cursor_ids: if *answered {
-                    covers.map(mid).into_iter().collect()
-                } else {
-                    Vec::new()
-                },
-                plugin_delivered: *plugin_delivered,
-                has_pane: true,
-                thread: None,
-                kind: WakeKind::AtIdle,
-            })),
+            } => {
+                // Mirror the live host: feed the QUEUED wake's actual
+                // identities (a merged wake carries its head mail's ids),
+                // not the synthetic per-mail ids. No queued wake matches:
+                // fall back to the synthetic identity for this mail.
+                let queued = self.model.queues.get(pin).and_then(|q| {
+                    q.iter().find(|w| {
+                        w.mid.as_deref() == Some(mid(*mail).as_str())
+                            || w.key == mid(*mail)
+                            || w.event_id.as_deref() == Some(hex("77", *mail).as_str())
+                            || w.event_id.as_deref() == Some(hex("e5", *mail).as_str())
+                    })
+                });
+                let (key, event_id, mail_mid, line, created, thread, kind) = match queued {
+                    Some(w) => (
+                        w.key.clone(),
+                        w.event_id.clone(),
+                        w.mid.clone(),
+                        w.line.clone(),
+                        w.created_us,
+                        w.thread.clone(),
+                        w.kind,
+                    ),
+                    None => (
+                        mid(*mail),
+                        Some(hex("e5", *mail)),
+                        Some(mid(*mail)),
+                        format!("[wake] new mail for {pin}. Read it with: toron next"),
+                        Some(created_us(*mail)),
+                        None,
+                        WakeKind::AtIdle,
+                    ),
+                };
+                DoorbellMsg::AckExpired(Box::new(AckExpiredMsg {
+                    pin: pin.clone(),
+                    key,
+                    event_id,
+                    mid: mail_mid,
+                    line,
+                    created_us: created,
+                    age_us: (now_us as i64).saturating_sub(created_us(*mail)),
+                    clock_source: "created_us".into(),
+                    reason: if *answered {
+                        "fresh-cursor-unread".into()
+                    } else {
+                        "cursor-answer-timeout".into()
+                    },
+                    answered: *answered,
+                    cursor_us: if *answered {
+                        Some(covers.map_or(created_us(0) - 1_000_000, created_us))
+                    } else {
+                        None
+                    },
+                    cursor_ids: if *answered {
+                        covers.map(mid).into_iter().collect()
+                    } else {
+                        Vec::new()
+                    },
+                    plugin_delivered: *plugin_delivered,
+                    has_pane: true,
+                    thread,
+                    kind,
+                }))
+            }
         }
     }
 
     fn apply(&mut self, act: &Act) -> Vec<DoorbellAction> {
+        if let Act::Settle { pin } = act {
+            // Compound step: idle edge, bounds pass, uncovered answer.
+            let mut out = Vec::new();
+            for step in [
+                Act::Status {
+                    pin: pin.clone(),
+                    status: "idle".into(),
+                },
+                Act::Sweep { secs: 40 },
+                Act::Cursor {
+                    pin: pin.clone(),
+                    covers: None,
+                },
+                Act::Sweep { secs: 40 },
+                Act::Cursor {
+                    pin: pin.clone(),
+                    covers: None,
+                },
+            ] {
+                out.extend(self.apply(&step));
+            }
+            return out;
+        }
         if let Act::Sweep { secs } = act {
             self.now_secs += secs;
         }
@@ -245,6 +308,12 @@ struct Seen {
     last_prompt: BTreeMap<String, (String, Option<String>)>,
     /// (pin, mail) pairs the no-stranded-wake check already judged.
     checked_unknown: std::collections::BTreeSet<(String, u8)>,
+    /// Mails a cursor answer already covered (read, so no ring is owed).
+    read: BTreeMap<String, std::collections::BTreeSet<u8>>,
+    /// Mails settled by a prompt/digest/already-pulled, with wake merges
+    /// credited to the settling action (one prompt can settle a merged wake).
+    settled: BTreeMap<String, u32>,
+    merges: BTreeMap<String, u32>,
 }
 
 struct RingOnce;
@@ -332,7 +401,11 @@ impl Test for RingOnce {
                     };
                     out.push(Choice::exact(base(false, None, false)).weight(2));
                     out.push(Choice::exact(base(true, None, false)));
-                    out.push(Choice::exact(base(true, Some(mail), false)));
+                    // A toron pull cursor is a high-water in creation
+                    // order: it can only cover the newest sent mail.
+                    if sent.iter().max() == Some(&mail) {
+                        out.push(Choice::exact(base(true, Some(mail), false)));
+                    }
                     out.push(Choice::exact(base(false, None, true)));
                 }
             }
@@ -348,6 +421,9 @@ impl Test for RingOnce {
             out.push(Choice::exact(Act::Sweep { secs }).weight(2));
         }
         out.push(Choice::exact(Act::AckTick));
+        for pin in OWNED {
+            out.push(Choice::exact(Act::Settle { pin: pin.into() }));
+        }
         out
     }
 
@@ -361,6 +437,22 @@ impl Test for RingOnce {
             }
             Act::Status { pin, status } => {
                 w.state.status.insert(pin.clone(), status.clone());
+            }
+            Act::Cursor { pin, covers } | Act::AckExpired { pin, covers, .. } => {
+                // A toron pull cursor is a high-water: covering mail N
+                // means every earlier mail was pulled too.
+                if let Some(mail) = covers {
+                    let entry = w.state.read.entry(pin.clone()).or_default();
+                    if let Some(sent) = w.state.mails.get(pin) {
+                        for m in sent.iter().filter(|m| m <= &mail) {
+                            entry.insert(*m);
+                        }
+                    }
+                    entry.insert(*mail);
+                }
+            }
+            Act::Settle { pin } => {
+                w.state.status.insert(pin.clone(), "idle".into());
             }
             Act::Refuse { pin, .. } => {
                 w.state.last_prompt.remove(pin);
@@ -414,6 +506,10 @@ impl Test for RingOnce {
                 ));
             }
         }
+        let settle_pin = match serde_json::from_value::<Act>(sent.action.clone()) {
+            Ok(Act::Settle { pin }) => Some(pin),
+            _ => None,
+        };
         for action in actions {
             let DoorbellAction::Prompt {
                 pin,
@@ -421,6 +517,32 @@ impl Test for RingOnce {
                 event_id,
             } = action
             else {
+                match &action {
+                    DoorbellAction::Digest { pin, .. } => {
+                        let merges = w.state.merges.remove(pin).unwrap_or(0);
+                        *w.state.settled.entry(pin.clone()).or_default() += 1 + merges;
+                    }
+                    DoorbellAction::Audit { kind, pin, .. } if kind == "merged" => {
+                        *w.state.merges.entry(pin.clone()).or_default() += 1;
+                    }
+                    DoorbellAction::Audit { kind, pin, detail }
+                        if kind == "queued_blocked" && detail.contains("(Merged;") =>
+                    {
+                        *w.state.merges.entry(pin.clone()).or_default() += 1;
+                    }
+                    DoorbellAction::Audit { kind, pin, .. }
+                        if matches!(
+                            kind.as_str(),
+                            "already-pulled"
+                                | "deferred_ack_expired_read"
+                                | "deferred_ack_expired_claimed"
+                        ) =>
+                    {
+                        let merges = w.state.merges.remove(pin).unwrap_or(0);
+                        *w.state.settled.entry(pin.clone()).or_default() += 1 + merges;
+                    }
+                    _ => {}
+                }
                 continue;
             };
             if !OWNED.contains(&pin.as_str()) {
@@ -443,6 +565,16 @@ impl Test for RingOnce {
             }
             let prompts = w.state.prompts.entry(pin.clone()).or_default();
             *prompts += 1;
+            let merges = w.state.merges.remove(&pin).unwrap_or(0);
+            // A composed ring names its extra briefs ("+ N brief"): each
+            // is one more wake settled by this Prompt, on top of merges.
+            let briefs = line
+                .split(" + ")
+                .nth(1)
+                .and_then(|rest| rest.split(" brief").next())
+                .and_then(|n| n.trim().parse::<u32>().ok())
+                .map_or(1, |n| n + 1);
+            *w.state.settled.entry(pin.clone()).or_default() += briefs + merges;
             let sent_mails = w.state.mails.get(&pin).map_or(0, Vec::len) as u32;
             let refusals = w.state.refusals.get(&pin).copied().unwrap_or(0);
             if *prompts > sent_mails + refusals {
@@ -454,6 +586,28 @@ impl Test for RingOnce {
                 ));
             }
             w.state.last_prompt.insert(pin, (line, event_id));
+        }
+        // bd-cwlp0 settle-liveness: after Settle (idle, bounds passed,
+        // uncovered answers), every mail sent to the pin is rung, read,
+        // or digest-settled — a refused attempt does not count as rung.
+        if let Some(pin) = &settle_pin {
+            let sent = w.state.mails.get(pin).map_or(0, Vec::len) as u32;
+            let rung = w
+                .state
+                .settled
+                .get(pin)
+                .copied()
+                .unwrap_or(0)
+                .saturating_sub(w.state.refusals.get(pin).copied().unwrap_or(0));
+            let read = w.state.read.get(pin).map_or(0, |s| s.len()) as u32;
+            if rung + read < sent {
+                return Err(Failure::assert(
+                    "settle-liveness",
+                    format!(
+                        "{pin} settled with {sent} mails sent but only {rung} settled + {read} read"
+                    ),
+                ));
+            }
         }
         Ok(())
     }

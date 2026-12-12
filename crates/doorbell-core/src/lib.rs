@@ -313,7 +313,12 @@ pub fn watch_created_us(line: &str) -> Option<i64> {
                 parts.get(1)?.as_str()?.parse::<i64>().ok()
             })
         });
-    ts_ms.or_else(|| watch_created_at(line).map(|s| (s as i64).saturating_mul(1_000_000)))
+    // ts_ms is milliseconds; every created_us in the fold is microseconds.
+    // Returning the raw ms value made watch wakes look ~1000x older than
+    // any cursor, so drain-time reads judged unread mail consumed.
+    ts_ms
+        .map(|ms| ms.saturating_mul(1_000))
+        .or_else(|| watch_created_at(line).map(|s| (s as i64).saturating_mul(1_000_000)))
 }
 
 /// Persisted per-workspace wake state (bd-durable-doorbell-lngf). File I/O
@@ -764,6 +769,75 @@ fn rung_mark(
     }
 }
 
+/// Undo a rung mark (bd-cwlp0): a Prompt the pane refused was never
+/// delivered, so its ring record must not suppress the requeued wake's
+/// next drain. Mirrors rung_mark's identity set.
+fn rung_unmark(
+    rung: &mut std::collections::BTreeSet<String>,
+    pin: &str,
+    key: &str,
+    event_id: Option<&str>,
+    mid: Option<&str>,
+) {
+    for id in [Some(key), event_id, mid]
+        .into_iter()
+        .flatten()
+        .filter(|id| !id.is_empty())
+    {
+        rung.remove(&rung_key(pin, id));
+    }
+}
+
+fn prompt_mark_key(pin: &str, event_id: Option<&str>, line: &str) -> String {
+    match event_id.filter(|id| !id.is_empty()) {
+        Some(id) => rung_key(pin, id),
+        None => format!("{pin}|{}", wake_key(line)),
+    }
+}
+
+/// rung_mark plus lineage: remember which keys this Prompt inserted so a
+/// later PromptRefused can undo exactly them (bd-cwlp0).
+fn rung_mark_keys(
+    rung: &mut std::collections::BTreeSet<String>,
+    pin: &str,
+    key: &str,
+    event_id: Option<&str>,
+    mid: Option<&str>,
+) -> Vec<String> {
+    let mut keys = Vec::new();
+    for id in [Some(key), event_id, mid]
+        .into_iter()
+        .flatten()
+        .filter(|id| !id.is_empty())
+    {
+        let k = rung_key(pin, id);
+        rung.insert(k.clone());
+        keys.push(k);
+    }
+    keys
+}
+
+fn record_prompt_marks(model: &mut DoorbellModel, pk: String, keys: Vec<String>) {
+    model.prompt_marks.retain(|(existing, _)| existing != &pk);
+    model.prompt_marks.push((pk, keys));
+    while model.prompt_marks.len() > 128 {
+        model.prompt_marks.remove(0);
+    }
+}
+
+fn rung_mark_tracked(
+    model: &mut DoorbellModel,
+    pin: &str,
+    key: &str,
+    event_id: Option<&str>,
+    mid: Option<&str>,
+    line: &str,
+) {
+    let pk = prompt_mark_key(pin, event_id, line);
+    let keys = rung_mark_keys(&mut model.rung, pin, key, event_id, mid);
+    record_prompt_marks(model, pk, keys);
+}
+
 /// Whether any identity of this mail already rang for the pin (bd-fqzxg).
 pub fn rung_hit(
     rung: &std::collections::BTreeSet<String>,
@@ -1124,6 +1198,13 @@ pub enum DoorbellMsg {
         #[serde(default)]
         mid: Option<String>,
     },
+    /// A plugin delivery-log rung fact (bd-qcnuo): the plugin delivered
+    /// this mail id to this pin, whether or not the unread inbox fetch
+    /// still shows it. Marks rung by mail id; never queues a wake.
+    PluginDelivered {
+        pin: String,
+        mid: String,
+    },
     /// The events source lost track: one digest wake, not a prompt storm.
     EventsGap {
         pin: String,
@@ -1311,6 +1392,13 @@ pub struct DoorbellModel {
     /// already delivered or a still-unread row would ring on every transition.
     #[serde(default)]
     pub rung: std::collections::BTreeSet<String>,
+    /// bd-cwlp0: rung keys inserted by recent Prompts, keyed by the
+    /// prompt's event id (or pin|line-core when id-less), FIFO-capped.
+    /// A refusal undoes exactly its own prompt's marks through this map;
+    /// the refused wake alone no longer carries every identity (its mid
+    /// is lost at requeue), so identity-only unmarking strands it.
+    #[serde(default)]
+    pub prompt_marks: Vec<(String, Vec<String>)>,
     /// Last-known hc status per pin.
     pub statuses: BTreeMap<String, String>,
     /// Pins currently held behind a dialog, with the kind we last saw. One
@@ -1896,6 +1984,16 @@ pub fn tick(model: &DoorbellModel, msg: &DoorbellMsg) -> (DoorbellModel, Vec<Doo
             input.mid = mid.clone();
             route_or_queue(&mut next, &mut actions, input);
         }
+        DoorbellMsg::PluginDelivered { pin, mid } => {
+            if !rung_hit(&next.rung, pin, mid, None, Some(mid)) {
+                rung_mark(&mut next.rung, pin, mid, None, Some(mid));
+                actions.push(DoorbellAction::Audit {
+                    kind: "plugin_delivered_rung".into(),
+                    pin: pin.clone(),
+                    detail: format!("plugin delivered {mid}"),
+                });
+            }
+        }
         DoorbellMsg::EventsGap { pin } => {
             // A gap is ONE digest wake, never a prompt storm (U8).
             actions.push(DoorbellAction::Digest {
@@ -1990,18 +2088,19 @@ pub fn tick(model: &DoorbellModel, msg: &DoorbellMsg) -> (DoorbellModel, Vec<Doo
                     if next.cursor_inflight.insert(pin.clone()) {
                         actions.push(DoorbellAction::ReadToronCursor { pin: pin.clone() });
                     }
-                    next.draining.insert(
-                        pin.clone(),
-                        Draining {
-                            stamp_us: *now_us,
-                            wakes: taken,
-                            events_fallback: if events_door {
-                                EventsFallback::TimedOut
-                            } else {
-                                EventsFallback::None
-                            },
-                        },
-                    );
+                    // bd-cwlp0: merge into any slot already parked for
+                    // this pin (a sweep may have parked wakes the idle
+                    // edge cannot see in queues) — replacing it would
+                    // silently lose those wakes. Keep the original
+                    // stamp so the in-flight answer still decides.
+                    let slot = next.draining.entry(pin.clone()).or_default();
+                    if slot.wakes.is_empty() && slot.stamp_us == 0 {
+                        slot.stamp_us = *now_us;
+                    }
+                    if events_door {
+                        slot.events_fallback = EventsFallback::TimedOut;
+                    }
+                    slot.wakes.extend(taken);
                 } else {
                     let deferred = taken;
                     let total: u32 = deferred.iter().map(|w| w.count).sum();
@@ -2144,6 +2243,71 @@ pub fn tick(model: &DoorbellModel, msg: &DoorbellMsg) -> (DoorbellModel, Vec<Doo
             next.statuses.insert(pin.clone(), "working".into());
             let queue = next.queues.entry(pin.clone()).or_default();
             let fold = queue_line(queue, String::new(), None, line.clone(), event_id.clone());
+            // bd-cwlp0: the refused Prompt never delivered — clear exactly
+            // the rung marks it inserted (tracked lineage; the requeued
+            // wake no longer carries every identity, e.g. its mid) so the
+            // idle-edge drain rings it instead of stranding it as already
+            // rung. Fallback when lineage evicted: refusal event id plus
+            // the folded wake's identities.
+            let take_marks = |marks: &mut Vec<(String, Vec<String>)>, pk: &str| {
+                marks
+                    .iter()
+                    .position(|(existing, _)| existing == pk)
+                    .map(|pos| marks.remove(pos).1)
+            };
+            let tracked = event_id
+                .as_deref()
+                .filter(|id| !id.is_empty())
+                .and_then(|id| take_marks(&mut next.prompt_marks, &rung_key(pin, id)))
+                .or_else(|| {
+                    take_marks(&mut next.prompt_marks, &format!("{pin}|{}", wake_key(line)))
+                });
+            if let Some(keys) = tracked {
+                // Recover the refused wake's identities from its own
+                // marks (insertion order: fold key, event id, mail id):
+                // the requeued wake must dedupe and re-mark by them, or
+                // a later expiry for the same mail rings it twice.
+                let ids: Vec<String> = keys
+                    .iter()
+                    .filter_map(|k| k.strip_prefix(&format!("{pin}:")))
+                    .map(str::to_string)
+                    .collect();
+                for k in keys {
+                    next.rung.remove(&k);
+                }
+                let core = wake_key(line);
+                if let Some(w) = queue
+                    .iter_mut()
+                    .find(|w| (!w.key.is_empty() && w.key == core) || w.core == core)
+                {
+                    if w.key.is_empty()
+                        && let Some(first) = ids.first()
+                    {
+                        w.key = first.clone();
+                    }
+                    if w.mid.is_none()
+                        && let Some(last) = ids.last()
+                        && event_id.as_deref() != Some(last.as_str())
+                    {
+                        w.mid = Some(last.clone());
+                    }
+                }
+            } else {
+                rung_unmark(&mut next.rung, pin, "", event_id.as_deref(), None);
+                let core = wake_key(line);
+                if let Some(w) = queue
+                    .iter()
+                    .find(|w| (!w.key.is_empty() && w.key == core) || w.core == core)
+                {
+                    rung_unmark(
+                        &mut next.rung,
+                        pin,
+                        &w.key.clone(),
+                        w.event_id.as_deref(),
+                        w.mid.as_deref(),
+                    );
+                }
+            }
             actions.push(DoorbellAction::Audit {
                 kind: match fold {
                     Queued::Fresh => "deferred",
@@ -2283,12 +2447,13 @@ pub fn tick(model: &DoorbellModel, msg: &DoorbellMsg) -> (DoorbellModel, Vec<Doo
                 .to_string(),
             });
             if has_pane {
-                rung_mark(
-                    &mut next.rung,
+                rung_mark_tracked(
+                    &mut next,
                     pin,
                     &wake.key,
                     wake.event_id.as_deref(),
                     wake.mid.as_deref(),
+                    &wake.line,
                 );
                 actions.push(DoorbellAction::Prompt {
                     pin: pin.clone(),
@@ -2643,20 +2808,27 @@ fn ring_draining(
     if fresh.is_empty() {
         return;
     }
+    let line = composed_ring(&fresh);
+    let prompt_event_id = event_id.or_else(|| fresh.iter().find_map(|w| w.event_id.clone()));
+    let mut keys = Vec::new();
     for wake in &fresh {
-        rung_mark(
+        keys.extend(rung_mark_keys(
             &mut next.rung,
             pin,
             &wake.key,
             wake.event_id.as_deref(),
             wake.mid.as_deref(),
-        );
+        ));
     }
-    let line = composed_ring(&fresh);
+    record_prompt_marks(
+        next,
+        prompt_mark_key(pin, prompt_event_id.as_deref(), &line),
+        keys,
+    );
     actions.push(DoorbellAction::Prompt {
         pin: pin.to_string(),
         line,
-        event_id: event_id.or_else(|| fresh.iter().find_map(|w| w.event_id.clone())),
+        event_id: prompt_event_id,
     });
 }
 
@@ -2694,13 +2866,7 @@ fn route_or_queue(
     if should_inject(status) {
         match inject_gate_for_plane(status, is_act_now_line(&line)) {
             InjectGate::Inject => {
-                rung_mark(
-                    &mut next.rung,
-                    &pin,
-                    &key,
-                    event_id.as_deref(),
-                    mid.as_deref(),
-                );
+                rung_mark_tracked(next, &pin, &key, event_id.as_deref(), mid.as_deref(), &line);
                 actions.push(DoorbellAction::Prompt {
                     pin: pin.to_string(),
                     line,
@@ -2760,13 +2926,7 @@ fn route_or_queue(
             inject_gate_for_plane(status, is_act_now_line(&line)),
             InjectGate::Inject
         ) {
-            rung_mark(
-                &mut next.rung,
-                &pin,
-                &key,
-                event_id.as_deref(),
-                mid.as_deref(),
-            );
+            rung_mark_tracked(next, &pin, &key, event_id.as_deref(), mid.as_deref(), &line);
             actions.push(DoorbellAction::Prompt {
                 pin: pin.to_string(),
                 line,
@@ -3349,6 +3509,124 @@ mod tests {
                 .get("SaffronRidge")
                 .is_some_and(|wakes| wakes.iter().any(|w| w.key == "mid-2")),
             "the wake requeues for the idle edge: {model:?}"
+        );
+    }
+
+    /// bd-cwlp0 (live S8): a wake held for a busy seat rings exactly once
+    /// on the next idle edge. Mail arrives by watch while the pane sleeps
+    /// in foreground (working), ack + drain bounds pass while working
+    /// (cursor answers uncovered), then the pane idles — one Prompt, owed
+    /// at the idle edge, never stranded, never twice.
+    #[test]
+    fn a_wake_held_for_a_busy_pane_rings_once_on_the_idle_edge() {
+        fn fold(
+            model: &DoorbellModel,
+            msg: &DoorbellMsg,
+            prompts: &mut usize,
+        ) -> (DoorbellModel, Vec<DoorbellAction>) {
+            let (next, actions) = tick(model, msg);
+            *prompts += actions
+                .iter()
+                .filter(|a| matches!(a, DoorbellAction::Prompt { .. }))
+                .count();
+            (next, actions)
+        }
+        let (model, watch, t0) = events_door_watch_setup();
+        let mut prompts = 0usize;
+        // Foreground sleep: the pane is working when the mail lands.
+        let (model, _) = fold(
+            &model,
+            &DoorbellMsg::PlaneStatus {
+                pin: "BlueRidge".into(),
+                status: "working".into(),
+                now_us: t0 as u64,
+            },
+            &mut prompts,
+        );
+        let (model, _) = fold(
+            &model,
+            &DoorbellMsg::WatchNdjson {
+                line: watch.clone(),
+            },
+            &mut prompts,
+        );
+        // Ack bound passes while working; the sweep asks for a fresh read.
+        let past_ack = t0 as u64 + EVENTS_ACK_BOUND_US + 1;
+        let (model, _) = fold(
+            &model,
+            &DoorbellMsg::Sweep { now_us: past_ack },
+            &mut prompts,
+        );
+        // The uncovered answer lands while still working: no ring yet.
+        let (model, _) = fold(
+            &model,
+            &DoorbellMsg::ToronCursor {
+                pin: "BlueRidge".into(),
+                cursor_us: Some(t0 - 1),
+                cursor_ids: Vec::new(),
+                read_at_secs: past_ack / 1_000_000,
+            },
+            &mut prompts,
+        );
+        // Drain bound passes while working too.
+        let past_drain = past_ack + DRAIN_CURSOR_BOUND_US + 1;
+        let (model, _) = fold(
+            &model,
+            &DoorbellMsg::Sweep { now_us: past_drain },
+            &mut prompts,
+        );
+        let (model, _) = fold(
+            &model,
+            &DoorbellMsg::ToronCursor {
+                pin: "BlueRidge".into(),
+                cursor_us: Some(t0 - 1),
+                cursor_ids: Vec::new(),
+                read_at_secs: past_drain / 1_000_000,
+            },
+            &mut prompts,
+        );
+        assert_eq!(prompts, 0, "a working pane must not be rung yet");
+        // The sleep ends: idle edge, then sweeps and uncovered answers.
+        let idle_at = past_drain + 1_000_000;
+        let (model, _) = fold(
+            &model,
+            &DoorbellMsg::PlaneStatus {
+                pin: "BlueRidge".into(),
+                status: "idle".into(),
+                now_us: idle_at,
+            },
+            &mut prompts,
+        );
+        let (model, _) = fold(
+            &model,
+            &DoorbellMsg::ToronCursor {
+                pin: "BlueRidge".into(),
+                cursor_us: Some(t0 - 1),
+                cursor_ids: Vec::new(),
+                read_at_secs: idle_at / 1_000_000,
+            },
+            &mut prompts,
+        );
+        let (model, _) = fold(
+            &model,
+            &DoorbellMsg::Sweep {
+                now_us: idle_at + DRAIN_CURSOR_BOUND_US + 1,
+            },
+            &mut prompts,
+        );
+        let (_model, _) = fold(
+            &model,
+            &DoorbellMsg::ToronCursor {
+                pin: "BlueRidge".into(),
+                cursor_us: Some(t0 - 1),
+                cursor_ids: Vec::new(),
+                read_at_secs: (idle_at + DRAIN_CURSOR_BOUND_US + 1) / 1_000_000,
+            },
+            &mut prompts,
+        );
+        assert_eq!(
+            prompts, 1,
+            "the held wake must ring exactly once on the idle edge (got {prompts})"
         );
     }
 
@@ -6250,6 +6528,35 @@ mod tests {
         assert_eq!(hint, super::SYSTEM_NOTICE_HINT);
     }
 
+    // ---- bd-qcnuo: plugin delivery-log rung fact keyed by mail id ----
+
+    #[test]
+    fn plugin_delivered_marks_rung_by_mail_id_once() {
+        let mut model = events_model();
+        let msg = super::DoorbellMsg::PluginDelivered {
+            pin: "AmberProbe".into(),
+            mid: "m1".into(),
+        };
+        let (next, actions) = super::tick(&model, &msg);
+        model = next;
+        assert!(
+            actions.iter().any(|a| matches!(
+                a,
+                super::DoorbellAction::Audit { kind, .. } if kind == "plugin_delivered_rung"
+            )),
+            "first delivery fact audits: {actions:?}"
+        );
+        assert!(
+            super::rung_hit(&model.rung, "AmberProbe", "m1", None, Some("m1")),
+            "the mid is rung-marked"
+        );
+        let (_, actions) = super::tick(&model, &msg);
+        assert!(
+            actions.is_empty(),
+            "a repeat delivery fact is a no-op: {actions:?}"
+        );
+    }
+
     // ---- bd-l5vb2: one ring per mail across wake.sock + events ----
 
     fn events_model() -> super::DoorbellModel {
@@ -6458,6 +6765,96 @@ mod tests {
                 .count(),
             1,
             "unknown status must not strand the wake: {actions:?}"
+        );
+    }
+
+    /// bd-cwlp0 (live S8): an AckExpired Prompt the pane refuses must ring
+    /// again on the next idle edge. The refusal requeues the wake; the
+    /// rung record of the refused attempt must not suppress the drain.
+    #[test]
+    fn a_refused_ack_expired_prompt_rings_again_on_the_idle_edge() {
+        let (model, _watch, t0) = events_door_watch_setup();
+        let mut wake = QueuedWake::with_thread(
+            WakeKind::AtIdle,
+            "msg-s8",
+            None,
+            doorbell_line(EventClass::PlanePMail, "toron next"),
+            Some("evt-s8".into()),
+        );
+        wake.mid = Some("msg-s8".into());
+        wake.pin = "BlueRidge".into();
+        wake.created_us = Some(t0 - 31_000_000);
+        let mut model = model;
+        model
+            .queues
+            .entry("BlueRidge".into())
+            .or_default()
+            .push(wake.clone());
+        // Ack expiry prompts toward delivery (status unknown here: the
+        // setup model has no BlueRidge status... it starts idle; either
+        // way the expiry must prompt exactly once).
+        let (model, actions) = tick(
+            &model,
+            &DoorbellMsg::AckExpired(Box::new(AckExpiredMsg {
+                pin: "BlueRidge".into(),
+                key: "msg-s8".into(),
+                event_id: Some("evt-s8".into()),
+                mid: Some("msg-s8".into()),
+                line: wake.line.clone(),
+                created_us: Some(t0 - 31_000_000),
+                age_us: EVENTS_ACK_BOUND_US as i64 + 1,
+                clock_source: "created_us".into(),
+                reason: "cursor-answer-timeout".into(),
+                answered: false,
+                cursor_us: None,
+                cursor_ids: Vec::new(),
+                plugin_delivered: false,
+                has_pane: true,
+                thread: None,
+                kind: WakeKind::AtIdle,
+            })),
+        );
+        assert_eq!(
+            actions
+                .iter()
+                .filter(|a| matches!(a, DoorbellAction::Prompt { .. }))
+                .count(),
+            1,
+            "expiry prompts once: {actions:?}"
+        );
+        // The pane refuses the type (it was asleep in foreground): the
+        // wake requeues and the model records working.
+        let (model, _) = tick(
+            &model,
+            &DoorbellMsg::PromptRefused {
+                pin: "BlueRidge".into(),
+                line: wake.line.clone(),
+                event_id: Some("evt-s8".into()),
+            },
+        );
+        // The sleep ends: idle edge drains the requeued wake.
+        let (model, idle_actions) = tick(
+            &model,
+            &DoorbellMsg::PlaneStatus {
+                pin: "BlueRidge".into(),
+                status: "idle".into(),
+                now_us: (t0 as u64) + 120_000_000,
+            },
+        );
+        let (_model, answer_actions) = tick(
+            &model,
+            &DoorbellMsg::ToronCursor {
+                pin: "BlueRidge".into(),
+                cursor_us: Some(t0 - 32_000_000),
+                cursor_ids: Vec::new(),
+                read_at_secs: (t0 as u64 + 120_000_000) / 1_000_000,
+            },
+        );
+        let all: Vec<&DoorbellAction> = idle_actions.iter().chain(&answer_actions).collect();
+        assert!(
+            all.iter()
+                .any(|a| matches!(a, DoorbellAction::Prompt { .. })),
+            "a refused wake must ring on the idle edge, never strand: idle={idle_actions:?} answer={answer_actions:?}"
         );
     }
 

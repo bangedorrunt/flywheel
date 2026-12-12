@@ -728,6 +728,13 @@ pub enum Msg {
         #[serde(default)]
         mid: Option<String>,
     },
+    /// A plugin delivery-log rung fact (bd-qcnuo): mail id delivered to
+    /// this pin by the plugin, keyed by mail id whether or not the
+    /// unread fetch still shows it.
+    PluginDelivered {
+        pin: String,
+        mid: String,
+    },
     /// The events source lost track: one digest wake, never a prompt storm.
     EventsGap {
         pin: String,
@@ -2054,6 +2061,17 @@ pub fn tick(model: &WorkspaceModel, msg: &Msg) -> (WorkspaceModel, Vec<Cmd>) {
                     event_id: event_id.clone(),
                     pin: pin.clone(),
                     line: line.clone(),
+                    mid: mid.clone(),
+                },
+            );
+            next.doorbell = dm;
+            cmds.extend(c);
+        }
+        Msg::PluginDelivered { pin, mid } => {
+            let (dm, c) = doorbell_slice(
+                &model.doorbell,
+                crate::doorbell_tick::DoorbellMsg::PluginDelivered {
+                    pin: pin.clone(),
                     mid: mid.clone(),
                 },
             );

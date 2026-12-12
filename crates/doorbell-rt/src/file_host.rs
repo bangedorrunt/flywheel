@@ -1750,6 +1750,17 @@ impl Host for FileHost {
             });
         }
         let core_effects = match msg {
+            BrainMsg::PluginDelivered { pin, mid } => {
+                let (next, actions) = doorbell_core::tick(
+                    &self.reducer.model,
+                    &doorbell_core::DoorbellMsg::PluginDelivered {
+                        pin: pin.clone(),
+                        mid: mid.clone(),
+                    },
+                );
+                self.reducer.model = next;
+                self.normalize(actions)
+            }
             BrainMsg::Watch(line) => {
                 let (next, actions) = doorbell_core::tick(
                     &self.reducer.model,
