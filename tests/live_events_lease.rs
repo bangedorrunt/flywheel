@@ -800,7 +800,7 @@ fn lease_renews_frees_on_commit_and_holds_dirty_on_death() {
     let workspace_b = workspace_for_pane(&status_doc, &pane_b)
         .unwrap_or_else(|| panic!("no workspace for pane {pane_b}"));
     let closed = run_ok(
-        Command::new("rex").args(["block", "close", "-s", &workspace_b, "-b", &pane_b]),
+        Command::new("rex").args(["block", "close", "-s", &workspace_b, &pane_b]),
         "rex block close seat B",
     );
     let _ = closed;
