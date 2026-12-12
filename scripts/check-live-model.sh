@@ -87,7 +87,7 @@ except Exception:
 ')"
   fi
   if [ "$got" != "$WANT_PROVIDER/$WANT_MODEL" ]; then
-    fail "seat $pin runs '${got:-unknown}', want '$EXPECTED'"
+    fail "seat $pin runs '${got:-unknown}', want '$EXPECTED' (pinned model unavailable or rate-limited, or not applied at spawn)"
   fi
   echo "check-live-model: $pin runs $EXPECTED"
 done

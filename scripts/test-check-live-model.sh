@@ -69,6 +69,7 @@ if out="$("$CHECK" "$TMP/state/flywheel" 'opencode-go/muse-spark-1.3-contributor
   fail "a free-model seat must fail"
 fi
 echo "$out" | grep -q "model not applied" || fail "the failure must name the cause: $out"
+echo "$out" | grep -q "rate-limited" || fail "the failure must name the likely cause: $out"
 echo "$out" | grep -q "FreeCrew" || fail "the failure must name the seat: $out"
 pass "a free-model seat fails loud with the cause"
 
