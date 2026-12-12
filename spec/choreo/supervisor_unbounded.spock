@@ -1,0 +1,78 @@
+// Supervisor projection clause, unbounded form (bd-82tyn.8, port of
+// lean/Choreo/Sound.lean supervisor_is_not_yet: `project .supervisor r s
+// = .notYet` by rfl, for all roles and all Nat states).
+//
+// Only the supervisor clause is ported here: `project` matches topology
+// first and returns notYet without touching `collect`, so the clause is
+// definitional for every state Int. The recursive collect-based arms
+// for swarm/loop/open live in projection.spock (bounded check; prove
+// rejects recursive functions). This file's non-supervisor arm is
+// unreachable under the theorem's hypothesis and intentionally empty.
+
+type Role;
+
+type Topology;
+
+type Verb;
+
+type Proj =
+    | NotYetP
+    | VerbsP(Set<Verb>)
+
+const TOP_SUPERVISOR: Topology;
+const U_TOP: Topology;
+const U_ROLE: Role;
+const U_S: Int;
+
+fn project(t: Topology, r: Role, s: Int) -> Proj {
+    if t == TOP_SUPERVISOR {
+        NotYetP
+    } else {
+        // Unreachable under the supervisor hypothesis; the real arms are
+        // collect-based in projection.spock.
+        VerbsP({})
+    }
+}
+
+struct State {
+    top: Topology,
+    role: Role,
+    s: Int,
+}
+
+impl State {
+    action init() -> State {
+        State { top: U_TOP, role: U_ROLE, s: U_S }
+    }
+
+    action next(self) -> State {
+        any { Self { ..self } }
+    }
+
+    fn supervisor_is_not_yet(self) -> Bool {
+        self.top != TOP_SUPERVISOR || project(self.top, self.role, self.s) == NotYetP
+    }
+}
+
+model fixed {
+    type Role = {CaptainR, SupervisorR, CrewR, PeerR, LoopSelfR, VerifierR};
+    type Topology = {SwarmT, SupervisorT, LoopT, OpenT};
+    type Verb = {
+        TaskV,
+        ApprovalV,
+        ProgressV,
+        DoneV,
+        RejectV,
+        VerdictV,
+        TickV,
+        NotifyV,
+        NotReadyV,
+        RequestV,
+        ReplyV
+    };
+    const TOP_SUPERVISOR = SupervisorT;
+    init = State::init;
+    next = State::next;
+    invariants = [State::supervisor_is_not_yet];
+    deadlock = false;
+}

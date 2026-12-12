@@ -1,0 +1,331 @@
+// Choreography projection soundness (bd-82tyn.8, port of
+// toron lean/Choreo/Sound.lean P7; the topologies are flywheel's swarm
+// classify universe, so this spec lives in flywheel).
+//
+// Rust correspondence (toron): toron_core::topology::{project, collect}
+// is the implementation; lean/Choreo/*.lean is the reference. `project`
+// against a literal table on the finite cell universe: state 0 and
+// state 1..branchCount+1 for swarm (bound 5), loop (6), open (4);
+// supervisor has no branches and is `notYet` at every state.
+//
+// Representation: lean verb lists are sets here (`sortUniq` results
+// compared as sets); expectedProj is the literal table from Sound.lean.
+// Theorem map (lean/Choreo/Sound.lean):
+//   cells_same -> invariant cells_same (over allCells: s <= bound(t))
+//   cell_eq -> same invariant, read per cell
+//   projection_sound -> invariant projection_sound
+//   supervisor_is_not_yet -> invariant supervisor_is_not_yet (+ prove model)
+//   allCells_count -> invariant all_cells_count (6 roles * sum of bounds+1)
+
+type Role;
+
+type Topology;
+
+type Verb;
+
+type Global =
+    | Send(Role, Role, Verb)
+    | Par(Seq<Global>)
+    | Choice(Seq<Global>)
+    | LoopG(Global)
+    | EmptyG
+
+type Proj =
+    | NotYetP
+    | VerbsP(Set<Verb>)
+
+const G_SWARM: Global;
+const G_LOOP: Global;
+const G_OPEN: Global;
+const TOP_SWARM: Topology;
+const TOP_SUPERVISOR: Topology;
+const TOP_LOOP: Topology;
+const TOP_OPEN: Topology;
+const ROLES_N: Int = 6;
+
+fn collect(g: Global, role: Role, state: Option<Int>) -> Set<Verb> {
+    match g {
+        Send(fr, _, v) => if fr == role && (state == None || state == Some(0)) {
+            ({v})
+        } else {
+            ({})
+        },
+        Par(arms) => collect_at(arms, role, state),
+        Choice(arms) => collect_at(arms, role, state),
+        LoopG(body) => collect(body, role, state),
+        EmptyG => ({}),
+    }
+}
+
+fn collect_at(arms: Seq<Global>, role: Role, state: Option<Int>) -> Set<Verb> {
+    match state {
+        Some(n) => if n <= 0 { collect_seq(arms, role) } else { collect_pick(arms, role, n) },
+        None => collect_seq(arms, role),
+    }
+}
+
+fn collect_seq(arms: Seq<Global>, role: Role) -> Set<Verb> {
+    if arms.len() == 0 {
+        {}
+    } else {
+        collect(arms[0], role, Some(0)) | collect_seq(arms.tail(), role)
+    }
+}
+
+fn collect_pick(arms: Seq<Global>, role: Role, n: Int) -> Set<Verb> {
+    if arms.len() == 0 {
+        {}
+    } else if n == 1 {
+        collect(arms[0], role, Some(0))
+    } else {
+        collect_pick(arms.tail(), role, n - 1)
+    }
+}
+
+fn project(t: Topology, r: Role, s: Int) -> Proj {
+    if t == TOP_SUPERVISOR {
+        NotYetP
+    } else if t == TOP_SWARM {
+        VerbsP(collect(G_SWARM, r, Some(s)))
+    } else if t == TOP_LOOP {
+        VerbsP(collect(G_LOOP, r, Some(s)))
+    } else {
+        VerbsP(collect(G_OPEN, r, Some(s)))
+    }
+}
+
+fn bound(t: Topology) -> Int {
+    if t == TOP_SWARM { 5 } else if t == TOP_LOOP { 6 } else if t == TOP_OPEN { 4 } else { 1 }
+}
+
+fn expected_proj(t: Topology, r: Role, s: Int) -> Proj {
+    if t == TOP_SUPERVISOR { NotYetP } else { VerbsP(expected_verbs(t, r, s)) }
+}
+
+fn expected_verbs(t: Topology, r: Role, s: Int) -> Set<Verb> {
+    if t == TOP_SWARM && r == ROLE_CAPTAIN {
+        swarm_captain_verbs(s)
+    } else if t == TOP_SWARM && r == ROLE_CREW {
+        swarm_crew_verbs(s)
+    } else if t == TOP_SWARM && r == ROLE_VERIFIER {
+        swarm_verifier_verbs(s)
+    } else if t == TOP_LOOP && r == ROLE_LOOPSELF {
+        loop_self_verbs(s)
+    } else if t == TOP_LOOP && r == ROLE_CREW {
+        loop_crew_verbs(s)
+    } else if t == TOP_OPEN && r == ROLE_PEER {
+        open_peer_verbs(s)
+    } else {
+        {}
+    }
+}
+
+const ROLE_CAPTAIN: Role;
+const ROLE_CREW: Role;
+const ROLE_VERIFIER: Role;
+const ROLE_LOOPSELF: Role;
+const ROLE_PEER: Role;
+
+fn swarm_captain_verbs(s: Int) -> Set<Verb> {
+    if s == 0 {
+        {VERB_APPROVAL, VERB_TASK}
+    } else if s == 1 {
+        {VERB_TASK}
+    } else if s == 4 {
+        {VERB_APPROVAL}
+    } else {
+        {}
+    }
+}
+
+fn swarm_crew_verbs(s: Int) -> Set<Verb> {
+    if s == 0 || s == 2 { {VERB_DONE, VERB_PROGRESS, VERB_REJECT} } else { {} }
+}
+
+fn swarm_verifier_verbs(s: Int) -> Set<Verb> {
+    if s == 0 || s == 3 { {VERB_VERDICT} } else { {} }
+}
+
+fn loop_self_verbs(s: Int) -> Set<Verb> {
+    if s == 0 {
+        {VERB_NOT_READY, VERB_NOTIFY, VERB_TASK, VERB_TICK}
+    } else if s == 1 {
+        {VERB_TICK}
+    } else if s == 2 {
+        {VERB_TASK}
+    } else if s == 4 {
+        {VERB_NOTIFY}
+    } else if s == 5 {
+        {VERB_NOT_READY}
+    } else {
+        {}
+    }
+}
+
+fn loop_crew_verbs(s: Int) -> Set<Verb> {
+    if s == 0 || s == 3 { {VERB_DONE} } else { {} }
+}
+
+fn open_peer_verbs(s: Int) -> Set<Verb> {
+    if s == 0 {
+        {VERB_NOTIFY, VERB_REPLY, VERB_REQUEST}
+    } else if s == 1 {
+        {VERB_REQUEST}
+    } else if s == 2 {
+        {VERB_REPLY}
+    } else if s == 3 {
+        {VERB_NOTIFY}
+    } else {
+        {}
+    }
+}
+
+const VERB_TASK: Verb;
+const VERB_APPROVAL: Verb;
+const VERB_PROGRESS: Verb;
+const VERB_DONE: Verb;
+const VERB_REJECT: Verb;
+const VERB_VERDICT: Verb;
+const VERB_TICK: Verb;
+const VERB_NOTIFY: Verb;
+const VERB_NOT_READY: Verb;
+const VERB_REQUEST: Verb;
+const VERB_REPLY: Verb;
+
+fn verbs_of(p: Proj) -> Set<Verb> {
+    match p {
+        VerbsP(vs) => vs,
+        NotYetP => ({}),
+    }
+}
+
+fn send_ok(t: Topology, r: Role, s: Int, c: Verb) -> Bool {
+    c in verbs_of(project(t, r, s))
+}
+
+struct State {
+    top: Topology,
+    role: Role,
+    s: 0..=6,
+}
+
+impl State {
+    fn in_cells(self) -> Bool {
+        self.s <= bound(self.top)
+    }
+
+    fn cells_same(self) -> Bool {
+        !self.in_cells()
+        || project(self.top, self.role, self.s) == expected_proj(self.top, self.role, self.s)
+    }
+
+    fn projection_sound(self) -> Bool {
+        !self.in_cells()
+        || all c: Verb {
+            send_ok(self.top, self.role, self.s, c) == (
+                c in verbs_of(expected_proj(self.top, self.role, self.s))
+            )
+        }
+    }
+
+    fn supervisor_is_not_yet(self) -> Bool {
+        self.top != TOP_SUPERVISOR || project(self.top, self.role, self.s) == NotYetP
+    }
+
+    fn all_cells_count(self) -> Bool {
+        ROLES_N * (
+            bound(TOP_SWARM) + bound(TOP_SUPERVISOR) + bound(TOP_LOOP) + bound(TOP_OPEN) + 4
+        ) == 120
+    }
+
+    action init() -> State {
+        State { top: TOP_SWARM, role: ROLE_CAPTAIN, s: 0 }
+    }
+
+    action set_cell(self, t: Topology, r: Role, s: 0..=6) -> State {
+        Self { top: t, role: r, s: s }
+    }
+
+    action next(self) -> State {
+        any t: Topology,
+        r: Role,
+        s: 0..=6 {
+            self.set_cell(t, r, s)
+        }
+    }
+}
+
+model fixed {
+    type Role = {CaptainR, SupervisorR, CrewR, PeerR, LoopSelfR, VerifierR};
+    type Topology = {SwarmT, SupervisorT, LoopT, OpenT};
+    type Verb = {
+        TaskV,
+        ApprovalV,
+        ProgressV,
+        DoneV,
+        RejectV,
+        VerdictV,
+        TickV,
+        NotifyV,
+        NotReadyV,
+        RequestV,
+        ReplyV
+    };
+    const G_SWARM = Par(
+        [
+            Send(CaptainR, CrewR, TaskV),
+            Choice(
+                [
+                    Send(CrewR, CaptainR, ProgressV),
+                    Send(CrewR, CaptainR, DoneV),
+                    Send(CrewR, CaptainR, RejectV),
+                ]
+            ),
+            Send(VerifierR, CaptainR, VerdictV),
+            Send(CaptainR, CaptainR, ApprovalV),
+        ]
+    );
+    const G_LOOP = LoopG(
+        Par(
+            [
+                Send(LoopSelfR, LoopSelfR, TickV),
+                Send(LoopSelfR, CrewR, TaskV),
+                Send(CrewR, LoopSelfR, DoneV),
+                Send(LoopSelfR, CaptainR, NotifyV),
+                Send(LoopSelfR, CaptainR, NotReadyV),
+            ]
+        )
+    );
+    const G_OPEN = Par(
+        [Send(PeerR, PeerR, RequestV), Send(PeerR, PeerR, ReplyV), Send(PeerR, PeerR, NotifyV),]
+    );
+    const TOP_SWARM = SwarmT;
+    const TOP_SUPERVISOR = SupervisorT;
+    const TOP_LOOP = LoopT;
+    const TOP_OPEN = OpenT;
+    const ROLE_CAPTAIN = CaptainR;
+    const ROLE_CREW = CrewR;
+    const ROLE_VERIFIER = VerifierR;
+    const ROLE_LOOPSELF = LoopSelfR;
+    const ROLE_PEER = PeerR;
+    const VERB_TASK = TaskV;
+    const VERB_APPROVAL = ApprovalV;
+    const VERB_PROGRESS = ProgressV;
+    const VERB_DONE = DoneV;
+    const VERB_REJECT = RejectV;
+    const VERB_VERDICT = VerdictV;
+    const VERB_TICK = TickV;
+    const VERB_NOTIFY = NotifyV;
+    const VERB_NOT_READY = NotReadyV;
+    const VERB_REQUEST = RequestV;
+    const VERB_REPLY = ReplyV;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::cells_same,
+        State::projection_sound,
+        State::supervisor_is_not_yet,
+        State::all_cells_count,
+    ];
+    deadlock = false;
+}
