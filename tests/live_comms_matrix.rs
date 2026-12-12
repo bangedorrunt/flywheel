@@ -1800,14 +1800,43 @@ fn s3_crew_to_crew_mail(world: &MatrixWorld) -> Option<S3Delivery> {
     })
 }
 
-/// Resume a paused client on every exit path, including a panic.
-struct Paused(u64);
+/// Every pid that can deliver for this seat (bd-leli6): the delivery
+/// receipt pid (the plugin host at receipt time), the load marker's pid
+/// (the opencode server that runs the plugin now), and the marker's ppid
+/// (the TUI, parent of the server in its OWN process group). Live layout
+/// on this host: `opencode --standalone` (TUI) -> child `opencode serve
+/// --stdio` in a separate process group; the marker is written by the
+/// server (`pid`, `ppid` fields). Stopping only the receipt pid left a
+/// delivered mail2 in the log (gate c9b42514, S3-kill): the pause set
+/// above covers a stale receipt, a restarted server, and the TUI side.
+fn delivery_pids(receipt_pid: u64, marker_json: &str) -> Vec<u64> {
+    let mut pids: Vec<u64> = Vec::new();
+    let mut push = |p: u64| {
+        if p > 0 && !pids.contains(&p) {
+            pids.push(p);
+        }
+    };
+    push(receipt_pid);
+    if let Ok(marker) = serde_json::from_str::<serde_json::Value>(marker_json) {
+        for key in ["pid", "ppid"] {
+            if let Some(p) = marker.get(key).and_then(serde_json::Value::as_u64) {
+                push(p);
+            }
+        }
+    }
+    pids
+}
+
+/// Resume paused delivery processes on every exit path, including a panic.
+struct Paused(Vec<u64>);
 
 impl Drop for Paused {
     fn drop(&mut self) {
-        let _ = Command::new("kill")
-            .args(["-CONT", &self.0.to_string()])
-            .status();
+        for pid in &self.0 {
+            let _ = Command::new("kill")
+                .args(["-CONT", &pid.to_string()])
+                .status();
+        }
     }
 }
 
@@ -1824,17 +1853,30 @@ fn s3_kill_leg(world: &MatrixWorld, delivery: Option<&S3Delivery>) {
         return;
     };
     let start = delivery.start;
-    // Pause the seat instead of killing it: the load-marker pid is the
-    // opencode process (the plugin runs in-process), so SIGKILL takes the pane
-    // and the fallback has nothing to ring. A stopped seat cannot deliver the
-    // mail; its pane stays live for the doorbell to ring. The guard resumes it
-    // on every exit path.
-    let status = Command::new("kill")
-        .args(["-STOP", &pid.to_string()])
-        .status()
-        .expect("pause the plugin client");
-    assert!(status.success(), "S3: kill -STOP {pid} failed");
-    let _paused = Paused(pid);
+    // Pause the seat instead of killing it: SIGKILL takes the pane and the
+    // fallback has nothing to ring. A stopped seat cannot deliver the
+    // mail; its pane stays live for the doorbell to ring. The guard
+    // resumes it on every exit path. Stop EVERY pid that can deliver
+    // (bd-leli6): the receipt pid alone did not stop delivery — the
+    // plugin host is the opencode server child in its own process group,
+    // with the TUI as its parent, and the receipt can be stale.
+    let seat_dir = env
+        .state_dir
+        .join("mcp-events")
+        .join(sanitize_seg(&env.project))
+        .join(sanitize_seg(&world.crew_b_pin));
+    let marker_json =
+        std::fs::read_to_string(seat_dir.join("state/load-marker.json")).unwrap_or_default();
+    let pids = delivery_pids(pid, &marker_json);
+    assert!(!pids.is_empty(), "S3: no delivery pids to pause");
+    for p in &pids {
+        let status = Command::new("kill")
+            .args(["-STOP", &p.to_string()])
+            .status()
+            .expect("pause the plugin client");
+        assert!(status.success(), "S3: kill -STOP {p} failed");
+    }
+    let _paused = Paused(pids.clone());
 
     let marker2 = format!("{}-2", delivery.marker);
     run_ok(
@@ -1854,6 +1896,33 @@ fn s3_kill_leg(world: &MatrixWorld, delivery: Option<&S3Delivery>) {
         ]),
         "flywheel mail send crew A -> crew B after pause",
     );
+    // bd-leli6: prove the pause bit before judging the doorbell. If the
+    // plugin still delivered mail2, the leg's premise is broken, not the
+    // doorbell (which rightly stays silent for a delivered mail).
+    let log = crew_delivery_log(env, &world.crew_b_pin);
+    let grace = Instant::now() + Duration::from_secs(15);
+    let mut mail2_id: Option<String> = None;
+    loop {
+        if mail2_id.is_none() {
+            mail2_id = mail_event_id(env, &world.crew_b_pin, &marker2);
+        }
+        if let Some(id) = &mail2_id
+            && read_event_ids(&log).iter().any(|seen| seen == id)
+        {
+            panic!(
+                "S3: pause did not stop delivery: mail2 {id} is in the delivery log despite STOP {pids:?}"
+            );
+        }
+        if Instant::now() >= grace {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    assert!(
+        mail2_id.is_some(),
+        "S3: mail2 id never appeared in the inbox after send"
+    );
+
     let deadline = Instant::now() + Duration::from_micros(EVENTS_ACK_BOUND_US) + SWEEP_MARGIN;
     loop {
         let rings = slice_rings_for_pin(
@@ -2891,6 +2960,22 @@ mod matrix_unit_tests {
 
     const RING_ROW: &str = r#"{"actions":[{"Audit":{"detail":{"id":"evt-1"},"kind":"deferred_ack_expired"}},{"Prompt":{"line":"[wake] hello","pin":"GrayBluff"}}],"executed":{"stage":"sweep"},"msg":{"rt_kind":"Sweep"}}"#;
     const OTHER_ROW: &str = r#"{"actions":[{"Prompt":{"line":"[wake] hello","pin":"OtherPin"}}],"executed":{"stage":"sweep"},"msg":{"rt_kind":"Sweep"}}"#;
+
+    /// bd-leli6: the pause set is receipt pid + marker pid (the opencode
+    /// server that runs the plugin) + marker ppid (the TUI, its own
+    /// process group). Stopping only the receipt pid left delivery alive.
+    #[test]
+    fn delivery_pids_cover_receipt_marker_and_parent() {
+        let marker = r#"{"pid":38957,"ppid":38954}"#;
+        assert_eq!(super::delivery_pids(38957, marker), vec![38957, 38954]);
+        assert_eq!(
+            super::delivery_pids(1111, marker),
+            vec![1111, 38957, 38954],
+            "a stale receipt pid must not drop the live marker pids"
+        );
+        assert_eq!(super::delivery_pids(38957, "not json"), vec![38957]);
+        assert_eq!(super::delivery_pids(0, marker), vec![38957, 38954]);
+    }
 
     /// bd-llwf3: only the exact gate value requires every check.
     #[test]
