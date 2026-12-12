@@ -20,6 +20,11 @@ bash scripts/verify-clippy.sh
 flywheel commit <paths> -m <msg> [--repo <dir>] [--allow-empty] [--keep-lease]
 bash scripts/fence.sh --sha <sha>         # -Dwarnings build, no-run, clippy on clean export
 bash scripts/fence.sh --paths a.rs,b.rs --test cmd::spawn::
+
+# specs and model tests
+spock spec/                                # every spec model against its expect
+mbx +nightly-aarch64-apple-darwin build -p doorbell-tear
+tear test --host target/debug/doorbell-tear --runs 2000 --seed 7
 ```
 
 `test --exclude-ignored` is invalid. Live tests (`tests/live_*.rs`) need a
@@ -96,6 +101,31 @@ Reducer tests feed one message log and assert model plus cmds; interpreter
 tests fake the clock and services; success, typed failure, defect and interrupt
 stay distinct; retry keeps the same effect key; terminal states emit no further
 cmds. Prove each test can fail: show it red on the unfixed code.
+
+## Specs and model tests (spock + tear)
+
+- **spock checks the design.** Specs live in `spec/**/*.spock`. Each has a
+  `model fixed` (`expect = ok`) and one bug model per known failure
+  (`..fixed` plus `expect = invariant(...)`). Run `spock spec/` whenever a
+  protocol, state machine or its code changes; change the spec, its trace
+  check and the code in one commit. Never weaken an invariant or drop a bug
+  model to make a check pass.
+- **tear checks the code.** A model test drives the real code with seeded
+  action sequences and shrinks a failure to a replay token:
+  `crates/doorbell-tear` (doorbell reducer),
+  `../mcp-events/packages/core/test/tear/` (state store). Build a Rust host
+  with mbx, then `tear test --host <bin>`; never `tear test Cargo.toml`
+  (it runs plain cargo).
+- Every model test plants a bug: `--plant-bug` must fail, `--fixed` must
+  pass. A bug the code still has is a `known_bug` naming its bead, never a
+  dropped assertion.
+- A failure a model finds: file a bead with the replay token, turn the replay
+  into a red test, fix the cause, rerun the model on several seeds.
+- For a state machine, add a tear action or assertion before adding example
+  tests; keep unit tests for parsing and pure helpers.
+- Crews run the specs and models their change touches; the captain runs all
+  of them in clean-proof. bd-82tyn moves the TLA+ models to `spec/`; until
+  it lands, `scripts/verify-formal.sh` still runs.
 
 ## Details
 
