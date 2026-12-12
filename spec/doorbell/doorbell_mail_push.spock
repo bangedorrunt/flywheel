@@ -1,0 +1,136 @@
+// Mail-delivered push and inbox poll are two producers of one wake
+// (bd-0uzrq.18). Rust correspondence (flywheel):
+//   watch push -> Prompt/audit           crates/doorbell-core  tick(WatchNdjson)
+//   inbox poll -> Prompt/audit           crates/doorbell-core  tick(InboxRows)
+//   rung dedup by message identity       crates/doorbell-core  route_or_queue
+// (a) the same message delivered by push and poll, in either order, rings once.
+// (b) a second message on the same thread is a distinct wake and must be
+//     accounted/rung, never swallowed by thread-keyed rung dedup.
+
+type Msg;
+
+// 0 = none (rung identity is the message id);
+// 1 = rung-by-thread (identity collapses to thread; a second same-thread
+// message is misread as already rung and dropped).
+const BUG: Int;
+
+struct State {
+    arrived: Set<Msg>,
+    queued: Set<Msg>,
+    rung: Set<Msg>,
+    audited: Set<Msg>,
+    idle: Bool,
+    rings: Map<Msg, Int>,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            arrived: {},
+            queued: {},
+            rung: {},
+            audited: {},
+            idle: true,
+            rings: {m -> 0 for m: Msg},
+        }
+    }
+
+    fn seen_by_rung(self, m: Msg) -> Bool {
+        if BUG == 1 { self.rung.len() > 0 } else { m in self.rung }
+    }
+
+    // One delivery of message m (push or poll). The same message may be
+    // delivered again by the other producer in either order.
+    action deliver(self, m: Msg) -> State {
+        if self.seen_by_rung(m) {
+            if BUG == 1 && !(m in self.rung) {
+                Self {
+                    ..self,
+                    arrived: self.arrived | {m},
+                }
+            } else {
+                Self {
+                    ..self,
+                    arrived: self.arrived | {m},
+                    audited: self.audited | {m},
+                }
+            }
+        } else if self.idle {
+            Self {
+                ..self,
+                arrived: self.arrived | {m},
+                rung: self.rung | {m},
+                rings: self.rings.update(m, self.rings[m] + 1),
+            }
+        } else {
+            Self {
+                ..self,
+                arrived: self.arrived | {m},
+                queued: self.queued | {m},
+            }
+        }
+    }
+
+    action become_busy(self) -> State {
+        require self.idle;
+        Self {
+            ..self,
+            idle: false,
+        }
+    }
+
+    action drain(self) -> State {
+        require !self.idle;
+        Self {
+            ..self,
+            idle: true,
+            rung: self.rung | self.queued,
+            rings:
+                {m -> if m in self.queued { self.rings[m] + 1 } else { self.rings[m] } for m: Msg},
+            queued: {},
+        }
+    }
+
+    action next(self) -> State {
+        any m: Msg { self.deliver(m), self.become_busy(), self.drain() }
+    }
+
+    fn type_ok(self) -> Bool {
+        all m: Msg {
+            self.rings[m] >= 0
+        }
+    }
+
+    fn at_most_once_rung(self) -> Bool {
+        all m: Msg {
+            self.rings[m] <= 1
+        }
+    }
+
+    fn every_wake_accounted(self) -> Bool {
+        all m in self.arrived {
+            m in self.rung || m in self.audited || m in self.queued
+        }
+    }
+}
+
+model fixed {
+    type Msg = {m1, m2};
+    const BUG = 0;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::type_ok,
+        State::at_most_once_rung,
+        State::every_wake_accounted,
+    ];
+    symmetry = [Msg];
+    deadlock = false;
+}
+
+// Negative fixture: rung identity collapses to thread.
+model bug_thread_rung {
+    ..fixed;
+    const BUG = 1;
+    expect = invariant(State::every_wake_accounted);
+}

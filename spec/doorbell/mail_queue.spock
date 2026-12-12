@@ -1,0 +1,168 @@
+// One send across a toron daemon outage (bd-ys3jp).
+// Rust correspondence:
+//   durable queue, corr dedupe    toron-core/src/queued_send.rs
+//   queue stamp + outage status   toron-cli/src/main.rs (run_robot)
+//   flush under same corr         toron-cli/src/robot.rs (flush_queued_sends)
+//   pure lifecycle                flywheel/src/elm/mail_queue_phasechart.rs
+// Boundary: the transport. The model is about ONE accepted send surviving an
+// outage: it is journaled before the attempt, retried under the SAME corr,
+// and delivered at most once.
+
+type Phase =
+    | Idle
+    | Queued
+    | Flushing
+    | Delivered
+
+type CorrVal =
+    | Orig
+    | Other
+
+// 0 = none; 1 = double (a retry delivers the same mail twice);
+// 2 = memory-only (a restart forgets the queue);
+// 3 = recorr (a retry mints a fresh corr).
+const BUG: Int;
+
+struct State {
+    phase: Phase,
+    queued: Bool,
+    delivered: Int,
+    corr: CorrVal,
+    attempts: Int,
+}
+
+impl State {
+    action init() -> State {
+        State { phase: Idle, queued: false, delivered: 0, corr: Orig, attempts: 0 }
+    }
+
+    action send(self) -> State {
+        require self.phase == Idle;
+        Self {
+            ..self,
+            phase: Queued,
+            queued: true,
+        }
+    }
+
+    action down(self) -> State {
+        require self.phase == Queued || self.phase == Flushing;
+        Self {
+            ..self,
+            phase: Queued,
+            queued: true,
+        }
+    }
+
+    action up(self) -> State {
+        require self.phase == Queued;
+        require self.attempts < 2;
+        Self {
+            ..self,
+            phase: Flushing,
+            attempts: self.attempts + 1,
+        }
+    }
+
+    action flush(self) -> State {
+        require self.phase == Flushing;
+        Self {
+            ..self,
+            phase: Delivered,
+            delivered: self.delivered + 1,
+            queued: false,
+        }
+    }
+
+    // Negative: a queued row is dropped without delivery.
+    action lose(self) -> State {
+        require BUG == 2;
+        require self.queued;
+        Self {
+            ..self,
+            queued: false,
+        }
+    }
+
+    // Negative: a retry re-mints the corr.
+    action recorr(self) -> State {
+        require BUG == 3;
+        require self.phase == Flushing;
+        Self {
+            ..self,
+            corr: Other,
+        }
+    }
+
+    // Negative: the same send is delivered a second time.
+    action double_deliver(self) -> State {
+        require BUG == 1;
+        require self.phase == Delivered;
+        Self {
+            ..self,
+            delivered: self.delivered + 1,
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            self.send(),
+            self.down(),
+            self.up(),
+            self.flush(),
+            self.lose(),
+            self.recorr(),
+            self.double_deliver(),
+        }
+    }
+
+    fn type_ok(self) -> Bool {
+        self.delivered >= 0 && self.delivered <= 2 && self.attempts >= 0 && self.attempts <= 2
+    }
+
+    fn exactly_once(self) -> Bool {
+        self.delivered <= 1
+    }
+
+    fn no_lost_send(self) -> Bool {
+        self.queued || self.delivered > 0 || self.phase == Idle
+    }
+
+    fn same_corr(self) -> Bool {
+        self.corr == Orig
+    }
+}
+
+model fixed {
+    const BUG = 0;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::type_ok,
+        State::exactly_once,
+        State::no_lost_send,
+        State::same_corr,
+    ];
+    deadlock = false;
+}
+
+// Negative fixture: a retry delivers the same mail twice.
+model bug_double {
+    ..fixed;
+    const BUG = 1;
+    expect = invariant(State::exactly_once);
+}
+
+// Negative fixture: a restart forgets the queue.
+model bug_memory_only {
+    ..fixed;
+    const BUG = 2;
+    expect = invariant(State::no_lost_send);
+}
+
+// Negative fixture: a retry mints a fresh corr.
+model bug_recorr {
+    ..fixed;
+    const BUG = 3;
+    expect = invariant(State::same_corr);
+}
