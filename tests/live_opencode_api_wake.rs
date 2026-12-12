@@ -360,9 +360,13 @@ fn live_mail_to_standalone_opencode_seat_lands_via_events_without_typing() {
     );
 
     // The box still holds exactly the operator text — nothing appended.
+    // The capture line carries the box border (`  ┃  OT-7b0f`): strip
+    // leading whitespace and border chars, then compare exact.
     let settled = rex_out(&["capture", "-s", &session_id, "-b", &block]);
     assert!(
-        settled.lines().any(|line| line.trim() == operator_text),
+        settled.lines().any(|line| {
+            line.trim_start_matches([' ', '\t', '┃', '│']).trim_end() == operator_text
+        }),
         "the box no longer holds exactly the operator text: {settled}"
     );
 }
