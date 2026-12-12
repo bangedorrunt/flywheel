@@ -2142,12 +2142,10 @@ impl RtHost {
         };
         let has_pane = pending.has_pane;
         let state_dir = self.state_dir.clone();
-        // Plugin deliveries never advance the toron pull cursor, and no
-        // shared id joins the plugin's delivery log to this wake. Match
-        // log rows to wakes greedily by time instead: one row settles at
-        // most one wake, at or after that wake's creation (2s skew for
-        // the deferral stamp landing after the plugin's row).
-        let mut delivery_rows = Self::plugin_delivery_times(&state_dir, &self.project, pin);
+        // Plugin deliveries never advance the toron pull cursor. The
+        // plugin logs the mail id it delivered and claims its rung
+        // marker; either settles the matching wake and no other.
+        let delivery_mail_ids = Self::plugin_delivery_mail_ids(&state_dir, &self.project, pin);
         let mut out = Vec::new();
         for parked in pending.wakes {
             let wake = parked.wake;
@@ -2178,17 +2176,8 @@ impl RtHost {
             let claimed = identities
                 .iter()
                 .any(|wanted| !wanted.is_empty() && crate::wake_rung::is_rung(&state_dir, wanted));
-            let logged = wake.created_us.is_some_and(|created| {
-                match delivery_rows
-                    .iter()
-                    .position(|ts| *ts >= created.saturating_sub(2_000_000))
-                {
-                    Some(idx) => {
-                        delivery_rows.remove(idx);
-                        true
-                    }
-                    None => false,
-                }
+            let logged = identities.iter().any(|wanted| {
+                !wanted.is_empty() && delivery_mail_ids.iter().any(|mail_id| mail_id == wanted)
             });
             if claimed || logged {
                 self.mark_wake_expired(pin, &wake);
@@ -2214,10 +2203,14 @@ impl RtHost {
         out
     }
 
-    /// Delivery-log timestamps (us) for one pin's plugin, oldest first.
-    /// The log lives beside the seat state the spawn edge named; no file
-    /// (no delivery-log env on this seat) reads as no deliveries.
-    fn plugin_delivery_times(state_dir: &std::path::Path, project: &str, pin: &str) -> Vec<i64> {
+    /// Mail ids one pin's plugin logged as delivered. The log lives beside
+    /// the seat state the spawn edge named; no file (no delivery-log env
+    /// on this seat) reads as no deliveries.
+    fn plugin_delivery_mail_ids(
+        state_dir: &std::path::Path,
+        project: &str,
+        pin: &str,
+    ) -> Vec<String> {
         let path = state_dir.join("delivery-logs").join(format!(
             "{}-{}.jsonl",
             crate::cmd::spawn::sanitize_seat_segment(project),
@@ -2229,10 +2222,7 @@ impl RtHost {
         body.lines()
             .filter_map(|line| {
                 let doc = serde_json::from_str::<serde_json::Value>(line).ok()?;
-                let ts = doc.get("ts")?.as_str()?;
-                chrono::DateTime::parse_from_rfc3339(ts)
-                    .ok()
-                    .map(|t| t.timestamp_micros())
+                doc.get("mail_id")?.as_str().map(str::to_string)
             })
             .collect()
     }
@@ -8601,35 +8591,49 @@ mod events_pump_arming_tests {
         assert!(is_audit(&effects, "deferred_ack_expired_claimed"));
     }
 
-    /// Gate #8 S3: the plugin delivered the mail (a delivery-log row for
-    /// the pin just after the wake was created) but the seat never pulled
-    /// it with `toron next`, so the cursor answer still shows unread.
-    /// The logged plugin delivery must stop the ack ring.
+    /// Gate #8 S3 + captain's id-join correction: the plugin delivered
+    /// mail A (its delivery-log row carries A's mail id) but not mail B.
+    /// Only A's wake settles as claimed; B still rings. No time window.
     #[test]
-    fn a_plugin_delivery_log_row_stops_the_ack_ring() {
+    fn a_plugin_delivery_of_one_wake_never_settles_another() {
         let (mut host, tmp) = ack_host();
         let old = super::fixed_clock().now_micros() - doorbell_core::EVENTS_ACK_BOUND_US as i64 - 1;
-        queue_wake(&mut host, "GoldBluff", "evt-ack-expiry", Some(old));
-        let delivered_us = old + 1_000_000;
-        let stamp = chrono::DateTime::from_timestamp_micros(delivered_us)
-            .expect("delivery stamp")
-            .format("%Y-%m-%dT%H:%M:%S.%3fZ")
-            .to_string();
+        queue_wake(&mut host, "GoldBluff", "evt-a", Some(old));
+        queue_wake(&mut host, "GoldBluff", "evt-b", Some(old));
+        for (idx, mid) in [(0usize, "mid-a"), (1usize, "mid-b")] {
+            host.model
+                .doorbell
+                .queues
+                .get_mut("GoldBluff")
+                .expect("queue")[idx]
+                .mid = Some(mid.into());
+        }
         let log_dir = tmp.path().join("delivery-logs");
         std::fs::create_dir_all(&log_dir).expect("delivery log dir");
         std::fs::write(
             log_dir.join("ack-expiry-GoldBluff.jsonl"),
-            format!(
-                "{{\"ts\":\"{stamp}\",\"watch\":\"mail-addressed-normal\",\"name\":\"mail.addressed\",\"event_id\":\"plugin-evt-1\",\"cursor\":\"42\"}}\n"
-            ),
+            "{\"ts\":\"2026-12-11T23:50:03.669Z\",\"watch\":\"mail-addressed-normal\",\"name\":\"mail.addressed\",\"event_id\":\"plugin-evt-1\",\"cursor\":\"42\",\"mail_id\":\"mid-a\"}\n",
         )
         .expect("delivery log row");
         let effects = expire_and_answer(&mut host, Some(vec!["GoldBluff".into()]));
         assert!(
-            !is_ack_ring(&effects),
-            "a logged plugin delivery must not be doubled: {effects:?}"
+            is_audit(&effects, "deferred_ack_expired_claimed"),
+            "the delivered wake settles as claimed: {effects:?}"
         );
-        assert!(is_audit(&effects, "deferred_ack_expired_claimed"));
+        assert!(
+            effects.iter().any(|e| matches!(
+                e,
+                doorbell_rt::Effect::Prompt { event_id: Some(id), .. } if id == "evt-b"
+            )),
+            "the undelivered wake still rings: {effects:?}"
+        );
+        assert!(
+            !effects.iter().any(|e| matches!(
+                e,
+                doorbell_rt::Effect::Prompt { event_id: Some(id), .. } if id == "evt-a"
+            )),
+            "the delivered wake never rings: {effects:?}"
+        );
     }
 
     /// The claimed check must honour every identity the wake carries, not
