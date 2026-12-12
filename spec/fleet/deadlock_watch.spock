@@ -1,0 +1,151 @@
+// The deadlock watch pages the captain once per wait-for cycle and once
+// per overdue collab wait (bd-v4dcv).
+//
+// Rust: src/deadlock.rs (the wait-for graph: lease overlaps, collab waits);
+// src/cmd/deadlock.rs (the once-only reported set);
+// src/elm/deadlock_watch_statechart.rs (the watch message log).
+// Boundary: a fixed fixture graph, one 2-cycle (A holds B's file and B
+// holds A's), one overdue collab wait (C waits on D), one young wait
+// (E waits on F, still under the threshold). Time is a bounded tick; the
+// threshold crossing is a fixed step, not a clock.
+
+type Finding =
+    | CycleAB
+    | WaitCD
+    | FalseCycle
+
+type Bug =
+    | NoBug
+    | Skip
+    | FalseAlert
+    | DoubleAlert
+
+const BUG: Bug;
+
+struct State {
+    alerted: Set<Finding>,
+    alerts: Seq<Finding>,
+    missed: Set<Finding>,
+    // MaxTick is 3; capped so the check ends.
+    tick: 0..=3,
+}
+
+impl State {
+    action init() -> State {
+        State { alerted: {}, alerts: [], missed: {}, tick: 0 }
+    }
+
+    // One watch sweep: alert everything due that is not yet alerted, oldest
+    // finding first so the alert order is deterministic. The skip bug files
+    // the findings as missed instead.
+    action sweep(self) -> State {
+        require self.tick < 3;
+        let due: Set<Finding> = {CycleAB, WaitCD} - self.alerted;
+        let ordered: Seq<Finding> = [];
+        let with_cycle = if CycleAB in due { ordered.push(CycleAB) } else { ordered };
+        let with_both = if WaitCD in due { with_cycle.push(WaitCD) } else { with_cycle };
+        if BUG == Skip {
+            Self {
+                ..self,
+                tick: self.tick + 1,
+                missed: self.missed | due,
+            }
+        } else {
+            Self {
+                ..self,
+                tick: self.tick + 1,
+                alerted: self.alerted | due,
+                alerts: self.alerts ++ with_both,
+            }
+        }
+    }
+
+    // Negative fixture only: alert a cycle that does not exist.
+    action false_alert(self) -> State {
+        require BUG == FalseAlert;
+        Self {
+            ..self,
+            alerted: self.alerted | {FalseCycle},
+            alerts: self.alerts.push(FalseCycle),
+        }
+    }
+
+    // Negative fixture only: page the same finding twice.
+    action dup_alert(self) -> State {
+        require BUG == DoubleAlert;
+        require self.alerted.len() != 0;
+        Self {
+            ..self,
+            alerts: self.alerts.push(CycleAB),
+        }
+    }
+
+    // The bounds are the end of the model, not a defect.
+    action idle(self) -> State {
+        Self { ..self }
+    }
+
+    action next(self) -> State {
+        any { self.sweep(), self.false_alert(), self.dup_alert(), self.idle() }
+    }
+
+    fn type_ok(self) -> Bool {
+        self.alerted <= {CycleAB, WaitCD, FalseCycle}
+        && all i in 0..self.alerts.len() {
+            self.alerts[i] in {CycleAB, WaitCD, FalseCycle}
+        }
+        && self.missed <= {CycleAB, WaitCD}
+    }
+
+    // Every real cycle is alerted: a sweep that drops findings leaves them
+    // in missed instead.
+    fn cycle_alerted(self) -> Bool {
+        self.missed.len() == 0
+    }
+
+    // No page names a cycle (or wait) that is not a real finding.
+    fn no_false_cycle(self) -> Bool {
+        self.alerted <= {CycleAB, WaitCD}
+    }
+
+    // No finding is paged twice.
+    fn alert_once(self) -> Bool {
+        let paged: Set<Finding> = {self.alerts[i] for i in 0..self.alerts.len()};
+        paged.len() == self.alerts.len()
+    }
+}
+
+model fixed {
+    const BUG = NoBug;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::type_ok,
+        State::cycle_alerted,
+        State::no_false_cycle,
+        State::alert_once,
+    ];
+    deadlock = false;
+}
+
+// Negative fixture: a sweep drops its findings into missed instead of
+// alerting them.
+model bug_skip {
+    ..fixed;
+    const BUG = Skip;
+    expect = invariant(State::cycle_alerted);
+}
+
+// Negative fixture: a page names a cycle that does not exist.
+model bug_false {
+    ..fixed;
+    const BUG = FalseAlert;
+    expect = invariant(State::no_false_cycle);
+}
+
+// Negative fixture: the same finding is paged twice.
+model bug_double {
+    ..fixed;
+    const BUG = DoubleAlert;
+    expect = invariant(State::alert_once);
+}

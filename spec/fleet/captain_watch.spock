@@ -1,0 +1,231 @@
+// Captain watch event fan-out (bd-7ky1v).
+//
+// Rust: event classify / exit decisions — src/cmd/captain.rs (cmd_captain_watch);
+// pure lifecycle — src/elm/captain_watch_statechart.rs.
+// Boundary: the harness monitor. Stream mode emits one line per event and
+// never exits; the one-shot mode still exits on the first event.
+
+type Event;
+
+type Bug =
+    | NoBug
+    | Drop
+    | ExitOnMail
+    | OneshotEmits
+    | ObserverMoves
+
+const BUG: Bug;
+const STREAM: Bool;
+
+struct State {
+    emitted: Set<Event>,
+    lines: 0..=4,
+    exits: 0..=4,
+    exited_on_mail: Bool,
+    cursor: Set<Event>,
+    pulled: Set<Event>,
+}
+
+impl State {
+    action init() -> State {
+        State { emitted: {}, lines: 0, exits: 0, exited_on_mail: false, cursor: {}, pulled: {}, }
+    }
+
+    action mail(self, e: Event) -> State {
+        require !(e in self.emitted);
+        require STREAM || self.exits == 0;
+        if STREAM {
+            Self {
+                ..self,
+                emitted: self.emitted | {e},
+                lines: if BUG == Drop { self.lines } else { self.lines + 1 },
+            }
+        } else {
+            Self {
+                ..self,
+                lines: if BUG == OneshotEmits { self.lines + 1 } else { self.lines },
+                exits: self.exits + 1,
+            }
+        }
+    }
+
+    action stall(self, e: Event) -> State {
+        require !(e in self.emitted);
+        require STREAM || self.exits == 0;
+        if STREAM {
+            Self {
+                ..self,
+                emitted: self.emitted | {e},
+                lines: if BUG == Drop { self.lines } else { self.lines + 1 },
+            }
+        } else {
+            Self {
+                ..self,
+                lines: if BUG == OneshotEmits { self.lines + 1 } else { self.lines },
+                exits: self.exits + 1,
+            }
+        }
+    }
+
+    action preflight(self, e: Event) -> State {
+        require !(e in self.emitted);
+        require STREAM || self.exits == 0;
+        if STREAM {
+            Self {
+                ..self,
+                emitted: self.emitted | {e},
+                lines: if BUG == Drop { self.lines } else { self.lines + 1 },
+            }
+        } else {
+            Self {
+                ..self,
+                lines: if BUG == OneshotEmits { self.lines + 1 } else { self.lines },
+                exits: self.exits + 1,
+            }
+        }
+    }
+
+    action proof_done(self, e: Event) -> State {
+        require !(e in self.emitted);
+        require STREAM || self.exits == 0;
+        if STREAM {
+            Self {
+                ..self,
+                emitted: self.emitted | {e},
+                lines: if BUG == Drop { self.lines } else { self.lines + 1 },
+            }
+        } else {
+            Self {
+                ..self,
+                lines: if BUG == OneshotEmits { self.lines + 1 } else { self.lines },
+                exits: self.exits + 1,
+            }
+        }
+    }
+
+    // Negative: in stream mode a mail exits the watch.
+    action mail_exit(self) -> State {
+        require STREAM && BUG == ExitOnMail;
+        Self {
+            ..self,
+            exited_on_mail: true,
+        }
+    }
+
+    // An observer peeks, which commits nothing; only the owner's pull moves
+    // the cursor. The defect is an observer that consumes what it only meant
+    // to look at (bd-observers-peek).
+    action observe(self, e: Event) -> State {
+        if BUG == ObserverMoves {
+            Self {
+                ..self,
+                cursor: self.cursor | {e},
+            }
+        } else {
+            Self { ..self }
+        }
+    }
+
+    action owner_pull(self, e: Event) -> State {
+        Self {
+            ..self,
+            cursor: self.cursor | {e},
+            pulled: self.pulled | {e},
+        }
+    }
+
+    action next(self) -> State {
+        any e: Event {
+            self.mail(e),
+            self.stall(e),
+            self.preflight(e),
+            self.proof_done(e),
+            self.mail_exit(),
+            self.observe(e),
+            self.owner_pull(e),
+        }
+    }
+
+    fn type_ok(self) -> Bool {
+        all e in self.emitted {
+            exists ev: Event {
+                e == ev
+            }
+        }
+        && self.lines <= 4
+        && self.exits <= 4
+        && all e in self.cursor {
+            exists ev: Event {
+                e == ev
+            }
+        }
+        && all e in self.pulled {
+            exists ev: Event {
+                e == ev
+            }
+        }
+    }
+
+    fn every_event_emitted(self) -> Bool {
+        !STREAM || self.lines == self.emitted.len()
+    }
+
+    fn no_exit_on_mail(self) -> Bool {
+        !(STREAM && self.exited_on_mail)
+    }
+
+    fn one_shot_unchanged(self) -> Bool {
+        STREAM || self.lines == 0
+    }
+
+    fn no_observer_moves_cursor(self) -> Bool {
+        self.cursor <= self.pulled
+    }
+}
+
+model fixed {
+    type Event = {m1, s1, p1, pd1};
+    const BUG = NoBug;
+    const STREAM = true;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::type_ok,
+        State::every_event_emitted,
+        State::no_exit_on_mail,
+        State::one_shot_unchanged,
+        State::no_observer_moves_cursor,
+    ];
+    deadlock = false;
+}
+
+// The second positive config: one-shot mode (CaptainWatch.oneshot.cfg).
+model fixed_oneshot {
+    ..fixed;
+    const STREAM = false;
+}
+
+model bug_drop {
+    ..fixed;
+    const BUG = Drop;
+    expect = invariant(State::every_event_emitted);
+}
+
+model bug_exit_on_mail {
+    ..fixed;
+    const BUG = ExitOnMail;
+    expect = invariant(State::no_exit_on_mail);
+}
+
+model bug_observer_moves {
+    ..fixed;
+    const BUG = ObserverMoves;
+    expect = invariant(State::no_observer_moves_cursor);
+}
+
+model bug_oneshot_emits {
+    ..fixed;
+    const BUG = OneshotEmits;
+    const STREAM = false;
+    expect = invariant(State::one_shot_unchanged);
+}

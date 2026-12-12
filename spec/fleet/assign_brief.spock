@@ -1,0 +1,192 @@
+// Assigning a bead refuses when another pin holds it, and a newer brief
+// on the same bead withdraws the older one (bd-vk0do).
+//
+// Rust: src/main.rs cmd_assign (the assign gate, refuse vs --reassign plus
+// withdrawal mail); src/crew_briefs.rs BriefBook (the brief supersede and
+// the live-only display).
+// Boundary: one bead, two pins, two brief ids. Leases, peer intents and
+// open briefs are one abstract holders set; the mail transport is out of
+// scope (a withdrawal counts as notified the moment it is sent).
+
+type Pin;
+
+type Brief;
+
+type Bug =
+    | NoBug
+    | DoubleClaim
+    | NoWithdraw
+    | SilentReassign
+
+const BUG: Bug;
+
+struct State {
+    holders: Set<Pin>,
+    live: Set<Brief>,
+    withdrawn_pins: Set<Pin>,
+    notified: Set<Pin>,
+}
+
+impl State {
+    action init() -> State {
+        State { holders: {}, live: {}, withdrawn_pins: {}, notified: {} }
+    }
+
+    // Grant the bead. A held bead refuses a plain assign (no state change);
+    // --reassign replaces the holder and notifies whoever it replaces.
+    action assign(self, p: Pin, reassign: Bool) -> State {
+        require self.holders.len() == 0 || reassign;
+        if reassign && self.holders.len() != 0 {
+            if BUG == SilentReassign {
+                Self {
+                    ..self,
+                    holders: {p},
+                    withdrawn_pins: self.withdrawn_pins | self.holders,
+                }
+            } else {
+                Self {
+                    ..self,
+                    holders: {p},
+                    withdrawn_pins: self.withdrawn_pins | self.holders,
+                    notified: self.notified | self.holders,
+                }
+            }
+        } else {
+            Self {
+                ..self,
+                holders: {p},
+            }
+        }
+    }
+
+    // Negative fixture only: a plain assign steals a held bead, so two pins
+    // hold it at once.
+    action steal(self, p: Pin) -> State {
+        require BUG == DoubleClaim;
+        require self.holders.len() != 0;
+        require !(p in self.holders);
+        Self {
+            ..self,
+            holders: self.holders | {p},
+        }
+    }
+
+    // Open a brief for the bead. A second live brief withdraws the first and
+    // notifies its pin; the negative fixture leaves both live.
+    action brief(self, b: Brief) -> State {
+        require self.holders.len() != 0;
+        require !(b in self.live);
+        if self.live.len() != 0 {
+            if BUG == NoWithdraw {
+                Self {
+                    ..self,
+                    live: self.live | {b},
+                }
+            } else {
+                Self {
+                    ..self,
+                    live: {b},
+                    withdrawn_pins: self.withdrawn_pins | self.holders,
+                    notified: self.notified | self.holders,
+                }
+            }
+        } else {
+            Self {
+                ..self,
+                live: {b},
+            }
+        }
+    }
+
+    // Close a brief. Closing is not withdrawing: no notice is owed.
+    action done(self, b: Brief) -> State {
+        require b in self.live;
+        Self {
+            ..self,
+            live: self.live - {b},
+        }
+    }
+
+    action next(self) -> State {
+        any p: Pin,
+        b: Brief,
+        r: Bool { self.assign(p, r), self.steal(p), self.brief(b), self.done(b) }
+    }
+
+    fn type_ok(self) -> Bool {
+        all p in self.holders {
+            exists q: Pin {
+                p == q
+            }
+        }
+        && all b in self.live {
+            exists bb: Brief {
+                b == bb
+            }
+        }
+        && all p in self.withdrawn_pins {
+            exists q: Pin {
+                p == q
+            }
+        }
+        && all p in self.notified {
+            exists q: Pin {
+                p == q
+            }
+        }
+    }
+
+    // The bead never has two holders at once.
+    fn one_claimant(self) -> Bool {
+        self.holders.len() <= 1
+    }
+
+    // The bead never shows two live briefs at once.
+    fn one_live_brief(self) -> Bool {
+        self.live.len() <= 1
+    }
+
+    // Every withdrawn pin was notified.
+    fn withdrawal_delivered(self) -> Bool {
+        self.withdrawn_pins <= self.notified
+    }
+}
+
+model fixed {
+    type Pin = {p1, p2};
+    type Brief = {b1, b2};
+    const BUG = NoBug;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::type_ok,
+        State::one_claimant,
+        State::one_live_brief,
+        State::withdrawal_delivered,
+    ];
+    deadlock = false;
+}
+
+// Negative fixture: a plain assign steals a held bead, so two pins hold
+// it at once.
+model bug_double_claim {
+    ..fixed;
+    const BUG = DoubleClaim;
+    expect = invariant(State::one_claimant);
+}
+
+// Negative fixture: a newer brief leaves the older one live, so the bead
+// shows two live briefs.
+model bug_no_withdraw {
+    ..fixed;
+    const BUG = NoWithdraw;
+    expect = invariant(State::one_live_brief);
+}
+
+// Negative fixture: a --reassign replaces the holder without notifying
+// them.
+model bug_silent_reassign {
+    ..fixed;
+    const BUG = SilentReassign;
+    expect = invariant(State::withdrawal_delivered);
+}

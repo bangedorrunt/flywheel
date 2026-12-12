@@ -1,0 +1,181 @@
+// One project, several dispatcher doors: which ones may a status sweep reap?
+// (bd-bj9xk, model bd-zutvt)
+//
+// Rust: plane gate — src/cmd/doorbell.rs reap_gone_with (rex-primary only,
+// never a fallback list, never an empty list, own session present in the
+// list); door decision — src/cmd/doorbell.rs dispatcher_gone.
+// Boundary: the stop itself (a failed stop keeps the record). This model is
+// about the DECISION to call a door gone.
+
+type Bug =
+    | NoBug
+    | FallbackReap
+    | ReapLiveSession
+    | LabelDropped
+
+const BUG: Bug;
+
+type Plane =
+    | Unresolved
+    | Rex
+    | Fallback
+    | Hc
+
+type Shape =
+    | All
+    | LabelOnly
+
+type DoorKind =
+    | Label
+    | Session
+
+type DoorId =
+    | FlywheelP
+    | Own
+    | Gone
+
+struct Door {
+    kind: DoorKind,
+    id: DoorId,
+}
+
+fn label_door() -> Door {
+    Door { kind: Label, id: FlywheelP }
+}
+
+fn own_door() -> Door {
+    Door { kind: Session, id: Own }
+}
+
+fn gone_door() -> Door {
+    Door { kind: Session, id: Gone }
+}
+
+fn all_doors() -> Set<Door> {
+    {label_door(), own_door(), gone_door()}
+}
+
+fn label_only_doors() -> Set<Door> {
+    {label_door()}
+}
+
+struct State {
+    plane: Plane,
+    shape: Shape,
+    // The plane's live session ids.
+    live: Set<DoorId>,
+    reaped: Set<Door>,
+}
+
+impl State {
+    action init() -> State {
+        State { plane: Unresolved, shape: All, live: {Own, Gone}, reaped: {} }
+    }
+
+    fn doors(self) -> Set<Door> {
+        if self.shape == LabelOnly { label_only_doors() } else { all_doors() }
+    }
+
+    fn live_session_doors(self) -> Set<Door> {
+        {d for d in self.doors() if d.kind == Session && d.id in self.live}
+    }
+
+    // A session door is gone when its id is not live. A label door is an alias
+    // only while a live session door carries the project; a label that is the
+    // only door is kept.
+    fn gone_doors(self) -> Set<Door> {
+        {
+            d for d in self.doors() if (
+                d.kind == Session
+                && (BUG == ReapLiveSession || !(d.id in self.live))
+            )
+            || (d.kind == Label && (BUG == LabelDropped || self.live_session_doors().len() > 0))
+        }
+    }
+
+    // The plane answers, and the project's door set is whatever it is.
+    action probe(self, plane: Plane, shape: Shape) -> State {
+        require self.plane == Unresolved && plane != Unresolved;
+        Self {
+            ..self,
+            plane: plane,
+            shape: shape,
+        }
+    }
+
+    action reap(self) -> State {
+        require self.plane == Rex || BUG == FallbackReap;
+        require self.live.len() > 0;
+        require Own in self.live;
+        Self {
+            ..self,
+            reaped: self.reaped | self.gone_doors(),
+        }
+    }
+
+    action idle(self) -> State {
+        self
+    }
+
+    action next(self) -> State {
+        any plane: Plane, shape: Shape { self.probe(plane, shape), self.reap(), self.idle() }
+    }
+
+    fn type_ok(self) -> Bool {
+        self.plane in {Unresolved, Rex, Fallback, Hc}
+        && self.shape in {All, LabelOnly}
+        && self.live <= {Own, Gone}
+        && self.reaped <= all_doors() | label_only_doors()
+    }
+
+    // Only a rex-primary list may reap anything.
+    fn never_reap_on_fallback(self) -> Bool {
+        self.plane == Rex || self.reaped.len() == 0
+    }
+
+    // A live session door is never reaped.
+    fn never_reap_live_session(self) -> Bool {
+        all d in self.reaped {
+            !(d.kind == Session && d.id in self.live)
+        }
+    }
+
+    // A label that is the only door (no live session alias) is kept.
+    fn label_only_door_kept(self) -> Bool {
+        self.live_session_doors().len() > 0
+        || all d in self.reaped {
+            d.kind != Label
+        }
+    }
+}
+
+model fixed {
+    const BUG = NoBug;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::type_ok,
+        State::never_reap_on_fallback,
+        State::never_reap_live_session,
+        State::label_only_door_kept,
+    ];
+    deadlock = false;
+}
+
+model bug_fallback_reap {
+    ..fixed;
+    const BUG = FallbackReap;
+    expect = invariant(State::never_reap_on_fallback);
+}
+
+model bug_label_dropped {
+    ..fixed;
+    const BUG = LabelDropped;
+    expect = invariant(State::label_only_door_kept);
+}
+
+model bug_reap_live_session {
+    ..fixed;
+    const BUG = ReapLiveSession;
+    expect = invariant(State::never_reap_live_session);
+}
