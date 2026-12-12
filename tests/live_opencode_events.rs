@@ -8,7 +8,6 @@
 //!   FLYWHEEL_LIVE_E2E=1 FLYWHEEL_LIVE_PROJECT=e2e-live-five \
 //!     cargo test -p flywheel --test live_opencode_events -- --ignored --nocapture
 
-use flywheel_test_sandbox::TestSandbox;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
@@ -58,17 +57,19 @@ fn a_fresh_opencode_seat_receives_one_addressed_mail_natively() {
         );
         return;
     };
-    let sandbox = TestSandbox::new();
-    let bin = env!("CARGO_BIN_EXE_flywheel");
+    // Live env, not a sandbox command (gate #14): a sandbox HOME has no
+    // operator key, so no events token is minted and the plugin never
+    // connects. Match live_events_delivery: inherited gate env.
+    let bin = std::env::var("FLYWHEEL_BIN")
+        .unwrap_or_else(|_| env!("CARGO_BIN_EXE_flywheel").to_string());
+    let bin = &bin;
     let marker = format!("o1z4m-live-{}", std::process::id());
 
-    // Own throwaway project under the sandbox HOME (init first: the
-    // runner's project dir does not exist there).
-    init_throwaway_project(&sandbox, bin, &project);
+    let project_dir = init_live_project(bin, &project);
 
     // Spawn a throwaway seat. The pane env gets the per-pane events config
     // (experimental.mcp_events + the 0600 token path) from the spawn path.
-    let spawned = live_spawn_cmd(&sandbox, bin)
+    let spawned = live_env_cmd(bin)
         .args([
             "spawn", &project, "--oc", "1", "--model", &model, "--escape", "--yes",
         ])
@@ -77,13 +78,8 @@ fn a_fresh_opencode_seat_receives_one_addressed_mail_natively() {
     assert!(spawned.status.success(), "spawn failed: {}", text(&spawned));
 
     // Robot-status lists the captain too (bd-f7w3q); poll it.
-    let seat_rows = wait_for_seats(
-        &sandbox,
-        bin,
-        &project,
-        1,
-        &String::from_utf8_lossy(&spawned.stdout),
-    );
+    let seat_rows =
+        wait_for_seats_live(bin, &project, 1, &String::from_utf8_lossy(&spawned.stdout));
     let seat = &seat_rows[0];
     let pin = json_field(seat, &["name"]).expect("seat pin");
     let pane_id = json_field(seat, &["pane_id"])
@@ -95,11 +91,11 @@ fn a_fresh_opencode_seat_receives_one_addressed_mail_natively() {
         bin: &'a str,
         project: &'a str,
         pin: String,
-        sandbox: &'a TestSandbox,
+        dir: std::path::PathBuf,
     }
     impl Drop for Retire<'_> {
         fn drop(&mut self) {
-            let _ = live_spawn_cmd(self.sandbox, self.bin)
+            let _ = live_env_cmd(self.bin)
                 .args([
                     "retire",
                     &self.pin,
@@ -108,17 +104,18 @@ fn a_fresh_opencode_seat_receives_one_addressed_mail_natively() {
                     "--force-working",
                 ])
                 .output();
+            retire_live_project(self.bin, self.project, &self.dir);
         }
     }
     let _retire = Retire {
         bin,
         project: &project,
         pin: pin.clone(),
-        sandbox: &sandbox,
+        dir: project_dir.clone(),
     };
 
     // Send one addressed mail to the seat's pin (never typed into the pane).
-    send_addressed_mail(&sandbox, bin, &project, &pin, &marker);
+    send_addressed_mail_live(bin, &project, &pin, &marker);
 
     // Poll the real pane capture until the hint appears; count one ring.
     let deadline = Instant::now() + Duration::from_secs(120);

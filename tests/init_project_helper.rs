@@ -172,3 +172,197 @@ fn init_throwaway_project(
     );
     fallback
 }
+
+// --- Live-env variants (gate #14): the passing suites spawn with the
+// inherited gate env (real HOME: operator key, daemon, plugin install),
+// not a TestSandbox command. A sandbox HOME can never mint an events
+// token, so its seats' plugins never connect. ---
+
+#[allow(dead_code)]
+fn live_env_cmd(bin: &str) -> std::process::Command {
+    std::process::Command::new(bin)
+}
+
+#[allow(dead_code)]
+fn live_state_dir() -> std::path::PathBuf {
+    if let Some(v) = std::env::var_os("FLYWHEEL_LIVE_STATE_DIR") {
+        return std::path::PathBuf::from(v);
+    }
+    if let Some(v) = std::env::var_os("XDG_STATE_HOME") {
+        return std::path::PathBuf::from(v).join("flywheel");
+    }
+    std::path::PathBuf::from(std::env::var("HOME").expect("HOME set in the gate env"))
+        .join(".local/state/flywheel")
+}
+
+/// init_events_project rule for the live env: parse the created dir
+/// from stdout, fall back to FLYWHEEL_ROOT/<project> or ~/workspace.
+#[allow(dead_code)]
+fn init_live_project(bin: &str, project: &str) -> std::path::PathBuf {
+    let out = live_env_cmd(bin)
+        .args(["init", project])
+        .output()
+        .expect("flywheel init");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    if let Some(created) = stdout
+        .lines()
+        .filter_map(|line| line.strip_prefix("created "))
+        .map(std::path::PathBuf::from)
+        .find(|path| path.file_name().and_then(|n| n.to_str()) == Some(project))
+    {
+        return created;
+    }
+    let fallback = std::env::var_os("FLYWHEEL_ROOT")
+        .map(std::path::PathBuf::from)
+        .map(|r| r.join(project))
+        .filter(|p| p.is_dir())
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .map(|h| std::path::PathBuf::from(h).join("workspace").join(project))
+        })
+        .expect("init created no project dir");
+    assert!(
+        fallback.is_dir(),
+        "init created no project dir for {project} (stdout: {stdout}, stderr: {})",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    fallback
+}
+
+#[allow(dead_code)]
+fn send_addressed_mail_live(bin: &str, project: &str, pin: &str, marker: &str) -> String {
+    let toron = std::env::var("TORON_BIN").unwrap_or_else(|_| "toron".to_string());
+    let boot = live_env_cmd(&toron)
+        .args([
+            "agent",
+            "bootstrap",
+            "--project",
+            project,
+            "--as",
+            "CobaltRidge",
+        ])
+        .output()
+        .expect("toron agent bootstrap sender");
+    assert!(
+        boot.status.success(),
+        "bootstrap CobaltRidge failed: {} {}",
+        String::from_utf8_lossy(&boot.stdout),
+        String::from_utf8_lossy(&boot.stderr)
+    );
+    let sent = live_env_cmd(bin)
+        .args([
+            "mail",
+            "send",
+            "--project",
+            project,
+            "--as",
+            "CobaltRidge",
+            "--to",
+            pin,
+            "--subject",
+            marker,
+            "--body",
+            marker,
+        ])
+        .output()
+        .expect("flywheel mail send");
+    assert!(
+        sent.status.success(),
+        "mail send failed: {} {}",
+        String::from_utf8_lossy(&sent.stdout),
+        String::from_utf8_lossy(&sent.stderr)
+    );
+    String::from_utf8_lossy(&sent.stdout).to_string()
+}
+
+/// RetireProject cleanup (live_events_delivery shape): kill the
+/// project, boot out its doorbell owner, remove its unit + dir.
+#[allow(dead_code)]
+fn retire_live_project(bin: &str, project: &str, dir: &std::path::Path) {
+    let _ = live_env_cmd(bin)
+        .args([
+            "kill",
+            project,
+            "--force",
+            "--force-working",
+            "--reap-crews",
+        ])
+        .output();
+    let label = ["dev", "flywheel", "doorbell", project].join(".");
+    if cfg!(target_os = "macos") {
+        let uid = std::process::Command::new("id")
+            .arg("-u")
+            .output()
+            .ok()
+            .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string())
+            .unwrap_or_default();
+        let _ = std::process::Command::new("launchctl")
+            .args(["bootout", &format!("gui/{uid}/{label}")])
+            .output();
+        if let Ok(home) = std::env::var("HOME") {
+            let _ = std::fs::remove_file(format!("{home}/Library/LaunchAgents/{label}.plist"));
+        }
+    } else {
+        let _ = std::process::Command::new("systemctl")
+            .args(["--user", "disable", "--now", &format!("{label}.service")])
+            .output();
+        if let Ok(home) = std::env::var("HOME") {
+            let _ = std::fs::remove_file(format!("{home}/.config/systemd/user/{label}.service"));
+        }
+    }
+    if dir.file_name().and_then(|n| n.to_str()) == Some(project) {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+#[allow(dead_code)]
+fn wait_for_seats_live(
+    bin: &str,
+    project: &str,
+    want: usize,
+    spawn_stdout: &str,
+) -> Vec<serde_json::Value> {
+    let words: Vec<&str> = spawn_stdout.split_whitespace().collect();
+    let workspace = words
+        .windows(2)
+        .find_map(|w| {
+            (w[0] == "workspace" && w[1].starts_with("session:")).then(|| w[1].to_string())
+        })
+        .unwrap_or_else(|| panic!("spawn output named no workspace for {project}: {spawn_stdout}"));
+    let found = std::cell::RefCell::new(Vec::new());
+    let mut source = || {
+        let out = live_env_cmd(bin).arg("--robot-status").output().ok()?;
+        if !out.status.success() {
+            return Some("idle".to_string());
+        }
+        let doc: serde_json::Value = serde_json::from_slice(&out.stdout).ok()?;
+        let rows: Vec<serde_json::Value> = doc["agents"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .filter(|agent| {
+                        agent["workspace_id"].as_str() == Some(workspace.as_str())
+                            && agent["name"].as_str() != Some("shell")
+                    })
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        if rows.len() >= want {
+            *found.borrow_mut() = rows;
+            Some("ready".to_string())
+        } else {
+            Some("idle".to_string())
+        }
+    };
+    let ready = wait_for_seat_act(
+        &mut source,
+        std::time::Duration::from_secs(90),
+        std::time::Duration::from_millis(500),
+    );
+    assert!(
+        ready.is_ok(),
+        "robot-status never listed {want} seat(s) in {workspace} for {project}: {ready:?}"
+    );
+    found.into_inner()
+}

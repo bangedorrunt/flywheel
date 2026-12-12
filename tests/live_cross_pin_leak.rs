@@ -2,14 +2,14 @@
 //! in another seat's session, even after a relaunch leaves a stale session
 //! binding behind (bd-events-cross-pin-leak-oo2f0 had no live coverage).
 //!
-//! Two throwaway opencode seats A and B spawn in a TestSandbox; B is
+//! Two throwaway opencode seats A and B spawn under a suffixed
+//! project with the inherited gate env; B is
 //! relaunched through `crew control relaunch`; N addressed mails go to
 //! each. Each seat's delivery log and opencode session must hold only its
 //! own markers, each exactly once. Seat status is read from the plane
 //! (program_status), never from pane text. Captain runs this live; crews
 //! compile-check only.
 
-use flywheel_test_sandbox::TestSandbox;
 use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -105,17 +105,19 @@ fn mail_to_one_seat_never_reaches_another_after_relaunch() {
         std::process::id()
     );
     let model = live_model();
-    let sandbox = TestSandbox::new();
-    let bin = env!("CARGO_BIN_EXE_flywheel");
-    let state_dir = sandbox.root().join("state").join("flywheel");
+    // Live env, not a sandbox command (gate #14): a sandbox HOME has no
+    // operator key, so no events token is minted and the plugin never
+    // connects. Match live_events_delivery: inherited gate env.
+    let bin = std::env::var("FLYWHEEL_BIN")
+        .unwrap_or_else(|_| env!("CARGO_BIN_EXE_flywheel").to_string());
+    let bin = &bin;
+    let state_dir = live_state_dir();
     let delivery_dir = state_dir.join("delivery-logs");
     std::fs::create_dir_all(&delivery_dir).expect("delivery log dir");
 
-    // Own throwaway project under the sandbox (init_events_project rule):
-    // init creates the dir, then fails on its br step in a sandbox PATH.
-    init_throwaway_project(&sandbox, bin, &project);
+    let project_dir = init_live_project(bin, &project);
 
-    let spawned = live_spawn_cmd(&sandbox, bin)
+    let spawned = live_env_cmd(bin)
         .env("FLYWHEEL_TEST_DELIVERY_LOG_DIR", &delivery_dir)
         .args([
             "spawn", &project, "--oc", "2", "--model", &model, "--escape", "--yes",
@@ -126,13 +128,8 @@ fn mail_to_one_seat_never_reaches_another_after_relaunch() {
 
     // Robot-status lists the captain too (bd-f7w3q); rows carry pin
     // (name), pane_id and workspace_id directly.
-    let seat_rows = wait_for_seats(
-        &sandbox,
-        bin,
-        &project,
-        2,
-        &String::from_utf8_lossy(&spawned.stdout),
-    );
+    let seat_rows =
+        wait_for_seats_live(bin, &project, 2, &String::from_utf8_lossy(&spawned.stdout));
     let rows: Vec<(String, String, String)> = seat_rows
         .iter()
         .filter_map(|seat| {
@@ -151,27 +148,28 @@ fn mail_to_one_seat_never_reaches_another_after_relaunch() {
         bin: &'a str,
         project: &'a str,
         pins: Vec<String>,
-        sandbox: &'a TestSandbox,
+        dir: std::path::PathBuf,
     }
     impl Drop for Retire<'_> {
         fn drop(&mut self) {
             for pin in &self.pins {
-                let _ = live_spawn_cmd(self.sandbox, self.bin)
+                let _ = live_env_cmd(self.bin)
                     .args(["retire", pin, "--project", self.project, "--force-working"])
                     .output();
             }
+            retire_live_project(self.bin, self.project, &self.dir);
         }
     }
     let _retire = Retire {
         bin,
         project: &project,
         pins: vec![pin_a.clone(), pin_b.clone()],
-        sandbox: &sandbox,
+        dir: project_dir.clone(),
     };
 
     // Relaunch B: the relaunched seat must rebind to its own session, not
     // inherit A's (the bd-events-cross-pin-leak-oo2f0 stale-binding shape).
-    let relaunched = live_spawn_cmd(&sandbox, bin)
+    let relaunched = live_env_cmd(bin)
         .args(["crew", "control", &project, &pin_b, "relaunch"])
         .output()
         .expect("crew control relaunch B");
@@ -184,7 +182,7 @@ fn mail_to_one_seat_never_reaches_another_after_relaunch() {
             .join(sanitize_seg(pin))
     };
     let verify_ok = |pin: &str| {
-        live_spawn_cmd(&sandbox, bin)
+        live_env_cmd(bin)
             .args([
                 "__events-verify-delivery",
                 "--plugin",
@@ -222,7 +220,7 @@ fn mail_to_one_seat_never_reaches_another_after_relaunch() {
         } else {
             &pin_b
         };
-        send_addressed_mail(&sandbox, bin, &project, to, marker);
+        send_addressed_mail_live(bin, &project, to, marker);
     }
 
     let log_for = |pin: &str| {
@@ -290,7 +288,7 @@ fn mail_to_one_seat_never_reaches_another_after_relaunch() {
         (&pin_a, &markers_a, &markers_b),
         (&pin_b, &markers_b, &markers_a),
     ] {
-        let probe = live_spawn_cmd(&sandbox, bin)
+        let probe = live_env_cmd(bin)
             .args(["__wake-api", &project, pin, "probe", "ith5e-probe"])
             .output()
             .expect("__wake-api probe");
