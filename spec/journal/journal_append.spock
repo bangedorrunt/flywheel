@@ -1,0 +1,93 @@
+// Two writers, one doorbell journal (bd-bj9xk-adjacent, model bd-zutvt).
+// Rust correspondence (flywheel):
+//   one locked write    crates/doorbell-rt/src/store.rs  append_journal
+//                       (line built whole, written under an exclusive
+//                       cross-process lock; rotation shares it)
+// Boundary: rotation itself is out of scope; this is the row integrity.
+
+const MAX_ROWS: Int;
+// 0 = none (the protocol as specified); 1 = interleave: a second writer
+// may start while the first line is still open, tearing that row forever.
+const BUG: Int;
+
+type RowState =
+    | Open
+    | Closed
+
+struct Row {
+    state: RowState,
+    who: Int,
+}
+
+struct State {
+    lines: Seq<Row>,
+    pending: Bool,
+}
+
+impl State {
+    action init() -> State {
+        State { lines: [], pending: false }
+    }
+
+    // A writer starts a row. With the defect, a writer may start while
+    // another row is still open.
+    action begin(self) -> State {
+        require self.lines.len() < MAX_ROWS;
+        require BUG == 1 || !self.pending;
+        Self {
+            ..self,
+            pending: true,
+            lines: self.lines.push(Row { state: Open, who: if self.pending { 2 } else { 1 } }),
+        }
+    }
+
+    // The same writer finishes its row: only the LAST line can be closed,
+    // so a row that was overtaken stays open forever.
+    action end(self) -> State {
+        require self.pending;
+        require self.lines.len() > 0;
+        let last = self.lines.len() - 1;
+        Self {
+            ..self,
+            pending: false,
+            lines: self.lines.update(last, Row { state: Closed, who: self.lines[last].who }),
+        }
+    }
+
+    action next(self) -> State {
+        any { self.begin(), self.end() }
+    }
+
+    fn type_ok(self) -> Bool {
+        all i in 0..self.lines.len() {
+            self.lines[i].state == Open || self.lines[i].state == Closed
+        }
+    }
+
+    // At most the LAST row may be open; every earlier row is whole.
+    fn no_torn_row(self) -> Bool {
+        all i in 0..self.lines.len() {
+            i < self.lines.len() - 1 ==> self.lines[i].state == Closed
+        }
+    }
+}
+
+model fixed {
+    const MAX_ROWS = 3;
+    const BUG = 0;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::type_ok,
+        State::no_torn_row,
+    ];
+    deadlock = false;
+}
+
+// Negative fixture (dee5c990-era tear): two writers may open a row at
+// once, so the overtaken row never gets its newline.
+model bug_interleave {
+    ..fixed;
+    const BUG = 1;
+    expect = invariant(State::no_torn_row);
+}

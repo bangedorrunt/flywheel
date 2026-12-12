@@ -1,0 +1,187 @@
+// N landers CAS-update-ref HEAD with their own closed tracker row (bd-kz3sc
+// rework 2). This is the private-index CAS in src/cmd/commit.rs (bd-aberm), also
+// used by ship land's tracker commit.
+//
+// Rust correspondence (flywheel):
+//   read HEAD tree + splice this bead's rows  src/cmd/ship.rs  tracker_blobs_for_bead
+//   private-index fence + CAS retry loop      src/cmd/commit.rs  commit_tree / commit_blobs
+//   update-ref HEAD <new> <parent>             src/cmd/commit.rs  commit_tree
+//
+// Boundary: the journal/gate ceremony, the JSON row encoding, pane transport,
+// and the exact git plumbing are out of scope. Only the read-splice-CAS-retry
+// loop is modelled: another lander moving HEAD between our tree build and our
+// update-ref must not lose its row when we retry.
+
+type Lander;
+
+type Row;
+
+const MAX_RETRIES: Int;
+const OWN_ROW: Map<Lander, Row>;
+// 0 = none (re-read HEAD and re-splice on every CAS retry);
+// 1 = stale-splice (retry reuses the bytes spliced at the first read).
+const BUG: Int;
+
+type Phase =
+    | Init
+    | Ready
+    | Retry
+    | Done
+    | Exhausted
+
+struct State {
+    head_rows: Set<Row>,
+    ver: Int,
+    phase: Map<Lander, Phase>,
+    read_ver: Map<Lander, Int>,
+    splice_rows: Map<Lander, Set<Row>>,
+    attempts: Map<Lander, Int>,
+    done: Map<Lander, Bool>,
+}
+
+fn own(a: Lander) -> Row {
+    OWN_ROW[a]
+}
+
+impl State {
+    action init() -> State {
+        State {
+            head_rows: {},
+            ver: 0,
+            phase: {a -> Init for a: Lander},
+            read_ver: {a -> 0 for a: Lander},
+            splice_rows: {a -> {} for a: Lander},
+            attempts: {a -> 0 for a: Lander},
+            done: {a -> false for a: Lander},
+        }
+    }
+
+    // Read HEAD's tracker tree, splice in this lander's closed row, and
+    // remember the version for the CAS. On a retry the correct protocol
+    // re-reads the MOVED head; "stale-splice" keeps the first splice.
+    action refresh(self, a: Lander) -> State {
+        require self.phase[a] == Init || self.phase[a] == Retry;
+        Self {
+            ..self,
+            read_ver: self.read_ver.update(a, self.ver),
+            splice_rows:
+                self.splice_rows.update(
+                    a,
+                    if BUG == 1 && self.phase[a] == Retry {
+                        self.splice_rows[a]
+                    } else {
+                        self.head_rows | {own(a)}
+                    },
+                ),
+            phase: self.phase.update(a, Ready),
+        }
+    }
+
+    // CAS succeeds: HEAD was still the version we read.
+    action cas_ok(self, a: Lander) -> State {
+        require self.phase[a] == Ready;
+        require self.ver == self.read_ver[a];
+        require self.attempts[a] <= MAX_RETRIES;
+        Self {
+            ..self,
+            head_rows: self.splice_rows[a],
+            ver: self.ver + 1,
+            done: self.done.update(a, true),
+            phase: self.phase.update(a, Done),
+        }
+    }
+
+    // CAS fails: another lander moved HEAD. Retry after a re-read (bounded).
+    action cas_fail(self, a: Lander) -> State {
+        require self.phase[a] == Ready;
+        require self.ver != self.read_ver[a];
+        require self.attempts[a] < MAX_RETRIES;
+        Self {
+            ..self,
+            attempts: self.attempts.update(a, self.attempts[a] + 1),
+            phase: self.phase.update(a, Retry),
+        }
+    }
+
+    // Retry budget spent: the lander returns an error, not ok.
+    action exhaust(self, a: Lander) -> State {
+        require self.phase[a] == Ready;
+        require self.ver != self.read_ver[a];
+        require self.attempts[a] == MAX_RETRIES;
+        Self {
+            ..self,
+            phase: self.phase.update(a, Exhausted),
+        }
+    }
+
+    action step(self, a: Lander) -> State {
+        any { self.refresh(a), self.cas_ok(a), self.cas_fail(a), self.exhaust(a) }
+    }
+
+    action next(self) -> State {
+        any a: Lander {
+            self.step(a)
+        }
+    }
+
+    fn type_ok(self) -> Bool {
+        all a: Lander {
+            self.attempts[a] >= 0 && self.attempts[a] <= MAX_RETRIES && self.read_ver[a] >= 0
+        }
+        && self.ver >= 0
+    }
+
+    // A lander that returned ok has its closed row in the final HEAD.
+    fn no_closed_row_lost(self) -> Bool {
+        all a: Lander {
+            !self.done[a] || own(a) in self.head_rows
+        }
+    }
+
+    // Retries are bounded, so the protocol terminates rather than spinning.
+    fn bounded_retries(self) -> Bool {
+        all a: Lander {
+            self.attempts[a] <= MAX_RETRIES
+        }
+    }
+
+    fn termination() -> Temporal {
+        eventually(
+            |s: State| all a: Lander {
+                s.phase[a] == Done || s.phase[a] == Exhausted
+            }
+        )
+    }
+}
+
+model fixed {
+    type Lander = {l1, l2};
+    type Row = {r1, r2};
+    const MAX_RETRIES = 2;
+    const BUG = 0;
+    const OWN_ROW = {l1 -> r1, l2 -> r2};
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::type_ok,
+        State::no_closed_row_lost,
+        State::bounded_retries,
+    ];
+    properties = [State::termination];
+    fairness = [
+        all a: Lander {
+            weakly_fair(|s: State| s.step(a))
+        },
+    ];
+    deadlock = false;
+}
+
+// Negative fixture (bd-kz3sc rework 2): a retry reuses the first splice, so
+// it writes the pre-race tracker file over the moved HEAD and reverts the
+// other lander's closed row.
+model bug_stale_splice {
+    ..fixed;
+    const BUG = 1;
+    properties = [];
+    expect = invariant(State::no_closed_row_lost);
+}

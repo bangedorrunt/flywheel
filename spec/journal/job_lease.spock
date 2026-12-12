@@ -1,0 +1,188 @@
+// toron job claim / lease / settle, modelled from the fenced journal.
+// Rust correspondence (sibling toron + elm-effect-rs):
+//   Journal::claim        toron-core/src/journal.rs        (owner + deadline + gen+1)
+//   check_claim           elm-effect-journal/src/plan.rs   (terminal, generation, live lease)
+//   check_settle          elm-effect-journal/src/plan.rs   (generation fence, legal transition)
+// Boundary: one job row, two owners, time as a bounded tick. Nothing else.
+
+type Owner;
+
+type RowState =
+    | Inflight
+    | Settled
+    | Failed
+
+const LEASE_MS: Int;
+const MAX_TIME: Int;
+const MAX_GEN: Int;
+// 0 = none (the code as written); 1 = steal, 2 = stale-settle,
+// 3 = revive-terminal: each removes exactly one fence.
+const BUG: Int;
+
+struct State {
+    state: RowState,
+    owner: Option<Owner>,
+    deadline: Int,
+    gen: Int,
+    now: Int,
+    stolen: Bool,
+    stale_settled: Bool,
+    revived: Bool,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            state: Inflight,
+            owner: None,
+            deadline: 0,
+            gen: 0,
+            now: 0,
+            stolen: false,
+            stale_settled: false,
+            revived: false,
+        }
+    }
+
+    fn terminal(self) -> Bool {
+        self.state == Settled || self.state == Failed
+    }
+
+    // The lease-live rule of check_claim: a foreign live lease holds.
+    fn foreign_live_lease(self, o: Owner) -> Bool {
+        match self.owner {
+            Some(holder) => holder != o && self.deadline > self.now,
+            None => false,
+        }
+    }
+
+    // Claim: not terminal, generation current, no foreign live lease.
+    action claim(self, o: Owner) -> State {
+        require !self.terminal();
+        require self.gen < MAX_GEN;
+        require !(self.foreign_live_lease(o) && BUG != 1);
+        Self {
+            ..self,
+            stolen: self.stolen || (self.foreign_live_lease(o) && BUG == 1),
+            owner: Some(o),
+            deadline: self.now + LEASE_MS,
+            gen: self.gen + 1,
+        }
+    }
+
+    // The holder settles its own generation.
+    action settle(self, o: Owner) -> State {
+        require !self.terminal();
+        require self.owner == Some(o);
+        Self {
+            ..self,
+            state: Settled,
+        }
+    }
+
+    // Negative fixture: a zombie settles generation gen-1 anyway.
+    action zombie_settle(self) -> State {
+        require BUG == 2;
+        require self.gen > 0;
+        require !self.terminal();
+        Self {
+            ..self,
+            state: Settled,
+            stale_settled: true,
+        }
+    }
+
+    // Negative fixture: a terminal row is claimed again.
+    action revive_terminal(self, o: Owner) -> State {
+        require BUG == 3;
+        require self.terminal();
+        Self {
+            ..self,
+            revived: true,
+            owner: Some(o),
+            deadline: self.now + LEASE_MS,
+            gen: self.gen + 1,
+        }
+    }
+
+    action tick(self) -> State {
+        require self.now < MAX_TIME;
+        Self {
+            ..self,
+            now: self.now + 1,
+        }
+    }
+
+    action next(self) -> State {
+        any o: Owner {
+            self.claim(o),
+            self.settle(o),
+            self.zombie_settle(),
+            self.revive_terminal(o),
+            self.tick(),
+        }
+    }
+
+    fn type_ok(self) -> Bool {
+        self.deadline >= 0
+        && self.deadline <= MAX_TIME + LEASE_MS
+        && self.gen >= 0
+        && self.gen <= MAX_GEN
+        && self.now >= 0
+        && self.now <= MAX_TIME
+    }
+
+    // 1. No foreign live lease is ever stolen.
+    fn no_steal(self) -> Bool {
+        !self.stolen
+    }
+
+    // 2. A stale generation never settles the row (fencing).
+    fn no_stale_settle(self) -> Bool {
+        !self.stale_settled
+    }
+
+    // 3. A terminal row never moves: settled/failed work is never revived.
+    fn terminal_stable(self) -> Bool {
+        !self.revived
+    }
+}
+
+model fixed {
+    type Owner = {o1, o2};
+    const LEASE_MS = 1;
+    const MAX_TIME = 2;
+    const MAX_GEN = 3;
+    const BUG = 0;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::type_ok,
+        State::no_steal,
+        State::no_stale_settle,
+        State::terminal_stable,
+    ];
+    symmetry = [Owner];
+    deadlock = false;
+}
+
+// Negative fixture: check_claim's lease-live fence removed.
+model bug_steal {
+    ..fixed;
+    const BUG = 1;
+    expect = invariant(State::no_steal);
+}
+
+// Negative fixture: the generation fence removed (a zombie settles).
+model bug_stale_settle {
+    ..fixed;
+    const BUG = 2;
+    expect = invariant(State::no_stale_settle);
+}
+
+// Negative fixture: the terminal fence removed (settled work is claimed again).
+model bug_revive_terminal {
+    ..fixed;
+    const BUG = 3;
+    expect = invariant(State::terminal_stable);
+}

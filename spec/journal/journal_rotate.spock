@@ -1,0 +1,115 @@
+// One journal, two writers and a rotator (bd-ifqqx).
+// Rust correspondence (flywheel):
+//   append    crates/doorbell-rt/src/store.rs  append_journal_seq (whole line,
+//             one write, under the journal flock)
+//   rotate    store.rs  rotate (rewrites the active file; same flock)
+// Boundary: this is the lock protocol between an append and a rotation, not
+// the row's byte-level integrity (that is JournalAppend).
+
+const MAX_ROWS: Int;
+// 0 = none (the protocol as specified); 1 = unlocked: a rotation may
+// start while a writer is mid-append, losing the row to the renamed inode.
+const BUG: Int;
+
+struct State {
+    active: Seq<Int>,
+    gen: Seq<Int>,
+    pending: Bool,
+    rotating: Bool,
+    lost: Bool,
+}
+
+impl State {
+    action init() -> State {
+        State { active: [], gen: [], pending: false, rotating: false, lost: false }
+    }
+
+    // A writer starts one append. Only one append is in flight at a time.
+    action append_start(self) -> State {
+        require !self.pending;
+        require !self.rotating;
+        Self {
+            ..self,
+            pending: true,
+        }
+    }
+
+    // The writer finishes. With the defect a rotation may have moved the
+    // file underneath it: the row is gone.
+    action append_finish(self, n: 1..=MAX_ROWS) -> State {
+        require self.pending;
+        require self.active.len() + self.gen.len() < MAX_ROWS;
+        if self.rotating {
+            Self {
+                ..self,
+                pending: false,
+                lost: true,
+            }
+        } else {
+            Self {
+                ..self,
+                pending: false,
+                active: self.active.push(n),
+            }
+        }
+    }
+
+    // Rotation takes the lock. Under the defect it takes it anyway.
+    action rotate_start(self) -> State {
+        require !self.rotating;
+        require BUG == 1 || !self.pending;
+        Self {
+            ..self,
+            rotating: true,
+        }
+    }
+
+    // Rotation rewrites: the active rows move to a generation, active empties.
+    action rotate_finish(self) -> State {
+        require self.rotating;
+        Self {
+            ..self,
+            rotating: false,
+            gen: self.gen ++ self.active,
+            active: [],
+        }
+    }
+
+    action append_any(self) -> State {
+        any n: 1..=MAX_ROWS {
+            self.append_finish(n)
+        }
+    }
+
+    action next(self) -> State {
+        any { self.append_start(), self.append_any(), self.rotate_start(), self.rotate_finish() }
+    }
+
+    fn type_ok(self) -> Bool {
+        true
+    }
+
+    // The property the lock buys: no append is lost across a rotation.
+    fn no_lost_row(self) -> Bool {
+        !self.lost
+    }
+}
+
+model fixed {
+    const MAX_ROWS = 3;
+    const BUG = 0;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::type_ok,
+        State::no_lost_row,
+    ];
+    deadlock = false;
+}
+
+// Negative fixture: rotation ignores the in-flight append.
+model bug_unlocked {
+    ..fixed;
+    const BUG = 1;
+    expect = invariant(State::no_lost_row);
+}
