@@ -331,13 +331,6 @@ impl Test for RingOnce {
             }
             let status = w.state.status.get(&pin).cloned().unwrap_or_default();
             if status != "idle" && refused_pin.as_deref() != Some(pin.as_str()) {
-                let cursor_answer = matches!(
-                    serde_json::from_value::<Act>(sent.action.clone()),
-                    Ok(Act::Cursor { .. })
-                );
-                if cursor_answer && pin == EVENTS_DOOR {
-                    return Err(Failure::known_bug("events-fallback-prompts-busy"));
-                }
                 return Err(Failure::assert(
                     "no-prompt-busy",
                     format!("prompted {pin} while it is {status}"),

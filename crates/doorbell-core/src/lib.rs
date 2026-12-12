@@ -2236,32 +2236,47 @@ pub fn tick(model: &DoorbellModel, msg: &DoorbellMsg) -> (DoorbellModel, Vec<Doo
                     }
                 }
                 if !deliverable.is_empty() {
-                    // bd-444rr: ring even when the pin is not idle. The
-                    // status that gated this read can freeze (a stuck then
-                    // killed seat never idles), and the execution layer
-                    // already arbitrates busy panes: a mid-turn pane refuses
-                    // the type and the wake requeues without a stamp, while
-                    // a dead pane fails delivery loudly. Gating here as well
-                    // would re-park the fallback the sweep just expired.
-                    if cursor_us.is_none() && audit_cursor_failure(&mut next, pin) {
-                        actions.push(DoorbellAction::Audit {
-                            kind: "toron-cursor-unavailable".into(),
-                            pin: pin.clone(),
-                            detail: "toron could not answer; ringing toward delivery".into(),
-                        });
-                    }
-                    let fallback_event_id = deliverable.iter().find_map(|w| w.event_id.clone());
-                    ring_draining(&mut next, &mut actions, pin, deliverable, None);
-                    if slot.events_fallback == EventsFallback::TimedOut {
-                        actions.push(DoorbellAction::Audit {
-                            kind: "events-ack-timeout".into(),
-                            pin: pin.clone(),
-                            detail: serde_json::json!({
-                                "reason": "events pump did not deliver; typed the wake",
-                                "event_id": fallback_event_id,
-                            })
-                            .to_string(),
-                        });
+                    // bd-fwaz0: one drain decision for both arms. The
+                    // events-fallback TimedOut drain rings an idle pane
+                    // only (events_door_pins contract); the Sweep arm
+                    // already requeues a busy pin, so the answer arm takes
+                    // the same gate instead of prompting mid-turn. The
+                    // wake requeues for the idle edge, never dropped.
+                    if slot.events_fallback == EventsFallback::TimedOut
+                        && next.statuses.get(pin).map(String::as_str) != Some("idle")
+                    {
+                        next.queues
+                            .entry(pin.clone())
+                            .or_default()
+                            .extend(deliverable);
+                    } else {
+                        // bd-444rr: ring even when the pin is not idle. The
+                        // status that gated this read can freeze (a stuck then
+                        // killed seat never idles), and the execution layer
+                        // already arbitrates busy panes: a mid-turn pane refuses
+                        // the type and the wake requeues without a stamp, while
+                        // a dead pane fails delivery loudly. Gating here as well
+                        // would re-park the fallback the sweep just expired.
+                        if cursor_us.is_none() && audit_cursor_failure(&mut next, pin) {
+                            actions.push(DoorbellAction::Audit {
+                                kind: "toron-cursor-unavailable".into(),
+                                pin: pin.clone(),
+                                detail: "toron could not answer; ringing toward delivery".into(),
+                            });
+                        }
+                        let fallback_event_id = deliverable.iter().find_map(|w| w.event_id.clone());
+                        ring_draining(&mut next, &mut actions, pin, deliverable, None);
+                        if slot.events_fallback == EventsFallback::TimedOut {
+                            actions.push(DoorbellAction::Audit {
+                                kind: "events-ack-timeout".into(),
+                                pin: pin.clone(),
+                                detail: serde_json::json!({
+                                    "reason": "events pump did not deliver; typed the wake",
+                                    "event_id": fallback_event_id,
+                                })
+                                .to_string(),
+                            });
+                        }
                     }
                 }
             }
@@ -3076,6 +3091,63 @@ mod tests {
         );
     }
 
+    /// bd-fwaz0: the events-fallback TimedOut drain rings an idle pane only
+    /// (events_door_pins contract), on BOTH arms. The Sweep arm requeues a
+    /// busy pin; the ToronCursor answer arm must take the same decision
+    /// instead of ringing the working pane when the answer reads unread.
+    #[test]
+    fn a_busy_panes_timed_out_fallback_requeues_on_the_cursor_answer() {
+        let now_us = 1_700_000_031_000_000u64;
+        let mut model = model_with("BlueRidge");
+        model.statuses.insert("BlueRidge".into(), "working".into());
+        model.events_door_pins.insert("BlueRidge".into());
+        model.queues.insert(
+            "BlueRidge".into(),
+            vec![QueuedWake {
+                kind: WakeKind::AtIdle,
+                event_id: Some("wake-1".into()),
+                mid: Some("mid-1".into()),
+                key: "mid-1".into(),
+                core: "mail".into(),
+                thread: None,
+                line: "mail wake".into(),
+                count: 1,
+                created_us: Some(1_700_000_000_000_000),
+                pin: "BlueRidge".into(),
+                project: String::new(),
+            }],
+        );
+        let (model, sweep_actions) = tick(&model, &DoorbellMsg::Sweep { now_us });
+        assert!(
+            sweep_actions.iter().any(
+                |a| matches!(a, DoorbellAction::ReadToronCursor { pin } if pin == "BlueRidge")
+            ),
+            "the expired wake asks for a fresh cursor read: {sweep_actions:?}"
+        );
+        let (model, actions) = tick(
+            &model,
+            &DoorbellMsg::ToronCursor {
+                pin: "BlueRidge".into(),
+                cursor_us: Some(1_699_999_000_000_000),
+                cursor_ids: Vec::new(),
+                read_at_secs: now_us / 1_000_000,
+            },
+        );
+        assert!(
+            actions
+                .iter()
+                .all(|a| !matches!(a, DoorbellAction::Prompt { .. })),
+            "a busy pane must not get the TimedOut fallback ring: {actions:?}"
+        );
+        assert!(
+            model
+                .queues
+                .get("BlueRidge")
+                .is_some_and(|wakes| wakes.iter().any(|w| w.key == "mid-1")),
+            "the wake requeues for the idle edge: {model:?}"
+        );
+    }
+
     /// bd-yc6jf: over ONE message log, once the pin's pull cursor has passed a
     /// mail event, the doorbell must not ring it again — the same consumed
     /// fact the captain watch uses. Ack-SLA (non-mail) has no inbox row and is
@@ -3362,6 +3434,14 @@ mod tests {
             ),
             "past the ack bound the fold asks for a fresh cursor: {sweep:?}"
         );
+        let (parked, _) = tick(
+            &parked,
+            &DoorbellMsg::PlaneStatus {
+                pin: "BlueRidge".into(),
+                status: "idle".into(),
+                now_us: past,
+            },
+        );
         let (_, actions) = tick(
             &parked,
             &DoorbellMsg::ToronCursor {
@@ -3437,6 +3517,14 @@ mod tests {
                 |a| matches!(a, DoorbellAction::ReadToronCursor { pin } if pin == "BlueRidge")
             ),
             "past the ack bound the fallback asks for a fresh cursor: {sweep:?}"
+        );
+        let (parked, _) = tick(
+            &parked,
+            &DoorbellMsg::PlaneStatus {
+                pin: "BlueRidge".into(),
+                status: "idle".into(),
+                now_us,
+            },
         );
         let (_, actions) = tick(
             &parked,
@@ -6239,18 +6327,21 @@ mod tests {
                 read_at_secs: past_bound / 1_000_000,
             },
         );
+        // bd-fwaz0: the TimedOut fallback rings an idle pane only, on
+        // both arms — an unreachable cursor no longer prompts a busy
+        // pane; the wake requeues for the idle edge.
         assert!(
-            working_actions.iter().any(|a| matches!(
-                a,
-                DoorbellAction::Prompt { pin, line, .. } if pin == "BlueRidge" && line.contains("toron next")
-            )),
-            "unreachable cursor fails toward delivery even when working: {working_actions:?}"
+            working_actions
+                .iter()
+                .all(|a| !matches!(a, DoorbellAction::Prompt { .. })),
+            "a busy pane gets no TimedOut fallback prompt: {working_actions:?}"
         );
         assert!(
             rung_working
                 .queues
                 .get("BlueRidge")
-                .is_none_or(Vec::is_empty)
+                .is_some_and(|queue| !queue.is_empty()),
+            "the wake requeues for the idle edge"
         );
 
         // Once idle, Sweep asks fresh cursor; an unreachable cursor (None) fails open to Prompt.
@@ -6372,7 +6463,7 @@ mod tests {
     /// requeues without a stamp and parks until the idle edge, so
     /// attempting the ring cannot hot-loop.
     #[test]
-    fn events_door_sweep_expires_a_past_bound_deferral_without_idle() {
+    fn events_door_sweep_expires_a_past_bound_deferral_and_requeues_until_idle() {
         let (model, watch, t0) = events_door_watch_setup();
         let mut model = model;
         model.statuses.insert("BlueRidge".into(), "working".into());
@@ -6397,22 +6488,48 @@ mod tests {
                 read_at_secs: past_bound / 1_000_000,
             },
         );
+        // bd-fwaz0: unread past the bound still does not prompt a busy
+        // pane — the TimedOut drain requeues for the idle edge.
         assert!(
-            read_actions.iter().any(|a| matches!(
+            read_actions
+                .iter()
+                .all(|a| !matches!(a, DoorbellAction::Prompt { .. })),
+            "a busy pane gets no TimedOut fallback prompt: {read_actions:?}"
+        );
+        assert!(
+            after_read
+                .queues
+                .get("BlueRidge")
+                .is_some_and(|queue| !queue.is_empty()),
+            "the deferral requeues for the idle edge"
+        );
+        let (after_idle, _) = tick(
+            &after_read,
+            &DoorbellMsg::PlaneStatus {
+                pin: "BlueRidge".into(),
+                status: "idle".into(),
+                now_us: past_bound,
+            },
+        );
+        let (after_ask, ask_actions) = tick(
+            &after_idle,
+            &DoorbellMsg::ToronCursor {
+                pin: "BlueRidge".into(),
+                cursor_us: Some(t0 - 1),
+                cursor_ids: Vec::new(),
+                read_at_secs: past_bound / 1_000_000,
+            },
+        );
+        assert!(
+            ask_actions.iter().any(|a| matches!(
                 a,
                 DoorbellAction::Prompt { pin, line, .. } if pin == "BlueRidge" && line.contains("toron next")
             )),
-            "unread mail past the bound rings even when the pin never idles: {read_actions:?}"
+            "the idle edge rings the requeued fallback: {ask_actions:?}"
         );
         assert!(
-            read_actions.iter().any(
-                |a| matches!(a, DoorbellAction::Audit { kind, .. } if kind == "events-ack-timeout")
-            ),
-            "fallback ring emits events-ack-timeout audit: {read_actions:?}"
-        );
-        assert!(
-            after_read.queues.get("BlueRidge").is_none_or(Vec::is_empty),
-            "the rung deferral is spent"
+            after_ask.queues.get("BlueRidge").is_none_or(Vec::is_empty),
+            "the idle-edge drain spends the deferral: {after_ask:?}"
         );
     }
 
@@ -6458,17 +6575,49 @@ mod tests {
                 read_at_secs: past_bound / 1_000_000,
             },
         );
+        // bd-fwaz0: while working the TimedOut fallback requeues on BOTH
+        // arms; the ring waits for the idle edge.
         assert!(
-            read_actions.iter().any(|a| matches!(
+            read_actions
+                .iter()
+                .all(|a| !matches!(a, DoorbellAction::Prompt { .. })),
+            "a busy pane gets no fallback prompt for the new mail: {read_actions:?}"
+        );
+        assert!(
+            after_read
+                .queues
+                .get("BlueRidge")
+                .is_some_and(|queue| !queue.is_empty()),
+            "the new mail requeues for the idle edge"
+        );
+        let (after_idle, _) = tick(
+            &after_read,
+            &DoorbellMsg::PlaneStatus {
+                pin: "BlueRidge".into(),
+                status: "idle".into(),
+                now_us: past_bound,
+            },
+        );
+        let (after_ask, ask_actions) = tick(
+            &after_idle,
+            &DoorbellMsg::ToronCursor {
+                pin: "BlueRidge".into(),
+                cursor_us: Some(t1),
+                cursor_ids: vec!["msg-fb-1".to_string()],
+                read_at_secs: past_bound / 1_000_000,
+            },
+        );
+        assert!(
+            ask_actions.iter().any(|a| matches!(
                 a,
                 DoorbellAction::Prompt { pin, line, .. } if pin == "BlueRidge" && line.contains("toron next")
             )),
-            "the new mail is unread, so the fallback rings: {read_actions:?}"
+            "at idle the unread new mail rings: {ask_actions:?}"
         );
-        assert!(read_actions.iter().any(
+        assert!(ask_actions.iter().any(
             |a| matches!(a, DoorbellAction::Audit { kind, .. } if kind == "events-ack-timeout")
         ));
-        assert!(after_read.queues.get("BlueRidge").is_none_or(Vec::is_empty));
+        assert!(after_ask.queues.get("BlueRidge").is_none_or(Vec::is_empty));
     }
 
     #[test]
