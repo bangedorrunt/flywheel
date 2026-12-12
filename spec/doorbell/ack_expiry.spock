@@ -5,8 +5,10 @@
 // only a mail no other route has rung. A gone pane escalates instead. A "read"
 // counts only from a cursor answer taken after the ask.
 //
-// Rust: src/doorbell_host.rs expire_one_wake / resolve_expiry_cursor;
-// crates/doorbell-core rung_hit / ring_draining / DoorbellMsg::ToronCursor.
+// Rust: crates/doorbell-core/src/lib.rs DoorbellMsg::AckExpired arm in
+// tick (the ring/drop/requeue decision, behind rung_hit); the host in
+// src/doorbell_host.rs only reads the clock, the cursor and the plugin
+// delivery log and feeds the message — it builds no Prompt.
 
 type Bug =
     | NoBug

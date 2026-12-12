@@ -1856,6 +1856,46 @@ pub(crate) fn cmd_doorbell_why(
                     cursor_ids,
                     read_at_secs,
                 },
+                doorbell_tick::DoorbellMsg::AckExpired(payload) => {
+                    let doorbell_core::AckExpiredMsg {
+                        pin,
+                        key,
+                        event_id,
+                        mid,
+                        line,
+                        created_us,
+                        age_us,
+                        clock_source,
+                        reason,
+                        answered,
+                        cursor_us,
+                        cursor_ids,
+                        plugin_delivered,
+                        busy,
+                        has_pane,
+                        thread,
+                        kind,
+                    } = *payload;
+                    workspace::Msg::AckExpired {
+                        pin,
+                        key,
+                        event_id,
+                        mid,
+                        line,
+                        created_us,
+                        age_us,
+                        clock_source,
+                        reason,
+                        answered,
+                        cursor_us,
+                        cursor_ids,
+                        plugin_delivered,
+                        busy,
+                        has_pane,
+                        thread,
+                        kind,
+                    }
+                }
                 doorbell_tick::DoorbellMsg::AckSlaTick { now } => {
                     workspace::Msg::AckSlaTick { now }
                 }

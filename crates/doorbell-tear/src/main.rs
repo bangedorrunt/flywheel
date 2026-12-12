@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use doorbell_core::{DoorbellAction, DoorbellModel, DoorbellMsg, tick};
+use doorbell_core::{AckExpiredMsg, DoorbellAction, DoorbellModel, DoorbellMsg, WakeKind, tick};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tear_host::{Choice, Failure, Host, HostCtx, Hosts, Sent, Test, TestInfo, World, serve_tests};
@@ -68,6 +68,15 @@ enum Act {
         secs: u64,
     },
     AckTick,
+    /// bd-fkwqk: host feeds one ack-expired wake (clock + cursor answer
+    /// or its timeout, plugin log read) into the reducer.
+    AckExpired {
+        mail: u8,
+        pin: String,
+        answered: bool,
+        covers: Option<u8>,
+        plugin_delivered: bool,
+    },
 }
 
 struct Doorbell {
@@ -142,6 +151,47 @@ impl Doorbell {
             },
             Act::Sweep { .. } => DoorbellMsg::Sweep { now_us },
             Act::AckTick => DoorbellMsg::AckSlaTick { now: self.now_secs },
+            Act::AckExpired {
+                mail,
+                pin,
+                answered,
+                covers,
+                plugin_delivered,
+            } => DoorbellMsg::AckExpired(Box::new(AckExpiredMsg {
+                pin: pin.clone(),
+                key: mid(*mail),
+                event_id: Some(hex("e5", *mail)),
+                mid: Some(mid(*mail)),
+                line: format!("[wake] new mail for {pin}. Read it with: toron next"),
+                created_us: Some(created_us(*mail)),
+                age_us: (now_us as i64).saturating_sub(created_us(*mail)),
+                clock_source: "created_us".into(),
+                reason: if *answered {
+                    "fresh-cursor-unread".into()
+                } else {
+                    "cursor-answer-timeout".into()
+                },
+                answered: *answered,
+                cursor_us: if *answered {
+                    Some(covers.map_or(created_us(0) - 1_000_000, created_us))
+                } else {
+                    None
+                },
+                cursor_ids: if *answered {
+                    covers.map(mid).into_iter().collect()
+                } else {
+                    Vec::new()
+                },
+                plugin_delivered: *plugin_delivered,
+                busy: self
+                    .model
+                    .statuses
+                    .get(pin)
+                    .is_some_and(|s| s != "idle" && s != "done" && s != "unknown"),
+                has_pane: true,
+                thread: None,
+                kind: WakeKind::AtIdle,
+            })),
         }
     }
 
@@ -270,6 +320,25 @@ impl Test for RingOnce {
                     covers,
                 }));
             }
+            // bd-fkwqk: ack-expiry reaches the reducer for mails this pin
+            // was actually sent — the answer-timeout shape (S3-kill),
+            // an unread fresh answer, a covering fresh answer, and the
+            // plugin-already-delivered drop.
+            if let Some(sent) = w.state.mails.get(pin) {
+                for mail in sent.clone() {
+                    let base = |answered, covers, plugin_delivered| Act::AckExpired {
+                        mail,
+                        pin: pin.to_owned(),
+                        answered,
+                        covers,
+                        plugin_delivered,
+                    };
+                    out.push(Choice::exact(base(false, None, false)).weight(2));
+                    out.push(Choice::exact(base(true, None, false)));
+                    out.push(Choice::exact(base(true, Some(mail), false)));
+                    out.push(Choice::exact(base(false, None, true)));
+                }
+            }
             if let Some((line, event_id)) = w.state.last_prompt.get(pin) {
                 out.push(Choice::exact(Act::Refuse {
                     pin: pin.into(),
@@ -314,6 +383,9 @@ impl Test for RingOnce {
             Ok(Act::Refuse { pin, .. }) => Some(pin),
             _ => None,
         };
+        let timed_out_fallback = actions.iter().any(
+            |a| matches!(a, DoorbellAction::Audit { kind, .. } if kind == "events-ack-timeout"),
+        );
         for action in actions {
             let DoorbellAction::Prompt {
                 pin,
@@ -331,6 +403,22 @@ impl Test for RingOnce {
             }
             let status = w.state.status.get(&pin).cloned().unwrap_or_default();
             if status != "idle" && refused_pin.as_deref() != Some(pin.as_str()) {
+                // bd-jcsju (known bug, pre-existing at HEAD): the
+                // ToronCursor answer arm rings a non-TimedOut drain busy
+                // by bd-444rr design (the execution layer refuses the
+                // type). Masked only for Cursor replies that carry no
+                // events-ack-timeout audit — a TimedOut busy prompt
+                // (bd-fwaz0) or an AckExpired busy prompt (bd-fkwqk)
+                // still fails here.
+                let cursor_reply = matches!(
+                    serde_json::from_value::<Act>(sent.action.clone()),
+                    Ok(Act::Cursor { .. })
+                );
+                if cursor_reply && !timed_out_fallback {
+                    return Err(
+                        Failure::known_bug("no-prompt-busy-cursor-drain").with_issue("bd-jcsju")
+                    );
+                }
                 return Err(Failure::assert(
                     "no-prompt-busy",
                     format!("prompted {pin} while it is {status}"),

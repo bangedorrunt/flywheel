@@ -793,6 +793,28 @@ pub enum Msg {
         cursor_ids: Vec<String>,
         read_at_secs: u64,
     },
+    /// bd-fkwqk: one ack-expired wake from the host's clock/cursor scan.
+    /// Folds straight into the doorbell slice; the ring decision is the
+    /// core's, never the host's.
+    AckExpired {
+        pin: String,
+        key: String,
+        event_id: Option<String>,
+        mid: Option<String>,
+        line: String,
+        created_us: Option<i64>,
+        age_us: i64,
+        clock_source: String,
+        reason: String,
+        answered: bool,
+        cursor_us: Option<i64>,
+        cursor_ids: Vec<String>,
+        plugin_delivered: bool,
+        busy: bool,
+        has_pane: bool,
+        thread: Option<String>,
+        kind: doorbell_core::WakeKind,
+    },
     /// Write-through of one durable receipt: inserts the assignment cache
     /// AND emits SqliteUpsert for the same corr (never one without the other).
     Receipt {
@@ -2083,6 +2105,52 @@ pub fn tick(model: &WorkspaceModel, msg: &Msg) -> (WorkspaceModel, Vec<Cmd>) {
                     cursor_ids: cursor_ids.clone(),
                     read_at_secs: *read_at_secs,
                 },
+            );
+            next.doorbell = dm;
+            cmds.extend(c);
+        }
+        Msg::AckExpired {
+            pin,
+            key,
+            event_id,
+            mid,
+            line,
+            created_us,
+            age_us,
+            clock_source,
+            reason,
+            answered,
+            cursor_us,
+            cursor_ids,
+            plugin_delivered,
+            busy,
+            has_pane,
+            thread,
+            kind,
+        } => {
+            let (dm, c) = doorbell_slice(
+                &model.doorbell,
+                crate::doorbell_tick::DoorbellMsg::AckExpired(Box::new(
+                    doorbell_core::AckExpiredMsg {
+                        pin: pin.clone(),
+                        key: key.clone(),
+                        event_id: event_id.clone(),
+                        mid: mid.clone(),
+                        line: line.clone(),
+                        created_us: *created_us,
+                        age_us: *age_us,
+                        clock_source: clock_source.clone(),
+                        reason: reason.clone(),
+                        answered: *answered,
+                        cursor_us: *cursor_us,
+                        cursor_ids: cursor_ids.clone(),
+                        plugin_delivered: *plugin_delivered,
+                        busy: *busy,
+                        has_pane: *has_pane,
+                        thread: thread.clone(),
+                        kind: *kind,
+                    },
+                )),
             );
             next.doorbell = dm;
             cmds.extend(c);

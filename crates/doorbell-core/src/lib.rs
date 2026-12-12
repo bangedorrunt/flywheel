@@ -1083,6 +1083,29 @@ pub fn queue_line(
     }
 }
 
+/// bd-fkwqk: the facts one ack expiry is decided from. `answered=false`
+/// is the cursor-answer timeout (ring toward delivery).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct AckExpiredMsg {
+    pub pin: String,
+    pub key: String,
+    pub event_id: Option<String>,
+    pub mid: Option<String>,
+    pub line: String,
+    pub created_us: Option<i64>,
+    pub age_us: i64,
+    pub clock_source: String,
+    pub reason: String,
+    pub answered: bool,
+    pub cursor_us: Option<i64>,
+    pub cursor_ids: Vec<String>,
+    pub plugin_delivered: bool,
+    pub busy: bool,
+    pub has_pane: bool,
+    pub thread: Option<String>,
+    pub kind: WakeKind,
+}
+
 /// One doorbell message. Every bus/inbox/status edge is a Msg; nothing
 /// happens outside `tick`.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -1166,6 +1189,12 @@ pub enum DoorbellMsg {
         cursor_ids: Vec<String>,
         read_at_secs: u64,
     },
+    /// bd-fkwqk: one ack-expired wake, decided here. The host reads the
+    /// clock, the cursor and the plugin delivery log and feeds this
+    /// message; the ring/drop/requeue decision lives in `tick` behind
+    /// the same rung check as every other ring. Boxed: the payload
+    /// outgrows every other variant (clippy::large_enum_variant).
+    AckExpired(Box<AckExpiredMsg>),
     /// The watch child died; supervisor must restart (never exit).
     WatchDied,
 }
@@ -2138,6 +2167,154 @@ pub fn tick(model: &DoorbellModel, msg: &DoorbellMsg) -> (DoorbellModel, Vec<Doo
         DoorbellMsg::AckSlaTick { .. } => {
             actions.push(DoorbellAction::CheckAckSla);
             actions.push(DoorbellAction::FetchInbox);
+        }
+        // bd-fkwqk: the ack-expiry decision, in the reducer. One rung
+        // check by every identity; the wake leaves the queue exactly
+        // when it drops or rings; a busy pane keeps it queued.
+        DoorbellMsg::AckExpired(payload) => {
+            let AckExpiredMsg {
+                pin,
+                key,
+                event_id,
+                mid,
+                line,
+                created_us,
+                age_us,
+                clock_source,
+                reason,
+                answered,
+                cursor_us,
+                cursor_ids,
+                plugin_delivered,
+                busy,
+                has_pane,
+                thread,
+                kind,
+            } = &**payload;
+            let answered = *answered;
+            let busy = *busy;
+            let has_pane = *has_pane;
+            let plugin_delivered = *plugin_delivered;
+            let age_us = *age_us;
+            let kind = *kind;
+            let identities: Vec<&str> = [Some(key.as_str()), event_id.as_deref(), mid.as_deref()]
+                .into_iter()
+                .flatten()
+                .filter(|id| !id.is_empty())
+                .collect();
+            let consumed = answered
+                && (identities
+                    .iter()
+                    .any(|id| cursor_ids.iter().any(|read| read == id))
+                    || (*created_us).is_some_and(|created| {
+                        (*cursor_us).is_some_and(|cursor| created < cursor)
+                    }));
+            let already_rung = rung_hit(&next.rung, pin, key, event_id.as_deref(), mid.as_deref());
+            let mut wake = QueuedWake::with_thread(
+                kind,
+                key.clone(),
+                thread.clone(),
+                line.clone(),
+                event_id.clone(),
+            )
+            .with_source(pin, &next.project.clone(), *created_us);
+            wake.mid = mid.clone();
+            if busy && has_pane && !already_rung && !consumed && !plugin_delivered {
+                // Pane refused by being busy: the wake stays queued for
+                // the next idle drain. No ring, no drop.
+                return (next, actions);
+            }
+            let queue = next.queues.entry(pin.clone()).or_default();
+            if let Some(pos) = queue.iter().position(|w| {
+                (!w.key.is_empty() && w.key == *key)
+                    || (event_id.is_some()
+                        && event_id.as_deref().is_some_and(|id| !id.is_empty())
+                        && w.event_id.as_deref() == event_id.as_deref())
+                    || (mid.is_some()
+                        && mid.as_deref().is_some_and(|id| !id.is_empty())
+                        && w.mid.as_deref() == mid.as_deref())
+            }) {
+                queue.remove(pos);
+            }
+            let id = event_id.clone().unwrap_or_default();
+            if already_rung {
+                actions.push(DoorbellAction::Audit {
+                    kind: "deferred_ack_expired_dropped".into(),
+                    pin: pin.clone(),
+                    detail: serde_json::json!({
+                        "id": id, "mid": mid,
+                        "why": "wake already rang; not re-prompted",
+                    })
+                    .to_string(),
+                });
+                return (next, actions);
+            }
+            if consumed {
+                actions.push(DoorbellAction::Audit {
+                    kind: "deferred_ack_expired_read".into(),
+                    pin: pin.clone(),
+                    detail: serde_json::json!({
+                        "id": id, "mid": mid,
+                        "why": "fresh cursor answer shows toron next already pulled the mail",
+                    })
+                    .to_string(),
+                });
+                return (next, actions);
+            }
+            if plugin_delivered {
+                actions.push(DoorbellAction::Audit {
+                    kind: "deferred_ack_expired_claimed".into(),
+                    pin: pin.clone(),
+                    detail: serde_json::json!({
+                        "id": id, "mid": mid,
+                        "why": "native path already claimed the event",
+                    })
+                    .to_string(),
+                });
+                return (next, actions);
+            }
+            actions.push(DoorbellAction::Audit {
+                kind: "deferred_ack_expired".into(),
+                pin: pin.clone(),
+                detail: serde_json::json!({
+                    "id": id, "mid": wake.mid, "age_us": age_us, "clock": clock_source,
+                    "reason": reason,
+                })
+                .to_string(),
+            });
+            if has_pane {
+                rung_mark(
+                    &mut next.rung,
+                    pin,
+                    &wake.key,
+                    wake.event_id.as_deref(),
+                    wake.mid.as_deref(),
+                );
+                actions.push(DoorbellAction::Prompt {
+                    pin: pin.clone(),
+                    line: wake.line.clone(),
+                    event_id: wake.event_id.clone(),
+                });
+            } else {
+                actions.push(DoorbellAction::Audit {
+                    kind: "deferred_stalled".into(),
+                    pin: pin.clone(),
+                    detail: serde_json::json!({
+                        "why": "deferred wake has no pane this host observes; the at-prompt drain cannot fire",
+                        "id": id, "age_us": age_us,
+                    })
+                    .to_string(),
+                });
+                actions.push(DoorbellAction::Audit {
+                    kind: "deferred_ack_expired_escalated".into(),
+                    pin: pin.clone(),
+                    detail: serde_json::json!({
+                        "project": next.project, "id": id, "age_us": age_us,
+                        "reason": reason,
+                    })
+                    .to_string(),
+                });
+            }
         }
         DoorbellMsg::ToronCursor {
             pin,
@@ -6045,6 +6222,109 @@ mod tests {
                 .all(|a| !matches!(a, super::DoorbellAction::Prompt { .. })),
             "one mail across two sources must ring once: {actions:?}"
         );
+    }
+
+    /// bd-fkwqk: the ack-expiry decision in the reducer. A mail the
+    /// fallback already rung must not prompt again when its expiry
+    /// times out (S3-kill shape at the core level).
+    #[test]
+    fn ack_expired_never_reprompts_an_already_rung_mail() {
+        let mut model = events_model();
+        let mut wake = QueuedWake::with_thread(
+            WakeKind::AtIdle,
+            "mid-1",
+            None,
+            doorbell_line(EventClass::PlanePMail, "toron next"),
+            Some("bus-1".into()),
+        );
+        wake.mid = Some("mid-1".into());
+        wake.pin = "AmberProbe".into();
+        model
+            .queues
+            .entry("AmberProbe".into())
+            .or_default()
+            .push(wake);
+        // The fallback already rang this mail under its mail id.
+        model.rung.insert(rung_key("AmberProbe", "mid-1"));
+        let (_, actions) = tick(
+            &model,
+            &DoorbellMsg::AckExpired(Box::new(AckExpiredMsg {
+                pin: "AmberProbe".into(),
+                key: "mid-1".into(),
+                event_id: Some("bus-1".into()),
+                mid: Some("mid-1".into()),
+                line: doorbell_line(EventClass::PlanePMail, "toron next"),
+                created_us: Some(1_700_000_000_000_000),
+                age_us: EVENTS_ACK_BOUND_US as i64 + 1,
+                clock_source: "created_us".into(),
+                reason: "cursor-answer-timeout".into(),
+                answered: false,
+                cursor_us: None,
+                cursor_ids: Vec::new(),
+                plugin_delivered: false,
+                busy: false,
+                has_pane: true,
+                thread: None,
+                kind: WakeKind::AtIdle,
+            })),
+        );
+        assert!(
+            actions
+                .iter()
+                .all(|a| !matches!(a, DoorbellAction::Prompt { .. })),
+            "an already-rung mail must never prompt again: {actions:?}"
+        );
+    }
+
+    /// An unread, unringed expiry with a live pane rings exactly once.
+    #[test]
+    fn ack_expired_rings_an_unread_unrung_mail() {
+        let mut model = events_model();
+        let mut wake = QueuedWake::with_thread(
+            WakeKind::AtIdle,
+            "mid-2",
+            None,
+            doorbell_line(EventClass::PlanePMail, "toron next"),
+            Some("bus-2".into()),
+        );
+        wake.mid = Some("mid-2".into());
+        wake.pin = "AmberProbe".into();
+        model
+            .queues
+            .entry("AmberProbe".into())
+            .or_default()
+            .push(wake);
+        let (next, actions) = tick(
+            &model,
+            &DoorbellMsg::AckExpired(Box::new(AckExpiredMsg {
+                pin: "AmberProbe".into(),
+                key: "mid-2".into(),
+                event_id: Some("bus-2".into()),
+                mid: Some("mid-2".into()),
+                line: doorbell_line(EventClass::PlanePMail, "toron next"),
+                created_us: Some(1_700_000_000_000_000),
+                age_us: EVENTS_ACK_BOUND_US as i64 + 1,
+                clock_source: "created_us".into(),
+                reason: "cursor-answer-timeout".into(),
+                answered: false,
+                cursor_us: None,
+                cursor_ids: Vec::new(),
+                plugin_delivered: false,
+                busy: false,
+                has_pane: true,
+                thread: None,
+                kind: WakeKind::AtIdle,
+            })),
+        );
+        assert_eq!(
+            actions
+                .iter()
+                .filter(|a| matches!(a, DoorbellAction::Prompt { .. }))
+                .count(),
+            1,
+            "an unread unrung mail must ring once: {actions:?}"
+        );
+        assert!(next.queues.get("AmberProbe").is_none_or(Vec::is_empty));
     }
 
     #[test]
