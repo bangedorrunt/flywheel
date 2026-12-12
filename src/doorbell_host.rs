@@ -3209,12 +3209,15 @@ fn fetch_inbox_via_cli(
     pin: &str,
     since: &str,
 ) -> Vec<serde_json::Value> {
-    let output = std::process::Command::new(toron_bin)
-        .args(crate::cmd::internal::mail_inbox_fallback_argv(
+    // bd-851g2: bounded like every provider call — an unbounded wait
+    // here wedged the pin's fetch lane for minutes (gate #11 S21).
+    let output = output_within(
+        std::process::Command::new(toron_bin).args(crate::cmd::internal::mail_inbox_fallback_argv(
             pin, project, since,
-        ))
-        .output();
-    let Ok(output) = output else {
+        )),
+        PROVIDER_CALL_LIMIT,
+    );
+    let Some(output) = output else {
         doorbell::audit_append(
             &config::state_dir(),
             workspace,
@@ -3223,7 +3226,7 @@ fn fetch_inbox_via_cli(
                 "workspace": workspace,
                 "kind": "inbox_error",
                 "pin": pin,
-                "error": "toron spawn failed",
+                "error": "toron fetch timed out",
             }),
         );
         return Vec::new();
@@ -9027,6 +9030,39 @@ mod events_pump_arming_tests {
         )
         .expect("a quick call answers");
         assert_eq!(String::from_utf8_lossy(&fast.stdout).trim(), "hi");
+    }
+
+    /// bd-851g2: the CLI inbox fetch rode the same unbounded `.output()`
+    /// wait the cursor read used to — one hung toron CLI (daemon
+    /// mid-restart) wedged that pin's fetch lane past every retry
+    /// window (gate #11 S21 journal silence). It must fail open at the
+    /// provider limit like every other provider call.
+    #[test]
+    fn a_hung_inbox_cli_fetch_fails_open_at_the_provider_limit() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let script = dir.path().join("slow-toroner");
+        std::fs::write(&script, "#!/bin/sh\nsleep 15\necho '[]'\n").expect("script");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&script).expect("meta").permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&script, perms).expect("chmod");
+        }
+        let started = std::time::Instant::now();
+        let rows = crate::doorbell_host::fetch_inbox_via_cli(
+            script.to_string_lossy().as_ref(),
+            "proj",
+            "ws",
+            "Pin",
+            "2026-01-01T00:00:00Z",
+        );
+        assert!(rows.is_empty(), "a timed-out fetch yields no rows");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(10),
+            "the hung fetch was cut off, took {:?}",
+            started.elapsed()
+        );
     }
 
     /// Watch lines ride the priority lane the brain polls before mail, so a
