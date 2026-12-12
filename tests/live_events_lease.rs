@@ -350,8 +350,9 @@ fn read_event_ids(path: &Path) -> Vec<String> {
         .iter()
         .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
         .filter_map(|doc| {
-            doc.get("event_id")
+            doc.get("mail_id")
                 .and_then(serde_json::Value::as_str)
+                .or_else(|| doc.get("event_id").and_then(serde_json::Value::as_str))
                 .map(str::to_string)
         })
         .collect()
@@ -595,8 +596,11 @@ fn lease_renews_frees_on_commit_and_holds_dirty_on_death() {
     );
     assert!(boot.status.success(), "bootstrap sender:\n{}", text(&boot));
 
+    let delivery_dir = state.join("delivery-logs");
+    std::fs::create_dir_all(&delivery_dir).expect("delivery log dir");
     let mut spawn_cmd = Command::new(&bin);
     spawn_cmd
+        .env("FLYWHEEL_TEST_DELIVERY_LOG_DIR", &delivery_dir)
         .env("TORON_MCP_URL", &url)
         .env("TORON_DATA_DIR", sb.data_dir())
         .env_remove("TORON_OPERATOR_KEY")

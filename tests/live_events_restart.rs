@@ -323,8 +323,11 @@ fn read_event_ids(path: &Path) -> Vec<String> {
         .iter()
         .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
         .filter_map(|doc| {
-            doc.get("event_id")
+            // Rows carry mail_id (the toron mail id this test resolves
+            // from the inbox); older rows without it fall back to event_id.
+            doc.get("mail_id")
                 .and_then(serde_json::Value::as_str)
+                .or_else(|| doc.get("event_id").and_then(serde_json::Value::as_str))
                 .map(str::to_string)
         })
         .collect()
