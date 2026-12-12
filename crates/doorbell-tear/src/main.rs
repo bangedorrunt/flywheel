@@ -243,6 +243,8 @@ struct Seen {
     prompts: BTreeMap<String, u32>,
     refusals: BTreeMap<String, u32>,
     last_prompt: BTreeMap<String, (String, Option<String>)>,
+    /// (pin, mail) pairs the no-stranded-wake check already judged.
+    checked_unknown: std::collections::BTreeSet<(String, u8)>,
 }
 
 struct RingOnce;
@@ -303,7 +305,7 @@ impl Test for RingOnce {
             }
         }
         for pin in OWNED {
-            for status in ["idle", "working", "blocked"] {
+            for status in ["idle", "working", "blocked", "unknown"] {
                 out.push(Choice::exact(Act::Status {
                     pin: pin.into(),
                     status: status.into(),
@@ -363,6 +365,9 @@ impl Test for RingOnce {
             Act::Refuse { pin, .. } => {
                 w.state.last_prompt.remove(pin);
                 *w.state.refusals.entry(pin.clone()).or_default() += 1;
+                // The core PromptRefused arm records the pane working;
+                // mirror it so Seen status never diverges from the model.
+                w.state.status.insert(pin.clone(), "working".into());
             }
             _ => {}
         }
@@ -378,6 +383,37 @@ impl Test for RingOnce {
             Ok(Act::Refuse { pin, .. }) => Some(pin),
             _ => None,
         };
+        // proof32 no-stranded-wake: an AckExpired timeout for a mail whose
+        // pin status was never reported (Seen "unknown") must settle in
+        // this reply — ring, or an audit naming why it settled instead
+        // (already rung / read / claimed). Silence = stranded.
+        if let Ok(Act::AckExpired {
+            mail,
+            pin,
+            answered: false,
+            plugin_delivered: false,
+            ..
+        }) = serde_json::from_value::<Act>(sent.action.clone())
+            && w.state.status.get(&pin).map(String::as_str) == Some("unknown")
+            && w.state.checked_unknown.insert((pin.clone(), mail))
+        {
+            let settled = actions.iter().any(|a| {
+                matches!(a, DoorbellAction::Prompt { .. })
+                    || matches!(a, DoorbellAction::Audit { kind, .. }
+                        if matches!(kind.as_str(),
+                            "deferred_ack_expired_dropped"
+                            | "deferred_ack_expired_read"
+                            | "deferred_ack_expired_claimed"))
+            });
+            if !settled {
+                return Err(Failure::assert(
+                    "no-stranded-wake",
+                    format!(
+                        "ack expiry timed out for {pin} mail {mail} with unknown status and neither rang nor settled: {actions:?}"
+                    ),
+                ));
+            }
+        }
         for action in actions {
             let DoorbellAction::Prompt {
                 pin,
@@ -394,7 +430,12 @@ impl Test for RingOnce {
                 ));
             }
             let status = w.state.status.get(&pin).cloned().unwrap_or_default();
-            if status != "idle" && refused_pin.as_deref() != Some(pin.as_str()) {
+            // Unknown status may prompt (proof32: never strand on an
+            // unreported status); known busy statuses may not.
+            if status != "idle"
+                && status != "unknown"
+                && refused_pin.as_deref() != Some(pin.as_str())
+            {
                 return Err(Failure::assert(
                     "no-prompt-busy",
                     format!("prompted {pin} while it is {status}"),

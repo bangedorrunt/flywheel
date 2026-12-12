@@ -2007,11 +2007,6 @@ pub fn tick(model: &DoorbellModel, msg: &DoorbellMsg) -> (DoorbellModel, Vec<Doo
                     let total: u32 = deferred.iter().map(|w| w.count).sum();
                     if deferred.is_empty() && !kept_deferred {
                         actions.push(DoorbellAction::FetchInbox);
-                    } else if status.as_str() != "idle" {
-                        // bd-jcsju: one drain rule — a done transition
-                        // takes the wakes but does not prompt; they wait
-                        // for the idle edge like every other drain.
-                        next.queues.entry(pin.clone()).or_default().extend(deferred);
                     } else if deferred.iter().all(|w| w.kind == WakeKind::Notice) {
                         if !deferred.is_empty() {
                             actions.push(DoorbellAction::Audit {
@@ -2601,12 +2596,18 @@ fn finish_inbox_item(
 
 /// Ring one composed line for a set of dequeued wakes (bd-ba4nl).
 /// bd-fwaz0/bd-jcsju: the one drain rule, every arm and every fallback
-/// kind — a drain Prompts only a pane the model last saw idle. A busy,
-/// blocked, done or unreported pin requeues its wakes for the idle edge;
-/// nothing is dropped here. (PromptRefused requeues without a Prompt, so
-/// the refused-and-reasked loop cannot prompt a busy pane either.)
+/// kind — a drain Prompts unless the model KNOWS the pane is mid-work
+/// (working/blocked/busy): those requeue for the idle edge, never drop.
+/// Idle, done (injectable, should_inject) and UNKNOWN status prompt: a
+/// wake must never strand on a status nobody reported — the host only
+/// asks expiry for live panes, and a refused type requeues without a
+/// stamp (PromptRefused never Prompts, so refused-and-reasked cannot
+/// prompt a busy pane either).
 fn drain_may_prompt(model: &DoorbellModel, pin: &str) -> bool {
-    model.statuses.get(pin).map(String::as_str) == Some("idle")
+    !matches!(
+        model.statuses.get(pin).map(String::as_str),
+        Some("working" | "blocked" | "busy")
+    )
 }
 
 fn ring_draining(
@@ -6406,6 +6407,58 @@ mod tests {
             "an unread unrung mail must ring once: {actions:?}"
         );
         assert!(next.queues.get("AmberProbe").is_none_or(Vec::is_empty));
+    }
+
+    /// proof32: a wake must never strand on a status nobody reported.
+    /// AckExpired for a pin with no status in the model rings (the host
+    /// only asks expiry for live panes); working/blocked still requeue.
+    #[test]
+    fn ack_expired_rings_when_no_status_was_ever_reported() {
+        let mut model = events_model();
+        model.statuses.remove("AmberProbe");
+        let mut wake = QueuedWake::with_thread(
+            WakeKind::AtIdle,
+            "mid-9",
+            None,
+            doorbell_line(EventClass::PlanePMail, "toron next"),
+            Some("bus-9".into()),
+        );
+        wake.mid = Some("mid-9".into());
+        wake.pin = "AmberProbe".into();
+        model
+            .queues
+            .entry("AmberProbe".into())
+            .or_default()
+            .push(wake);
+        let (_, actions) = tick(
+            &model,
+            &DoorbellMsg::AckExpired(Box::new(AckExpiredMsg {
+                pin: "AmberProbe".into(),
+                key: "mid-9".into(),
+                event_id: Some("bus-9".into()),
+                mid: Some("mid-9".into()),
+                line: doorbell_line(EventClass::PlanePMail, "toron next"),
+                created_us: Some(1_700_000_000_000_000),
+                age_us: EVENTS_ACK_BOUND_US as i64 + 1,
+                clock_source: "created_us".into(),
+                reason: "cursor-answer-timeout".into(),
+                answered: false,
+                cursor_us: None,
+                cursor_ids: Vec::new(),
+                plugin_delivered: false,
+                has_pane: true,
+                thread: None,
+                kind: WakeKind::AtIdle,
+            })),
+        );
+        assert_eq!(
+            actions
+                .iter()
+                .filter(|a| matches!(a, DoorbellAction::Prompt { .. }))
+                .count(),
+            1,
+            "unknown status must not strand the wake: {actions:?}"
+        );
     }
 
     #[test]

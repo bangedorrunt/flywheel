@@ -2247,7 +2247,22 @@ impl RtHost {
             }) {
                 self.escalate_captain(pin, &id, parked.age_us);
             }
-            out.extend(cmds_to_effects(cmds));
+            // bd-fkwqk audit shape: expiry audits journaled a JSON object
+            // detail before the decision moved into the core (whose Audit
+            // detail is a string). Unwrap JSON-object strings here so the
+            // journaled row keeps its pre-move shape; plain text stays text.
+            for cmd in cmds {
+                match cmd {
+                    workspace::Cmd::Audit { kind, pin, detail } => {
+                        let detail = match serde_json::from_str::<serde_json::Value>(&detail) {
+                            Ok(v) if v.is_object() => v,
+                            _ => serde_json::json!(detail),
+                        };
+                        out.push(Effect::Audit { kind, pin, detail });
+                    }
+                    other => out.extend(cmds_to_effects(vec![other])),
+                }
+            }
             // The core took the wake out of its queue exactly when it
             // dropped or rang it; a busy requeue leaves it queued and
             // unmarked, so the idle drain still owes it a ring.
