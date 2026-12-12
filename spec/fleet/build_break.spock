@@ -1,0 +1,126 @@
+// Build-break alert (bd-6xu6r). One broken file mails its holder once; a
+// repeat of the same break emits nothing, and the caller is never mailed
+// about its own file.
+//
+// Rust: src/cmd/build_break_statechart.rs (pure reducer);
+// src/cmd/blocked_by.rs (journal + mail effect).
+
+type Pin;
+
+type Key;
+
+type Bug =
+    | NoBug
+    | DoubleAlert
+    | SelfAlert
+
+const BUG: Bug;
+const CALLER: Pin;
+
+struct State {
+    alerted: Set<Key>,
+    mailed: Set<(Key, Pin)>,
+    // Capped at 2 so the check ends; the fixed model never goes past 1.
+    counts: Map<Key, 0..=2>,
+}
+
+impl State {
+    action init() -> State {
+        State { alerted: {}, mailed: {}, counts: {k -> 0 for k: Key} }
+    }
+
+    // One alert per break key: a fresh key alerts its holder, a repeat
+    // alerts nobody, and the caller's own file never mails the caller.
+    action broken(self, k: Key, h: Pin) -> State {
+        let fresh = !(k in self.alerted);
+        let foreign = h != CALLER;
+        let send = if BUG == DoubleAlert {
+            foreign
+        } else if BUG == SelfAlert {
+            fresh
+        } else {
+            fresh && foreign
+        };
+        require !send || self.counts[k] < 2;
+        if send {
+            Self {
+                ..self,
+                alerted: self.alerted | {k},
+                mailed: self.mailed | {(k, h)},
+                counts: self.counts.update(k, self.counts[k] + 1),
+            }
+        } else {
+            Self {
+                ..self,
+                alerted: self.alerted | {k},
+            }
+        }
+    }
+
+    action next(self) -> State {
+        any k: Key,
+        h: Pin {
+            self.broken(k, h)
+        }
+    }
+
+    fn type_ok(self) -> Bool {
+        all k in self.alerted {
+            exists kk: Key {
+                k == kk
+            }
+        }
+        && all m in self.mailed {
+            exists kk: Key {
+                m.0 == kk
+            }
+            && exists p: Pin {
+                m.1 == p
+            }
+        }
+        && all k: Key {
+            self.counts[k] >= 0
+        }
+    }
+
+    fn one_alert_per_break(self) -> Bool {
+        all k: Key {
+            self.counts[k] <= 1
+        }
+    }
+
+    fn never_self_alert(self) -> Bool {
+        all m in self.mailed {
+            m.1 != CALLER
+        }
+    }
+}
+
+model fixed {
+    type Pin = {TealCove, PurpleRidge};
+    type Key = {k1, k2};
+    const CALLER = PurpleRidge;
+    const BUG = NoBug;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::type_ok,
+        State::one_alert_per_break,
+        State::never_self_alert,
+    ];
+    deadlock = false;
+}
+
+// Negative fixture (bd-6xu6r): a repeat break mails the holder again.
+model bug_double_alert {
+    ..fixed;
+    const BUG = DoubleAlert;
+    expect = invariant(State::one_alert_per_break);
+}
+
+// Negative fixture (bd-6xu6r): an error in the caller's own file mails the caller.
+model bug_self_alert {
+    ..fixed;
+    const BUG = SelfAlert;
+    expect = invariant(State::never_self_alert);
+}

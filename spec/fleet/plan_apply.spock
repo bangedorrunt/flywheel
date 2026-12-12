@@ -1,0 +1,107 @@
+// Two appliers, one plan record (ADR-0022 D1, bd-6setu.3/.15; model bd-6setu.19).
+//
+// Rust correspondence (flywheel):
+//   read the record      src/state.rs  load_plan
+//   fold in memory       src/cmd/swarm.rs  fold_plan (+ pending events)
+//   append the batch     src/state.rs  append_plan_events (ONE write, after
+//                        every gate, right before the effects)
+//
+// Boundary: the seat effects are out of scope; so is the fold's arithmetic. The
+// claim being modelled is that a batch append cannot destroy a batch another
+// applier landed while this one was folding.
+
+type Bug =
+    | NoBug
+    | Clobber
+
+const BUG: Bug;
+
+type Applier =
+    | A
+    | B;
+
+type Event =
+    | EA
+    | EB;
+
+struct State {
+    record: Set<Event>,
+    snapshot: Map<Applier, Set<Event>>,
+    read_done: Map<Applier, Bool>,
+    appended: Map<Applier, Bool>,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            record: {},
+            snapshot: {a -> {} for a: Applier},
+            read_done: {a -> false for a: Applier},
+            appended: {a -> false for a: Applier},
+        }
+    }
+
+    // Read: take the record as it stands, to fold the batch from.
+    action read(self, a: Applier) -> State {
+        require !self.read_done[a];
+        Self {
+            ..self,
+            snapshot: self.snapshot.update(a, self.record),
+            read_done: self.read_done.update(a, true),
+        }
+    }
+
+    // Append: ONE atomic batch write, after the gates.
+    action append(self, a: Applier) -> State {
+        require self.read_done[a];
+        require !self.appended[a];
+        let own = match a {
+            A => EA,
+            B => EB
+        };
+        let base = if BUG == Clobber { self.snapshot[a] } else { self.record };
+        Self {
+            ..self,
+            record: base | {own},
+            appended: self.appended.update(a, true),
+        }
+    }
+
+    action next(self) -> State {
+        any a: Applier { self.read(a), self.append(a) }
+    }
+
+    fn type_ok(self) -> Bool {
+        self.record <= {EA, EB}
+        && all a: Applier {
+            self.snapshot[a] <= {EA, EB}
+        }
+    }
+
+    // D1: once every applier has landed its batch, the record holds every batch.
+    fn every_append_lands(self) -> Bool {
+        (
+            all a: Applier {
+                self.appended[a]
+            }
+        )
+        ==> self.record == {EA, EB}
+    }
+}
+
+model fixed {
+    const BUG = NoBug;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::type_ok,
+        State::every_append_lands,
+    ];
+    deadlock = false;
+}
+
+model bug_clobber {
+    ..fixed;
+    const BUG = Clobber;
+    expect = invariant(State::every_append_lands);
+}

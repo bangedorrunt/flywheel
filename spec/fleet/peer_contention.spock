@@ -1,0 +1,116 @@
+// Two peers, one path, one tick (bd-0uzrq.7). The contention half of peer
+// delivery (P2pDelivery models the directive reaching a busy target).
+//
+// Rust correspondence (flywheel):
+//   advisory arbitration   src/judgment.rs  arbitrate_p2p_conflict
+//   deterministic winner   the lowest pin wins a same-tick claim, and the
+//                          loser is told who won
+//   lease auto-release     toron's lease expiry releases a dead holder
+//
+// Boundary: the transport and the reservation ledger's fencing epochs. This
+// model is about WHO holds the path and whether the requester is ever told.
+
+type Bug =
+    | NoBug
+    | NoTiebreak
+
+const BUG: Bug;
+
+type Pin =
+    | A
+    | B;
+
+struct State {
+    holders: Set<Pin>,
+    claims: Set<Pin>,
+    req: Pin,
+    told: Bool,
+    asked: Bool,
+}
+
+impl State {
+    action init() -> State {
+        State { holders: {}, claims: {}, req: A, told: false, asked: false }
+    }
+
+    action claim(self, p: Pin) -> State {
+        require !(p in self.claims);
+        Self {
+            ..self,
+            claims: self.claims | {p},
+            asked: true,
+        }
+    }
+
+    // The tick settles: one claimant wins (the lowest pin). With the defect the
+    // path is granted to every claimant. The loser is told who won.
+    action settle(self) -> State {
+        require self.claims.len() > 0;
+        require self.holders.len() == 0;
+        let holders = if BUG == NoTiebreak && self.claims.len() > 1 {
+            self.claims
+        } else if A in self.claims {
+            {A}
+        } else {
+            self.claims
+        };
+        Self {
+            ..self,
+            holders: holders,
+            claims: {},
+            told: self.told || (self.claims.len() > 1 && A != self.req),
+        }
+    }
+
+    // The holder's pane dies: the lease auto-releases, and the requester is told
+    // the path is free again.
+    action holder_dies(self) -> State {
+        require self.holders.len() > 0;
+        Self {
+            ..self,
+            holders: {},
+            told: true,
+        }
+    }
+
+    action idle(self) -> State {
+        Self { ..self }
+    }
+
+    action next(self) -> State {
+        any p: Pin { self.claim(p), self.settle(), self.holder_dies(), self.idle() }
+    }
+
+    fn type_ok(self) -> Bool {
+        self.holders <= {A, B} && self.claims <= {A, B} && self.req in {A, B}
+    }
+
+    // At most one peer holds the path, however many claimed it in one tick.
+    fn at_most_one_holder(self) -> Bool {
+        self.holders.len() <= 1
+    }
+
+    // Once the claims are settled, either somebody holds the path or the requester
+    // has been told: nobody is left waiting forever.
+    fn every_requester_settled(self) -> Bool {
+        (self.asked && self.claims.len() == 0) ==> (self.holders.len() > 0 || self.told)
+    }
+}
+
+model fixed {
+    const BUG = NoBug;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::type_ok,
+        State::at_most_one_holder,
+        State::every_requester_settled,
+    ];
+    deadlock = false;
+}
+
+model bug_no_tiebreak {
+    ..fixed;
+    const BUG = NoTiebreak;
+    expect = invariant(State::at_most_one_holder);
+}

@@ -1,0 +1,80 @@
+// Retiring one installed supervisor unit (model bd-zutvt, bd-rilvn era).
+//
+// Rust: src/cmd/swarm.rs retire_with / SeatEffect::Retire;
+// src/doorbell_supervise.rs (launchd bootout outcome).
+// Boundary: leases and the journal are out of scope; this is the plist.
+
+type Bug =
+    | NoBug
+    | DeleteOnFailure
+
+const BUG: Bug;
+
+struct State {
+    unit_loaded: Bool,
+    plist: Bool,
+    bootout_ran: Bool,
+    bootout_ok: Bool,
+}
+
+impl State {
+    action init() -> State {
+        State { unit_loaded: true, plist: true, bootout_ran: false, bootout_ok: false }
+    }
+
+    // A successful bootout unloads the unit; the plist is not touched here.
+    action bootout(self, ok: Bool) -> State {
+        require !self.bootout_ran;
+        Self {
+            ..self,
+            bootout_ran: true,
+            bootout_ok: ok,
+            unit_loaded: !ok,
+        }
+    }
+
+    // The plist is deleted only once the unit is really gone. The defect
+    // deletes it on any outcome.
+    action delete_plist(self) -> State {
+        require self.plist;
+        require self.bootout_ok || BUG == DeleteOnFailure;
+        Self {
+            ..self,
+            plist: false,
+        }
+    }
+
+    action idle(self) -> State {
+        self
+    }
+
+    action next(self) -> State {
+        any ok: Bool { self.bootout(ok), self.delete_plist(), self.idle() }
+    }
+
+    fn type_ok(self) -> Bool {
+        true
+    }
+
+    // The plist is only gone once the unit is gone.
+    fn plist_only_when_gone(self) -> Bool {
+        self.plist || !self.unit_loaded
+    }
+}
+
+model fixed {
+    const BUG = NoBug;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::type_ok,
+        State::plist_only_when_gone,
+    ];
+    deadlock = false;
+}
+
+model bug_delete_on_failure {
+    ..fixed;
+    const BUG = DeleteOnFailure;
+    expect = invariant(State::plist_only_when_gone);
+}

@@ -1,0 +1,93 @@
+// A pin that did the work may not claim its review (bd-6setu.6; model bd-6setu.19).
+//
+// Rust: src/workflow_lowering.rs stamp_claim_exclusions (the review job
+// carries its step's reads as claim exclusions); toron crates/toron-core
+// job claim guard (the claim refuses a pin that claimed one of those nodes);
+// src/seat_binder.rs is_author (the binder's own author rule, V10).
+// Boundary: one node, one run. Lease and fencing are the job lease model's;
+// this is only the authorship rule against self-review.
+
+type Pin;
+
+type Bug =
+    | NoBug
+    | AllowAuthor
+
+const BUG: Bug;
+
+struct State {
+    authors: Set<Pin>,
+    // None is the TLA+ "none": nobody has claimed the review yet.
+    claimant: Option<Pin>,
+}
+
+impl State {
+    action init() -> State {
+        State { authors: {}, claimant: None }
+    }
+
+    // The work node is claimed by whoever does it. One claimer per node.
+    action claim_work(self, p: Pin) -> State {
+        require !(p in self.authors);
+        require self.claimant == None;
+        Self {
+            ..self,
+            authors: self.authors | {p},
+        }
+    }
+
+    // The review job may not go to a pin that claimed the work it reviews.
+    action claim_review(self, p: Pin) -> State {
+        require self.claimant == None;
+        require BUG == AllowAuthor || !(p in self.authors);
+        Self {
+            ..self,
+            claimant: Some(p),
+        }
+    }
+
+    action next(self) -> State {
+        any p: Pin { self.claim_work(p), self.claim_review(p) }
+    }
+
+    fn type_ok(self) -> Bool {
+        all p in self.authors {
+            exists q: Pin {
+                p == q
+            }
+        }
+        && (
+            self.claimant == None
+            || exists q: Pin {
+                self.claimant == Some(q)
+            }
+        )
+    }
+
+    fn no_self_review(self) -> Bool {
+        self.claimant == None
+        || exists p: Pin {
+            self.claimant == Some(p) && !(p in self.authors)
+        }
+    }
+}
+
+model fixed {
+    type Pin = {p1, p2};
+    const BUG = NoBug;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::type_ok,
+        State::no_self_review,
+    ];
+    deadlock = false;
+}
+
+// Negative fixture: the authorship guard is dropped, so the author claims
+// its own review.
+model bug_allow_author {
+    ..fixed;
+    const BUG = AllowAuthor;
+    expect = invariant(State::no_self_review);
+}

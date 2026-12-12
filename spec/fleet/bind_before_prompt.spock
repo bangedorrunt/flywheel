@@ -1,0 +1,97 @@
+// Binding BEFORE the prompt (ADR-0022 D8, bd-6setu.2; model bd-6setu.19).
+//
+// Rust: src/pane.rs pane_dispatch (the binding row is written BEFORE the pane
+// prompt, keyed (run, node, step)); src/dispatch_bindings.rs append /
+// authors_for; src/pane.rs the author lookup for a review step.
+//
+// Boundary: one pin, one step. The prompt is a single event; what happens
+// inside the agent's turn is out of scope. A prompt visible to the world while
+// its binding row does not exist is a dispatch nobody can attribute.
+
+type Bug =
+    | NoBug
+    | PromptFirst
+
+type Row =
+    | Absent
+    | Prepared
+
+const BUG: Bug;
+
+struct State {
+    row: Row,
+    prompted: Bool,
+    crashed: Bool,
+}
+
+impl State {
+    action init() -> State {
+        State { row: Absent, prompted: false, crashed: false }
+    }
+
+    action bind(self) -> State {
+        require self.row == Absent;
+        Self {
+            ..self,
+            row: Prepared,
+        }
+    }
+
+    // The prompt may only land once the row exists. The negative fixture is
+    // the one mutation of this guard.
+    action prompt(self) -> State {
+        require !self.prompted;
+        require BUG == PromptFirst || self.row != Absent;
+        Self {
+            ..self,
+            prompted: true,
+        }
+    }
+
+    // A crash anywhere leaves the disk as it is; the next process reads it.
+    action crash(self) -> State {
+        require !self.crashed;
+        Self {
+            ..self,
+            crashed: true,
+        }
+    }
+
+    action restart(self) -> State {
+        require self.crashed;
+        Self {
+            ..self,
+            crashed: false,
+        }
+    }
+
+    action next(self) -> State {
+        any { self.bind(), self.prompt(), self.crash(), self.restart() }
+    }
+
+    fn type_ok(self) -> Bool {
+        true
+    }
+
+    // D8: a visible prompt always has a binding row, across a crash too.
+    fn prompted_implies_bound(self) -> Bool {
+        !self.prompted || self.row != Absent
+    }
+}
+
+model fixed {
+    const BUG = NoBug;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::type_ok,
+        State::prompted_implies_bound,
+    ];
+    deadlock = false;
+}
+
+model bug_prompt_first {
+    ..fixed;
+    const BUG = PromptFirst;
+    expect = invariant(State::prompted_implies_bound);
+}
