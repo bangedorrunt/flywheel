@@ -178,6 +178,14 @@ pub(crate) struct SeatRow {
 
 /// Registry rows joined to the plane's agent status. Pure: the caller supplies
 /// the agent facts. A row whose pane is not live reads `gone`.
+///
+/// bd-f7w3q: this is the CREW view — the captain row is excluded by
+/// design (role-resolved above), so a fresh project's first seat,
+/// auto-pinned captain at spawn, never lists here until an alias
+/// names someone else. Spawn itself records every row synchronously
+/// before exit (registry + agent-names both hold all seats); callers
+/// that need the whole fleet read robot-status, which includes the
+/// captain agent.
 pub(crate) fn seat_rows(
     registry: &[SpawnEntry],
     agents: &[(String, String)],

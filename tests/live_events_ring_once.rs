@@ -86,29 +86,19 @@ fn one_self_sent_mail_rings_once_across_wake_sock_and_events() {
         .expect("spawn a throwaway opencode seat");
     assert!(spawned.status.success(), "spawn failed: {}", text(&spawned));
 
-    // Spawn can exit before its registry row lists (gate #12); poll.
-    let seat_rows = wait_for_seats(&sandbox, bin, &project, 1);
-    let seat = &seat_rows[0];
-    let pin = seat["pin"].as_str().expect("seat pin").to_string();
-
-    let robot = live_spawn_cmd(&sandbox, bin)
-        .arg("--robot-status")
-        .output()
-        .expect("robot-status");
-    assert!(
-        robot.status.success(),
-        "robot-status failed: {}",
-        text(&robot)
+    // Robot-status lists the captain too (bd-f7w3q); poll it.
+    let seat_rows = wait_for_seats(
+        &sandbox,
+        bin,
+        &project,
+        1,
+        &String::from_utf8_lossy(&spawned.stdout),
     );
-    let robot_doc: serde_json::Value = serde_json::from_slice(&robot.stdout).expect("robot JSON");
-    let workspace = robot_doc["agents"]
-        .as_array()
-        .and_then(|rows| {
-            rows.iter()
-                .find(|a| a.get("name").and_then(|n| n.as_str()) == Some(pin.as_str()))
-        })
-        .and_then(|a| a["workspace_id"].as_str())
-        .unwrap_or_else(|| panic!("no workspace_id for {pin}: {robot_doc}"))
+    let seat = &seat_rows[0];
+    let pin = seat["name"].as_str().expect("seat pin").to_string();
+    let workspace = seat["workspace_id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("no workspace_id for {pin}: {seat}"))
         .to_string();
 
     struct Retire<'a> {

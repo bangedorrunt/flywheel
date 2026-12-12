@@ -76,10 +76,16 @@ fn a_fresh_opencode_seat_receives_one_addressed_mail_natively() {
         .expect("spawn a throwaway opencode seat");
     assert!(spawned.status.success(), "spawn failed: {}", text(&spawned));
 
-    // Spawn can exit before its registry row lists (gate #12); poll.
-    let seat_rows = wait_for_seats(&sandbox, bin, &project, 1);
+    // Robot-status lists the captain too (bd-f7w3q); poll it.
+    let seat_rows = wait_for_seats(
+        &sandbox,
+        bin,
+        &project,
+        1,
+        &String::from_utf8_lossy(&spawned.stdout),
+    );
     let seat = &seat_rows[0];
-    let pin = json_field(seat, &["pin"]).expect("seat pin");
+    let pin = json_field(seat, &["name"]).expect("seat pin");
     let pane_id = json_field(seat, &["pane_id"])
         .or_else(|| json_field(seat, &["pane"]))
         .expect("seat pane id");

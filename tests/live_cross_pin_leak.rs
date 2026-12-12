@@ -124,38 +124,28 @@ fn mail_to_one_seat_never_reaches_another_after_relaunch() {
         .expect("spawn two throwaway opencode seats");
     run_ok(&spawned, "spawn two seats");
 
-    // Spawn can exit before both registry rows list (gate #12); swarm
-    // rows carry no workspace_id — workspace comes from robot-status
-    // by pane_id, the live_events_delivery way.
-    let seat_rows = wait_for_seats(&sandbox, bin, &project, 2);
-    let rows: Vec<(String, String)> = seat_rows
+    // Robot-status lists the captain too (bd-f7w3q); rows carry pin
+    // (name), pane_id and workspace_id directly.
+    let seat_rows = wait_for_seats(
+        &sandbox,
+        bin,
+        &project,
+        2,
+        &String::from_utf8_lossy(&spawned.stdout),
+    );
+    let rows: Vec<(String, String, String)> = seat_rows
         .iter()
         .filter_map(|seat| {
             Some((
-                field(seat, "pin")?,
-                field(seat, "pane_id").or_else(|| field(seat, "pane"))?,
+                field(seat, "name")?,
+                field(seat, "pane_id")?,
+                field(seat, "workspace_id")?,
             ))
         })
         .collect();
     assert_eq!(rows.len(), 2, "expected two spawned seats: {seat_rows:?}");
-    let (pin_a, pane_a) = rows[0].clone();
-    let (pin_b, pane_b) = rows[1].clone();
-    let robot = live_spawn_cmd(&sandbox, bin)
-        .arg("--robot-status")
-        .output()
-        .expect("robot-status");
-    run_ok(&robot, "robot-status");
-    let robot_doc: serde_json::Value = serde_json::from_slice(&robot.stdout).expect("robot JSON");
-    let workspace_for = |pane_id: &str| {
-        robot_doc["agents"]
-            .as_array()
-            .and_then(|rows| rows.iter().find(|a| a["pane_id"].as_str() == Some(pane_id)))
-            .and_then(|a| a["workspace_id"].as_str())
-            .unwrap_or_else(|| panic!("no workspace_id for {pane_id}: {robot_doc}"))
-            .to_string()
-    };
-    let ws_a = workspace_for(&pane_a);
-    let ws_b = workspace_for(&pane_b);
+    let (pin_a, pane_a, ws_a) = rows[0].clone();
+    let (pin_b, pane_b, ws_b) = rows[1].clone();
 
     struct Retire<'a> {
         bin: &'a str,

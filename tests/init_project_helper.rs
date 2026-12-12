@@ -1,29 +1,44 @@
-/// Poll `swarm status` until `want` seat rows list. Spawn can exit 0
-/// before its registry rows are visible (gate #12: 0-1 of 2 seats on the
-/// first read), so one-shot reads race. Uses the shared seat-wait helper;
-/// include seat_wait_helper.rs BEFORE this file.
+include!("seat_wait_helper.rs");
+
+/// Poll robot-status until `want` seats of the spawn's workspace list.
+/// `swarm status` is the crew view: it deliberately excludes the
+/// captain seat (bd-f7w3q), and a fresh project's first seat becomes
+/// captain, so a 1-seat spawn lists 0 crew rows forever. Robot-status
+/// lists every agent, captain included. Workspace parsed from the
+/// spawn receipt (`workspace session:... created`).
 #[allow(dead_code)]
 fn wait_for_seats(
     sandbox: &flywheel_test_sandbox::TestSandbox,
     bin: &str,
     project: &str,
     want: usize,
+    spawn_stdout: &str,
 ) -> Vec<serde_json::Value> {
+    let words: Vec<&str> = spawn_stdout.split_whitespace().collect();
+    let workspace = words
+        .windows(2)
+        .find_map(|w| {
+            (w[0] == "workspace" && w[1].starts_with("session:")).then(|| w[1].to_string())
+        })
+        .unwrap_or_else(|| panic!("spawn output named no workspace for {project}: {spawn_stdout}"));
     let found = std::cell::RefCell::new(Vec::new());
     let mut source = || {
         let out = live_spawn_cmd(sandbox, bin)
-            .args(["swarm", "status", project, "--json"])
+            .arg("--robot-status")
             .output()
             .ok()?;
         if !out.status.success() {
             return Some("idle".to_string());
         }
         let doc: serde_json::Value = serde_json::from_slice(&out.stdout).ok()?;
-        let rows: Vec<serde_json::Value> = doc["seats"]
+        let rows: Vec<serde_json::Value> = doc["agents"]
             .as_array()
             .map(|a| {
                 a.iter()
-                    .filter(|s| s.get("pin").is_some())
+                    .filter(|agent| {
+                        agent["workspace_id"].as_str() == Some(workspace.as_str())
+                            && agent["name"].as_str() != Some("shell")
+                    })
                     .cloned()
                     .collect()
             })
@@ -42,12 +57,10 @@ fn wait_for_seats(
     );
     assert!(
         ready.is_ok(),
-        "swarm status never listed {want} seat(s) for {project}: {ready:?}"
+        "robot-status never listed {want} seat(s) in {workspace} for {project}: {ready:?}"
     );
     found.into_inner()
 }
-
-include!("seat_wait_helper.rs");
 
 // bd-ith5e gate wiring: init a throwaway project inside a TestSandbox.
 // `flywheel init` creates the project dir, then fails on its `br` step
