@@ -60,6 +60,15 @@ fn a_fresh_opencode_seat_receives_one_addressed_mail_natively() {
     let bin = env!("CARGO_BIN_EXE_flywheel");
     let marker = format!("o1z4m-live-{}", std::process::id());
 
+    // Own throwaway project under the sandbox HOME (init first: the
+    // runner's project dir does not exist there).
+    let init = sandbox
+        .command(bin)
+        .args(["init", &project])
+        .output()
+        .expect("flywheel init");
+    assert!(init.status.success(), "init failed: {}", text(&init));
+
     // Spawn a throwaway seat. The pane env gets the per-pane events config
     // (experimental.mcp_events + the 0600 token path) from the spawn path.
     let spawned = sandbox

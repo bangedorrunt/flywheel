@@ -104,6 +104,15 @@ fn mail_to_one_seat_never_reaches_another_after_relaunch() {
     let delivery_dir = state_dir.join("delivery-logs");
     std::fs::create_dir_all(&delivery_dir).expect("delivery log dir");
 
+    // Own throwaway project under the sandbox (init_events_project shape):
+    // the runner's project dir does not exist in this HOME.
+    let init = sandbox
+        .command(bin)
+        .args(["init", &project])
+        .output()
+        .expect("flywheel init");
+    run_ok(&init, "init throwaway project");
+
     let spawned = sandbox
         .command(bin)
         .env("FLYWHEEL_TEST_DELIVERY_LOG_DIR", &delivery_dir)
