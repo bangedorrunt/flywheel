@@ -315,6 +315,39 @@ fn retire_live_project(bin: &str, project: &str, dir: &std::path::Path) {
     }
 }
 
+/// The toron mail id from a `flywheel mail send` receipt (`msg_id`).
+#[allow(dead_code)]
+fn mail_id_from_send_stdout(stdout: &str) -> String {
+    let hex = |s: &str| -> Option<String> {
+        let word: String = s
+            .chars()
+            .skip_while(|c| !c.is_ascii_hexdigit())
+            .take_while(|c| c.is_ascii_hexdigit())
+            .collect();
+        (word.len() == 64).then_some(word)
+    };
+    stdout
+        .split("msg_id")
+        .nth(1)
+        .and_then(hex)
+        .unwrap_or_else(|| panic!("send receipt named no msg_id: {stdout}"))
+}
+
+/// The `mail_id` field of every row in a seat delivery log (rows carry
+/// ids, never subject text — match on mail_id, gate #15).
+#[allow(dead_code)]
+fn delivery_log_mail_ids(path: &std::path::Path) -> Vec<String> {
+    std::fs::read_to_string(path)
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| {
+            serde_json::from_str::<serde_json::Value>(line)
+                .ok()
+                .and_then(|row| row["mail_id"].as_str().map(str::to_string))
+        })
+        .collect()
+}
+
 #[allow(dead_code)]
 fn wait_for_seats_live(
     bin: &str,

@@ -214,23 +214,33 @@ fn mail_to_one_seat_never_reaches_another_after_relaunch() {
     let pid = std::process::id();
     let markers_a: Vec<String> = (0..3).map(|i| format!("ith5e-a-{pid}-{i}")).collect();
     let markers_b: Vec<String> = (0..3).map(|i| format!("ith5e-b-{pid}-{i}")).collect();
+    // Delivery log rows carry mail_id, never subject text (gate #15):
+    // record each send's mail id from its receipt and match on that.
+    let mut ids_a: Vec<String> = Vec::new();
+    let mut ids_b: Vec<String> = Vec::new();
     for marker in markers_a.iter().chain(&markers_b) {
         let to = if markers_a.contains(marker) {
             &pin_a
         } else {
             &pin_b
         };
-        send_addressed_mail_live(bin, &project, to, marker);
+        let stdout = send_addressed_mail_live(bin, &project, to, marker);
+        let id = mail_id_from_send_stdout(&stdout);
+        if markers_a.contains(marker) {
+            ids_a.push(id);
+        } else {
+            ids_b.push(id);
+        }
     }
 
-    let log_for = |pin: &str| {
-        std::fs::read_to_string(delivery_dir.join(format!(
+    let log_path_for = |pin: &str| {
+        delivery_dir.join(format!(
             "{}-{}.jsonl",
             sanitize_seg(&project),
             sanitize_seg(pin)
-        )))
-        .unwrap_or_default()
+        ))
     };
+    let log_for = |pin: &str| delivery_log_mail_ids(&log_path_for(pin));
     let saw_busy = Arc::new(AtomicBool::new(false));
     let busy_seen = saw_busy.clone();
     let pane_a2 = pane_a.clone();
@@ -243,8 +253,7 @@ fn mail_to_one_seat_never_reaches_another_after_relaunch() {
         }
         let la = log_for(&pin_a);
         let lb = log_for(&pin_b);
-        let own =
-            markers_a.iter().all(|m| la.contains(m)) && markers_b.iter().all(|m| lb.contains(m));
+        let own = ids_a.iter().all(|id| la.contains(id)) && ids_b.iter().all(|id| lb.contains(id));
         Some(if own {
             "busy".to_string()
         } else {
@@ -258,27 +267,24 @@ fn mail_to_one_seat_never_reaches_another_after_relaunch() {
     );
     assert!(
         landed.is_ok(),
-        "delivery logs never held both seats' markers: {landed:?}"
+        "delivery logs never held both seats' mail ids: {landed:?}"
     );
 
-    // Each log holds only its own markers, each exactly once.
-    for (pin, own, other) in [
-        (&pin_a, &markers_a, &markers_b),
-        (&pin_b, &markers_b, &markers_a),
-    ] {
+    // Each log holds only its own mail ids, each exactly once.
+    for (pin, own, other) in [(&pin_a, &ids_a, &ids_b), (&pin_b, &ids_b, &ids_a)] {
         let log = log_for(pin);
         assert!(!log.is_empty(), "{pin}: delivery log empty");
-        for marker in own.iter() {
+        for id in own.iter() {
             assert_eq!(
-                log.matches(marker.as_str()).count(),
+                log.iter().filter(|row_id| *row_id == id).count(),
                 1,
-                "{pin}: own marker {marker} delivered != once: {log}"
+                "{pin}: own mail {id} delivered != once: {log:?}"
             );
         }
-        for marker in other.iter() {
+        for id in other.iter() {
             assert!(
-                !log.contains(marker.as_str()),
-                "{pin}: foreign marker {marker} in delivery log: {log}"
+                !log.contains(id),
+                "{pin}: foreign mail {id} in delivery log: {log:?}"
             );
         }
     }

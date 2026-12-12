@@ -8,8 +8,7 @@
 //!   FLYWHEEL_LIVE_E2E=1 FLYWHEEL_LIVE_PROJECT=e2e-live-five \
 //!     cargo test -p flywheel --test live_opencode_events -- --ignored --nocapture
 
-use std::process::Command;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 include!("init_project_helper.rs");
 
@@ -115,27 +114,49 @@ fn a_fresh_opencode_seat_receives_one_addressed_mail_natively() {
     };
 
     // Send one addressed mail to the seat's pin (never typed into the pane).
-    send_addressed_mail_live(bin, &project, &pin, &marker);
+    let stdout = send_addressed_mail_live(bin, &project, &pin, &marker);
+    let mail_id = mail_id_from_send_stdout(&stdout);
 
-    // Poll the real pane capture until the hint appears; count one ring.
-    let deadline = Instant::now() + Duration::from_secs(120);
-    let mut sightings = 0usize;
-    while Instant::now() < deadline {
-        let cap = Command::new("rex")
-            .args(["capture", "--block", &pane_id])
-            .output()
-            .expect("rex capture");
-        if cap.status.success() {
-            let screen = String::from_utf8_lossy(&cap.stdout);
-            sightings = screen.lines().filter(|line| line.contains(&marker)).count();
-            if sightings > 0 {
-                break;
-            }
-        }
-        std::thread::sleep(Duration::from_millis(1000));
-    }
-    assert_eq!(
-        sightings, 1,
-        "the native stream must deliver exactly one hint for {marker}"
+    // The plugin hint does not carry the subject, so the pane never shows
+    // the marker (gate #15). Proof is the seat's delivery log: exactly
+    // one row whose mail_id is the sent mail.
+    let log_path = live_state_dir().join("delivery-logs").join(format!(
+        "{}-{}.jsonl",
+        project.replace(
+            |c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_' && c != '.',
+            "_"
+        ),
+        pin.replace(
+            |c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_' && c != '.',
+            "_"
+        )
+    ));
+    let count_rows = |path: &std::path::Path| {
+        delivery_log_mail_ids(path)
+            .iter()
+            .filter(|id| *id == &mail_id)
+            .count()
+    };
+    let mut landed = || {
+        Some(if count_rows(&log_path) >= 1 {
+            "ready".to_string()
+        } else {
+            "idle".to_string()
+        })
+    };
+    let ready = wait_for_seat_act(
+        &mut landed,
+        Duration::from_secs(120),
+        Duration::from_millis(500),
     );
+    assert!(
+        ready.is_ok(),
+        "native stream never delivered {mail_id} to {pin}: {ready:?}"
+    );
+    assert_eq!(
+        count_rows(&log_path),
+        1,
+        "the native stream must deliver {mail_id} exactly once"
+    );
+    let _ = pane_id;
 }
