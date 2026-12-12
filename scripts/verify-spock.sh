@@ -11,7 +11,9 @@
 #   3. tear: doorbell-tear host build, seeds 7 and 11 at --runs 2000 must
 #      pass, --plant-bug must fail
 #   4. tear: ../mcp-events store.tear.ts at --runs 300 must pass,
-#      --plant-bug must fail
+#      --plant-bug must fail (npm ci first when node_modules is absent,
+#      as in a clean-proof export)
+#   5. spock check spec/ in ../mcp-events
 #
 # Overrides: FLYWHEEL_SPOCK (binary), FLYWHEEL_TEAR (binary),
 # FLYWHEEL_SPOCK_SPEC_DIR, FLYWHEEL_SPOCK_TRACES_DIR,
@@ -105,19 +107,35 @@ if [ -z "${FLYWHEEL_SPOCK_SKIP_TEAR:-}" ]; then
       bad "tear build doorbell-tear: $(last_line "$WORK/build.log")"
     fi
 
-    if [ -d "$MCP_EVENTS/packages/core/test/tear" ]; then
+    # Three distinct failures (proof #33): dir missing / tear test
+    # missing at this rev / tear run failed — never one line for all.
+    if [ ! -d "$MCP_EVENTS" ]; then
+      bad "tear mcp-events: sibling dir missing at $MCP_EVENTS"
+    elif [ ! -f "$MCP_EVENTS/packages/core/test/tear/store.tear.ts" ]; then
+      bad "tear mcp-events: tear test missing at this rev ($MCP_EVENTS/packages/core/test/tear/store.tear.ts)"
+    else
+      if "$SPOCK" check "$MCP_EVENTS/spec" --quiet >"$WORK/mcp-spock.log" 2>&1; then
+        pass "spock check mcp-events spec/: $(tail -1 "$WORK/mcp-spock.log")"
+      else
+        bad "spock check mcp-events spec/: $(last_line "$WORK/mcp-spock.log")"
+      fi
+      if [ ! -d "$MCP_EVENTS/node_modules" ]; then
+        if (cd "$MCP_EVENTS" && npm ci --no-audit --no-fund) >"$WORK/mcp-npm.log" 2>&1; then
+          pass "tear mcp-events: npm ci (node_modules was absent)"
+        else
+          bad "tear mcp-events: npm ci failed: $(last_line "$WORK/mcp-npm.log")"
+        fi
+      fi
       if (cd "$MCP_EVENTS" && npx tear test packages/core/test/tear/store.tear.ts --runs 300) >"$WORK/mcp-tear.log" 2>&1; then
         pass "tear mcp-events store.tear.ts --runs 300"
       else
-        bad "tear mcp-events store.tear.ts must pass: $(last_line "$WORK/mcp-tear.log")"
+        bad "tear mcp-events store.tear.ts run failed: $(last_line "$WORK/mcp-tear.log")"
       fi
       if (cd "$MCP_EVENTS" && npx tear test packages/core/test/tear/store.tear.ts --runs 300 --plant-bug) >"$WORK/mcp-tear-bug.log" 2>&1; then
         bad "tear mcp-events store.tear.ts --plant-bug must fail"
       else
         pass "tear mcp-events store.tear.ts --plant-bug rejected"
       fi
-    else
-      bad "tear mcp-events: sibling not found at $MCP_EVENTS"
     fi
   fi
 fi
