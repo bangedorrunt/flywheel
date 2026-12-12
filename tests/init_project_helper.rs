@@ -315,6 +315,49 @@ fn retire_live_project(bin: &str, project: &str, dir: &std::path::Path) {
     }
 }
 
+/// Resolve a sent mail's toron id from the recipient inbox by subject
+/// (the S21 way, gate #16): the send receipt carries no mail id, and
+/// its event_id is a bus id, not the delivery log's mail_id.
+#[allow(dead_code)]
+fn resolve_mail_id(project: &str, pin: &str, marker: &str) -> String {
+    let toron = std::env::var("TORON_BIN").unwrap_or_else(|_| "toron".to_string());
+    let found = std::cell::RefCell::new(None::<String>);
+    let mut source = || {
+        let inbox = live_env_cmd(&toron)
+            .args(["mail", "inbox", "--project", project, "--as", pin, "--json"])
+            .output()
+            .ok()?;
+        if !inbox.status.success() {
+            return Some("idle".to_string());
+        }
+        let doc: serde_json::Value = serde_json::from_slice(&inbox.stdout).ok()?;
+        let rows = doc["messages"].as_array().cloned().unwrap_or_default();
+        let id = rows.iter().find_map(|row| {
+            let subject = row["subject"].as_str()?;
+            subject
+                .contains(marker)
+                .then(|| row["id"].as_str().map(str::to_string))
+                .flatten()
+        });
+        if id.is_some() {
+            *found.borrow_mut() = id;
+            Some("ready".to_string())
+        } else {
+            Some("idle".to_string())
+        }
+    };
+    let ready = wait_for_seat_act(
+        &mut source,
+        std::time::Duration::from_secs(30),
+        std::time::Duration::from_millis(500),
+    );
+    assert!(
+        ready.is_ok(),
+        "mail {marker} never landed in {pin} inbox: {ready:?}"
+    );
+    found.into_inner().expect("resolved above")
+}
+
 /// The toron mail id from a `flywheel mail send` receipt (`msg_id`).
 #[allow(dead_code)]
 fn mail_id_from_send_stdout(stdout: &str) -> String {

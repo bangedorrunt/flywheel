@@ -114,8 +114,8 @@ fn a_fresh_opencode_seat_receives_one_addressed_mail_natively() {
     };
 
     // Send one addressed mail to the seat's pin (never typed into the pane).
-    let stdout = send_addressed_mail_live(bin, &project, &pin, &marker);
-    let mail_id = mail_id_from_send_stdout(&stdout);
+    let _stdout = send_addressed_mail_live(bin, &project, &pin, &marker);
+    let mail_id = resolve_mail_id(&project, &pin, &marker);
 
     // The plugin hint does not carry the subject, so the pane never shows
     // the marker (gate #15). Proof is the seat's delivery log: exactly

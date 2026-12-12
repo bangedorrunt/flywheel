@@ -224,8 +224,8 @@ fn mail_to_one_seat_never_reaches_another_after_relaunch() {
         } else {
             &pin_b
         };
-        let stdout = send_addressed_mail_live(bin, &project, to, marker);
-        let id = mail_id_from_send_stdout(&stdout);
+        let _stdout = send_addressed_mail_live(bin, &project, to, marker);
+        let id = resolve_mail_id(&project, to, marker);
         if markers_a.contains(marker) {
             ids_a.push(id);
         } else {
