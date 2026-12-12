@@ -6,8 +6,12 @@
 # Usage: check-live-model.sh <flywheel-state-dir> <expected-model> <pin>...
 #   <expected-model> is provider/model (FLYWHEEL_LIVE_MODEL); "harness-default"
 #   (or empty) skips the check — nothing is pinned, nothing to verify.
-# Reads each pin's recorded opencode session from the spawn registry and asks
-# the seat's own server for its model (`opencode api GET /api/session/<id>`).
+# Reads each pin's recorded opencode session from the spawn registry and
+# asks a private server on the same DB for the seat's first assistant
+# turn model (`opencode api --standalone GET .../message`). The shared
+# service's session record can report its current global model instead
+# of the seat's (bd-6rjoh); the turn the seat actually ran cannot lie.
+# With no assistant turn yet, the stored session record is the fallback.
 # A fresh seat records its session a moment after spawn, so the check waits up
 # to CHECK_LIVE_MODEL_WAIT_SECS (default 90) for it. A seat that still has no
 # recorded session cannot report: that fails loud, since an unverifiable seat
@@ -57,9 +61,23 @@ for pin in "$@"; do
     session="$(recorded_session "$pin")"
   done
   [ -n "${session:-}" ] || fail "seat $pin has no recorded opencode session id; cannot verify model (bind one with: flywheel seat adopt $pin --pane <block> --session <id>)"
-  doc="$(opencode api GET "/api/session/$session" 2>/dev/null)" \
+  msgs="$(opencode api --standalone GET "/api/session/$session/message?limit=20" 2>/dev/null)" \
     || fail "seat $pin: cannot read opencode session $session (is its server up?)"
-  got="$(printf '%s' "$doc" | python3 -c '
+  got="$(printf '%s' "$msgs" | python3 -c '
+import json, sys
+try:
+    for m in json.load(sys.stdin).get("data", []):
+        if m.get("type") == "assistant" and m.get("model"):
+            print(m["model"].get("providerID", "") + "/" + m["model"].get("id", ""))
+            raise SystemExit
+except Exception:
+    pass
+print("/")
+')"
+  if [ "$got" = "/" ]; then
+    doc="$(opencode api --standalone GET "/api/session/$session" 2>/dev/null)" \
+      || fail "seat $pin: cannot read opencode session $session (is its server up?)"
+    got="$(printf '%s' "$doc" | python3 -c '
 import json, sys
 try:
     m = json.load(sys.stdin).get("data", {}).get("model") or {}
@@ -67,6 +85,7 @@ try:
 except Exception:
     print("/")
 ')"
+  fi
   if [ "$got" != "$WANT_PROVIDER/$WANT_MODEL" ]; then
     fail "seat $pin runs '${got:-unknown}', want '$EXPECTED'"
   fi

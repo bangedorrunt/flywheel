@@ -14,11 +14,23 @@ mkdir -p "$TMP/bin" "$TMP/state/flywheel/agents" "$TMP/proj"
 cat >"$TMP/bin/opencode" <<'SH'
 #!/bin/sh
 # Fake `opencode api GET /api/session/<id>`: model per session id.
-if [ "$1" = "api" ] && [ "$2" = "GET" ]; then
-  case "$3" in
+# bd-6rjoh case 6: ses-turnonly's session record reports the shared
+# service's current global model, while its first assistant turn ran
+# the pinned model — the check must read the turn, not the record.
+if [ "$1" = "api" ]; then
+  case "$*" in
+    *message*)
+      case "$*" in
+        *ses-turnonly*) printf '{"data":[{"type":"assistant","model":{"id":"muse-spark-1.3-contributor","providerID":"opencode-go"}}]}' ;;
+        *ses-pinned*) printf '{"data":[{"type":"assistant","model":{"id":"muse-spark-1.3-contributor","providerID":"opencode-go"}}]}' ;;
+        *ses-free*) printf '{"data":[{"type":"assistant","model":{"id":"ember-1","providerID":"opencode"}}]}' ;;
+        *) echo "unknown session: $*" >&2; exit 1 ;;
+      esac
+      exit 0 ;;
+    *ses-turnonly*) printf '{"data":{"model":{"id":"other-global-model","providerID":"opencode-go"}}}' ;;
     *ses-pinned*) printf '{"data":{"model":{"id":"muse-spark-1.3-contributor","providerID":"opencode-go"}}}' ;;
     *ses-free*) printf '{"data":{"model":{"id":"ember-1","providerID":"opencode"}}}' ;;
-    *) echo "unknown session: $3" >&2; exit 1 ;;
+    *) echo "unknown session: $*" >&2; exit 1 ;;
   esac
   exit 0
 fi
@@ -32,7 +44,8 @@ cat >"$TMP/state/flywheel/agents/e2e.json" <<'JSON'
 [
   {"pane_id": "block:1", "name": "flywheel-e2e-oc", "mail_identity": "PinnedCrew", "harness": "opencode", "harness_session": "ses-pinned"},
   {"pane_id": "block:2", "name": "flywheel-e2e-oc2", "mail_identity": "FreeCrew", "harness": "opencode", "harness_session": "ses-free"},
-  {"pane_id": "block:3", "name": "flywheel-e2e-oc3", "mail_identity": "NoSessionCrew", "harness": "opencode"}
+  {"pane_id": "block:3", "name": "flywheel-e2e-oc3", "mail_identity": "NoSessionCrew", "harness": "opencode"},
+  {"pane_id": "block:5", "name": "flywheel-e2e-oc5", "mail_identity": "TurnOnlyCrew", "harness": "opencode", "harness_session": "ses-turnonly"}
 ]
 JSON
 
@@ -83,6 +96,15 @@ wait "$writer" || true
 echo "$out" | grep -q "LateCrew runs opencode-go/muse-spark-1.3-contributor" \
   || fail "the late seat's pass names the seat and model: $out"
 pass "the check waits for a session recorded after spawn"
+
+# 6. bd-6rjoh: the session record can report the shared service's global
+# model while the seat's own turn ran the pinned one — the check must
+# read the turn (first assistant message), not the session record.
+out="$(CHECK_LIVE_MODEL_WAIT_SECS=5 "$CHECK" "$TMP/state/flywheel" 'opencode-go/muse-spark-1.3-contributor' TurnOnlyCrew 2>&1)" \
+  || fail "a seat whose turn ran the pinned model must pass even when its session record reports another: $out"
+echo "$out" | grep -q "TurnOnlyCrew runs opencode-go/muse-spark-1.3-contributor" \
+  || fail "the turn-model pass names the seat and model: $out"
+pass "the check reads the seat's turn model, not the shared session record"
 
 # 5. The driver wires the knob into spawn and runs the gate before scenarios.
 grep -q -- '--model "$FLYWHEEL_LIVE_MODEL"' "$ROOT/scripts/e2e-live-five.sh" \
