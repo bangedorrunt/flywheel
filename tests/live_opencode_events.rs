@@ -19,7 +19,7 @@ fn gate() -> Option<String> {
         return None;
     }
     let project = std::env::var("FLYWHEEL_LIVE_PROJECT").ok()?;
-    (!project.trim().is_empty()).then_some(project)
+    (!project.trim().is_empty()).then(|| format!("{project}-freshseat{}", std::process::id()))
 }
 
 fn text(out: &std::process::Output) -> String {

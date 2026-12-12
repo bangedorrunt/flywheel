@@ -66,7 +66,11 @@ fn one_self_sent_mail_rings_once_across_wake_sock_and_events() {
         );
         return;
     }
-    let project = std::env::var("FLYWHEEL_LIVE_PROJECT").expect("FLYWHEEL_LIVE_PROJECT");
+    let project = format!(
+        "{}-ringonce{}",
+        std::env::var("FLYWHEEL_LIVE_PROJECT").expect("FLYWHEEL_LIVE_PROJECT"),
+        std::process::id()
+    );
     let model = live_model();
     let sandbox = TestSandbox::new();
     let bin = env!("CARGO_BIN_EXE_flywheel");

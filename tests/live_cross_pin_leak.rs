@@ -97,7 +97,14 @@ fn mail_to_one_seat_never_reaches_another_after_relaunch() {
         );
         return;
     }
-    let project = std::env::var("FLYWHEEL_LIVE_PROJECT").expect("FLYWHEEL_LIVE_PROJECT");
+    // Own project name (gate #11): the runner's project already has a
+    // live workspace session; spawning under it collides. Suffix like
+    // live_events_restart's eventsrestart<pid>.
+    let project = format!(
+        "{}-crosspin{}",
+        std::env::var("FLYWHEEL_LIVE_PROJECT").expect("FLYWHEEL_LIVE_PROJECT"),
+        std::process::id()
+    );
     let model = live_model();
     let sandbox = TestSandbox::new();
     let bin = env!("CARGO_BIN_EXE_flywheel");
