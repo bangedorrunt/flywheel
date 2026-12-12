@@ -22,6 +22,7 @@ if [ "$1" = "api" ]; then
     *message*)
       case "$*" in
         *ses-turnonly*) printf '{"data":[{"type":"assistant","model":{"id":"muse-spark-1.3-contributor","providerID":"opencode-go"}}]}' ;;
+        *ses-ratelimited*) printf '{"data":[{"type":"assistant","model":{"id":"muse-spark-1.3-contributor","providerID":"opencode-go"},"finish":"error","error":{"type":"provider.free-limit","status":429}}]}' ;;
         *ses-pinned*) printf '{"data":[{"type":"assistant","model":{"id":"muse-spark-1.3-contributor","providerID":"opencode-go"}}]}' ;;
         *ses-free*) printf '{"data":[{"type":"assistant","model":{"id":"ember-1","providerID":"opencode"}}]}' ;;
         *) echo "unknown session: $*" >&2; exit 1 ;;
@@ -45,7 +46,8 @@ cat >"$TMP/state/flywheel/agents/e2e.json" <<'JSON'
   {"pane_id": "block:1", "name": "flywheel-e2e-oc", "mail_identity": "PinnedCrew", "harness": "opencode", "harness_session": "ses-pinned"},
   {"pane_id": "block:2", "name": "flywheel-e2e-oc2", "mail_identity": "FreeCrew", "harness": "opencode", "harness_session": "ses-free"},
   {"pane_id": "block:3", "name": "flywheel-e2e-oc3", "mail_identity": "NoSessionCrew", "harness": "opencode"},
-  {"pane_id": "block:5", "name": "flywheel-e2e-oc5", "mail_identity": "TurnOnlyCrew", "harness": "opencode", "harness_session": "ses-turnonly"}
+  {"pane_id": "block:5", "name": "flywheel-e2e-oc5", "mail_identity": "TurnOnlyCrew", "harness": "opencode", "harness_session": "ses-turnonly"},
+  {"pane_id": "block:6", "name": "flywheel-e2e-oc6", "mail_identity": "RateLimitedCrew", "harness": "opencode", "harness_session": "ses-ratelimited"}
 ]
 JSON
 
@@ -106,6 +108,15 @@ out="$(CHECK_LIVE_MODEL_WAIT_SECS=5 "$CHECK" "$TMP/state/flywheel" 'opencode-go/
 echo "$out" | grep -q "TurnOnlyCrew runs opencode-go/muse-spark-1.3-contributor" \
   || fail "the turn-model pass names the seat and model: $out"
 pass "the check reads the seat's turn model, not the shared session record"
+
+# 7. bd-6rjoh follow-up: a rate-limited pinned model errors (429) rather
+# than falling back, so a seat that cannot answer must refuse by name.
+if out="$(CHECK_LIVE_MODEL_WAIT_SECS=5 "$CHECK" "$TMP/state/flywheel" 'opencode-go/muse-spark-1.3-contributor' RateLimitedCrew 2>&1)"; then
+  fail "a rate-limited seat must fail even when its turn model matches"
+fi
+echo "$out" | grep -q "pinned model rate-limited (429)" \
+  || fail "the refusal must name the rate limit: $out"
+pass "a rate-limited seat refuses naming the 429"
 
 # 5. The driver wires the knob into spawn and runs the gate before scenarios.
 grep -q -- '--model "$FLYWHEEL_LIVE_MODEL"' "$ROOT/scripts/e2e-live-five.sh" \

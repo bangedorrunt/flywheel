@@ -89,6 +89,28 @@ except Exception:
   if [ "$got" != "$WANT_PROVIDER/$WANT_MODEL" ]; then
     fail "seat $pin runs '${got:-unknown}', want '$EXPECTED' (pinned model unavailable or rate-limited, or not applied at spawn)"
   fi
+  # bd-6rjoh follow-up: a rate-limited pinned model errors (429) instead
+  # of falling back, so a matching model whose first turn errored is a
+  # seat that cannot answer — refuse it by name.
+  turn_error="$(printf '%s' "$msgs" | python3 -c '
+import json, sys
+try:
+    for m in json.load(sys.stdin).get("data", []):
+        if m.get("type") == "assistant":
+            err = m.get("error") or {}
+            print(str(err.get("status") or "") + " " + str(err.get("type") or "") + " " + str(m.get("finish") or ""))
+            raise SystemExit
+except Exception:
+    pass
+print("")
+')"
+  case "$turn_error" in
+    *429*|*"free-limit"*|*"finish error"*) ;;
+    *) turn_error="" ;;
+  esac
+  case "$turn_error" in
+    *"error"*) fail "seat $pin: pinned model rate-limited (429) — first turn errored (${turn_error})" ;;
+  esac
   echo "check-live-model: $pin runs $EXPECTED"
 done
 echo "check-live-model: all $# seat(s) run $EXPECTED"
