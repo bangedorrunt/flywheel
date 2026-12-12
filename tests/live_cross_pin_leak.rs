@@ -15,6 +15,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+include!("init_project_helper.rs");
 include!("seat_wait_helper.rs");
 
 fn text(out: &std::process::Output) -> String {
@@ -104,14 +105,9 @@ fn mail_to_one_seat_never_reaches_another_after_relaunch() {
     let delivery_dir = state_dir.join("delivery-logs");
     std::fs::create_dir_all(&delivery_dir).expect("delivery log dir");
 
-    // Own throwaway project under the sandbox (init_events_project shape):
-    // the runner's project dir does not exist in this HOME.
-    let init = sandbox
-        .command(bin)
-        .args(["init", &project])
-        .output()
-        .expect("flywheel init");
-    run_ok(&init, "init throwaway project");
+    // Own throwaway project under the sandbox (init_events_project rule):
+    // init creates the dir, then fails on its br step in a sandbox PATH.
+    init_throwaway_project(&sandbox, bin, &project);
 
     let spawned = sandbox
         .command(bin)

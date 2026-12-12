@@ -12,6 +12,8 @@ use flywheel_test_sandbox::TestSandbox;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
+include!("init_project_helper.rs");
+
 fn gate() -> Option<String> {
     if std::env::var("FLYWHEEL_LIVE_E2E").ok().as_deref() != Some("1") {
         return None;
@@ -62,12 +64,7 @@ fn a_fresh_opencode_seat_receives_one_addressed_mail_natively() {
 
     // Own throwaway project under the sandbox HOME (init first: the
     // runner's project dir does not exist there).
-    let init = sandbox
-        .command(bin)
-        .args(["init", &project])
-        .output()
-        .expect("flywheel init");
-    assert!(init.status.success(), "init failed: {}", text(&init));
+    init_throwaway_project(&sandbox, bin, &project);
 
     // Spawn a throwaway seat. The pane env gets the per-pane events config
     // (experimental.mcp_events + the 0600 token path) from the spawn path.

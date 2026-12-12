@@ -10,6 +10,8 @@
 use flywheel_test_sandbox::TestSandbox;
 use std::time::{Duration, Instant};
 
+include!("init_project_helper.rs");
+
 fn live_model() -> String {
     std::env::var("FLYWHEEL_LIVE_MODEL")
         .ok()
@@ -70,12 +72,7 @@ fn one_self_sent_mail_rings_once_across_wake_sock_and_events() {
     let bin = env!("CARGO_BIN_EXE_flywheel");
     let state_dir = sandbox.root().join("state").join("flywheel");
 
-    let init = sandbox
-        .command(bin)
-        .args(["init", &project])
-        .output()
-        .expect("flywheel init");
-    assert!(init.status.success(), "init failed: {}", text(&init));
+    init_throwaway_project(&sandbox, bin, &project);
 
     let spawned = sandbox
         .command(bin)
