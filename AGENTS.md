@@ -123,6 +123,16 @@ cmds. Prove each test can fail: show it red on the unfixed code.
   into a red test, fix the cause, rerun the model on several seeds.
 - For a state machine, add a tear action or assertion before adding example
   tests; keep unit tests for parsing and pure helpers.
+- **Live tests check seams only**: toron's wire format, plugin delivery, rex
+  pane status, process kill and restart, real timing. A choice the reducer
+  makes from facts belongs in tear. A live failure first becomes a tear
+  action or assertion, shown failing on the bug, then gets fixed.
+- **A model is only as true as its inputs.** Copy fixtures from a recorded
+  real wire line or journal, never a guessed one (toron's `ts_ms` tag holds
+  microseconds, not ms). A live run's doorbell journal goes through
+  `spock trace`.
+- Named filters miss integration tests: a change to doorbell code also runs
+  `doorbell_host::` and every `tests/doorbell_*.rs`.
 - Crews run the specs and models their change touches; the captain runs all
   of them in clean-proof. bd-82tyn moves the TLA+ models to `spec/`; until
   it lands, `scripts/verify-formal.sh` still runs.
