@@ -177,11 +177,14 @@ fn wake_already_expired(
 /// generic line core: two mails render the same line, so mail2 after mail1's
 /// read verdict would be swallowed by the empty-key dedupe (bd-2l90d live).
 fn expiry_key(pin: &str, wake: &doorbell_core::QueuedWake) -> String {
-    if let Some(id) = wake.event_id.as_deref().filter(|id| !id.is_empty()) {
-        return id.to_string();
-    }
+    // bd-gobor: the mail id is the one identity across watch hint, inbox
+    // row, delivery log, rung and expiry — event ids differ per producer
+    // for the same mail, so mid outranks event_id here.
     if let Some(mid) = wake.mid.as_deref().filter(|mid| !mid.is_empty()) {
         return mid.to_string();
+    }
+    if let Some(id) = wake.event_id.as_deref().filter(|id| !id.is_empty()) {
+        return id.to_string();
     }
     if !wake.key.is_empty() {
         return wake.key.clone();
@@ -982,14 +985,9 @@ impl RtHost {
         if let Some(reader) = &self.pull_cursor {
             return reader(pin);
         }
-        let output = std::process::Command::new(&self.toron_bin)
-            .args(crate::toron_argv::inbox_cursor(&self.project, pin))
-            .output()
-            .ok()?;
-        if !output.status.success() {
-            return None;
-        }
-        let (cursor_us, cursor_ids) = parse_toron_cursor(&output.stdout);
+        // Bounded like every provider call: an unbounded wait here could
+        // stop the host ticking at boot refold (bd-851g2).
+        let (cursor_us, cursor_ids) = read_toron_cursor_via(&self.toron_bin, &self.project, pin);
         cursor_us.map(|cursor_us| crate::doorbell::PullCursor {
             cursor_us,
             cursor_ids,
@@ -2248,7 +2246,31 @@ impl RtHost {
         } else {
             format!("{pin}|{}", wake.core)
         };
+        // bd-gobor: never prompt twice for one mail. The fallback ring
+        // marks the core rung; an earlier expiry marks deferred_expired.
+        // Either record means this wake already rang — drop it loudly
+        // instead of re-prompting (S3-kill double ring).
+        let already_rang = wake_already_expired(&self.deferred_expired, pin, &wake)
+            || doorbell_core::rung_hit(
+                &self.model.doorbell.rung,
+                pin,
+                &wake.key,
+                wake.event_id.as_deref(),
+                wake.mid.as_deref(),
+            );
         self.mark_wake_expired(pin, &wake);
+        if already_rang {
+            out.push(Effect::Audit {
+                kind: "deferred_ack_expired_dropped".into(),
+                pin: pin.to_string(),
+                detail: serde_json::json!({
+                    "id": id, "mid": wake.mid,
+                    "why": "wake already rang; not re-prompted"
+                }),
+            });
+            self.deferred_seen.remove(&key);
+            return;
+        }
         self.deferred_seen.remove(&key);
         out.push(Effect::Audit {
             kind: "deferred_ack_expired".into(),
@@ -9065,6 +9087,33 @@ mod events_pump_arming_tests {
         );
     }
 
+    /// Same bound on the boot-refold cursor read: `read_toron_pull_cursor`
+    /// rode an unbounded `.output()` while its sibling cursor reader was
+    /// already bounded — one more place a hung CLI could stop the host
+    /// ticking (operator direction bd-851g2 follow-up).
+    #[test]
+    fn a_hung_pull_cursor_read_fails_open_at_the_provider_limit() {
+        let (mut host, tmp) = ack_host();
+        let script = tmp.path().join("slow-toroner");
+        std::fs::write(&script, "#!/bin/sh\nsleep 15\necho '{}'\n").expect("script");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&script).expect("meta").permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&script, perms).expect("chmod");
+        }
+        host.toron_bin = script.to_string_lossy().into_owned();
+        let started = std::time::Instant::now();
+        let got = host.read_toron_pull_cursor("GoldBluff");
+        assert!(got.is_none(), "a timed-out cursor read answers unknown");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(10),
+            "the hung read was cut off, took {:?}",
+            started.elapsed()
+        );
+    }
+
     /// Watch lines ride the priority lane the brain polls before mail, so a
     /// ring candidate is folded between dispatches, not behind them.
     #[tokio::test]
@@ -9492,6 +9541,92 @@ mod events_pump_arming_tests {
                 .iter()
                 .any(|effect| matches!(effect, doorbell_rt::Effect::Prompt { .. })),
             "a lost answer must ring: {timed_out:?}"
+        );
+    }
+
+    /// bd-gobor: a parked wake whose mail already rang (fallback ring
+    /// marked the core rung) must not prompt again when the cursor
+    /// answer times out (S3-kill double ring, gate on 15ea8eb8).
+    #[test]
+    fn a_timed_out_expiry_never_reprompts_an_already_rung_mail() {
+        use doorbell_core::EVENTS_ACK_BOUND_US;
+
+        let (mut host, _tmp) = ack_host();
+        use crate::authority::Clock;
+        let clock = std::sync::Arc::new(MovingClock::new(1_700_000_000_000_000));
+        host = host.with_clock(clock.clone());
+        let old = 1_700_000_000_000_000 - EVENTS_ACK_BOUND_US as i64 - 1;
+        queue_wake(&mut host, "SunnyDune", "evt-lost-answer", Some(old));
+
+        let asks = doorbell_rt::Host::tick(
+            &mut host,
+            &doorbell_rt::BrainMsg::EventsAckDeadline {
+                now_us: clock.now_micros() as u64,
+            },
+        );
+        assert!(
+            asks.iter().any(|effect| matches!(
+                effect,
+                doorbell_rt::Effect::ReadToronCursor { pin } if pin == "SunnyDune"
+            )),
+            "the deadline must ask first: {asks:?}"
+        );
+
+        // The fallback already rang this mail: core rung holds pin:event.
+        host.model
+            .doorbell
+            .rung
+            .insert("SunnyDune:evt-lost-answer".to_string());
+
+        clock.advance(super::EXPIRY_CURSOR_TIMEOUT_US);
+        let timed_out = host.expire_ack_deferrals(Some(vec!["SunnyDune".into()]));
+        assert!(
+            !timed_out
+                .iter()
+                .any(|effect| matches!(effect, doorbell_rt::Effect::Prompt { .. })),
+            "an already-rung mail must never prompt again: {timed_out:?}"
+        );
+    }
+
+    /// bd-gobor: two producers park the same mail under different event
+    /// ids (watch hint vs inbox row) but one mail id. The timeout path
+    /// must prompt once, not once per parked copy.
+    #[test]
+    fn a_timed_out_expiry_prompts_once_for_two_producers_one_mail() {
+        use doorbell_core::EVENTS_ACK_BOUND_US;
+
+        let (mut host, _tmp) = ack_host();
+        use crate::authority::Clock;
+        let clock = std::sync::Arc::new(MovingClock::new(1_700_000_000_000_000));
+        host = host.with_clock(clock.clone());
+        let old = 1_700_000_000_000_000 - EVENTS_ACK_BOUND_US as i64 - 1;
+        queue_wake(&mut host, "SunnyDune", "evt-watch", Some(old));
+        queue_wake(&mut host, "SunnyDune", "evt-inbox", Some(old));
+        for wake in host
+            .model
+            .doorbell
+            .queues
+            .get_mut("SunnyDune")
+            .expect("queued")
+        {
+            wake.mid = Some("mail-1".to_string());
+        }
+
+        let _asks = doorbell_rt::Host::tick(
+            &mut host,
+            &doorbell_rt::BrainMsg::EventsAckDeadline {
+                now_us: clock.now_micros() as u64,
+            },
+        );
+        clock.advance(super::EXPIRY_CURSOR_TIMEOUT_US);
+        let timed_out = host.expire_ack_deferrals(Some(vec!["SunnyDune".into()]));
+        let prompts = timed_out
+            .iter()
+            .filter(|effect| matches!(effect, doorbell_rt::Effect::Prompt { .. }))
+            .count();
+        assert_eq!(
+            prompts, 1,
+            "one mail (mid mail-1) must prompt once across producers: {timed_out:?}"
         );
     }
 

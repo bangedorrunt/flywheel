@@ -765,7 +765,7 @@ fn rung_mark(
 }
 
 /// Whether any identity of this mail already rang for the pin (bd-fqzxg).
-fn rung_hit(
+pub fn rung_hit(
     rung: &std::collections::BTreeSet<String>,
     pin: &str,
     key: &str,
@@ -2331,7 +2331,9 @@ fn defer_events_door_mail(
     }
     let queue = next.queues.entry(pin.clone()).or_default();
     let fold = queue_line(queue, key.clone(), thread, line.clone(), event_id);
-    tag_mid(queue, &key, Some(&key));
+    // bd-5g69s: the deferral records the mail id so every later route
+    // (drain, expiry, inbox) shares the one identity.
+    tag_mid(queue, &key, mid.as_deref().or(Some(key.as_str())));
     tag_source(queue, &pin, &project, created_us);
     actions.push(DoorbellAction::Audit {
         kind: match fold {
@@ -2416,7 +2418,30 @@ fn ring_draining(
     if wakes.is_empty() {
         return;
     }
-    for wake in &wakes {
+    // bd-5g69s: one rung check on every ring path. A wake already rung
+    // under any identity (key, event id, mid) never prompts again.
+    let mut fresh: Vec<QueuedWake> = Vec::new();
+    for wake in wakes {
+        if rung_hit(
+            &next.rung,
+            pin,
+            &wake.key,
+            wake.event_id.as_deref(),
+            wake.mid.as_deref(),
+        ) {
+            actions.push(DoorbellAction::Audit {
+                kind: "already_rung".into(),
+                pin: pin.to_string(),
+                detail: wake.line.clone(),
+            });
+        } else {
+            fresh.push(wake);
+        }
+    }
+    if fresh.is_empty() {
+        return;
+    }
+    for wake in &fresh {
         rung_mark(
             &mut next.rung,
             pin,
@@ -2425,11 +2450,11 @@ fn ring_draining(
             wake.mid.as_deref(),
         );
     }
-    let line = composed_ring(&wakes);
+    let line = composed_ring(&fresh);
     actions.push(DoorbellAction::Prompt {
         pin: pin.to_string(),
         line,
-        event_id: event_id.or_else(|| wakes.iter().find_map(|w| w.event_id.clone())),
+        event_id: event_id.or_else(|| fresh.iter().find_map(|w| w.event_id.clone())),
     });
 }
 
@@ -2508,7 +2533,14 @@ fn route_or_queue(
             });
         }
         let blocked_queue = next.queues.entry(pin.to_string()).or_default();
-        let held = queue_line(blocked_queue, key, thread, line.clone(), event_id.clone());
+        let held = queue_line(
+            blocked_queue,
+            key.clone(),
+            thread,
+            line.clone(),
+            event_id.clone(),
+        );
+        tag_mid(blocked_queue, &key, mid.as_deref());
         tag_source(blocked_queue, &pin, &project, created_us);
         actions.push(DoorbellAction::Audit {
             kind: "queued_blocked".into(),
@@ -2541,7 +2573,8 @@ fn route_or_queue(
             return;
         }
         let queue = next.queues.entry(pin.to_string()).or_default();
-        let fold = queue_line(queue, key, thread, line.clone(), event_id.clone());
+        let fold = queue_line(queue, key.clone(), thread, line.clone(), event_id.clone());
+        tag_mid(queue, &key, mid.as_deref());
         tag_source(queue, &pin, &project, created_us);
         actions.push(DoorbellAction::Audit {
             kind: match fold {
@@ -6054,6 +6087,110 @@ mod tests {
             "consumed fallback must be audited as already-pulled: {read_actions:?}"
         );
         assert!(after_read.queues.get("BlueRidge").is_none_or(Vec::is_empty));
+    }
+
+    /// bd-5g69s replay (a): watch defers, sweep parks it in draining,
+    /// the events hint rings it, then the drain timeout must not
+    /// ring it again.
+    #[test]
+    fn a_hint_rung_mail_never_rings_again_at_drain() {
+        let (model, watch, t0) = events_door_watch_setup();
+        let (after_watch, _) = tick(&model, &DoorbellMsg::WatchNdjson { line: watch });
+        let past_bound = (t0 as u64) + EVENTS_ACK_BOUND_US + 1;
+        let (draining, sweep_actions) =
+            tick(&after_watch, &DoorbellMsg::Sweep { now_us: past_bound });
+        assert!(
+            sweep_actions
+                .iter()
+                .any(|a| matches!(a, DoorbellAction::ReadToronCursor { .. })),
+            "past-bound sweep must park into draining: {sweep_actions:?}"
+        );
+        let line = doorbell_line(EventClass::PlanePMail, "toron next");
+        let (after_hint, hint_actions) = tick(
+            &draining,
+            &DoorbellMsg::EventsHint {
+                event_id: "bus-hint-1".into(),
+                pin: "BlueRidge".into(),
+                line,
+                mid: Some("msg-fb-1".into()),
+            },
+        );
+        assert!(
+            hint_actions
+                .iter()
+                .any(|a| matches!(a, DoorbellAction::Prompt { .. })),
+            "the hint rings the deferred mail: {hint_actions:?}"
+        );
+        let (_, drain_actions) = tick(
+            &after_hint,
+            &DoorbellMsg::Sweep {
+                now_us: past_bound + DRAIN_CURSOR_BOUND_US + 1,
+            },
+        );
+        assert!(
+            drain_actions
+                .iter()
+                .all(|a| !matches!(a, DoorbellAction::Prompt { .. })),
+            "one mail rings once: the drain must not re-prompt: {drain_actions:?}"
+        );
+    }
+
+    /// bd-5g69s replay (b): inbox defers, hint rings, cursor answer
+    /// drains and must not ring the same mail again.
+    #[test]
+    fn a_hint_rung_inbox_mail_never_rings_again_at_drain() {
+        let (model, _watch, t0) = events_door_watch_setup();
+        let row = serde_json::json!({
+            "id": "msg-fb-1", "importance": "normal", "subject": "m1",
+            "created_ts_us": t0,
+        });
+        let (after_inbox, _) = tick(
+            &model,
+            &DoorbellMsg::InboxRows {
+                pin: "BlueRidge".into(),
+                rows: vec![row],
+            },
+        );
+        let past_bound0 = (t0 as u64) + EVENTS_ACK_BOUND_US + 1;
+        let (draining, _) = tick(
+            &after_inbox,
+            &DoorbellMsg::Sweep {
+                now_us: past_bound0,
+            },
+        );
+        let line = doorbell_line(EventClass::PlanePMail, "toron next");
+        let (after_hint, hint_actions) = tick(
+            &draining,
+            &DoorbellMsg::EventsHint {
+                event_id: "bus-hint-2".into(),
+                pin: "BlueRidge".into(),
+                line,
+                mid: Some("msg-fb-1".into()),
+            },
+        );
+        assert!(
+            hint_actions
+                .iter()
+                .any(|a| matches!(a, DoorbellAction::Prompt { .. })),
+            "the hint rings the deferred inbox mail: {hint_actions:?}"
+        );
+        let past_bound = (t0 as u64) + EVENTS_ACK_BOUND_US + 1;
+        let (after_sweep, _) = tick(&after_hint, &DoorbellMsg::Sweep { now_us: past_bound });
+        let (_, drain_actions) = tick(
+            &after_sweep,
+            &DoorbellMsg::ToronCursor {
+                pin: "BlueRidge".into(),
+                cursor_us: Some(t0 - 1),
+                cursor_ids: Vec::new(),
+                read_at_secs: past_bound / 1_000_000,
+            },
+        );
+        assert!(
+            drain_actions
+                .iter()
+                .all(|a| !matches!(a, DoorbellAction::Prompt { .. })),
+            "one mail rings once: the drain must not re-prompt: {drain_actions:?}"
+        );
     }
 
     #[test]
