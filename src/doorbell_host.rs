@@ -2209,7 +2209,6 @@ impl RtHost {
         reason: &str,
         out: &mut Vec<Effect>,
     ) {
-        let busy = self.pin_busy(pin);
         let state_dir = self.state_dir.clone();
         // Plugin deliveries never advance the toron pull cursor. The
         // plugin logs the mail id it delivered and claims its rung
@@ -2237,7 +2236,6 @@ impl RtHost {
                 cursor_us,
                 cursor_ids: cursor_ids.to_vec(),
                 plugin_delivered,
-                busy,
                 has_pane,
                 thread: wake.thread.clone(),
                 kind: wake.kind,

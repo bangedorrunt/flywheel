@@ -3,7 +3,10 @@
 // The doorbell holds a wake while the events pump owns the seat. Past the bound
 // it hands the wake to the typed fallback, which rings only an idle pane and
 // only a mail no other route has rung. A gone pane escalates instead. A "read"
-// counts only from a cursor answer taken after the ask.
+// counts only from a cursor answer taken after the ask. One drain rule
+// (bd-jcsju): plain drains take the same idle-only gate as the TimedOut
+// fallback — here `fallback` is the kind-agnostic drain-ready state, and
+// bug_ring_busy covers a plain drain into a busy pane.
 //
 // Rust: crates/doorbell-core/src/lib.rs DoorbellMsg::AckExpired arm in
 // tick (the ring/drop/requeue decision, behind rung_hit); the host in

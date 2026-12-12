@@ -183,11 +183,6 @@ impl Doorbell {
                     Vec::new()
                 },
                 plugin_delivered: *plugin_delivered,
-                busy: self
-                    .model
-                    .statuses
-                    .get(pin)
-                    .is_some_and(|s| s != "idle" && s != "done" && s != "unknown"),
                 has_pane: true,
                 thread: None,
                 kind: WakeKind::AtIdle,
@@ -383,9 +378,6 @@ impl Test for RingOnce {
             Ok(Act::Refuse { pin, .. }) => Some(pin),
             _ => None,
         };
-        let timed_out_fallback = actions.iter().any(
-            |a| matches!(a, DoorbellAction::Audit { kind, .. } if kind == "events-ack-timeout"),
-        );
         for action in actions {
             let DoorbellAction::Prompt {
                 pin,
@@ -403,22 +395,6 @@ impl Test for RingOnce {
             }
             let status = w.state.status.get(&pin).cloned().unwrap_or_default();
             if status != "idle" && refused_pin.as_deref() != Some(pin.as_str()) {
-                // bd-jcsju (known bug, pre-existing at HEAD): the
-                // ToronCursor answer arm rings a non-TimedOut drain busy
-                // by bd-444rr design (the execution layer refuses the
-                // type). Masked only for Cursor replies that carry no
-                // events-ack-timeout audit — a TimedOut busy prompt
-                // (bd-fwaz0) or an AckExpired busy prompt (bd-fkwqk)
-                // still fails here.
-                let cursor_reply = matches!(
-                    serde_json::from_value::<Act>(sent.action.clone()),
-                    Ok(Act::Cursor { .. })
-                );
-                if cursor_reply && !timed_out_fallback {
-                    return Err(
-                        Failure::known_bug("no-prompt-busy-cursor-drain").with_issue("bd-jcsju")
-                    );
-                }
                 return Err(Failure::assert(
                     "no-prompt-busy",
                     format!("prompted {pin} while it is {status}"),

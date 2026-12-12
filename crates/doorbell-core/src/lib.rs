@@ -1100,7 +1100,6 @@ pub struct AckExpiredMsg {
     pub cursor_us: Option<i64>,
     pub cursor_ids: Vec<String>,
     pub plugin_delivered: bool,
-    pub busy: bool,
     pub has_pane: bool,
     pub thread: Option<String>,
     pub kind: WakeKind,
@@ -2008,6 +2007,11 @@ pub fn tick(model: &DoorbellModel, msg: &DoorbellMsg) -> (DoorbellModel, Vec<Doo
                     let total: u32 = deferred.iter().map(|w| w.count).sum();
                     if deferred.is_empty() && !kept_deferred {
                         actions.push(DoorbellAction::FetchInbox);
+                    } else if status.as_str() != "idle" {
+                        // bd-jcsju: one drain rule — a done transition
+                        // takes the wakes but does not prompt; they wait
+                        // for the idle edge like every other drain.
+                        next.queues.entry(pin.clone()).or_default().extend(deferred);
                     } else if deferred.iter().all(|w| w.kind == WakeKind::Notice) {
                         if !deferred.is_empty() {
                             actions.push(DoorbellAction::Audit {
@@ -2047,9 +2051,7 @@ pub fn tick(model: &DoorbellModel, msg: &DoorbellMsg) -> (DoorbellModel, Vec<Doo
                     continue;
                 };
                 next.cursor_inflight.remove(&pin);
-                if slot.events_fallback == EventsFallback::TimedOut
-                    && next.statuses.get(&pin).map(String::as_str) != Some("idle")
-                {
+                if !drain_may_prompt(&next, &pin) {
                     next.queues.entry(pin).or_default().extend(slot.wakes);
                     continue;
                 }
@@ -2186,13 +2188,11 @@ pub fn tick(model: &DoorbellModel, msg: &DoorbellMsg) -> (DoorbellModel, Vec<Doo
                 cursor_us,
                 cursor_ids,
                 plugin_delivered,
-                busy,
                 has_pane,
                 thread,
                 kind,
             } = &**payload;
             let answered = *answered;
-            let busy = *busy;
             let has_pane = *has_pane;
             let plugin_delivered = *plugin_delivered;
             let age_us = *age_us;
@@ -2219,9 +2219,14 @@ pub fn tick(model: &DoorbellModel, msg: &DoorbellMsg) -> (DoorbellModel, Vec<Doo
             )
             .with_source(pin, &next.project.clone(), *created_us);
             wake.mid = mid.clone();
-            if busy && has_pane && !already_rung && !consumed && !plugin_delivered {
-                // Pane refused by being busy: the wake stays queued for
-                // the next idle drain. No ring, no drop.
+            if has_pane
+                && !drain_may_prompt(&next, pin)
+                && !already_rung
+                && !consumed
+                && !plugin_delivered
+            {
+                // bd-jcsju: the one drain rule — a non-idle pane keeps
+                // its wake queued for the idle drain. No ring, no drop.
                 return (next, actions);
             }
             let queue = next.queues.entry(pin.clone()).or_default();
@@ -2413,27 +2418,22 @@ pub fn tick(model: &DoorbellModel, msg: &DoorbellMsg) -> (DoorbellModel, Vec<Doo
                     }
                 }
                 if !deliverable.is_empty() {
-                    // bd-fwaz0: one drain decision for both arms. The
-                    // events-fallback TimedOut drain rings an idle pane
-                    // only (events_door_pins contract); the Sweep arm
-                    // already requeues a busy pin, so the answer arm takes
-                    // the same gate instead of prompting mid-turn. The
-                    // wake requeues for the idle edge, never dropped.
-                    if slot.events_fallback == EventsFallback::TimedOut
-                        && next.statuses.get(pin).map(String::as_str) != Some("idle")
-                    {
+                    // bd-fwaz0/bd-jcsju: one drain decision for every
+                    // arm and fallback kind (drain_may_prompt). TimedOut,
+                    // plain, AckExpired and Sweep drains prompt an idle
+                    // pane only; a busy pin requeues for the idle edge,
+                    // never dropped.
+                    if !drain_may_prompt(&next, pin) {
                         next.queues
                             .entry(pin.clone())
                             .or_default()
                             .extend(deliverable);
                     } else {
-                        // bd-444rr: ring even when the pin is not idle. The
-                        // status that gated this read can freeze (a stuck then
-                        // killed seat never idles), and the execution layer
-                        // already arbitrates busy panes: a mid-turn pane refuses
-                        // the type and the wake requeues without a stamp, while
-                        // a dead pane fails delivery loudly. Gating here as well
-                        // would re-park the fallback the sweep just expired.
+                        // bd-444rr's frozen-status case (a stuck then killed
+                        // seat never idles) is answered by the ack-expiry
+                        // escalation, not by typing into a busy pane; the
+                        // wake above already requeued when the pin is not
+                        // idle (bd-jcsju).
                         if cursor_us.is_none() && audit_cursor_failure(&mut next, pin) {
                             actions.push(DoorbellAction::Audit {
                                 kind: "toron-cursor-unavailable".into(),
@@ -2600,6 +2600,15 @@ fn finish_inbox_item(
 }
 
 /// Ring one composed line for a set of dequeued wakes (bd-ba4nl).
+/// bd-fwaz0/bd-jcsju: the one drain rule, every arm and every fallback
+/// kind — a drain Prompts only a pane the model last saw idle. A busy,
+/// blocked, done or unreported pin requeues its wakes for the idle edge;
+/// nothing is dropped here. (PromptRefused requeues without a Prompt, so
+/// the refused-and-reasked loop cannot prompt a busy pane either.)
+fn drain_may_prompt(model: &DoorbellModel, pin: &str) -> bool {
+    model.statuses.get(pin).map(String::as_str) == Some("idle")
+}
+
 fn ring_draining(
     next: &mut DoorbellModel,
     actions: &mut Vec<DoorbellAction>,
@@ -3265,6 +3274,80 @@ mod tests {
                 |a| matches!(a, DoorbellAction::ReadToronCursor { pin } if pin == "BlueRidge")
             ),
             "a working pane past the ack window still asks for a fresh cursor read: {actions:?}"
+        );
+    }
+
+    /// bd-jcsju: the bead replay, as a reducer test. A plain (non-TimedOut)
+    /// drain parked at the idle edge must not Prompt after the pin goes
+    /// blocked before the cursor answer lands unread — one drain rule for
+    /// every arm and fallback kind: idle panes only.
+    #[test]
+    fn a_plain_cursor_drain_requeues_when_the_pin_goes_blocked_before_the_answer() {
+        let t0 = 1_700_000_002_000_000u64;
+        let mut model = model_with("SaffronRidge");
+        model
+            .statuses
+            .insert("SaffronRidge".into(), "working".into());
+        let mut wake = QueuedWake::with_thread(
+            WakeKind::AtIdle,
+            "mid-2",
+            None,
+            doorbell_line(EventClass::PlanePMail, "toron next"),
+            None,
+        );
+        wake.mid = Some("mid-2".into());
+        wake.pin = "SaffronRidge".into();
+        wake.created_us = Some(t0 as i64);
+        model
+            .queues
+            .entry("SaffronRidge".into())
+            .or_default()
+            .push(wake);
+        // Idle edge parks the queue and asks toron for a fresh read.
+        let (model, parked_actions) = tick(
+            &model,
+            &DoorbellMsg::PlaneStatus {
+                pin: "SaffronRidge".into(),
+                status: "idle".into(),
+                now_us: t0 + 1_000_000,
+            },
+        );
+        assert!(
+            parked_actions.iter().any(|a| matches!(
+                a,
+                DoorbellAction::ReadToronCursor { pin } if pin == "SaffronRidge"
+            )),
+            "the idle edge parks and asks: {parked_actions:?}"
+        );
+        let (model, _) = tick(
+            &model,
+            &DoorbellMsg::PlaneStatus {
+                pin: "SaffronRidge".into(),
+                status: "blocked".into(),
+                now_us: t0 + 2_000_000,
+            },
+        );
+        let (model, actions) = tick(
+            &model,
+            &DoorbellMsg::ToronCursor {
+                pin: "SaffronRidge".into(),
+                cursor_us: Some(t0 as i64 - 1),
+                cursor_ids: Vec::new(),
+                read_at_secs: (t0 + 3_000_000) / 1_000_000,
+            },
+        );
+        assert!(
+            actions
+                .iter()
+                .all(|a| !matches!(a, DoorbellAction::Prompt { .. })),
+            "a blocked pane must not get a plain drain prompt: {actions:?}"
+        );
+        assert!(
+            model
+                .queues
+                .get("SaffronRidge")
+                .is_some_and(|wakes| wakes.iter().any(|w| w.key == "mid-2")),
+            "the wake requeues for the idle edge: {model:?}"
         );
     }
 
@@ -6262,7 +6345,6 @@ mod tests {
                 cursor_us: None,
                 cursor_ids: Vec::new(),
                 plugin_delivered: false,
-                busy: false,
                 has_pane: true,
                 thread: None,
                 kind: WakeKind::AtIdle,
@@ -6310,7 +6392,6 @@ mod tests {
                 cursor_us: None,
                 cursor_ids: Vec::new(),
                 plugin_delivered: false,
-                busy: false,
                 has_pane: true,
                 thread: None,
                 kind: WakeKind::AtIdle,
