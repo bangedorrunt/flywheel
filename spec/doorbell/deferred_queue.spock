@@ -1,0 +1,224 @@
+// A pin's wake queue, as a set of message identities (bd-0uzrq.8/.x3pqw/.1/.13).
+// Rust correspondence (flywheel):
+//   one entry per wake class, merge journaled  crates/doorbell-core  queue_line
+//   the same message from two producers       crates/doorbell-core  wake_key / Queued::Duplicate
+//   one ring naming every class it carries    crates/doorbell-core  composed_ring
+//   newest line of a class wins (supersede)   crates/doorbell-core  queue_line
+//   a held prompt is queued, never dropped    src/workspace.rs  hold_filtered
+//   preempt only on act-now                   crates/doorbell-core  is_act_now_line
+//   a preempt is recorded as rung             crates/doorbell-core  route_or_queue
+// Boundary: the pane transport. This model is the QUEUE: which messages are
+// pending, which have rung, which were journaled instead of rung.
+
+type Msg;
+
+const ACT_NOW: Set<Msg>;
+// 0 = none; 1 = ring-twice; 2 = strand; 3 = preempt-any;
+// 4 = preempt-unrecorded.
+const BUG: Int;
+
+struct State {
+    arrived: Set<Msg>,
+    queued: Set<Msg>,
+    rung: Set<Msg>,
+    audited: Set<Msg>,
+    working: Bool,
+    preempted: Set<Msg>,
+    rings: Map<Msg, Int>,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            arrived: {},
+            queued: {},
+            rung: {},
+            audited: {},
+            working: true,
+            preempted: {},
+            rings: {m -> 0 for m: Msg},
+        }
+    }
+
+    // A producer delivers one message; the routing decision is made AT
+    // ARRIVAL: a working pane queues it, unless the line is act-now, in
+    // which case it preempts — and a preempt records itself in rung.
+    action arrive(self, m: Msg) -> State {
+        require !(m in self.arrived);
+        if BUG == 2 {
+            Self {
+                ..self,
+                arrived: self.arrived | {m},
+            }
+        } else if self.working && (m in ACT_NOW || BUG == 3) {
+            Self {
+                ..self,
+                arrived: self.arrived | {m},
+                preempted: self.preempted | {m},
+                rings: self.rings.update(m, self.rings[m] + 1),
+                rung: if BUG == 4 { self.rung } else { self.rung | {m} },
+            }
+        } else {
+            Self {
+                ..self,
+                arrived: self.arrived | {m},
+                queued: self.queued | {m},
+            }
+        }
+    }
+
+    // The IDLE EDGE re-reads the inbox, so an arrival can repeat. A repeat
+    // changes nothing observable: no second entry, no second ring.
+    action reread_by_idle_edge(self, m: Msg) -> State {
+        require m in self.arrived;
+        self
+    }
+
+    // A second producer carries the SAME message (the CLI's own refused
+    // copy). A message already rung is refused HERE.
+    action resend(self, m: Msg) -> State {
+        require m in self.arrived;
+        require !(m in self.rung);
+        require !(m in self.queued);
+        Self {
+            ..self,
+            queued: self.queued | {m},
+        }
+    }
+
+    // The pane reaches a prompt and stays there: the turn is over.
+    action reach_prompt(self) -> State {
+        require self.working;
+        Self {
+            ..self,
+            working: false,
+        }
+    }
+
+    // ONE ring drains the queue, naming every class. "ring-twice" leaves
+    // the queue in place, which is the double ring.
+    action ring(self) -> State {
+        require !self.working;
+        require self.queued.len() > 0;
+        Self {
+            ..self,
+            rung: self.rung | self.queued,
+            rings:
+                {m -> if m in self.queued { self.rings[m] + 1 } else { self.rings[m] } for m: Msg},
+            queued: if BUG == 1 { self.queued } else { {} },
+        }
+    }
+
+    // A wake that must not ring is journaled instead: visible, never rung.
+    action audit(self, m: Msg) -> State {
+        require m in self.arrived;
+        require !(m in self.rung);
+        Self {
+            ..self,
+            audited: self.audited | {m},
+        }
+    }
+
+    action next(self) -> State {
+        any m: Msg {
+            self.arrive(m),
+            self.reread_by_idle_edge(m),
+            self.resend(m),
+            self.reach_prompt(),
+            self.ring(),
+            self.audit(m),
+        }
+    }
+
+    fn type_ok(self) -> Bool {
+        all m: Msg {
+            self.rings[m] >= 0
+        }
+    }
+
+    // Each message is rung AT MOST ONCE, by either producer.
+    fn at_most_once_rung(self) -> Bool {
+        all m: Msg {
+            self.rings[m] <= 1
+        }
+    }
+
+    // Nothing but an explicit act-now is ever typed into a WORKING pane.
+    fn only_act_now_preempts(self) -> Bool {
+        all m in self.preempted {
+            m in ACT_NOW
+        }
+    }
+
+    // Nothing vanishes. Every arrived message is queued, rung or journaled.
+    fn every_wake_accounted(self) -> Bool {
+        all m in self.arrived {
+            m in self.rung || m in self.audited || m in self.queued
+        }
+    }
+
+    fn accounted_eventually() -> Temporal {
+        eventually(
+            |s: State| all m in s.arrived {
+                m in s.rung || m in s.audited
+            }
+        )
+    }
+}
+
+model fixed {
+    type Msg = {brief, peer};
+    const ACT_NOW = {brief};
+    const BUG = 0;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::type_ok,
+        State::at_most_once_rung,
+        State::every_wake_accounted,
+        State::only_act_now_preempts,
+    ];
+    properties = [State::accounted_eventually];
+    fairness = [
+        weakly_fair(|s: State| s.reach_prompt()),
+        weakly_fair(|s: State| s.ring()),
+    ];
+    deadlock = false;
+}
+
+// Negative fixture (bd-x3pqw): the ring does not consume the queue.
+model bug_ring_twice {
+    ..fixed;
+    const BUG = 1;
+    properties = [];
+    invariants = [State::at_most_once_rung];
+    expect = invariant(State::at_most_once_rung);
+}
+
+// Negative fixture (bd-0uzrq.8): an arrival is dropped, never queued.
+model bug_strand {
+    ..fixed;
+    const BUG = 2;
+    properties = [];
+    invariants = [State::every_wake_accounted];
+    expect = invariant(State::every_wake_accounted);
+}
+
+// Negative fixture (bd-0uzrq.13): every arrival preempts the working pane.
+model bug_preempt_any {
+    ..fixed;
+    const BUG = 3;
+    properties = [];
+    invariants = [State::only_act_now_preempts];
+    expect = invariant(State::only_act_now_preempts);
+}
+
+// Negative fixture (bd-0uzrq.13): a preempt does not enter rung, so the
+// second producer's copy queues and the drain rings it again.
+model bug_preempt_unrecorded {
+    ..fixed;
+    const BUG = 4;
+    properties = [];
+    invariants = [State::at_most_once_rung];
+    expect = invariant(State::at_most_once_rung);
+}

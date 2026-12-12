@@ -1,0 +1,225 @@
+// A deferred wake is dropped only when the reader cursor passed the mail or
+// the last ring already covered it. The doorbell's own inbox-fetch high-water
+// is not a read (bd-doorbell-deferred-highwater-1yzgl), and the unread head
+// is the one level the ring decision reads (bd-doorbell-unread-head-g1pua).
+// Rust correspondence (flywheel):
+//   deferred handoff row            src/doorbell.rs        append_deferred_wake_with_mail
+//   ring-time consumption check     src/doorbell.rs        deferred_mail_consumed
+//   host reads the unread head      src/inbox_ports.rs     observe
+//   fold persists last_rung         src/inbox_host.rs      Budget
+
+type MailId;
+
+const TAKE_NOW: Int;
+// 0 = none; 1 = fetch-highwater; 2 = take-stamp; 3 = drop-id;
+// 4 = unanswered-consumed.
+const BUG: Int;
+
+struct State {
+    created: Int,
+    mail_id: MailId,
+    stored_created: Int,
+    stored_id: Option<MailId>,
+    fetch_passed: Bool,
+    unread_offset: Int,
+    last_rung: Int,
+    pulled: Bool,
+    answered: Bool,
+    dropped: Bool,
+    ringed: Bool,
+}
+
+impl State {
+    action init() -> State {
+        let created = one_of({1, 2});
+        let mail_id = one_of({m for m: MailId});
+        State {
+            created: created,
+            mail_id: mail_id,
+            stored_created: 0,
+            stored_id: None,
+            fetch_passed: false,
+            unread_offset: 0,
+            last_rung: 0,
+            pulled: false,
+            answered: true,
+            dropped: false,
+            ringed: false,
+        }
+    }
+
+    // The CLI writes the mail reference at send time, never at take time.
+    action defer(self) -> State {
+        require self.stored_id == None;
+        Self {
+            ..self,
+            stored_created: self.created,
+            stored_id: Some(self.mail_id),
+            unread_offset: self.created,
+        }
+    }
+
+    // The doorbell fetches the mail into its own log. This is NOT a
+    // recipient read.
+    action fetch_passed(self) -> State {
+        require self.stored_id != None;
+        require !self.fetch_passed;
+        Self {
+            ..self,
+            fetch_passed: true,
+        }
+    }
+
+    // toron next pulls the mail: the unread head becomes None (offset 0).
+    action pull(self) -> State {
+        require self.stored_id != None;
+        require !self.pulled;
+        Self {
+            ..self,
+            pulled: true,
+            unread_offset: 0,
+        }
+    }
+
+    // A different mail is pulled; this mail stays unread at its own offset.
+    action pull_other_same_second(self) -> State {
+        require self.stored_id != None;
+        require !self.pulled;
+        Self {
+            ..self,
+            pulled: true,
+            unread_offset: self.created,
+        }
+    }
+
+    // toron cannot answer: the cursor read is inconclusive.
+    action cursor_unavailable(self) -> State {
+        require self.answered;
+        Self {
+            ..self,
+            answered: false,
+        }
+    }
+
+    fn consumed(self) -> Bool {
+        if BUG == 1 {
+            self.fetch_passed
+        } else if BUG == 4 {
+            !self.answered
+        } else if BUG == 3 {
+            self.unread_offset > 0
+        } else if !self.answered {
+            false
+        } else {
+            self.unread_offset == 0 || self.unread_offset <= self.last_rung
+        }
+    }
+
+    action take(self) -> State {
+        require self.stored_id != None;
+        require !self.dropped;
+        require !self.ringed;
+        let stored_created_and_id = (
+            if BUG == 2 { TAKE_NOW } else { self.stored_created },
+            if BUG == 3 { None } else { self.stored_id },
+        );
+        if self.consumed() {
+            Self {
+                ..self,
+                dropped: true,
+                stored_created: stored_created_and_id.0,
+                stored_id: stored_created_and_id.1,
+            }
+        } else {
+            Self {
+                ..self,
+                ringed: true,
+                last_rung: self.unread_offset,
+                stored_created: stored_created_and_id.0,
+                stored_id: stored_created_and_id.1,
+            }
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            self.defer(),
+            self.fetch_passed(),
+            self.pull(),
+            self.pull_other_same_second(),
+            self.cursor_unavailable(),
+            self.take(),
+        }
+    }
+
+    fn type_ok(self) -> Bool {
+        (self.created == 1 || self.created == 2)
+        && (
+            self.stored_created == 0 || self.stored_created == 1 || self.stored_created == 2
+            || self.stored_created == TAKE_NOW
+        )
+        && (self.unread_offset == 0 || self.unread_offset == 1 || self.unread_offset == 2)
+        && (self.last_rung == 0 || self.last_rung == 1 || self.last_rung == 2)
+    }
+
+    // The law: a deferral is dropped only after the recipient pulled that mail.
+    fn no_lost_wake(self) -> Bool {
+        !self.dropped || self.pulled
+    }
+
+    // The send-time reference survives the handoff and the take.
+    fn stored_at_send(self) -> Bool {
+        self.stored_created == 0 || self.stored_created == self.created
+    }
+
+    // An inconclusive cursor read never drops an unpulled wake.
+    fn unanswered_rings(self) -> Bool {
+        !(!self.answered && self.stored_id != None && !self.pulled && (self.dropped || self.ringed))
+        || self.ringed
+    }
+}
+
+model fixed {
+    type MailId = {a, b};
+    const TAKE_NOW = 3;
+    const BUG = 0;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::type_ok,
+        State::no_lost_wake,
+        State::stored_at_send,
+        State::unanswered_rings,
+    ];
+    deadlock = false;
+}
+
+// Negative fixture: the doorbell's own fetch high-water counts as a read.
+model bug_fetch_highwater {
+    ..fixed;
+    const BUG = 1;
+    expect = invariant(State::no_lost_wake);
+}
+
+// Negative fixture: stamping the handoff at take time destroys the
+// send-time reference.
+model bug_take_stamp {
+    ..fixed;
+    const BUG = 2;
+    expect = invariant(State::stored_at_send);
+}
+
+// Negative fixture: losing the rumor id makes a same-second mail look consumed.
+model bug_drop_id {
+    ..fixed;
+    const BUG = 3;
+    expect = invariant(State::no_lost_wake);
+}
+
+// Negative fixture: an unanswered cursor read must fail toward delivery,
+// never drop the wake.
+model bug_unanswered_consumed {
+    ..fixed;
+    const BUG = 4;
+    expect = invariant(State::no_lost_wake);
+}
