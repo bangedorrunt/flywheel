@@ -1,0 +1,191 @@
+// Result-mail fan-out (bd-n21ml).
+//
+// Rust: src/cmd/clean_proof.rs mail_red_owners (proof red row, owner dedupe);
+// src/cmd/ship.rs mail_landed_to_assignee (landing, assignee dedupe);
+// flywheel/src/elm/result_mail_statechart.rs (pure lifecycle). Boundary: the
+// mail transport. One red row and one landing each notify their owner once,
+// even when the same event is replayed; a green proof sends no failure mail.
+
+type Owner;
+
+type Bug =
+    | NoBug
+    | DupRow
+    | ReplayLand
+    | GreenMail
+
+const BUG: Bug;
+
+struct State {
+    row_mails: 0..=2,
+    land_mails: 0..=2,
+    // None is the TLA+ "": nobody has been mailed yet.
+    row_owner: Option<Owner>,
+    land_owner: Option<Owner>,
+    green: Bool,
+    done: Bool,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            row_mails: 0,
+            land_mails: 0,
+            row_owner: None,
+            land_owner: None,
+            green: false,
+            done: false,
+        }
+    }
+
+    action red_row(self, o: Owner) -> State {
+        require !self.done;
+        require self.row_mails == 0;
+        Self {
+            ..self,
+            row_mails: 1,
+            row_owner: Some(o),
+        }
+    }
+
+    action land(self, a: Owner) -> State {
+        require !self.done;
+        require self.land_mails == 0;
+        Self {
+            ..self,
+            land_mails: 1,
+            land_owner: Some(a),
+        }
+    }
+
+    // A replay of an already-notified landing is a no-op.
+    action replay(self) -> State {
+        require self.land_mails == 1;
+        Self { ..self }
+    }
+
+    action proof_end(self) -> State {
+        Self { ..self }
+    }
+
+    action green(self) -> State {
+        require !self.done;
+        require self.row_mails == 0;
+        require self.land_mails == 0;
+        Self {
+            ..self,
+            green: true,
+            done: true,
+        }
+    }
+
+    // Negative: an already-notified row is mailed a second time.
+    action dup_row(self, o: Owner) -> State {
+        require !self.done;
+        require BUG == DupRow;
+        require self.row_mails >= 1;
+        Self {
+            ..self,
+            row_mails: self.row_mails + 1,
+            row_owner: Some(o),
+        }
+    }
+
+    // Negative: replaying a landing mails its assignee a second time.
+    action replay_land(self, a: Owner) -> State {
+        require BUG == ReplayLand;
+        require self.land_mails == 1;
+        Self {
+            ..self,
+            land_mails: 2,
+            land_owner: Some(a),
+        }
+    }
+
+    // Negative: a green proof emits a failure mail.
+    action green_mail(self, o: Owner) -> State {
+        require !self.done;
+        require BUG == GreenMail;
+        Self {
+            ..self,
+            green: true,
+            done: true,
+            row_mails: 1,
+            row_owner: Some(o),
+        }
+    }
+
+    action next(self) -> State {
+        any o: Owner {
+            self.red_row(o),
+            self.land(o),
+            self.dup_row(o),
+            self.green_mail(o),
+            self.replay_land(o),
+            self.replay(),
+            self.proof_end(),
+            self.green(),
+        }
+    }
+
+    fn type_ok(self) -> Bool {
+        self.row_mails >= 0
+        && self.land_mails >= 0
+        && (
+            self.row_owner == None
+            || exists o: Owner {
+                self.row_owner == Some(o)
+            }
+        )
+        && (
+            self.land_owner == None
+            || exists o: Owner {
+                self.land_owner == Some(o)
+            }
+        )
+    }
+
+    fn owner_notified_once(self) -> Bool {
+        self.row_mails <= 1
+    }
+
+    fn land_notified_once(self) -> Bool {
+        self.land_mails <= 1
+    }
+
+    fn no_mail_on_green(self) -> Bool {
+        !self.green || self.row_mails == 0
+    }
+}
+
+model fixed {
+    type Owner = {o1, o2};
+    const BUG = NoBug;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::type_ok,
+        State::owner_notified_once,
+        State::land_notified_once,
+        State::no_mail_on_green,
+    ];
+    deadlock = false;
+}
+
+model bug_dup_row {
+    ..fixed;
+    const BUG = DupRow;
+    expect = invariant(State::owner_notified_once);
+}
+
+model bug_replay_land {
+    ..fixed;
+    const BUG = ReplayLand;
+    expect = invariant(State::land_notified_once);
+}
+
+model bug_green_mail {
+    ..fixed;
+    const BUG = GreenMail;
+    expect = invariant(State::no_mail_on_green);
+}

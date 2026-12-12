@@ -1,0 +1,207 @@
+// One bead-optional work unit closes exactly one way, never without a
+// green verify, and a bead is created only on handoff (bd-ihiqo.3).
+//
+// Rust: src/elm/work_unit_statechart.rs (the work-unit fold: target +
+// verify, close routing); src/cmd/ship.rs (ship land bead close).
+// Boundary: one unit, one verify flag, one handoff. Lease fencing,
+// journal settlement and the commit CAS are other specs' jobs; this one
+// is only the close discipline.
+
+type Bug =
+    | NoBug
+    | CloseTwice
+    | CloseAnyway
+    | BeadAlways
+
+const BUG: Bug;
+
+type Kind =
+    | Unbound
+    | Bead
+    | Adhoc
+
+type Closed =
+    | Open
+    | Ship
+    | Commit
+
+struct State {
+    kind: Kind,
+    verified: Bool,
+    handed_off: Bool,
+    bead_created: Bool,
+    closed: Closed,
+    close_count: 0..=3,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            kind: Unbound,
+            verified: false,
+            handed_off: false,
+            bead_created: false,
+            closed: Open,
+            close_count: 0,
+        }
+    }
+
+    action bind_bead(self) -> State {
+        require self.kind == Unbound;
+        Self {
+            ..self,
+            kind: Bead,
+        }
+    }
+
+    action bind_adhoc(self) -> State {
+        require self.kind == Unbound;
+        if BUG == BeadAlways {
+            Self {
+                ..self,
+                kind: Adhoc,
+                bead_created: true,
+            }
+        } else {
+            Self {
+                ..self,
+                kind: Adhoc,
+            }
+        }
+    }
+
+    action verify(self) -> State {
+        require !self.verified;
+        Self {
+            ..self,
+            verified: true,
+        }
+    }
+
+    action handoff(self) -> State {
+        require !self.handed_off;
+        if self.kind == Adhoc {
+            Self {
+                ..self,
+                handed_off: true,
+                bead_created: true,
+            }
+        } else {
+            Self {
+                ..self,
+                handed_off: true,
+            }
+        }
+    }
+
+    action close_bead(self) -> State {
+        require self.kind == Bead;
+        require self.closed == Open || BUG == CloseTwice;
+        require self.verified || BUG == CloseAnyway;
+        if BUG == CloseTwice {
+            Self {
+                ..self,
+                closed: Ship,
+                close_count: self.close_count + 1,
+            }
+        } else {
+            Self {
+                ..self,
+                closed: Ship,
+                close_count: 1,
+            }
+        }
+    }
+
+    action close_adhoc(self) -> State {
+        require self.kind == Adhoc;
+        require self.closed == Open || BUG == CloseTwice;
+        require self.verified || BUG == CloseAnyway;
+        if BUG == CloseTwice {
+            Self {
+                ..self,
+                closed: Commit,
+                close_count: self.close_count + 1,
+            }
+        } else {
+            Self {
+                ..self,
+                closed: Commit,
+                close_count: 1,
+            }
+        }
+    }
+
+    action idle(self) -> State {
+        self
+    }
+
+    action next(self) -> State {
+        any {
+            self.bind_bead(),
+            self.bind_adhoc(),
+            self.verify(),
+            self.handoff(),
+            self.close_bead(),
+            self.close_adhoc(),
+            self.idle(),
+        }
+    }
+
+    fn type_ok(self) -> Bool {
+        (self.kind == Unbound || self.kind == Bead || self.kind == Adhoc)
+        && (self.closed == Open || self.closed == Ship || self.closed == Commit)
+        && self.close_count >= 0
+        && self.close_count <= 3
+    }
+
+    // Each unit closes exactly one way.
+    fn one_close_route(self) -> Bool {
+        self.close_count <= 1
+    }
+
+    // No close lands without a green verify behind it.
+    fn no_close_without_green_verify(self) -> Bool {
+        self.closed == Open || self.verified
+    }
+
+    // A bead is minted only when the unit changes hands.
+    fn bead_only_on_handoff(self) -> Bool {
+        !self.bead_created || self.handed_off
+    }
+}
+
+model fixed {
+    const BUG = NoBug;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::type_ok,
+        State::one_close_route,
+        State::no_close_without_green_verify,
+        State::bead_only_on_handoff,
+    ];
+    deadlock = false;
+}
+
+// Negative fixture: the same unit closes twice.
+model bug_twice {
+    ..fixed;
+    const BUG = CloseTwice;
+    expect = invariant(State::one_close_route);
+}
+
+// Negative fixture: a close lands with no green verify behind it.
+model bug_unverified {
+    ..fixed;
+    const BUG = CloseAnyway;
+    expect = invariant(State::no_close_without_green_verify);
+}
+
+// Negative fixture: binding an ad-hoc unit mints its bead up front instead
+// of waiting for a handoff.
+model bug_eager_bead {
+    ..fixed;
+    const BUG = BeadAlways;
+    expect = invariant(State::bead_only_on_handoff);
+}

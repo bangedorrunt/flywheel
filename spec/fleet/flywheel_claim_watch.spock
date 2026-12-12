@@ -1,0 +1,257 @@
+// The bead claim-watch: a pause that is not a close never reopens the bead
+// or drops its locks, and the verifier is dispatched only on a legal close.
+//
+// Rust: src/durable.rs claim_watch_step_with_known / partition_ready;
+// ClaimWatchAction::ReleaseReservations (the post-close convergence step).
+// Boundary: one watched bead. The close-check subprocess and pane
+// transport are other specs' jobs; this is only the watch transitions.
+//
+// The TLA+ constant FixPauseAndVerifierGating ports as BUG: NoBug is TRUE
+// (FlywheelClaimWatch.fixed.cfg, the positive model). There is no
+// broken-*.cfg for this module; the FALSE cfg (FlywheelClaimWatch.cfg)
+// breaks both invariants, so it becomes two variants, one per gate, each
+// breaking exactly the invariant that gate protects.
+
+type Bug =
+    | NoBug
+    | NoPauseGating
+    | NoVerifierGating
+
+const BUG: Bug;
+
+type LedgerState =
+    | Ready
+    | InProgress
+    | NotReadyOpen
+    | Blocked
+    | CaptainHeld
+    | ClosedLegal
+    | ClosedMissingVerdict
+    | ClosedNoCommit
+
+struct State {
+    ledger_state: LedgerState,
+    watch_active: Bool,
+    unclaimed_polls: 0..=2,
+    grace_ticks: 0..=1,
+    has_worker_receipt: Bool,
+    verifier_dispatched: Bool,
+    locks_released: Bool,
+    reopened_by_loop: Bool,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            ledger_state: Ready,
+            watch_active: true,
+            unclaimed_polls: 0,
+            grace_ticks: 0,
+            has_worker_receipt: false,
+            verifier_dispatched: false,
+            locks_released: false,
+            reopened_by_loop: false,
+        }
+    }
+
+    action worker_claim(self) -> State {
+        require self.watch_active;
+        require self.ledger_state == Ready;
+        Self {
+            ..self,
+            ledger_state: InProgress,
+            unclaimed_polls: 0,
+        }
+    }
+
+    action poll_unclaimed(self) -> State {
+        require self.watch_active;
+        require self.ledger_state == Ready;
+        require self.unclaimed_polls < 2;
+        Self {
+            ..self,
+            unclaimed_polls: self.unclaimed_polls + 1,
+            watch_active: self.unclaimed_polls + 1 < 2,
+        }
+    }
+
+    action strip_verify_fence(self) -> State {
+        require self.watch_active;
+        require self.ledger_state == Ready;
+        Self {
+            ..self,
+            ledger_state: NotReadyOpen,
+        }
+    }
+
+    action poll_not_ready_open(self) -> State {
+        require self.watch_active;
+        require self.ledger_state == NotReadyOpen;
+        Self {
+            ..self,
+            watch_active: false,
+        }
+    }
+
+    action pause_as_blocked(self) -> State {
+        require self.watch_active;
+        require self.ledger_state == InProgress;
+        Self {
+            ..self,
+            ledger_state: Blocked,
+        }
+    }
+
+    action pause_by_captain_hold(self) -> State {
+        require self.watch_active;
+        require self.ledger_state == InProgress;
+        Self {
+            ..self,
+            ledger_state: CaptainHeld,
+        }
+    }
+
+    action worker_emit_receipt(self) -> State {
+        require self.watch_active;
+        require self.ledger_state == InProgress;
+        require !self.has_worker_receipt;
+        Self {
+            ..self,
+            has_worker_receipt: true,
+        }
+    }
+
+    action worker_close_legal(self) -> State {
+        require self.watch_active;
+        require self.ledger_state == InProgress;
+        Self {
+            ..self,
+            ledger_state: ClosedLegal,
+        }
+    }
+
+    action worker_close_missing_verdict(self) -> State {
+        require self.watch_active;
+        require self.ledger_state == InProgress;
+        Self {
+            ..self,
+            ledger_state: ClosedMissingVerdict,
+        }
+    }
+
+    action worker_close_no_commit(self) -> State {
+        require self.watch_active;
+        require self.ledger_state == InProgress;
+        Self {
+            ..self,
+            ledger_state: ClosedNoCommit,
+        }
+    }
+
+    // Post-close convergence. The fix gates the pause arm and withholds the
+    // verifier on every non-legal close; without it the pause falls into
+    // the reopen arm and both non-legal closes dispatch the verifier.
+    action swarm_release_reservations_step(self) -> State {
+        require self.watch_active;
+        require !(
+            self.ledger_state == Ready || self.ledger_state == InProgress
+            || self.ledger_state == NotReadyOpen
+        );
+        if BUG != NoPauseGating
+        && (self.ledger_state == Blocked || self.ledger_state == CaptainHeld) {
+            Self {
+                ..self,
+                watch_active: false,
+                reopened_by_loop: false,
+                verifier_dispatched: false,
+                locks_released: false,
+            }
+        } else if self.ledger_state == ClosedLegal {
+            Self {
+                ..self,
+                watch_active: false,
+                reopened_by_loop: false,
+                verifier_dispatched: true,
+                locks_released: true,
+            }
+        } else if self.ledger_state == ClosedMissingVerdict
+        && self.has_worker_receipt
+        && self.grace_ticks < 1 {
+            Self {
+                ..self,
+                watch_active: true,
+                grace_ticks: self.grace_ticks + 1,
+                reopened_by_loop: false,
+                verifier_dispatched: BUG == NoVerifierGating,
+                locks_released: false,
+            }
+        } else {
+            Self {
+                ..self,
+                watch_active: false,
+                reopened_by_loop: true,
+                verifier_dispatched: BUG == NoVerifierGating,
+                locks_released: true,
+            }
+        }
+    }
+
+    action done(self) -> State {
+        require !self.watch_active;
+        self
+    }
+
+    action next(self) -> State {
+        any {
+            self.worker_claim(),
+            self.poll_unclaimed(),
+            self.strip_verify_fence(),
+            self.poll_not_ready_open(),
+            self.pause_as_blocked(),
+            self.pause_by_captain_hold(),
+            self.worker_emit_receipt(),
+            self.worker_close_legal(),
+            self.worker_close_missing_verdict(),
+            self.worker_close_no_commit(),
+            self.swarm_release_reservations_step(),
+            self.done(),
+        }
+    }
+
+    fn non_terminal_pause_never_reopens_or_drops_locks(self) -> Bool {
+        !(self.ledger_state == Blocked || self.ledger_state == CaptainHeld)
+        || (!self.reopened_by_loop && !self.locks_released)
+    }
+
+    fn verifier_dispatched_only_on_legal_close(self) -> Bool {
+        !(self.ledger_state == ClosedNoCommit || self.ledger_state == ClosedMissingVerdict)
+        || !self.verifier_dispatched
+    }
+}
+
+model fixed {
+    const BUG = NoBug;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::non_terminal_pause_never_reopens_or_drops_locks,
+        State::verifier_dispatched_only_on_legal_close,
+    ];
+    deadlock = false;
+}
+
+// Negative fixture (FlywheelClaimWatch.cfg, gating off): a pause is treated
+// as a close, so the loop reopens the bead and drops its locks.
+model bug_pause_reopens_and_drops_locks {
+    ..fixed;
+    const BUG = NoPauseGating;
+    expect = invariant(State::non_terminal_pause_never_reopens_or_drops_locks);
+}
+
+// Negative fixture (FlywheelClaimWatch.cfg, gating off): the verifier is
+// dispatched on a close that is not legal.
+model bug_verifier_on_nonlegal_close {
+    ..fixed;
+    const BUG = NoVerifierGating;
+    expect = invariant(State::verifier_dispatched_only_on_legal_close);
+}

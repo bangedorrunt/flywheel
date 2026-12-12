@@ -1,0 +1,154 @@
+// One pin, two panes: the reconciler respawn protocol (ADR-0022 V11).
+//
+// Rust: src/main.rs start_agent_with_taken_name_clear (taken-name refusal
+// and clear); src/main.rs envpin_hop_respawn (split, start, close old) and
+// src/seat_reconcile.rs. Boundary: the pin's own liveness and reservations.
+// Backoff, retries and pane transport are out of scope.
+
+type Pane;
+
+type Pin;
+
+type Bug =
+    | NoBug
+    | ClaimBeforeFree
+    | DropReservations
+
+const BUG: Bug;
+const OLD: Pane;
+const NEW: Pane;
+const PIN: Pin;
+
+struct State {
+    alive: Set<Pane>,
+    // None is the TLA+ "none": the pane does not hold the pin.
+    holder: Map<Pane, Option<Pin>>,
+    reservations: Set<Pin>,
+    claimed: Bool,
+    dropped: Bool,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            alive: {OLD},
+            holder: {p -> if p == OLD { Some(PIN) } else { None } for p: Pane},
+            reservations: {PIN},
+            claimed: false,
+            dropped: false,
+        }
+    }
+
+    action spawn_new(self) -> State {
+        require !(NEW in self.alive);
+        Self {
+            ..self,
+            alive: self.alive | {NEW},
+        }
+    }
+
+    // The retired pane's binding is released before the replacement claims
+    // the pin: a name another live pane holds is refused, not shared.
+    action free_old(self) -> State {
+        require OLD in self.alive;
+        require self.holder[OLD] == Some(PIN);
+        Self {
+            ..self,
+            holder: self.holder.update(OLD, None),
+        }
+    }
+
+    action claim_new(self) -> State {
+        require NEW in self.alive;
+        require self.holder[NEW] == None;
+        require BUG == ClaimBeforeFree
+        || all p in self.alive {
+            self.holder[p] != Some(PIN)
+        };
+        Self {
+            ..self,
+            holder: self.holder.update(NEW, Some(PIN)),
+            claimed: true,
+        }
+    }
+
+    // The old pane is only closed once it no longer holds the pin, and the
+    // pin's reservations survive the respawn.
+    action close_old(self) -> State {
+        require OLD in self.alive;
+        require self.holder[OLD] != Some(PIN);
+        Self {
+            ..self,
+            alive: self.alive - {OLD},
+            dropped: self.dropped || BUG == DropReservations,
+            reservations: if BUG == DropReservations { {} } else { self.reservations },
+        }
+    }
+
+    action next(self) -> State {
+        any { self.spawn_new(), self.free_old(), self.claim_new(), self.close_old() }
+    }
+
+    fn type_ok(self) -> Bool {
+        all p in self.alive {
+            exists q: Pane {
+                p == q
+            }
+        }
+        && all p: Pane {
+            self.holder[p] == None || self.holder[p] == Some(PIN)
+        }
+        && all r in self.reservations {
+            r == PIN
+        }
+    }
+
+    // At most one live pane holds the pin at any time.
+    fn one_live_holder(self) -> Bool {
+        !exists a: Pane,
+        b: Pane {
+            a != b
+            && a in self.alive
+            && b in self.alive
+            && self.holder[a] == Some(PIN)
+            && self.holder[b] == Some(PIN)
+        }
+    }
+
+    // A respawn never drops the pin's reservations.
+    fn reservations_kept(self) -> Bool {
+        !self.dropped
+    }
+}
+
+model fixed {
+    type Pane = {old, new};
+    type Pin = {pin};
+    const OLD = old;
+    const NEW = new;
+    const PIN = pin;
+    const BUG = NoBug;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::type_ok,
+        State::one_live_holder,
+        State::reservations_kept,
+    ];
+    deadlock = false;
+}
+
+// Negative fixture (ADR-0022 V11): the replacement claims the pin while the
+// old pane is still live; only closing the old pane afterwards settles it.
+model bug_claim_before_free {
+    ..fixed;
+    const BUG = ClaimBeforeFree;
+    expect = invariant(State::one_live_holder);
+}
+
+// Negative fixture: closing the old pane drops the pin's reservations.
+model bug_drop_reservations {
+    ..fixed;
+    const BUG = DropReservations;
+    expect = invariant(State::reservations_kept);
+}
