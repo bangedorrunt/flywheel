@@ -313,12 +313,10 @@ pub fn watch_created_us(line: &str) -> Option<i64> {
                 parts.get(1)?.as_str()?.parse::<i64>().ok()
             })
         });
-    // ts_ms is milliseconds; every created_us in the fold is microseconds.
-    // Returning the raw ms value made watch wakes look ~1000x older than
-    // any cursor, so drain-time reads judged unread mail consumed.
-    ts_ms
-        .map(|ms| ms.saturating_mul(1_000))
-        .or_else(|| watch_created_at(line).map(|s| (s as i64).saturating_mul(1_000_000)))
+    // Despite the name, toron's ts_ms tag carries MICROSECONDS
+    // (toron-core mailbox/messaging.rs writes now_us; unwrap.rs documents
+    // "ts_ms, <us>"). No conversion: fixtures must copy real wire lines.
+    ts_ms.or_else(|| watch_created_at(line).map(|s| (s as i64).saturating_mul(1_000_000)))
 }
 
 /// Persisted per-workspace wake state (bd-durable-doorbell-lngf). File I/O
@@ -3059,7 +3057,7 @@ mod tests {
                 "kind": 9, "id": id, "pubkey": "b".repeat(64), "content": "",
                 "tags": [
                     ["p", "SaffronRidge"], ["toron-kind", "mail-delivered"],
-                    ["importance", importance], ["mid", mid], ["ts_ms", "1796464054604"],
+                    ["importance", importance], ["mid", mid], ["ts_ms", "1796464054604000"],
                 ],
                 "created_at": 1_796_464_054,
             })
@@ -3121,7 +3119,7 @@ mod tests {
                 "kind": 9, "id": id, "pubkey": "b".repeat(64), "content": "",
                 "tags": [
                     ["p", "SaffronRidge"], ["toron-kind", "mail-delivered"],
-                    ["importance", importance], ["mid", mid], ["ts_ms", "1796464054604"],
+                    ["importance", importance], ["mid", mid], ["ts_ms", "1796464054604000"],
                 ],
                 "created_at": 1_796_464_054,
             })

@@ -117,7 +117,7 @@ impl Doorbell {
                     "created_at": START_SECS + u64::from(*mail),
                     "tags": [["p", npub(pin)], ["t", "flywheel"], ["toron-kind", "mail-delivered"],
                              ["importance", "normal"], ["mid", mid(*mail)],
-                             ["ts_ms", (created_us(*mail) / 1000).to_string()]],
+                             ["ts_ms", created_us(*mail).to_string()]],
                 })
                 .to_string(),
             },

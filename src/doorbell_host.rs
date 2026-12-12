@@ -8013,7 +8013,7 @@ mod bd_8uozb_rearm_tests {
             "tags": [
                 ["p", "TopazCove"], ["toron-kind", "mail-delivered"],
                 ["importance", "normal"], ["mid", "a".repeat(64)],
-                ["ts_ms", "1796464054604"],
+                ["ts_ms", "1796464054604000"],
             ],
             "created_at": 1_796_464_054,
         })
@@ -8985,7 +8985,7 @@ mod events_pump_arming_tests {
             "a".repeat(64),
             now / 1_000_000,
             "b".repeat(64),
-            now / 1_000,
+            now,
         );
         host.model
             .doorbell
@@ -9495,7 +9495,7 @@ mod events_pump_arming_tests {
             "a".repeat(64),
             created / 1_000_000,
             "b".repeat(64),
-            created / 1_000,
+            created,
         );
         doorbell_rt::Host::tick(&mut host, &doorbell_rt::BrainMsg::Watch(watch));
         clock.advance(EVENTS_ACK_BOUND_US as i64 + 1);
@@ -9520,7 +9520,7 @@ mod events_pump_arming_tests {
             "a".repeat(64),
             now / 1_000_000,
             "b".repeat(64),
-            now / 1_000,
+            now,
         );
         host.model
             .doorbell
