@@ -1,0 +1,8 @@
+{"state":{"arrived":[],"audited":[],"preempted":[],"queued":[],"rings":[["brief",0],["peer",0]],"rung":[],"working":true}}
+{"state":{"arrived":[],"audited":[],"preempted":[],"queued":[],"rings":[["brief",0],["peer",0]],"rung":[],"working":true}}
+{"action":"arrive","state":{"arrived":["peer"],"audited":[],"preempted":[],"queued":["peer"],"rings":[["brief",0],["peer",0]],"rung":[],"working":true},"args":["peer"]}
+{"action":"reread_by_idle_edge","state":{"arrived":["peer"],"audited":[],"preempted":[],"queued":["peer"],"rings":[["brief",0],["peer",0]],"rung":[],"working":true},"args":["peer"]}
+{"state":{"arrived":["peer"],"audited":[],"preempted":[],"queued":["peer"],"rings":[["brief",0],["peer",0]],"rung":[],"working":true}}
+{"action":"reach_prompt","state":{"arrived":["peer"],"audited":[],"preempted":[],"queued":["peer"],"rings":[["brief",0],["peer",0]],"rung":[],"working":false}}
+{"action":"ring","state":{"arrived":["peer"],"audited":[],"preempted":[],"queued":[],"rings":[["brief",0],["peer",1]],"rung":["peer"],"working":false}}
+{"action":"ring","state":{"arrived":["peer"],"audited":[],"preempted":[],"queued":[],"rings":[["brief",0],["peer",1]],"rung":["peer"],"working":false}}

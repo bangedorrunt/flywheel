@@ -1,0 +1,5 @@
+{"state":{"bead_created":false,"close_count":0,"closed":"Open","handed_off":false,"kind":"Unbound","verified":false}}
+{"action":"bind_adhoc","state":{"bead_created":false,"close_count":0,"closed":"Open","handed_off":false,"kind":"Adhoc","verified":false}}
+{"action":"handoff","state":{"bead_created":true,"close_count":0,"closed":"Open","handed_off":true,"kind":"Adhoc","verified":false}}
+{"action":"verify","state":{"bead_created":true,"close_count":0,"closed":"Open","handed_off":true,"kind":"Adhoc","verified":true}}
+{"action":"close_adhoc","state":{"bead_created":true,"close_count":1,"closed":"Commit","handed_off":true,"kind":"Adhoc","verified":true}}

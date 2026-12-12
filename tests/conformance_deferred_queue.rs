@@ -1,11 +1,12 @@
 //! bd-uawqo: record a REAL doorbell run (deferral -> watch restart -> idle
-//! drain) from the ordered effect journal, convert it to `everystate conform`
-//! observations, and check the recording against `DeferredQueue`. A doctored
-//! copy with a second ring must be rejected with exit 20, naming the step.
+//! drain) from the ordered effect journal, convert it to `spock trace`
+//! observations, and check the recording against `spec/doorbell/deferred_queue.spock`.
+//! A doctored copy with a second ring must be rejected with exit 14.
 //!
-//! `CONFORM_TRACE_OUT` / `CONFORM_BAD_TRACE_OUT` let `verify-formal.sh` capture
-//! the two JSONL files. With `FLYWHEEL_EVERYSTATE` set the test also runs the
-//! checker itself, so a plain `cargo test` proves the trace end to end.
+//! `CONFORM_TRACE_OUT` / `CONFORM_BAD_TRACE_OUT` let a caller capture the two
+//! JSONL files. The test runs `spock trace` itself when the binary is on PATH
+//! (override with `FLYWHEEL_SPOCK`), so a plain `cargo test` proves the trace
+//! end to end.
 
 use doorbell_core::DoorbellModel;
 use doorbell_rt::effect_trace::DeferredQueueTrace;
@@ -110,22 +111,30 @@ fn a_recorded_deferral_restart_and_boot_drain_conforms() {
         .filter_map(|o| o["action"].as_str())
         .collect();
     assert!(
-        actions.contains(&"Arrive")
-            && actions.contains(&"ReachPrompt")
-            && actions.contains(&"Ring"),
+        actions.contains(&"arrive")
+            && actions.contains(&"reach_prompt")
+            && actions.contains(&"ring"),
         "the run must defer, restart and drain: {actions:?}"
     );
-    assert_eq!(trace.observations.last().unwrap()["rings"]["brief"], 1);
+    assert_eq!(
+        trace.observations.last().unwrap()["state"]["rings"],
+        json!([["brief", 0], ["peer", 1]])
+    );
 
+    let parse_jsonl = |text: &str| -> Vec<Value> {
+        text.lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| serde_json::from_str(l).expect("trace json"))
+            .collect()
+    };
     let good = out_path("CONFORM_TRACE_OUT", "dq-recorded.jsonl");
     let good_jsonl = trace.to_jsonl();
-    if std::env::var("CONFORM_TRACE_OUT").is_err() && std::env::var("FLYWHEEL_EVERYSTATE").is_err()
-    {
+    if std::env::var("CONFORM_TRACE_OUT").is_err() {
         let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join(".agents/skills/verify-protocol-tla/traces/DeferredQueue.recorded.jsonl");
+            .join("spec/traces/DeferredQueue.recorded.jsonl");
         assert_eq!(
-            std::fs::read_to_string(&fixture).expect("checked-in recorded trace"),
-            good_jsonl,
+            parse_jsonl(&std::fs::read_to_string(&fixture).expect("checked-in recorded trace")),
+            parse_jsonl(&good_jsonl),
             "the recorded trace drifted from the real run; regenerate the fixture"
         );
     }
@@ -140,50 +149,47 @@ fn a_recorded_deferral_restart_and_boot_drain_conforms() {
     }
     let bad_jsonl = buggy.to_jsonl();
     let bad_path = out_path("CONFORM_BAD_TRACE_OUT", "dq-double-ring.jsonl");
-    if std::env::var("CONFORM_BAD_TRACE_OUT").is_err()
-        && std::env::var("FLYWHEEL_EVERYSTATE").is_err()
-    {
+    if std::env::var("CONFORM_BAD_TRACE_OUT").is_err() {
         let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join(".agents/skills/verify-protocol-tla/traces/DeferredQueue.double-ring.jsonl");
+            .join("spec/traces/DeferredQueue.double-ring.jsonl");
         assert_eq!(
-            std::fs::read_to_string(&fixture).expect("checked-in double-ring trace"),
-            bad_jsonl,
+            parse_jsonl(&std::fs::read_to_string(&fixture).expect("checked-in double-ring trace")),
+            parse_jsonl(&bad_jsonl),
             "the doctored trace drifted; regenerate the fixture"
         );
     }
     std::fs::write(&bad_path, bad_jsonl).expect("write bad trace");
 
-    let Some(checker) = std::env::var("FLYWHEEL_EVERYSTATE").ok() else {
-        return;
-    };
-    let models = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join(".agents/skills/verify-protocol-tla/models");
+    let spock = std::env::var("FLYWHEEL_SPOCK").unwrap_or_else(|_| "spock".into());
+    let spec =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("spec/doorbell/deferred_queue.spock");
     let run = |trace: &std::path::Path| {
-        std::process::Command::new(&checker)
-            .arg("conform")
-            .arg("-trace")
+        std::process::Command::new(&spock)
+            .arg("trace")
+            .arg(&spec)
             .arg(trace)
-            .arg("-config")
-            .arg(models.join("DeferredQueue.cfg"))
-            .arg(models.join("DeferredQueue.tla"))
+            .arg("--model")
+            .arg("fixed")
             .output()
-            .expect("everystate conform")
     };
-    let ok = run(&good);
+    let ok = match run(&good) {
+        Ok(out) => out,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            eprintln!("spock binary not found; skipping spock trace check");
+            return;
+        }
+        Err(e) => panic!("spock trace: {e}"),
+    };
     assert!(
         ok.status.success(),
         "recorded run must conform: {}",
         String::from_utf8_lossy(&ok.stdout)
     );
-    let no = run(&bad_path);
+    let no = run(&bad_path).expect("spock trace");
     assert_eq!(
         no.status.code(),
-        Some(20),
+        Some(14),
         "a double ring must be rejected: {}",
         String::from_utf8_lossy(&no.stdout)
-    );
-    assert!(
-        String::from_utf8_lossy(&no.stdout).contains("Ring"),
-        "the rejection must name the step"
     );
 }

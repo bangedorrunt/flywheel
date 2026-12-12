@@ -1,0 +1,4 @@
+{"state":{"bead_created":false,"close_count":0,"closed":"Open","handed_off":false,"kind":"Unbound","verified":false}}
+{"action":"bind_bead","state":{"bead_created":false,"close_count":0,"closed":"Open","handed_off":false,"kind":"Bead","verified":false}}
+{"action":"verify","state":{"bead_created":false,"close_count":0,"closed":"Open","handed_off":false,"kind":"Bead","verified":true}}
+{"action":"close_bead","state":{"bead_created":false,"close_count":1,"closed":"Ship","handed_off":false,"kind":"Bead","verified":true}}

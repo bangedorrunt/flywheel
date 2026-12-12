@@ -1,0 +1,5 @@
+{"state":{"phase":"Idle","queued":false,"delivered":0,"corr":"Orig","attempts":0}}
+{"action":"send","state":{"phase":"Queued","queued":true,"delivered":0,"corr":"Orig","attempts":0}}
+{"action":"up","state":{"phase":"Flushing","queued":true,"delivered":0,"corr":"Orig","attempts":1}}
+{"action":"flush","state":{"phase":"Delivered","queued":false,"delivered":1,"corr":"Orig","attempts":1}}
+{"action":"double_deliver","state":{"phase":"Delivered","queued":false,"delivered":2,"corr":"Orig","attempts":1}}

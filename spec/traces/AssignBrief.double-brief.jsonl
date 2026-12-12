@@ -1,0 +1,4 @@
+{"state":{"holders":[],"live":[],"withdrawn_pins":[],"notified":[]}}
+{"action":"assign","args":["p1",false],"state":{"holders":["p1"],"live":[],"withdrawn_pins":[],"notified":[]}}
+{"action":"brief","args":["b1"],"state":{"holders":["p1"],"live":["b1"],"withdrawn_pins":[],"notified":[]}}
+{"action":"brief","args":["b1"],"state":{"holders":["p1"],"live":["b1"],"withdrawn_pins":[],"notified":[]}}

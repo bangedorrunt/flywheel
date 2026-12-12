@@ -205,8 +205,9 @@ mod tests {
         assert_eq!(cmds, vec![CaptainWatchCmd::Exit { code: 0 }]);
     }
 
-    /// traces/CaptainWatch.recorded.jsonl is recorded from this reducer's log;
-    /// pin the action sequence so the conform check replays real behaviour.
+    /// spec/traces/CaptainWatch.recorded.jsonl is recorded from this reducer's
+    /// log; pin the action sequence and check the recorded run with
+    /// `spock trace` against spec/fleet/captain_watch.spock.
     #[test]
     fn recorded_trace_actions_match_the_reducer() {
         fn action(e: &CaptainWatchEvent) -> &'static str {
@@ -231,5 +232,82 @@ mod tests {
             4,
             "one line per event in stream mode"
         );
+
+        // Replay the same log through the machine and check the recorded
+        // states with spock trace.
+        use toron_core::kernel::MachineState;
+        let m = build_captain_watch_machine();
+        let mut ms = MachineState::at(
+            CaptainWatchState::Watching,
+            CaptainWatchContext {
+                stream: true,
+                ..CaptainWatchContext::default()
+            },
+        );
+        let state_of = |ctx: &CaptainWatchContext| {
+            let emitted: Vec<&str> = ctx
+                .emitted
+                .iter()
+                .map(|s| s.split(':').nth(1).unwrap_or(s.as_str()))
+                .collect();
+            serde_json::json!({
+                "emitted": emitted,
+                "lines": ctx.emitted.len(),
+                "exits": ctx.exits,
+                "exited_on_mail": false,
+            })
+        };
+        let mut entries = vec![serde_json::json!({ "state": state_of(&ms.context) })];
+        for e in &log {
+            let (name, id) = match e {
+                CaptainWatchEvent::Mail { id } => ("mail", id.as_str()),
+                CaptainWatchEvent::Stall { id } => ("stall", id.as_str()),
+                CaptainWatchEvent::Preflight { id } => ("preflight", id.as_str()),
+                CaptainWatchEvent::ProofDone { id } => ("proof_done", id.as_str()),
+                CaptainWatchEvent::Finish => ("observe", ""),
+            };
+            let out = m.step_state(&ms, e);
+            ms = MachineState::at(
+                out.configuration.primary().cloned().unwrap(),
+                out.context.clone(),
+            );
+            let mut entry = serde_json::json!({
+                "action": name,
+                "state": state_of(&ms.context),
+            });
+            if !id.is_empty() {
+                entry["args"] = serde_json::json!([id]);
+            }
+            entries.push(entry);
+        }
+        let trace_path = std::env::temp_dir().join("captain-watch-recorded.jsonl");
+        let jsonl = entries
+            .iter()
+            .map(|e| serde_json::to_string(e).expect("trace serializes"))
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n";
+        std::fs::write(&trace_path, &jsonl).expect("write trace");
+        let spock = std::env::var("FLYWHEEL_SPOCK").unwrap_or_else(|_| "spock".into());
+        let spec =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("spec/fleet/captain_watch.spock");
+        match std::process::Command::new(&spock)
+            .arg("trace")
+            .arg(&spec)
+            .arg(&trace_path)
+            .arg("--model")
+            .arg("fixed")
+            .output()
+        {
+            Ok(out) => assert!(
+                out.status.success(),
+                "recorded run must conform: {}",
+                String::from_utf8_lossy(&out.stdout)
+            ),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                eprintln!("spock binary not found; skipping spock trace check");
+            }
+            Err(e) => panic!("spock trace: {e}"),
+        }
     }
 }

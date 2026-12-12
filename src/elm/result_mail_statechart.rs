@@ -249,9 +249,9 @@ mod tests {
         );
     }
 
-    /// The observations in traces/ResultMail.recorded.jsonl come from this
-    /// reducer's message log. Keep the action sequence pinned so the conform
-    /// check in verify-formal.sh is replaying real implementation behaviour.
+    /// The observations in spec/traces/ResultMail.recorded.jsonl come from
+    /// this reducer's message log. Keep the action sequence pinned and check
+    /// the recorded run with `spock trace` against spec/fleet/result_mail.spock.
     #[test]
     fn recorded_trace_actions_match_the_reducer() {
         fn action(e: &ResultMailEvent) -> &'static str {
@@ -292,5 +292,90 @@ mod tests {
                 },
             ]
         );
+
+        // Replay the same log through the machine and check the recorded
+        // states with spock trace.
+        use toron_core::kernel::MachineState;
+        let m = build_result_mail_machine();
+        let mut ms = MachineState::at(ResultMailState::Idle, ResultMailContext::default());
+        let mut row_owner: Option<String> = None;
+        let mut land_owner: Option<String> = None;
+        let state_of =
+            |ctx: &ResultMailContext, row_owner: &Option<String>, land_owner: &Option<String>| {
+                serde_json::json!({
+                    "row_mails": ctx.mailed_rows.len(),
+                    "land_mails": ctx.mailed_lands.len(),
+                    "row_owner": row_owner,
+                    "land_owner": land_owner,
+                    "green": false,
+                    "done": false,
+                })
+            };
+        let mut entries =
+            vec![serde_json::json!({ "state": state_of(&ms.context, &row_owner, &land_owner) })];
+        for e in &log {
+            let (name, arg): (&str, Option<&str>) = match e {
+                ResultMailEvent::RedRow { owner, .. } => ("red_row", Some(owner.as_str())),
+                ResultMailEvent::ProofEnd => ("proof_end", None),
+                ResultMailEvent::Land { assignee, .. } => ("land", Some(assignee.as_str())),
+                ResultMailEvent::Replay { .. } => ("replay", None),
+                ResultMailEvent::Green => ("green", None),
+                ResultMailEvent::Finish => ("proof_end", None),
+            };
+            let before = ms.context.mailed_rows.len();
+            let before_l = ms.context.mailed_lands.len();
+            let out = m.step_state(&ms, e);
+            ms = MachineState::at(
+                out.configuration.primary().cloned().unwrap(),
+                out.context.clone(),
+            );
+            if ms.context.mailed_rows.len() > before
+                && let ResultMailEvent::RedRow { owner, .. } = e
+            {
+                row_owner = Some(owner.clone());
+            }
+            if ms.context.mailed_lands.len() > before_l
+                && let ResultMailEvent::Land { assignee, .. } = e
+            {
+                land_owner = Some(assignee.clone());
+            }
+            let mut entry = serde_json::json!({
+                "action": name,
+                "state": state_of(&ms.context, &row_owner, &land_owner),
+            });
+            if let Some(arg) = arg {
+                entry["args"] = serde_json::json!([arg]);
+            }
+            entries.push(entry);
+        }
+        let trace_path = std::env::temp_dir().join("result-mail-recorded.jsonl");
+        let jsonl = entries
+            .iter()
+            .map(|e| serde_json::to_string(e).expect("trace serializes"))
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n";
+        std::fs::write(&trace_path, &jsonl).expect("write trace");
+        let spock = std::env::var("FLYWHEEL_SPOCK").unwrap_or_else(|_| "spock".into());
+        let spec =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("spec/fleet/result_mail.spock");
+        match std::process::Command::new(&spock)
+            .arg("trace")
+            .arg(&spec)
+            .arg(&trace_path)
+            .arg("--model")
+            .arg("fixed")
+            .output()
+        {
+            Ok(out) => assert!(
+                out.status.success(),
+                "recorded run must conform: {}",
+                String::from_utf8_lossy(&out.stdout)
+            ),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                eprintln!("spock binary not found; skipping spock trace check");
+            }
+            Err(e) => panic!("spock trace: {e}"),
+        }
     }
 }

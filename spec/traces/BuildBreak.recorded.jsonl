@@ -1,0 +1,3 @@
+{"state":{"alerted":[],"mailed":[],"counts":[["k1",0],["k2",0]]}}
+{"action":"broken","args":["k1","TealCove"],"state":{"alerted":["k1"],"mailed":[["k1","TealCove"]],"counts":[["k1",1],["k2",0]]}}
+{"action":"broken","args":["k1","TealCove"],"state":{"alerted":["k1"],"mailed":[["k1","TealCove"]],"counts":[["k1",1],["k2",0]]}}

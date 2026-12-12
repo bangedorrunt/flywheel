@@ -1,0 +1,5 @@
+{"state":{"row_mails":0,"land_mails":0,"row_owner":null,"land_owner":null,"green":false,"done":false}}
+{"action":"red_row","args":["o1"],"state":{"row_mails":1,"land_mails":0,"row_owner":"o1","land_owner":null,"green":false,"done":false}}
+{"action":"proof_end","state":{"row_mails":1,"land_mails":0,"row_owner":"o1","land_owner":null,"green":false,"done":false}}
+{"action":"land","args":["o2"],"state":{"row_mails":1,"land_mails":1,"row_owner":"o1","land_owner":"o2","green":false,"done":false}}
+{"action":"replay","state":{"row_mails":1,"land_mails":1,"row_owner":"o1","land_owner":"o2","green":false,"done":false}}

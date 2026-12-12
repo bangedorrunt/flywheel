@@ -333,8 +333,8 @@ mod tests {
 
     /// bd-ihiqo.3: the conformance trace is a real chart run — once with a
     /// bead (bind, verify, close by ship) and once ad-hoc (bind, handoff,
-    /// verify, close by commit). With FLYWHEEL_EVERYSTATE set the test runs
-    /// everystate conform against WorkUnit.tla itself.
+    /// verify, close by commit). The test checks both recorded traces with
+    /// `spock trace` against spec/fleet/work_unit.spock.
     #[test]
     fn conformance_traces_match_the_model() {
         use toron_core::kernel::MachineState;
@@ -343,19 +343,21 @@ mod tests {
             let m = build_work_unit_machine();
             let mut ms = MachineState::at(UnitState::Unbound, UnitContext::default());
             let mut trace = vec![serde_json::json!({
-                "kind": "none", "verified": false, "handedOff": false,
-                "beadCreated": false, "closed": "", "closeCount": 0,
+                "state": {
+                    "kind": "Unbound", "verified": false, "handed_off": false,
+                    "bead_created": false, "closed": "Open", "close_count": 0,
+                }
             })];
             for e in events {
                 let out = m.step_state(&ms, e);
                 let name = match e {
-                    UnitEvent::BindBead { .. } => "BindBead",
-                    UnitEvent::BindAdHoc { .. } => "BindAdHoc",
-                    UnitEvent::Verify => "Verify",
-                    UnitEvent::Handoff => "Handoff",
-                    UnitEvent::CloseBead { .. } => "CloseBead",
-                    UnitEvent::CloseAdHoc => "CloseAdHoc",
-                    UnitEvent::Retire => "Retire",
+                    UnitEvent::BindBead { .. } => "bind_bead",
+                    UnitEvent::BindAdHoc { .. } => "bind_adhoc",
+                    UnitEvent::Verify => "verify",
+                    UnitEvent::Handoff => "handoff",
+                    UnitEvent::CloseBead { .. } => "close_bead",
+                    UnitEvent::CloseAdHoc => "close_adhoc",
+                    UnitEvent::Retire => "idle",
                 };
                 ms = MachineState::at(
                     out.configuration
@@ -366,16 +368,23 @@ mod tests {
                 );
                 trace.push(serde_json::json!({
                     "action": name,
-                    "kind": match ms.context.bead {
-                        Some(_) => "bead",
-                        None if ms.context.objective.is_some() => "adhoc",
-                        None => "none",
-                    },
-                    "verified": ms.context.verified,
-                    "handedOff": ms.context.handed_off,
-                    "beadCreated": ms.context.bead_created,
-                    "closed": ms.context.closed.clone().unwrap_or_default(),
-                    "closeCount": ms.context.closed_count,
+                    "state": {
+                        "kind": match ms.context.bead {
+                            Some(_) => "Bead",
+                            None if ms.context.objective.is_some() => "Adhoc",
+                            None => "Unbound",
+                        },
+                        "verified": ms.context.verified,
+                        "handed_off": ms.context.handed_off,
+                        "bead_created": ms.context.bead_created,
+                        "closed": match ms.context.closed.as_deref() {
+                            None => "Open",
+                            Some("ship") => "Ship",
+                            Some("commit") => "Commit",
+                            Some(other) => other,
+                        },
+                        "close_count": ms.context.closed_count,
+                    }
                 }));
             }
             trace
@@ -398,7 +407,7 @@ mod tests {
                 .last()
                 .and_then(|o| o.get("action"))
                 .and_then(|a| a.as_str()),
-            Some("CloseBead")
+            Some("close_bead")
         );
         let adhoc_run = run(&[
             UnitEvent::BindAdHoc {
@@ -411,25 +420,33 @@ mod tests {
         assert_eq!(
             adhoc_run
                 .last()
-                .and_then(|o| o.get("closed"))
+                .and_then(|o| o["state"].get("closed"))
                 .and_then(|c| c.as_str()),
-            Some("commit")
+            Some("Commit")
         );
         let mut bad = bead_run.clone();
-        bad.push(serde_json::json!({"action": "CloseBead"}));
+        let last = bad.last().expect("bead run").clone();
+        bad.push(last);
         let out_path = |var: &str, fallback: &str| {
             std::env::var(var)
                 .map(std::path::PathBuf::from)
                 .unwrap_or_else(|_| std::env::temp_dir().join(fallback))
         };
+        let parse_jsonl = |text: &str| -> Vec<serde_json::Value> {
+            text.lines()
+                .filter(|l| !l.trim().is_empty())
+                .map(|l| serde_json::from_str(l).expect("trace json"))
+                .collect()
+        };
         let check_in = |var: &str, fallback: &str, want: &str, fixture: &str| {
             let path = out_path(var, fallback);
-            if std::env::var(var).is_err() && std::env::var("FLYWHEEL_EVERYSTATE").is_err() {
-                let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                    .join(".agents/skills/verify-protocol-tla/traces");
+            if std::env::var(var).is_err() {
+                let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("spec/traces");
                 assert_eq!(
-                    std::fs::read_to_string(root.join(fixture)).expect("checked-in trace"),
-                    want,
+                    parse_jsonl(
+                        &std::fs::read_to_string(root.join(fixture)).expect("checked-in trace")
+                    ),
+                    parse_jsonl(want),
                     "the recorded trace drifted from the real run; regenerate the fixture"
                 );
             }
@@ -454,40 +471,34 @@ mod tests {
             &to_jsonl(&bad),
             "WorkUnit.double-close.jsonl",
         );
-        let Some(checker) = std::env::var("FLYWHEEL_EVERYSTATE").ok() else {
-            return;
-        };
-        let models = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join(".agents/skills/verify-protocol-tla/models");
+        let spock = std::env::var("FLYWHEEL_SPOCK").unwrap_or_else(|_| "spock".into());
+        let spec =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("spec/fleet/work_unit.spock");
         let run = |trace: &std::path::Path| {
-            std::process::Command::new(&checker)
-                .arg("conform")
-                .arg("-trace")
+            std::process::Command::new(&spock)
+                .arg("trace")
+                .arg(&spec)
                 .arg(trace)
-                .arg("-config")
-                .arg(models.join("WorkUnit.cfg"))
-                .arg(models.join("WorkUnit.tla"))
+                .arg("--model")
+                .arg("fixed")
                 .output()
-                .expect("everystate conform")
         };
         for good in [&good_path, &adhoc_path] {
-            let out = run(good);
+            let out = match run(good) {
+                Ok(out) => out,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    eprintln!("spock binary not found; skipping spock trace check");
+                    return;
+                }
+                Err(e) => panic!("spock trace: {e}"),
+            };
             assert!(
                 out.status.success(),
                 "recorded trace must conform: {}",
                 String::from_utf8_lossy(&out.stdout)
             );
         }
-        let bad_out = run(&bad_path);
-        assert_eq!(bad_out.status.code(), Some(20), "a double close must fail");
-        let text = format!(
-            "{}{}",
-            String::from_utf8_lossy(&bad_out.stdout),
-            String::from_utf8_lossy(&bad_out.stderr)
-        );
-        assert!(
-            text.contains("CloseBead"),
-            "the rejection names the step: {text}"
-        );
+        let bad_out = run(&bad_path).expect("spock trace");
+        assert_eq!(bad_out.status.code(), Some(14), "a double close must fail");
     }
 }

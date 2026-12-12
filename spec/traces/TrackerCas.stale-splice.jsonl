@@ -1,0 +1,6 @@
+{"state":{"attempts":{"l1":0,"l2":0},"done":{"l1":false,"l2":false},"head_rows":[],"phase":{"l1":"Init","l2":"Init"},"read_ver":{"l1":0,"l2":0},"splice_rows":{"l1":[],"l2":[]},"ver":0}}
+{"action":"refresh","args":["l1"],"state":{"attempts":{"l1":0,"l2":0},"done":{"l1":false,"l2":false},"head_rows":[],"phase":{"l1":"Ready","l2":"Init"},"read_ver":{"l1":0,"l2":0},"splice_rows":{"l1":["r1"],"l2":[]},"ver":0}}
+{"action":"refresh","args":["l2"],"state":{"attempts":{"l1":0,"l2":0},"done":{"l1":false,"l2":false},"head_rows":[],"phase":{"l1":"Ready","l2":"Ready"},"read_ver":{"l1":0,"l2":0},"splice_rows":{"l1":["r1"],"l2":["r2"]},"ver":0}}
+{"action":"cas_ok","args":["l2"],"state":{"attempts":{"l1":0,"l2":0},"done":{"l1":false,"l2":true},"head_rows":["r2"],"phase":{"l1":"Ready","l2":"Done"},"read_ver":{"l1":0,"l2":0},"splice_rows":{"l1":["r1"],"l2":["r2"]},"ver":1}}
+{"action":"cas_fail","args":["l1"],"state":{"attempts":{"l1":1,"l2":0},"done":{"l1":false,"l2":true},"head_rows":["r2"],"phase":{"l1":"Retry","l2":"Done"},"read_ver":{"l1":0,"l2":0},"splice_rows":{"l1":["r1"],"l2":["r2"]},"ver":1}}
+{"action":"cas_ok","args":["l1"],"state":{"attempts":{"l1":1,"l2":0},"done":{"l1":true,"l2":true},"head_rows":["r1","r2"],"phase":{"l1":"Done","l2":"Done"},"read_ver":{"l1":1,"l2":0},"splice_rows":{"l1":["r1","r2"],"l2":["r2"]},"ver":2}}

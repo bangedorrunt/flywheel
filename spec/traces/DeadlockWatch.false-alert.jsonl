@@ -1,0 +1,5 @@
+{"state":{"alerted":[],"alerts":[],"missed":[],"tick":0}}
+{"action":"sweep","state":{"alerted":["CycleAB","WaitCD"],"alerts":["CycleAB","WaitCD"],"missed":[],"tick":1}}
+{"action":"sweep","state":{"alerted":["CycleAB","WaitCD"],"alerts":["CycleAB","WaitCD"],"missed":[],"tick":2}}
+{"action":"sweep","state":{"alerted":["CycleAB","WaitCD"],"alerts":["CycleAB","WaitCD"],"missed":[],"tick":3}}
+{"action":"false_alert","state":{"alerted":["CycleAB","WaitCD"],"alerts":["CycleAB","WaitCD"],"missed":[],"tick":3}}

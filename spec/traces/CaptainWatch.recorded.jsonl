@@ -1,0 +1,5 @@
+{"state":{"emitted":[],"lines":0,"exits":0,"exited_on_mail":false}}
+{"action":"mail","args":["m1"],"state":{"emitted":["m1"],"lines":1,"exits":0,"exited_on_mail":false}}
+{"action":"stall","args":["s1"],"state":{"emitted":["m1","s1"],"lines":2,"exits":0,"exited_on_mail":false}}
+{"action":"preflight","args":["p1"],"state":{"emitted":["m1","s1","p1"],"lines":3,"exits":0,"exited_on_mail":false}}
+{"action":"proof_done","args":["pd1"],"state":{"emitted":["m1","s1","p1","pd1"],"lines":4,"exits":0,"exited_on_mail":false}}

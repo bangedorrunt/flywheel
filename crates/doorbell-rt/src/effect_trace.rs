@@ -1,6 +1,6 @@
 // governed-by: ADR-0012
-//! Pure converter from ordered doorbell effect-journal rows to `everystate
-//! conform` observations for the `DeferredQueue` model (bd-uawqo).
+//! Pure converter from ordered doorbell effect-journal rows to `spock trace`
+//! observations for the `DeferredQueue` model (bd-uawqo).
 //!
 //! The journal is already ordered and journaled BEFORE each effect runs, so it
 //! is a faithful recording. Each row becomes zero, one or two observations
@@ -11,12 +11,14 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{Value, json};
 
-/// The two abstract messages of `DeferredQueue.cfg`: a brief and a peer wake.
+/// The two abstract messages of `DeferredQueue`: an act-now line is the brief
+/// (the only message allowed to preempt a working pane); every other wake is
+/// the peer, which queues behind a working pane.
 fn message_of(line: &str) -> &'static str {
-    if line.starts_with("⟦p2p:") {
-        "peer"
-    } else {
+    if doorbell_core::is_act_now_line(line) {
         "brief"
+    } else {
+        "peer"
     }
 }
 
@@ -72,14 +74,21 @@ impl DeferredQueueTrace {
             "audited": set(&self.audited),
             "working": self.working,
             "preempted": Value::Array(vec![]),
-            "rings": self.rings,
+            "rings": self
+                .rings
+                .iter()
+                .map(|(k, v)| json!([k, v]))
+                .collect::<Vec<_>>(),
         })
     }
 
-    fn push(&mut self, action: Option<&str>) {
-        let mut obs = self.state();
-        if let Some(action) = action {
+    fn push(&mut self, step: Option<(&str, Option<&str>)>) {
+        let mut obs = json!({ "state": self.state() });
+        if let Some((action, arg)) = step {
             obs["action"] = json!(action);
+            if let Some(arg) = arg {
+                obs["args"] = json!([arg]);
+            }
         }
         self.observations.push(obs);
     }
@@ -114,7 +123,7 @@ impl DeferredQueueTrace {
         if rt == "PlaneStatus" && row["msg"]["status"].as_str() == Some("idle") {
             if self.working {
                 self.working = false;
-                self.push(Some("ReachPrompt"));
+                self.push(Some(("reach_prompt", None)));
             }
             if !prompts.is_empty() {
                 for line in &prompts {
@@ -123,14 +132,14 @@ impl DeferredQueueTrace {
                     self.queued.remove(m);
                     self.ring(m);
                 }
-                self.push(Some("Ring"));
+                self.push(Some(("ring", None)));
                 if self.ring_twice {
                     // The regression: the queue was not consumed, so the
                     // same mail is rung a second time at the same idle edge.
-                    self.push(Some("Ring"));
+                    self.push(Some(("ring", None)));
                 }
             } else {
-                self.push(Some("Idle"));
+                self.push(None);
             }
             return;
         }
@@ -140,9 +149,9 @@ impl DeferredQueueTrace {
             let m = message_of(line);
             if self.arrived.insert(m.to_string()) {
                 self.queued.insert(m.to_string());
-                self.push(Some("Arrive"));
+                self.push(Some(("arrive", Some(m))));
             } else {
-                self.push(Some("RereadByTheIdleEdge"));
+                self.push(Some(("reread_by_idle_edge", Some(m))));
             }
         }
 
@@ -156,31 +165,31 @@ impl DeferredQueueTrace {
                     let m = message_of(detail);
                     if self.arrived.insert(m.to_string()) {
                         self.queued.insert(m.to_string());
-                        self.push(Some("Arrive"));
+                        self.push(Some(("arrive", Some(m))));
                     } else {
-                        self.push(Some("RereadByTheIdleEdge"));
+                        self.push(Some(("reread_by_idle_edge", Some(m))));
                     }
                 }
                 "already_rung" | "dedup" | "deferred" => {
-                    self.push(Some("RereadByTheIdleEdge"));
+                    self.push(Some(("reread_by_idle_edge", Some(message_of(detail)))));
                 }
                 "system-notice" => {
                     let m = message_of(detail);
                     if self.arrived.insert(m.to_string()) {
                         self.audited.insert(m.to_string());
-                        self.push(Some("Audit"));
+                        self.push(Some(("audit", Some(m))));
                     } else {
-                        self.push(Some("Idle"));
+                        self.push(None);
                     }
                 }
-                _ => self.push(Some("Idle")),
+                _ => self.push(None),
             }
         }
 
         if digests.is_empty() && audits.is_empty() {
             // Died/RestartWatch, Resume, PlaneStatus working, ...: no queue
             // decision, so the spec is allowed to stutter.
-            self.push(Some("Idle"));
+            self.push(None);
         }
     }
 
@@ -207,9 +216,9 @@ mod tests {
             first.get("action").is_none(),
             "the first row is the initial state"
         );
-        assert_eq!(first["working"], true);
-        assert_eq!(first["queued"], json!([]));
-        assert_eq!(first["rings"]["brief"], 0);
+        assert_eq!(first["state"]["working"], true);
+        assert_eq!(first["state"]["queued"], json!([]));
+        assert_eq!(first["state"]["rings"], json!([["brief", 0], ["peer", 0]]));
     }
 
     #[test]
@@ -233,13 +242,13 @@ mod tests {
             .collect();
         assert_eq!(
             actions,
-            vec!["Arrive", "ReachPrompt", "Ring"],
+            vec!["arrive", "reach_prompt", "ring"],
             "{actions:?}"
         );
         let last = trace.observations.last().unwrap();
-        assert_eq!(last["rings"]["brief"], 1);
-        assert_eq!(last["queued"], json!([]));
-        assert_eq!(last["rung"], json!(["brief"]));
+        assert_eq!(last["state"]["rings"], json!([["brief", 0], ["peer", 1]]));
+        assert_eq!(last["state"]["queued"], json!([]));
+        assert_eq!(last["state"]["rung"], json!(["peer"]));
     }
 
     #[test]
@@ -256,8 +265,12 @@ mod tests {
             "executed":{}
         }));
         let last = trace.observations.last().unwrap();
-        assert_eq!(last["action"], "RereadByTheIdleEdge");
-        assert_eq!(last["rings"]["brief"], 0, "a repeated wake never rings");
+        assert_eq!(last["action"], "reread_by_idle_edge");
+        assert_eq!(
+            last["state"]["rings"],
+            json!([["brief", 0], ["peer", 0]]),
+            "a repeated wake never rings"
+        );
     }
 }
 

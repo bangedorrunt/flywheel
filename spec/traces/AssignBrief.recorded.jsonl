@@ -1,0 +1,6 @@
+{"state":{"holders":[],"live":[],"withdrawn_pins":[],"notified":[]}}
+{"action":"assign","args":["p1",false],"state":{"holders":["p1"],"live":[],"withdrawn_pins":[],"notified":[]}}
+{"action":"brief","args":["b1"],"state":{"holders":["p1"],"live":["b1"],"withdrawn_pins":[],"notified":[]}}
+{"action":"assign","args":["p2",true],"state":{"holders":["p2"],"live":["b1"],"withdrawn_pins":["p1"],"notified":["p1"]}}
+{"action":"brief","args":["b2"],"state":{"holders":["p2"],"live":["b2"],"withdrawn_pins":["p1","p2"],"notified":["p1","p2"]}}
+{"action":"done","args":["b2"],"state":{"holders":["p2"],"live":[],"withdrawn_pins":["p1","p2"],"notified":["p1","p2"]}}
