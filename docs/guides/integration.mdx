@@ -95,7 +95,7 @@ Findings longer than about 20 lines go to a durable file first; the post carries
 | `~/.local/state/toron/toron.pid` | toron pidfile (non-launchd hosts) |
 | `127.0.0.1:18080` | toron daemon (MCP and mailbox); flywheel owns the doorbell |
 | `127.0.0.1:18081` | chiebukuro MCP (HTTP) |
-| `~/.local/share/toron/index.sqlite` (engine store) | Durable execution (local sqlite, no server) |
+| `~/.local/state/flywheel/flywheel.sqlite` (engine store) | Durable execution (local sqlite, no server) |
 | `.beads/` | SQLite + `issues.jsonl` + `gates.jsonl` |
 | `.flywheel/` | project stages + standing orders |
 | `.toron/workflows/` | workflow YAML |

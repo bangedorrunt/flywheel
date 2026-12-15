@@ -105,7 +105,7 @@ Orphan crews follow `on_captain_death` in config: `stop` (default) kills attribu
 The `flywheel engine gc` command was removed with the vendor store it
 managed — there is no vendor store, no settled-promise table, and no
 `/health` refusal anymore. Durable engine rows (runs, parks, journal)
-live in the toron index sqlite alongside the mailbox; they are bounded by
+live in flywheel's own store, `<state>/flywheel.sqlite`; they are bounded by
 the journal's own retention, not by a gc command. The doorbell audit trail
 remains the one per-workspace growth to watch (below).
 
