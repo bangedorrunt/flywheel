@@ -3,8 +3,9 @@
 # `scripts/clean-proof.sh --sha <rev>` proves ONE revision of this repo against
 # these exact sibling revisions, archived from their own git objects — never
 # against a sibling's dirty working tree. Each `path` is relative to this repo
-# root and must keep the directory name its Cargo path deps use (`../toron`,
-# `../elm-effect-rs`).
+# root and must keep the directory name its Cargo path deps use (`../toron`).
+# elm-effect-rs is not a sibling: toron-core pins it by git revision, so the
+# toron rev below fixes it too.
 #
 # Bump a `rev` only together with the code that needs it (a toron API move, an
 # elm-effect bump), and re-run the proof. Reviewers read this file to know what
@@ -12,11 +13,7 @@
 
 [[sibling]]
 path = "../toron"
-rev = "ddc6ca1d45efe86868ddfc54bad369740517ac16"
-
-[[sibling]]
-path = "../elm-effect-rs"
-rev = "20f567cb8d862007b7d93854b9dba64424d76906"
+rev = "ceb78f53f1982631bac67cf3cc3b47e37d2da373"
 
 # bd-events-plugins-uniform-05zl7: unified mcp-events monorepo (all four harness adapters).
 [[sibling]]
