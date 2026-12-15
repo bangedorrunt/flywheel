@@ -37,7 +37,7 @@ use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use toron_core::kernel::{Cmd as _, Durability, Program};
@@ -1108,13 +1108,9 @@ impl ToronEffectJournal {
         self
     }
 
-    /// Open `scope` on the shared comms index database.
+    /// Open `scope` on flywheel's own store.
     pub fn open(scope: &str, owner: &str) -> Result<Self> {
-        let mb = crate::mail::comms_mailbox()?;
-        let pool = mb
-            .index_pool()
-            .cloned()
-            .ok_or_else(|| anyhow!("supervisor journal needs the index pool"))?;
+        let pool = crate::store::pool()?;
         let rt = crate::mail::runtime()?;
         let db = toron_core::journal::JournalDb::new(pool, scope, 4096);
         Ok(Self::new(

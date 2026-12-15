@@ -213,10 +213,10 @@ impl Clone for RunStateRecorder {
 
 #[allow(dead_code)]
 impl RunStateRecorder {
-    /// Open a recorder over the existing toron index, or `None` when no index
-    /// is available. `None` is a visible "no recorder", never a silent no-op.
+    /// Open a recorder over flywheel's own store, or `None` when it cannot be
+    /// opened. `None` is a visible "no recorder", never a silent no-op.
     pub fn attach(thread: &str) -> Option<Self> {
-        let pool = crate::mail::try_mailbox().and_then(|mb| mb.index_pool().cloned())?;
+        let pool = crate::store::pool().ok()?;
         let thread = ThreadId::new(thread).ok()?;
         Some(Self {
             store: RunStateStore::new(pool),

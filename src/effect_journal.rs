@@ -151,48 +151,16 @@ where
     }
 }
 
-/// The journal store for this process, or `None` when the toron index cannot
-/// be opened at all.
-///
-/// Preferred source is the mailbox flywheel already built (no second SQLite
-/// connection, no second schema — migrations including `0010_workflow_effects`
-/// ran in `mail::build_mailbox`).
-///
-/// Most CLI paths never build a mailbox, though, and those are exactly the ones
-/// that run workflows. Opening the SAME index file the mailbox would use
-/// (`mailbox_roots`, bd-enov: one index, one schema) keeps the journal engaged
-/// without forcing mail construction — and without calling
-/// `init_mailbox`, whose shared-runtime `block_on` would panic inside the cron
-/// daemon's async context. Migrations are idempotent, and the work runs on the
-/// same thread-isolated runtime the dispatch path uses.
+/// The journal store for this process: flywheel's own store
+/// ([`crate::store`]), or `None` when it cannot be opened, which leaves
+/// effectful leaves visibly unjournaled (ADR-0032 Spec 6).
 pub fn journal_store() -> Option<WorkflowEffectStore> {
-    if let Some(pool) =
-        crate::mail::try_mailbox().and_then(toron_core::mailbox::Mailbox::index_pool)
-    {
-        return Some(WorkflowEffectStore::new(pool.clone()));
-    }
-    let (data_dir, db) = crate::mail::mailbox_roots();
-    if let Err(e) = std::fs::create_dir_all(&data_dir) {
-        eprintln!(
-            "flywheel: cannot create the toron data dir {}: {e} — effectful workflow leaves \
-             stay UNJOURNALED this run (ADR-0032 Spec 6)",
-            data_dir.display()
-        );
-        return None;
-    }
-    let db_path = db.clone();
-    let db = db.to_string_lossy().into_owned();
-    match submit_journal_wait(async move {
-        let pool = toron_core::index::schema::connect(&db).await?;
-        toron_core::index::schema::migrate(&pool).await?;
-        Ok(WorkflowEffectStore::new(pool))
-    }) {
-        Ok(store) => Some(store),
+    match crate::store::pool() {
+        Ok(pool) => Some(WorkflowEffectStore::new(pool)),
         Err(e) => {
             eprintln!(
-                "flywheel: cannot open the effect journal at {}: {e:#} — effectful workflow \
-                 leaves stay UNJOURNALED this run (ADR-0032 Spec 6)",
-                db_path.display()
+                "flywheel: {e:#} — effectful workflow leaves stay UNJOURNALED this run \
+                 (ADR-0032 Spec 6)"
             );
             None
         }

@@ -12,21 +12,15 @@
 //! is best effort for the caller: a store that cannot open never blocks a
 //! spawn, it costs the seat its `FLYWHEEL_SEAT` line and a warning.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
-use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode};
-use sqlx::{ConnectOptions, Row, SqliteConnection};
+use sqlx::{Row, SqlitePool};
 
 /// The env name a seat's pane carries.
 pub const SEAT_ENV: &str = "FLYWHEEL_SEAT";
-
-/// flywheel's own store file under its state dir.
-pub fn store_path(state_dir: &Path) -> PathBuf {
-    state_dir.join("flywheel.sqlite")
-}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct SeatRecord {
@@ -75,39 +69,20 @@ fn new_seat_id(project: &str, pin: &str, now_ms: i64) -> String {
     format!("seat_{}", &hex::encode(h.finalize())[..16])
 }
 
-/// Run one store operation to completion from sync code. A fresh thread
-/// with its own current-thread runtime, so callers inside or outside a tokio
+/// Run one store operation on flywheel's store ([`crate::store`]) from sync
+/// code, on the journal executor, so callers inside or outside a tokio
 /// runtime both work.
 fn run<T, F, Fut>(state_dir: &Path, f: F) -> Result<T>
 where
     T: Send + 'static,
-    F: FnOnce(SqliteConnection) -> Fut + Send + 'static,
-    Fut: std::future::Future<Output = Result<T>>,
+    F: FnOnce(SqlitePool) -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = Result<T>> + Send + 'static,
 {
-    let path = store_path(state_dir);
-    std::thread::spawn(move || -> Result<T> {
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?;
-        rt.block_on(async move {
-            if let Some(parent) = path.parent() {
-                std::fs::create_dir_all(parent)
-                    .with_context(|| format!("create {}", parent.display()))?;
-            }
-            let mut conn = SqliteConnectOptions::new()
-                .filename(&path)
-                .create_if_missing(true)
-                .journal_mode(SqliteJournalMode::Wal)
-                .busy_timeout(std::time::Duration::from_secs(5))
-                .connect()
-                .await
-                .with_context(|| format!("open {}", path.display()))?;
-            sqlx::query(SCHEMA).execute(&mut conn).await?;
-            f(conn).await
-        })
+    let pool = crate::store::pool_at(&crate::store::path(state_dir))?;
+    crate::effect_journal::submit_journal_wait(async move {
+        sqlx::query(SCHEMA).execute(&pool).await?;
+        f(pool).await
     })
-    .join()
-    .map_err(|_| anyhow::anyhow!("seat record thread panicked"))?
 }
 
 fn row_to_record(row: &sqlx::sqlite::SqliteRow) -> Result<SeatRecord> {
@@ -135,7 +110,7 @@ pub fn ensure(state_dir: &Path, project: &str, pin: &str, harness: Option<&str>)
         pin.to_string(),
         harness.map(str::to_string),
     );
-    run(state_dir, move |mut conn| async move {
+    run(state_dir, move |pool| async move {
         let now = now_ms();
         let fresh = new_seat_id(&project, &pin, now);
         sqlx::query(
@@ -152,13 +127,13 @@ pub fn ensure(state_dir: &Path, project: &str, pin: &str, harness: Option<&str>)
         .bind(&pin)
         .bind(&harness)
         .bind(now)
-        .execute(&mut conn)
+        .execute(&pool)
         .await?;
         let id: String =
             sqlx::query_scalar("SELECT seat_id FROM seats WHERE project = ?1 AND pin = ?2")
                 .bind(&project)
                 .bind(&pin)
-                .fetch_one(&mut conn)
+                .fetch_one(&pool)
                 .await?;
         Ok(id)
     })
@@ -174,7 +149,7 @@ pub fn record_panes(
 ) -> Result<()> {
     let project = project.to_string();
     let seats = seats.to_vec();
-    run(state_dir, move |mut conn| async move {
+    run(state_dir, move |pool| async move {
         let now = now_ms();
         for (pin, pane, harness) in seats {
             if pin.trim().is_empty() {
@@ -195,7 +170,7 @@ pub fn record_panes(
             .bind((!pane.is_empty()).then_some(pane))
             .bind(now)
             .bind(harness)
-            .execute(&mut conn)
+            .execute(&pool)
             .await?;
         }
         Ok(())
@@ -207,7 +182,7 @@ pub fn record_panes(
 pub fn mark_retired(state_dir: &Path, project: &str, pins: &[String]) -> Result<()> {
     let project = project.to_string();
     let pins = pins.to_vec();
-    run(state_dir, move |mut conn| async move {
+    run(state_dir, move |pool| async move {
         let now = now_ms();
         for pin in pins {
             sqlx::query(
@@ -216,7 +191,7 @@ pub fn mark_retired(state_dir: &Path, project: &str, pins: &[String]) -> Result<
             .bind(now)
             .bind(&project)
             .bind(&pin)
-            .execute(&mut conn)
+            .execute(&pool)
             .await?;
         }
         Ok(())
@@ -226,21 +201,21 @@ pub fn mark_retired(state_dir: &Path, project: &str, pins: &[String]) -> Result<
 /// All seats, or one project's, live seats first, then by project and pin.
 pub fn list(state_dir: &Path, project: Option<&str>) -> Result<Vec<SeatRecord>> {
     let project = project.map(str::to_string);
-    run(state_dir, move |mut conn| async move {
+    run(state_dir, move |pool| async move {
         let rows = match &project {
             Some(p) => {
                 sqlx::query(&format!(
                     "{SELECT} WHERE project = ?1 ORDER BY retired_ms IS NOT NULL, project, pin"
                 ))
                 .bind(p)
-                .fetch_all(&mut conn)
+                .fetch_all(&pool)
                 .await?
             }
             None => {
                 sqlx::query(&format!(
                     "{SELECT} ORDER BY retired_ms IS NOT NULL, project, pin"
                 ))
-                .fetch_all(&mut conn)
+                .fetch_all(&pool)
                 .await?
             }
         };
@@ -318,7 +293,10 @@ pub fn cmd_list(project: Option<&str>, json: bool) -> Result<()> {
                 return Ok(());
             }
             if seats.is_empty() {
-                println!("no seats recorded in {}", store_path(&state).display());
+                println!(
+                    "no seats recorded in {}",
+                    crate::store::path(&state).display()
+                );
             }
             for s in seats {
                 println!(
@@ -349,7 +327,7 @@ pub fn cmd_show(key: &str, project: Option<&str>) -> Result<()> {
             println!("{}", serde_json::to_string_pretty(&s)?);
             Ok(())
         }
-        None => anyhow::bail!("no seat {key} in {}", store_path(&state).display()),
+        None => anyhow::bail!("no seat {key} in {}", crate::store::path(&state).display()),
     }
 }
 

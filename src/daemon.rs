@@ -1569,13 +1569,13 @@ pub fn ensure_doorbell() -> anyhow::Result<()> {
 /// it, and verify the wake fires via `drain_due`. A run that can park and
 /// wake is the health signal — not a vendor `/health` endpoint.
 ///
-/// Opens the same sqlite the effect journal uses (`mail::mailbox_roots`),
+/// Opens flywheel's own store (`crate::store`) on a fresh connection,
 /// failing closed: a missing/unwritable dir or DB reads as DOWN, never as
 /// silent success. The scratch run is cancelled best-effort afterwards; its
 /// journal rows stay within the scope's retention bound.
 pub fn durable_capability_probe() -> anyhow::Result<()> {
-    let (data_dir, db) = crate::mail::mailbox_roots();
-    durable_capability_probe_at(&data_dir, &db)
+    let state_dir = crate::config::state_dir();
+    durable_capability_probe_at(&state_dir, &crate::store::path(&state_dir))
 }
 
 pub(crate) fn durable_capability_probe_at(data_dir: &Path, db: &Path) -> anyhow::Result<()> {

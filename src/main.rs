@@ -145,6 +145,7 @@ mod state;
 mod state_log;
 mod steer_brief;
 mod steer_delta;
+mod store;
 mod stuck_vs_busy;
 mod supervisor_hints;
 mod supervisor_host;
