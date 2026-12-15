@@ -1490,80 +1490,6 @@ pub fn restart(state: &Path, addr: &str, force: bool) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Typed result of a doorbell bring-up attempt (bd-0gmw): call sites that
-/// can degrade (doorbell::ensure_running → embedded loop) need the
-/// distinction that `ensure_doorbell`'s hard bail hid.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum DoorbellEnsure {
-    /// A live daemon answered `doorbell status` — attach, don't spawn.
-    Attached,
-    /// `doorbell start` spawned a fresh daemon.
-    Started,
-    /// No binary / spawn failed / env opt-out — caller degrades with `hint`.
-    Degraded { hint: String },
-}
-
-/// bd-0gmw: non-bailing variant of [`ensure_doorbell`] — same
-/// status-then-`doorbell start` logic, but reports instead of aborting so
-/// embedded-mode call sites can degrade. Env opt-out
-/// `FLYWHEEL_NO_DOORBELL_ENSURE=1` skips entirely (hermetic tests).
-/// Persistence stays opt-in: pidfile-mode start only, never launchctl
-/// bootstrap.
-pub fn ensure_doorbell_spawn() -> DoorbellEnsure {
-    if std::env::var("FLYWHEEL_NO_DOORBELL_ENSURE").as_deref() == Ok("1") {
-        return DoorbellEnsure::Degraded {
-            hint: "skipped (FLYWHEEL_NO_DOORBELL_ENSURE=1)".into(),
-        };
-    }
-    let Some(bin) = which_doorbell() else {
-        return DoorbellEnsure::Degraded {
-            hint: format!(
-                "doorbell binary not found on PATH or beside {:?}; install it (`cargo install --path crates/doorbell-cli`)",
-                std::env::current_exe().ok()
-            ),
-        };
-    };
-    if let Ok(o) = Command::new(&bin).arg("status").output() {
-        let body = String::from_utf8_lossy(&o.stdout);
-        if o.status.success() && (body.contains("\"alive\":true") || body.contains("\"health\":{"))
-        {
-            println!("doorbell: already running");
-            return DoorbellEnsure::Attached;
-        }
-    }
-    let out = match Command::new(&bin).arg("start").output() {
-        Ok(out) => out,
-        Err(e) => {
-            return DoorbellEnsure::Degraded {
-                hint: format!("spawn {}: {e:#}", bin.display()),
-            };
-        }
-    };
-    print!("{}", String::from_utf8_lossy(&out.stdout));
-    if !out.status.success() {
-        return DoorbellEnsure::Degraded {
-            hint: format!(
-                "`doorbell start` failed: {}",
-                String::from_utf8_lossy(&out.stderr)
-            ),
-        };
-    }
-    DoorbellEnsure::Started
-}
-
-/// Plane-D ride-along for `flywheel daemon start`: ensure the doorbell
-/// daemon is running by shelling its own lifecycle (`doorbell start`
-/// verifies /health before exit 0 — same bar as ours). Fails loudly
-/// naming the install — never a silent skip, or the operator believes
-/// wake is always-on while nothing hosts it.
-pub fn ensure_doorbell() -> anyhow::Result<()> {
-    match ensure_doorbell_spawn() {
-        DoorbellEnsure::Attached | DoorbellEnsure::Started => Ok(()),
-        DoorbellEnsure::Degraded { hint } => anyhow::bail!("{hint}"),
-    }
-}
-
-/// Outcome of a best-effort service ensure (bd-ykqd).
 /// Parked-run capability probe (bd-flywheel-probe-qjay — step 1 of the
 /// vendor removal): open a scratch run on the durable engine store, park
 /// it, and verify the wake fires via `drain_due`. A run that can park and
@@ -1635,26 +1561,6 @@ pub(crate) fn durable_capability_probe_at(data_dir: &Path, db: &Path) -> anyhow:
         .await
         .map_err(|e| anyhow::anyhow!("probe task: {e}"))?
     })
-}
-
-/// PATH lookup, then beside our own exe (dev checkouts).
-fn which_beside(name: &str) -> Option<PathBuf> {
-    std::env::var_os("PATH")
-        .and_then(|paths| {
-            std::env::split_paths(&paths)
-                .map(|d| d.join(name))
-                .find(|p| p.is_file())
-        })
-        .or_else(|| {
-            std::env::current_exe()
-                .ok()
-                .and_then(|e| e.parent().map(|d| d.join(name)))
-                .filter(|p| p.is_file())
-        })
-}
-
-fn which_doorbell() -> Option<PathBuf> {
-    which_beside("doorbell")
 }
 
 #[cfg(test)]
@@ -1996,26 +1902,6 @@ mod tests {
     #[test]
     fn pid_zero_is_never_alive() {
         assert!(!process_alive(0));
-    }
-
-    /// governed-by: bd-z7w0 — Degraded-arm reachability: the env opt-out
-    /// deterministically produces Degraded (the ensure_running fall-through
-    /// that keeps embedded mode). KEEP + documented; fires whenever the
-    /// operator sets FLYWHEEL_NO_DOORBELL_ENSURE=1.
-    #[test]
-    fn degraded_audit_ensure_degraded_on_opt_out() {
-        let _g = crate::config::lock_env();
-        let prior = std::env::var_os("FLYWHEEL_NO_DOORBELL_ENSURE");
-        unsafe { std::env::set_var("FLYWHEEL_NO_DOORBELL_ENSURE", "1") };
-        let got = ensure_doorbell_spawn();
-        match prior {
-            Some(v) => unsafe { std::env::set_var("FLYWHEEL_NO_DOORBELL_ENSURE", v) },
-            None => unsafe { std::env::remove_var("FLYWHEEL_NO_DOORBELL_ENSURE") },
-        }
-        assert!(
-            matches!(got, DoorbellEnsure::Degraded { .. }),
-            "opt-out must degrade, got {got:?}"
-        );
     }
 
     #[test]

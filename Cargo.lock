@@ -860,22 +860,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "doorbell-cli"
-version = "0.3.2"
-dependencies = [
- "anyhow",
- "chrono",
- "clap",
- "dirs",
- "doorbell-rt",
- "futures",
- "parking_lot",
- "serde",
- "serde_json",
- "tokio",
-]
-
-[[package]]
 name = "doorbell-core"
 version = "0.3.2"
 dependencies = [

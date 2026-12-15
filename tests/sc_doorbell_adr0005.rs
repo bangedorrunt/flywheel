@@ -164,8 +164,8 @@ fn run_doorbell_once(sandbox: &TestSandbox, stdin_line: &str, status: &[&str]) -
     String::from_utf8_lossy(&out.stdout).into_owned()
 }
 
-/// SC-D1 wiring (bd-asr2.5 topology): `cmd_internal_doorbell` selects the
-/// host; the embedded live path is `doorbell_host::run_embedded` driving
+/// SC-D1 wiring (bd-asr2.5 topology): `cmd_internal_doorbell` runs the
+/// embedded host; the live path is `doorbell_host::run_embedded` driving
 /// doorbell-rt's Brain around `RtHost` (tick decides, journal first,
 /// hc prompt delivers). Same contracts, new addresses.
 #[test]
@@ -174,8 +174,8 @@ fn sc_d1_live_dispatcher_uses_apply_watch_line() {
     let start = find_toplevel_fn(&cmd, "cmd_internal_doorbell");
     let dispatch = &cmd[start..];
     assert!(
-        dispatch.contains("resolve_host") && dispatch.contains("run_embedded"),
-        "cmd must select the host and run the embedded binding"
+        dispatch.contains("run_embedded"),
+        "cmd must run the embedded binding"
     );
     assert!(
         !dispatch.contains("loop run"),

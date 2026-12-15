@@ -154,52 +154,6 @@ fn probe_bin(name: &'static str) -> BinaryProbe {
     }
 }
 
-/// The installed binary's generation identity: a different non-empty hash
-/// marks a live host stale, and a pre-hash host falls back to its build stamp
-/// (mtime, len). A host that reports neither stays ignored.
-fn stale_host_pids_with_stamp(
-    health: &Value,
-    installed_hash: &str,
-    installed_stamp: Option<(u64, u64)>,
-) -> Vec<u64> {
-    health
-        .get("hosts")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter(|host| host.get("state").and_then(Value::as_str) == Some("live"))
-        .filter(|host| {
-            let generation = host.get("generation");
-            let hash = generation
-                .and_then(|generation| generation.get("binary_hash"))
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            if !hash.is_empty() {
-                return hash != installed_hash;
-            }
-            let stamp = generation
-                .and_then(|generation| generation.get("binary_mtime_unix"))
-                .and_then(Value::as_u64)
-                .zip(
-                    generation
-                        .and_then(|generation| generation.get("binary_len"))
-                        .and_then(Value::as_u64),
-                );
-            match (stamp, installed_stamp) {
-                (Some(stamp), Some(installed)) => stamp != installed,
-                _ => false,
-            }
-        })
-        .filter_map(|host| host.get("pid").and_then(Value::as_u64))
-        .filter(|pid| *pid > 1)
-        .collect()
-}
-
-#[cfg(test)]
-fn stale_host_pids(health: &Value, installed_hash: &str) -> Vec<u64> {
-    stale_host_pids_with_stamp(health, installed_hash, None)
-}
-
 /// A dispatcher started before the installed binary was written runs old
 /// bytes, even when `/health` has no host row for it.
 fn pre_binary_processes(processes: &[(u64, u64, String)], binary_mtime: u64) -> Vec<u64> {
@@ -280,12 +234,6 @@ fn is_live_pid(pid: u64) -> bool {
         .output()
         .map(|o| o.status.success())
         .unwrap_or(false)
-}
-
-/// Doorbell health-check target (ADR-0020): explicit `DOORBELL_URL` only.
-/// `None` skips the probe (embedded/supervise path).
-fn doorbell_url() -> Option<String> {
-    std::env::var("DOORBELL_URL").ok().filter(|s| !s.is_empty())
 }
 
 fn toron_status() -> (Option<Value>, Option<String>) {
@@ -551,67 +499,28 @@ pub(crate) fn events_seats_and_tokens() -> (
 fn stack_status(cfg: &Config, json_output: bool, check: bool) -> Result<()> {
     let toron_daemon_addr = toron_addr(cfg);
     let toron_reachable_now = toron_reachable(&toron_daemon_addr);
-    let binaries = [
-        probe_bin("flywheel"),
-        probe_bin("doorbell"),
-        probe_bin("toron"),
-    ];
-    let installed_hash = binaries[0]
-        .path
-        .as_deref()
-        .and_then(crate::doorbell::binary_hash);
+    let binaries = [probe_bin("flywheel"), probe_bin("toron")];
     let installed_stamp = binaries[0]
         .path
         .as_deref()
         .and_then(crate::doorbell::binary_identity);
-    let health_result = doorbell_url()
-        .as_deref()
-        .map(crate::doorbell::daemon_health_probe);
-    let health = health_result
-        .as_ref()
-        .and_then(|r| r.as_ref().ok().cloned());
-    let health_error = health_result
-        .as_ref()
-        .and_then(|r| r.as_ref().err())
-        .map(|failure| failure.reason().to_string());
-    let health_version = health
-        .as_ref()
-        .and_then(|value| value.pointer("/build/version"))
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string();
-    let installed_doorbell_version = binaries[1]
-        .version
-        .as_deref()
-        .and_then(|line| line.split_whitespace().last())
-        .unwrap_or("");
     let installed_flywheel_version = binaries[0]
         .version
         .as_deref()
         .and_then(|line| line.split_whitespace().last())
         .unwrap_or("");
-    let version_skew = !health_version.is_empty()
-        && !installed_doorbell_version.is_empty()
-        && health_version != installed_doorbell_version;
     let flywheel_version_skew = !installed_flywheel_version.is_empty()
         && installed_flywheel_version != env!("CARGO_PKG_VERSION");
-    let mut stale_pids: Vec<u64> = health
-        .as_ref()
-        .zip(installed_hash.as_deref())
-        .map(|(health, hash)| {
-            stale_host_pids_with_stamp(health, hash, installed_stamp)
+    // The doorbell runs inside flywheel: a dispatcher started before the
+    // installed binary was written runs old bytes.
+    let stale_pids: Vec<u64> = installed_stamp
+        .map(|(mtime, _)| {
+            pre_binary_processes(&running_dispatchers(), mtime)
                 .into_iter()
                 .filter(|pid| is_live_pid(*pid))
                 .collect()
         })
         .unwrap_or_default();
-    if let Some((mtime, _)) = installed_stamp {
-        for pid in pre_binary_processes(&running_dispatchers(), mtime) {
-            if is_live_pid(pid) && !stale_pids.contains(&pid) {
-                stale_pids.push(pid);
-            }
-        }
-    }
     let (toron, toron_error) = toron_status();
     // bd-rrlo2: report events-door seats without a token file. Display
     // only: a missing token degrades a seat to the doorbell fallback, it
@@ -644,10 +553,9 @@ fn stack_status(cfg: &Config, json_output: bool, check: bool) -> Result<()> {
             Path::is_file,
         )
     });
-    let required_binaries_bad = binaries[0].error.is_some() || binaries[2].error.is_some();
+    let required_binaries_bad = binaries[0].error.is_some() || binaries[1].error.is_some();
     let bad = required_binaries_bad
         || !unspawnable_jobs.is_empty()
-        || version_skew
         || flywheel_version_skew
         || !stale_pids.is_empty()
         || toron.is_none()
@@ -666,15 +574,7 @@ fn stack_status(cfg: &Config, json_output: bool, check: bool) -> Result<()> {
                 "installed_version": installed_flywheel_version,
                 "version_skew": flywheel_version_skew,
             },
-            "doorbell": {
-                "url": doorbell_url(),
-                "health": health,
-                "error": health_error,
-                "version_skew": version_skew.then_some({
-                    json!({"health": health_version, "installed": installed_doorbell_version})
-                }),
-                "stale_live_pids": stale_pids,
-            },
+            "doorbell": { "stale_live_pids": stale_pids },
             "toron": {
                 "addr": toron_daemon_addr,
                 "reachable": toron_reachable_now,
@@ -723,66 +623,18 @@ fn stack_status(cfg: &Config, json_output: bool, check: bool) -> Result<()> {
         }
 
         println!("\n== doorbell ==");
-        match &health {
-            Some(health) => {
-                println!(
-                    "version {}, mode {}",
-                    health
-                        .pointer("/build/version")
-                        .and_then(Value::as_str)
-                        .unwrap_or("?"),
-                    health.get("mode").and_then(Value::as_str).unwrap_or("?")
-                );
-                if version_skew {
-                    println!(
-                        "version skew: /health {health_version}, installed {installed_doorbell_version}"
-                    );
-                }
-                if let Some(hosts) = health.get("hosts").and_then(Value::as_array)
-                    && !hosts.is_empty()
-                {
-                    println!("hosts:");
-                    for host in hosts {
-                        println!(
-                            "  {}\t{}\tpid={}\tgen={}\tage={}s",
-                            host.get("workspace").and_then(Value::as_str).unwrap_or("?"),
-                            host.get("state").and_then(Value::as_str).unwrap_or("?"),
-                            host.get("pid").and_then(Value::as_u64).unwrap_or(0),
-                            host.pointer("/generation/binary_hash")
-                                .and_then(Value::as_str)
-                                .map(|hash| &hash[..hash.len().min(12)])
-                                .unwrap_or("?"),
-                            host.get("last_seen_age_s")
-                                .and_then(Value::as_u64)
-                                .unwrap_or(0),
-                        );
-                    }
-                } else {
-                    println!("hosts: none");
-                }
-                if stale_pids.is_empty() {
-                    println!("stale live hosts: none");
-                } else {
-                    println!(
-                        "stale live hosts: {} (pids {})",
-                        stale_pids.len(),
-                        stale_pids
-                            .iter()
-                            .map(u64::to_string)
-                            .collect::<Vec<_>>()
-                            .join(", ")
-                    );
-                }
-            }
-            None => match (doorbell_url(), health_error.as_deref()) {
-                (Some(url), Some(err)) => {
-                    println!("doorbell health unreachable at {url}: {err}")
-                }
-                (Some(url), None) => println!("doorbell health unavailable at {url}"),
-                (None, _) => println!(
-                    "doorbell health not probed (DOORBELL_URL unset); the doorbell runs inside flywheel"
-                ),
-            },
+        if stale_pids.is_empty() {
+            println!("stale live hosts: none");
+        } else {
+            println!(
+                "stale live hosts: {} (pids {})",
+                stale_pids.len(),
+                stale_pids
+                    .iter()
+                    .map(u64::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
         }
 
         println!("\n== toron ==");
@@ -956,7 +808,6 @@ pub(crate) fn installed_flywheel_version() -> String {
 
 #[cfg(test)]
 mod tests {
-    use serde_json::json;
 
     /// bd-launchd-rex-path-vf0n2: a host that can see rex must not install a
     /// toron unit that cannot, or every pane call in the daemon rides hc.
@@ -1072,51 +923,6 @@ mod tests {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap().to_string();
         assert!(super::toron_reachable(&addr), "a listening daemon is up");
-    }
-
-    #[test]
-    fn stale_hosts_are_only_live_mismatched_pids() {
-        let health = json!({
-            "hosts": [
-                {"workspace": "current", "state": "live", "pid": 101, "generation": {"binary_hash": "new"}},
-                {"workspace": "old-live", "state": "live", "pid": 102, "generation": {"binary_hash": "old"}},
-                {"workspace": "old-exited", "state": "exited", "pid": 103, "generation": {"binary_hash": "old"}},
-                {"workspace": "no-gen", "state": "live", "pid": 104, "generation": null},
-                {"workspace": "no-pid", "state": "live", "pid": null, "generation": {"binary_hash": "old"}}
-            ]
-        });
-        assert_eq!(super::stale_host_pids(&health, "new"), vec![102]);
-    }
-
-    #[test]
-    fn stale_hosts_ignore_empty_generation() {
-        let health = json!({
-            "hosts": [
-                {"state": "live", "pid": 7, "generation": {"binary_hash": ""}},
-                {"state": "live", "pid": 8, "generation": {"binary_hash": null}}
-            ]
-        });
-        assert!(super::stale_host_pids(&health, "new").is_empty());
-    }
-
-    /// bd-stale-gen-by-build-5zv4n: a pre-hash host reports the same crate
-    /// version but an older build stamp; the stamp alone must class it stale.
-    #[test]
-    fn same_version_older_build_stamp_is_stale_without_a_hash() {
-        let health = json!({
-            "hosts": [
-                {"state": "live", "pid": 201,
-                 "generation": {"binary_mtime_unix": 100, "binary_len": 10},
-                 "build": {"version": "0.10.6"}},
-                {"state": "live", "pid": 202,
-                 "generation": {"binary_mtime_unix": 200, "binary_len": 20},
-                 "build": {"version": "0.10.6"}}
-            ]
-        });
-        assert_eq!(
-            super::stale_host_pids_with_stamp(&health, "new", Some((200, 20))),
-            vec![201]
-        );
     }
 
     /// bd-stale-gen-by-build-5zv4n live rework: an identity-less dispatcher

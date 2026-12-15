@@ -12,7 +12,7 @@ cd "$(dirname "$0")/.."
 # reports diffs in the sibling toron tree (live path-dep), red/greening this
 # repo on another session's dirt. When adding a workspace member, add its -p
 # here too.
-PKGS="-p flywheel -p doorbell-core -p doorbell-rt -p doorbell-cli"
+PKGS="-p flywheel -p doorbell-core -p doorbell-rt"
 # bd-0uzrq.4: EVERY leg denies warnings, and `cargo check` does not take
 # `-- -D warnings` (that is clippy-driver syntax), so the discipline rides
 # RUSTFLAGS for the whole script. A bare `check` compiled a dead binding

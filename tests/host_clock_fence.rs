@@ -212,8 +212,8 @@ const ALLOW: &[(&str, &str, usize, &str)] = &[
     (
         "src/doorbell.rs",
         "unix_now(",
-        5,
-        "doorbell.rs:737 unix_now helper, :2085 spawn_child, :2134 ensure_running, :2164 ensure_running proxy-deference (6de772e37), :2597 heal_tick_body owner-watchdog (00e86c005) edge stamps (OUT)",
+        4,
+        "doorbell.rs:737 unix_now helper, :2085 spawn_child, :2134 ensure_running, :2597 heal_tick_body owner-watchdog (00e86c005) edge stamps (OUT)",
     ),
     (
         "src/doorbell.rs",
@@ -247,14 +247,8 @@ const ALLOW: &[(&str, &str, usize, &str)] = &[
     ),
     (
         "src/cmd/doorbell.rs",
-        "unix_now(",
-        2,
-        "cmd/doorbell.rs:559 proxy_targets_loopback_daemon, :1372 cmd_internal_doorbell (OUT)",
-    ),
-    (
-        "src/cmd/doorbell.rs",
         "Utc::now",
-        3,
+        2,
         "cmd/doorbell.rs:973 now, :2872 upsert_workspace_receipt, :2998 handle_workspace_cmds (OUT)",
     ),
     (
@@ -268,12 +262,6 @@ const ALLOW: &[(&str, &str, usize, &str)] = &[
         "now_micros(",
         1,
         "cmd/doorbell.rs:2579 journal_msg_to_workspace stamp (OUT)",
-    ),
-    (
-        "src/mail.rs",
-        "SystemTime::now",
-        2,
-        "mail.rs:1009 presence_publish, :1049 presence_list one-shot CLI stamps (OUT)",
     ),
     (
         "src/cmd/captain.rs",

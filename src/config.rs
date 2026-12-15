@@ -257,12 +257,9 @@ pub struct AgentMailSection {
     pub name: Option<String>,
 }
 
-/// `[doorbell]` section (ADR-0012 D2): the plane-D daemon host.
+/// `[doorbell]` section (ADR-0012 D2): the in-process doorbell's switches.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct DoorbellSection {
-    /// daemon base URL (explicit only). Absent selects embedded with
-    /// supervise (no health probe); an explicit `url` is honored.
-    pub url: Option<String>,
     /// arrival triple (bd-asr2.14, D5): presence + role auto-bind + join
     /// ring + roster headers. Default false — behavior extensions stay
     /// opt-in so migration parity holds with the flag off.
@@ -719,15 +716,6 @@ impl Config {
             url: self.toron_url.clone(),
             name: self.agent_mail.as_ref().and_then(|c| c.name.clone()),
         }
-    }
-
-    /// Effective doorbell host: explicit `[doorbell] url` only. No `url`
-    /// means `None` (embedded/supervise path, no health probe); an
-    /// explicit `url` is still honored.
-    pub fn doorbell_url(&self) -> Option<String> {
-        self.doorbell
-            .as_ref()
-            .and_then(|d| d.url.clone().filter(|s| !s.is_empty()))
     }
 
     /// Arrival triple flag (bd-asr2.14, D5): false unless opted in.
@@ -1209,24 +1197,6 @@ mod tests {
             assert!(err.to_string().contains("FLYWHEEL_TIMER"));
             remove("FLYWHEEL_TIMER");
         }
-    }
-
-    #[test]
-    fn doorbell_url_explicit_url_only() {
-        let c: Config = toml::from_str("[doorbell]").unwrap();
-        assert_eq!(c.doorbell_url(), None);
-        let c: Config = toml::from_str("").unwrap();
-        assert_eq!(c.doorbell_url(), None);
-        let c: Config = toml::from_str("[doorbell]\nurl = \"http://127.0.0.1:19999\"").unwrap();
-        assert_eq!(c.doorbell_url().as_deref(), Some("http://127.0.0.1:19999"));
-    }
-
-    #[test]
-    fn doorbell_url_section_without_url_is_none() {
-        let c: Config = toml::from_str("[doorbell]\nbeads_poller = false").unwrap();
-        assert_eq!(c.doorbell_url(), None);
-        let c: Config = toml::from_str("[doorbell]\nurl = \"http://127.0.0.1:19980\"").unwrap();
-        assert_eq!(c.doorbell_url().as_deref(), Some("http://127.0.0.1:19980"));
     }
 
     #[test]

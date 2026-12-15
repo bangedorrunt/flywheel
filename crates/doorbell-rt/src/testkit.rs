@@ -13,8 +13,7 @@
 //! resolves, all inside one temp root, plus an hc socket path that does not
 //! exist. A hermetic test cannot dial the real hc through it.
 //!
-//! Lives here because it is the only crate both `flywheel` and `doorbell-cli`
-//! depend on, and the workspace does not grow a crate for test support.
+//! Lives here so the workspace does not grow a crate for test support.
 
 use std::path::PathBuf;
 use std::process::Command;

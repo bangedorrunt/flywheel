@@ -21907,7 +21907,6 @@ fn cmd_daemon(cfg: &Config, cmd: &DaemonCmd) -> Result<()> {
         DaemonCmd::Start { port, .. } => {
             daemon::start(&state, &addr(*port))?;
             cron_host()?;
-            daemon::ensure_doorbell()?;
             // wave11-b: supervised always-on hosts for armed workspaces.
             doorbell_supervise::ensure_armed_hosts(cfg)?;
             Ok(())

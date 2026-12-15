@@ -20,21 +20,6 @@ const CHANGELOG: &str = include_str!("../CHANGELOG.md");
 /// from the code without updating this ledger fails here first.
 const LEDGER: &[(&str, &str, &str)] = &[
     (
-        "ensure Degraded arm",
-        "KEEP",
-        "FLYWHEEL_NO_DOORBELL_ENSURE=1, missing binary, or failed spawn",
-    ),
-    (
-        "resolve_host Embedded (TakeLease)",
-        "KEEP",
-        "configured daemon unreachable, or quiet default port",
-    ),
-    (
-        "resolve_host Embedded (RefuseDoubleRun)",
-        "KEEP",
-        "live foreign lease holds the workspace",
-    ),
-    (
         "bypassed-no-effect-runner",
         "KEEP",
         "dry arms: run without --execute",
@@ -60,9 +45,6 @@ const LEDGER: &[(&str, &str, &str)] = &[
 fn degraded_audit_ledger_markers_present_in_code_or_docs() {
     for (marker, disposition, fires) in LEDGER {
         let needle = match *marker {
-            "ensure Degraded arm" => "Degraded",
-            "resolve_host Embedded (TakeLease)" => "embedded degraded mode",
-            "resolve_host Embedded (RefuseDoubleRun)" => "refusing second loop",
             "bypassed-no-effect-runner" => "bypassed-no-effect-runner",
             "bypassed-sink-uncovered" => "bypassed-sink-uncovered",
             "unroutable pin Digest" => "Digest",
@@ -87,7 +69,7 @@ fn degraded_audit_ledger_markers_present_in_code_or_docs() {
 
 #[test]
 fn degraded_audit_no_deletion_without_proof() {
-    assert_eq!(LEDGER.len(), 7, "survey covers all 7 markers");
+    assert_eq!(LEDGER.len(), 4, "survey covers all 4 markers");
     for (marker, disposition, fires) in LEDGER {
         assert!(
             matches!(*disposition, "KEEP" | "STAYS"),

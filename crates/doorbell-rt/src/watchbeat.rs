@@ -382,34 +382,6 @@ mod bd_lmtu_heartbeat_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// The exact defect, pinned at the source. The ticker was fully implemented
-    /// and never called, so nothing failed and nothing looked wrong. A behavioural
-    /// test cannot see an uncalled function, so pin the CALL SITE too.
-    ///
-    /// Anchored on the hosted loop's OWN child spawn, not on the first
-    /// `tokio::spawn` in the file. The first one is the reconcile task, so a
-    /// window opened there asserts nothing about the loop and passes VACUOUSLY —
-    /// which is not hypothetical: this test passed against a build with the
-    /// ticker call deleted, and only mutation-checking caught it.
-    #[test]
-    fn the_hosted_loop_actually_starts_a_ticker() {
-        let serve = include_str!("../../doorbell-cli/src/serve.rs");
-        let child = serve
-            .find("host_workspace(fw, p, w, loop_tx, rx,")
-            .expect("hosted loop child spawn");
-        let before = &serve[..child];
-        let task_start = before
-            .rfind("let task = tokio::spawn(async move {")
-            .expect("hosted loop task opener");
-        let body = &serve[task_start..child];
-        assert!(
-            body.contains("watchbeat::spawn_heartbeat_ticker("),
-            "the hosted loop must CALL watchbeat::spawn_heartbeat_ticker( before its child; \
-             without one every workspace stays NeverStamped and wake-liveness cannot classify \
-             QUIET vs DEAF"
-        );
-    }
-
     /// The loop condition, pinned directly. `Disconnected` must TERMINATE. If it
     /// only continued, the ticker would busy-spin at full CPU on a dead channel
     /// while the stamp file correctly stopped changing — invisible to the

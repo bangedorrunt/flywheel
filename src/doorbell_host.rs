@@ -3327,13 +3327,6 @@ pub fn run_embedded(cfg: &Config, project: &str, workspace: &str) -> anyhow::Res
     let now = clock.now_unix();
     let lease = match doorbell_rt::lease::acquire_lease(&config::state_dir(), workspace, now) {
         Ok(l) => l,
-        Err(doorbell_rt::lease::LeaseDenied::Held(h))
-            if crate::comms_send::enabled(cfg) && !doorbell_rt::lease::is_ringer(&h) =>
-        {
-            return Err(anyhow::anyhow!(
-                "flywheel doorbell: no-text host holds {project}/{workspace} but serve never hosts and the inbox host cannot ring NIP-17 (head=0) — clear the leftover lease for {workspace} and retry; refusing to silently host nothing"
-            ));
-        }
         Err(e) => {
             return Err(anyhow::Error::new(HostExit::LeaseHeld).context(format!(
                 "flywheel doorbell: embedded refuse double-run (live lease): {e:?}"
@@ -5515,40 +5508,6 @@ mod events_lost_tests {
 
 #[cfg(test)]
 mod inbox_flag_tests {
-    /// bd-inbox-only-dead-path-0dt46: the inbox-only path is gone. Serve
-    /// never hosts, and an inbox host beside a no-text daemon cannot ring
-    /// NIP-17 (head=0) — running one anyway hosts nothing, silently. The
-    /// no-text case refuses LOUD; a stale no-text lease folds into the full
-    /// loop (acquire succeeds), which owns the timer sweep.
-    #[test]
-    fn no_text_holder_refuses_loud_instead_of_hosting_nothing() {
-        let src = include_str!("doorbell_host.rs");
-        let needle = ["fn run", "_inbox_only("].concat();
-        assert!(
-            !src.contains(&needle),
-            "the unrunnable inbox-only path must not exist"
-        );
-        let a = src.find("pub fn run_embedded(").unwrap();
-        let head = &src[a..a + 2500];
-        assert!(
-            head.contains("is_ringer(&h)"),
-            "the no-text case is still distinguished from a live ringer"
-        );
-        assert!(
-            head.contains("serve never hosts") && head.contains("leftover"),
-            "the no-text refuse must name the cause and the remedy"
-        );
-        assert!(
-            head.contains("embedded refuse double-run"),
-            "other live leases still refuse"
-        );
-        let b = src.find("fn run_embedded_async(").unwrap();
-        let tail = &src[b..(b + 15000).min(src.len())];
-        assert!(
-            tail.contains("spawn_sweep"),
-            "the timer sweep stays with the full loop"
-        );
-    }
 
     /// The embedded host must TYPE (wave17-b): a no-text sink silently shed
     /// every wake (`injects=0 sheds=N`) while the pane was woken by nothing.

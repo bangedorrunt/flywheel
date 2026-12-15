@@ -87,11 +87,6 @@ pub(crate) const SETTINGS: &[Setting] = &[
         default_hint: "5",
     },
     Setting {
-        key: "doorbell.url",
-        summary: "Doorbell daemon base URL. Leave the [doorbell] section out to run the doorbell inside the process.",
-        default_hint: "unset (embedded)",
-    },
-    Setting {
         key: "agent_mail.name",
         summary: "Agent pin (adjective+noun) used when AGENT_NAME, TORON_AGENT, and FLYWHEEL_MAIL_AS are all unset.",
         default_hint: "unset",
@@ -176,7 +171,6 @@ fn effective_setting(cfg: &Config, key: &str) -> String {
             .and_then(|c| c.max)
             .map(|n| n.to_string())
             .unwrap_or_else(|| "5".into()),
-        "doorbell.url" => cfg.doorbell_url().unwrap_or_else(|| "(embedded)".into()),
         "comms.inbox_log" => crate::comms_send::enabled(cfg).to_string(),
         "doorbell.beads_poller" => cfg.doorbell_beads_poller().to_string(),
         "doorbell.cron_doorbell_sink" => cfg.doorbell_cron_sink().to_string(),

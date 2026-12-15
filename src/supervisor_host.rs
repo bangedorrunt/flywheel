@@ -6224,7 +6224,6 @@ mod tests {
             started_unix: now,
             heartbeat_unix: now,
             process_start_unix: doorbell_rt::lease::process_start_unix(sleeper.id()).unwrap_or(now),
-            kind: None,
         };
         std::fs::write(&path, serde_json::json!({ "lease": lease }).to_string()).unwrap();
         let cfg = crate::config::Config::default();

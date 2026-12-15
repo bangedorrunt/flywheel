@@ -552,8 +552,7 @@ suite_failed_tests >"$TMP/suite-failed-tests.txt" || true
   env "XDG_CONFIG_HOME=$TMP/config" "XDG_STATE_HOME=$TMP/state" \
   "${MBX[@]}" run --quiet --bin flywheel -- workflow verify --json || true
 [ -n "$FAILED_STEP" ] || run_step doorbell \
-  "${MBX[@]}" test -p doorbell-cli -p doorbell-rt -p doorbell-core || true
-[ -n "$FAILED_STEP" ] || run_step stack-recover bash scripts/test-stack-recover.sh || true
+  "${MBX[@]}" test -p doorbell-rt -p doorbell-core || true
 [ -n "$FAILED_STEP" ] || run_step verify-spock bash scripts/verify-spock.sh || true
 [ -n "$FAILED_STEP" ] || run_step verify-coverage bash scripts/verify-coverage.sh || true
 

@@ -1,10 +1,8 @@
 // governed-by: ADR-0012
-//! One host loop, two entry points (wave7-a2): the standalone `doorbell`
-//! daemon (`doorbell-cli::serve`) and flywheel's embedded `__doorbell`
-//! (`doorbell_host::run_embedded`) both drive their brain through
-//! [`HostRunner`]. Entry points differ only by transport/config: they build
-//! their `Host` + `SinkManager` from [`HostRunner::sender`] /
-//! [`HostRunner::died_bell`], arm their own Msg producers, then hand the
+//! One host loop (wave7-a2): flywheel's embedded `__doorbell`
+//! (`doorbell_host::run_embedded`) drives its brain through [`HostRunner`].
+//! It builds its `Host` + `SinkManager` from [`HostRunner::sender`] /
+//! [`HostRunner::died_bell`], arms its own Msg producers, then hands the
 //! pieces to [`HostRunner::drive`]. No second loop, no second sweep.
 
 use crate::{

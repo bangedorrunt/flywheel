@@ -1,9 +1,6 @@
 // governed-by: ADR-0012
-//! Ownership lease + deference decision (D9, bd-asr2.3). Three layers keep
-//! exactly one writer per workspace: the lease file, the bind fence (in
-//! `doorbell-cli`), and the embedded deference ping. `WatcherGen` stays
-//! the fourth fence. The flywheel spawn-path call site lands in bd-asr2.5;
-//! the pure decision function and all three layers' tests land here.
+//! Ownership lease (D9, bd-asr2.3): the lease file keeps exactly one writer
+//! per workspace. `WatcherGen` stays the second fence.
 
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -27,30 +24,8 @@ pub struct OwnerLease {
     /// Legacy files lack it (0) and read stale immediately.
     #[serde(default)]
     pub process_start_unix: u64,
-    /// What the holder does with the workspace. `None` = a ringing writer
-    /// (the legacy lease and the embedded host). [`KIND_NO_TEXT`] = a daemon
-    /// host under the comms flag: it holds the workspace's journal and
-    /// brain but types nothing, so it is not "the ringer" (follow-up a).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub kind: Option<String>,
 }
 
-/// The lease kind of a daemon host that types nothing (comms flag on).
-pub const KIND_NO_TEXT: &str = "no-text";
-
-/// Does the holder of `lease` ring panes? A no-text daemon host does not, so
-/// a sender must not defer to it and `flywheel __doorbell` may run its inbox
-/// host beside it.
-pub fn is_ringer(lease: &OwnerLease) -> bool {
-    lease.kind.as_deref() != Some(KIND_NO_TEXT)
-}
-
-/// The lease key of the INBOX host (the pane writer under the comms flag) for
-/// `workspace`: a second lease, so two inbox hosts cannot ring one workspace
-/// even while a no-text daemon holds the workspace lease itself.
-pub fn inbox_lease_key(workspace: &str) -> String {
-    format!("inbox-{workspace}")
-}
 pub fn owner_file(state_dir: &Path, workspace: &str) -> PathBuf {
     state_dir
         .join("doorbell")
@@ -331,16 +306,6 @@ pub fn acquire_lease(
     workspace: &str,
     now_unix: u64,
 ) -> Result<OwnerLease, LeaseDenied> {
-    acquire_lease_kind(state_dir, workspace, now_unix, None)
-}
-
-/// [`acquire_lease`] recording what the holder does ([`KIND_NO_TEXT`]).
-pub fn acquire_lease_kind(
-    state_dir: &Path,
-    workspace: &str,
-    now_unix: u64,
-    kind: Option<&str>,
-) -> Result<OwnerLease, LeaseDenied> {
     // Check and claim under the same state lock. Reading outside the lock
     // let two writers both observe "free" and both overwrite the lease.
     let path = state_file(state_dir, workspace);
@@ -360,7 +325,6 @@ pub fn acquire_lease_kind(
         started_unix: now_unix,
         heartbeat_unix: now_unix,
         process_start_unix: self_process_start(),
-        kind: kind.map(str::to_string),
     };
     write_lease_at(&path, &lease)?;
     Ok(lease)
@@ -474,67 +438,9 @@ pub enum LeaseDenied {
     Io,
 }
 
-/// Embedded deference decision (pure; the flywheel spawn path calls this
-/// in bd-asr2.5 after its 200ms UDS probe — D9 layer 3).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Deference {
-    /// Daemon alive and healthy: attach as API client, never run a loop.
-    DeferToDaemon,
-    /// No lease or stale lease: take it and run embedded (degraded mode).
-    TakeLease,
-    /// Live lease held by another writer: refuse to start (no double run).
-    RefuseDoubleRun,
-}
-
-pub fn deference_decision(
-    lease: Option<&OwnerLease>,
-    daemon_healthy: bool,
-    now_unix: u64,
-) -> Deference {
-    if daemon_healthy {
-        return Deference::DeferToDaemon;
-    }
-    match lease {
-        None => Deference::TakeLease,
-        Some(l) if lease_stale(l, now_unix) => Deference::TakeLease,
-        Some(_) => Deference::RefuseDoubleRun,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn the_lease_kind_round_trips_and_a_legacy_file_is_a_ringer() {
-        let d = std::env::temp_dir().join(format!("dbrt-lease-kind-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&d);
-        let now = unix_now();
-        let held = acquire_lease_kind(&d, "w", now, Some(KIND_NO_TEXT)).unwrap();
-        let read = read_lease(&d, "w").unwrap();
-        assert_eq!(read.kind.as_deref(), Some(KIND_NO_TEXT));
-        assert!(!is_ringer(&read));
-        release_lease(&d, "w", &held);
-        std::fs::create_dir_all(d.join("doorbell")).unwrap();
-        std::fs::write(
-            owner_file(&d, "w"),
-            r#"{"pid":1,"boot_id":"b","host":"h","started_unix":1,"heartbeat_unix":1}"#,
-        )
-        .unwrap();
-        assert!(
-            read_lease(&d, "w").is_none(),
-            "a legacy owner file is never read in production"
-        );
-        let _ = std::fs::remove_file(owner_file(&d, "w"));
-        let plain = acquire_lease(&d, "w", now).unwrap();
-        assert!(
-            !std::fs::read_to_string(state_file(&d, "w"))
-                .unwrap()
-                .contains("kind")
-        );
-        assert_eq!(inbox_lease_key("w"), "inbox-w");
-        release_lease(&d, "w", &plain);
-    }
 
     #[test]
     fn lease_merges_into_unified_state_and_preserves_other_fields() {
@@ -632,38 +538,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
-    #[test]
-    fn deference_matrix() {
-        let now = unix_now();
-        assert_eq!(deference_decision(None, false, now), Deference::TakeLease);
-        assert_eq!(
-            deference_decision(None, true, now),
-            Deference::DeferToDaemon
-        );
-        let live = OwnerLease {
-            pid: std::process::id(),
-            boot_id: boot_id(),
-            host: host_name(),
-            started_unix: now,
-            heartbeat_unix: now,
-            process_start_unix: process_start_unix(std::process::id()).unwrap_or(now),
-            kind: None,
-        };
-        assert_eq!(
-            deference_decision(Some(&live), true, now),
-            Deference::DeferToDaemon
-        );
-        assert_eq!(
-            deference_decision(Some(&live), false, now),
-            Deference::RefuseDoubleRun
-        );
-        let stale = OwnerLease {
-            heartbeat_unix: now - LEASE_STALE_SECS - 1,
-            ..live
-        };
-        assert!(lease_stale(&stale, now));
-    }
-
     /// bd-lease-boot-identity-tm6cg: dead pid is stale; a reused pid with a
     /// different start stamp is stale now; a live holder with a fresh
     /// heartbeat stays. Pure predicate over injected inputs, no sleep.
@@ -680,7 +554,6 @@ mod tests {
             started_unix: now,
             heartbeat_unix: now,
             process_start_unix: my_start,
-            kind: None,
         };
         let live_inputs = LeaseInputs {
             current_boot: &boot,
@@ -730,7 +603,6 @@ mod tests {
             started_unix: NOW - 100,
             heartbeat_unix: NOW - LEASE_STALE_SECS,
             process_start_unix: 12345,
-            kind: None,
         };
         assert!(!crate::lease::lease_stale_pure(&lease, NOW, &inputs));
         assert!(crate::lease::lease_stale_pure(&lease, NOW + 1, &inputs));
@@ -755,7 +627,6 @@ mod tests {
             started_unix: now - LEASE_STALE_SECS - 10,
             heartbeat_unix: now - LEASE_STALE_SECS - 10,
             process_start_unix: 12345,
-            kind: None,
         };
         assert!(lease_stale_pure(&old, now, &no_start));
         let fresh = OwnerLease {

@@ -41,7 +41,7 @@ pub use file_host::{
     toron_data_root,
 };
 pub use host::{CoreReducer, Effect, Host, MockHost};
-pub use lease::{Deference, OwnerLease, acquire_lease, deference_decision, lease_stale};
+pub use lease::{OwnerLease, acquire_lease, lease_stale};
 pub use msg::{AskKind, AskReply, BrainMsg, DiedBell, deliver_died, deliver_died_blocking};
 pub use policy::{RestartPolicy, WatchRetry};
 pub use runner::{ACK_SLA_SECS, HostRunner, RunnerConfig, SWEEP_SECS};

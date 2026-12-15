@@ -13,16 +13,14 @@
 #                            [--skip-toron] [--operator]
 #   scripts/stack.sh plugins [--dry-run]
 #
-# status is read-only. `--check` exits 1 when a binary is missing, a live
-# host generation differs from the installed flywheel, or toron daemon
-# status fails. The doorbell section reports the owner unit
-# (dev.flywheel.doorbell-owner) and its lease, then probes DOORBELL_URL when it
-# is set: nothing probes a default port. Loaded dev.flywheel.doorbell.* units
-# are legacy per-project supervisors.
+# status is read-only. `--check` exits 1 when a binary is missing or toron
+# daemon status fails. The doorbell runs inside flywheel; the doorbell section
+# reports the owner unit (dev.flywheel.doorbell-owner) and its lease. Loaded
+# dev.flywheel.doorbell.* units are legacy per-project supervisors.
 #
 # install runs `flywheel doorbell own --install`: it installs the owner unit
-# and retires the per-project supervisors to the Trash. It also stops live
-# hosts whose generation is stale; the owner respawns them from the new bytes.
+# and retires the per-project supervisors to the Trash. It also stops
+# dispatchers started before the new binary; the owner respawns them.
 #
 # install builds from FLYWHEEL_SOURCE (default: this repo) and TORON_SOURCE
 # (default: its sibling ../toron), ad-hoc codesigns on macOS, restarts any
@@ -42,9 +40,6 @@ elif [ -d "$ROOT/../toron" ]; then
 else
   TORON_SOURCE_RESOLVED=""
 fi
-# Explicit probe target only: nothing listens by default. When unset,
-# status reports the loaded supervise units instead of probing a port.
-DOORBELL_URL="${DOORBELL_URL:-}"
 CHECK=0
 DRY_RUN=0
 NO_CODESIGN=0
@@ -197,7 +192,7 @@ start_epoch() {
 }
 
 # A dispatcher or owner started before the installed binary was written runs
-# old bytes, even when /health has no host row for it.
+# old bytes.
 recover_pre_binary_dispatchers() {
   local bin mtime pid cmd start
   bin="$(bin_dir)/flywheel"
@@ -217,110 +212,6 @@ recover_pre_binary_dispatchers() {
     echo "  stopping pre-binary dispatcher $pid ($cmd)"
     kill "$pid" 2>/dev/null || true
   done
-}
-
-stale_host_rows() {
-  local health="$1"
-  local hash="$2"
-  local stamp="$3"
-  local mtime len
-  read -r mtime len <<<"${stamp:-0 0}"
-  jq -r --arg h "$hash" --arg mtime "$mtime" --arg len "$len" '
-    .hosts[]?
-    | select(.state == "live")
-    | select((.pid // 0) > 1)
-    | select(
-        ( .generation.binary_hash != null and .generation.binary_hash != ""
-          and .generation.binary_hash != $h )
-        or
-        ( (.generation.binary_hash == null or .generation.binary_hash == "")
-          and (.generation.binary_mtime_unix != null)
-          and (.generation.binary_len != null)
-          and ( (.generation.binary_mtime_unix | tonumber) != ($mtime | tonumber)
-                or (.generation.binary_len | tonumber) != ($len | tonumber) ) )
-      )
-    | "\(.pid)\t\(.project // "")\t\(.workspace // "")"
-  ' <<<"$health" | while IFS=$'\t' read -r pid project workspace; do
-    [ -n "$pid" ] || continue
-    if kill -0 "$pid" 2>/dev/null; then
-      printf '%s\t%s\t%s\n' "$pid" "$project" "$workspace"
-    fi
-  done
-}
-
-# A state file can outlive its process; do not kill a recycled pid.
-host_pid_is_doorbell() {
-  local pid="$1"
-  ps -p "$pid" -o command= 2>/dev/null \
-    | grep -Eq '(^|[ /])flywheel __doorbell([[:space:]]|$)'
-}
-
-# A binary replacement cannot make an already-running host execute the new
-# bytes. Stop each live host whose watcher generation differs, then let the
-# doorbell owner respawn it from the new binary. A vanished stale pid
-# is not enough: the same workspace must come back live on the new hash.
-host_replacement_ready() {
-  local health="$1"
-  local hash="$2"
-  local rows="$3"
-  local project workspace
-  while IFS=$'\t' read -r _ project workspace; do
-    [ -n "$workspace" ] || continue
-    jq -e --arg ws "$workspace" --arg h "$hash" \
-      'any(.hosts[]?; .workspace == $ws and .state == "live" and .generation.binary_hash == $h)' \
-      >/dev/null 2>&1 <<<"$health" || return 1
-  done <<<"$rows"
-  return 0
-}
-
-recover_stale_hosts() {
-  local health hash rows original_rows stamp pid project workspace label
-  local waited=0 killed=0
-  if [ -z "${DOORBELL_URL:-}" ]; then
-    echo "DOORBELL_URL unset; no health endpoint to check, nothing to replace"
-    return 0
-  fi
-  # No health endpoint, no hosts to replace: the doorbell runs inside
-  # flywheel, so only an explicit DOORBELL_URL names a probe target.
-  # An unreachable endpoint is success, not failure.
-  health="$(curl -fsS --max-time 2 "$DOORBELL_URL/health" 2>/dev/null)" || {
-    echo "no doorbell health at $DOORBELL_URL; nothing to replace"
-    return 0
-  }
-  command -v jq >/dev/null 2>&1 || return 1
-  [ -x "$(bin_dir)/flywheel" ] || return 1
-  hash="$(dd if="$(bin_dir)/flywheel" bs=8192 count=1 2>/dev/null | shasum -a 1 | awk '{print $1}')"
-  [ -n "$hash" ] || return 1
-  stamp="$(binary_stamp "$(bin_dir)/flywheel")"
-  rows="$(stale_host_rows "$health" "$hash" "$stamp")"
-  [ -n "$rows" ] || return 0
-  original_rows="$rows"
-
-  echo "stale live hosts: $(printf '%s\n' "$rows" | wc -l | tr -d ' '); stopping for replacement"
-  while IFS=$'\t' read -r pid project workspace; do
-    [ -n "$pid" ] || continue
-    if ! host_pid_is_doorbell "$pid"; then
-      echo "  refusing pid $pid for $workspace: command is not a flywheel doorbell host" >&2
-      continue
-    fi
-    echo "  stopping stale host $pid ($project/$workspace)"
-    kill "$pid" 2>/dev/null || true
-    killed=$((killed + 1))
-  done <<<"$rows"
-  [ "$killed" -gt 0 ] || return 1
-
-  local timeout="${RECOVER_STALE_TIMEOUT:-90}"
-  while [ "$waited" -lt "$timeout" ]; do
-    sleep 2
-    waited=$((waited + 2))
-    health="$(curl -fsS --max-time 2 "$DOORBELL_URL/health" 2>/dev/null)" || continue
-    if host_replacement_ready "$health" "$hash" "$original_rows"; then
-      echo "stale hosts replaced after ${waited}s"
-      return 0
-    fi
-  done
-  echo "stale hosts not replaced after ${waited}s: $(printf '%s\n' "$original_rows" | tr '\n' ' ')" >&2
-  return 1
 }
 
 # The owner unit and the age of its lease heartbeat. A switched-off owner
@@ -358,11 +249,7 @@ show_owner_status() {
 
 show_status() {
   local bad=0
-  local health=""
-  local current_hash=""
-  local current_stamp=""
-  local stale=0
-  local bin path version dir health_version installed_version toron_json
+  local bin path version dir toron_json
   dir="$(bin_dir)"
 
   if ! command -v jq >/dev/null 2>&1; then
@@ -398,49 +285,19 @@ show_status() {
   echo
   echo "== doorbell =="
   show_owner_status
-  if [ -z "${DOORBELL_URL:-}" ]; then
-    # No probe target: report the legacy supervise units that are still loaded.
-    if command -v launchctl >/dev/null 2>&1; then
-      units="$(launchctl list 2>/dev/null | awk '$3 ~ /^dev\.flywheel\.doorbell\./ {print $3}')"
-      if [ -n "$units" ]; then
-        echo "legacy supervise units (retire with: flywheel doorbell own --install):"
-        while IFS= read -r unit; do
-          [ -n "$unit" ] && echo "  $unit"
-        done <<<"$units"
-      else
-        echo "legacy supervise units: none loaded"
-      fi
+  # Report the legacy supervise units that are still loaded.
+  if command -v launchctl >/dev/null 2>&1; then
+    units="$(launchctl list 2>/dev/null | awk '$3 ~ /^dev\.flywheel\.doorbell\./ {print $3}')"
+    if [ -n "$units" ]; then
+      echo "legacy supervise units (retire with: flywheel doorbell own --install):"
+      while IFS= read -r unit; do
+        [ -n "$unit" ] && echo "  $unit"
+      done <<<"$units"
     else
-      echo "supervise units: unknown (no launchctl on this host)"
-    fi
-  elif health="$(curl -fsS --max-time 2 "$DOORBELL_URL/health" 2>/dev/null)"; then
-    if command -v jq >/dev/null 2>&1; then
-      jq -r '"version \(.build.version // "?"), status \(.status // "?"), mode \(.mode // "?")"' <<<"$health"
-      health_version="$(jq -r '.build.version // empty' <<<"$health")"
-      installed_version="$("$dir/doorbell" --version 2>/dev/null | awk '{print $2}')"
-      if [ -n "$health_version" ] && [ -n "$installed_version" ] && [ "$health_version" != "$installed_version" ]; then
-        echo "version skew: /health $health_version, $dir/doorbell $installed_version"
-      fi
-      if jq -e '.hosts | type == "array" and length > 0' >/dev/null 2>&1 <<<"$health"; then
-        echo "hosts:"
-        jq -r '.hosts[] | "  \(.workspace)\t\(.state)\tpid=\(.pid // "-")\tgen=\(.generation.binary_hash[0:12] // "?")\tage=\(.last_seen_age_s // "?" )s"' <<<"$health"
-        if command -v shasum >/dev/null 2>&1 && [ -x "$dir/flywheel" ]; then
-          # Host generations hash the first 8 KiB with SHA-1 (WatcherGen::capture).
-          current_hash="$(dd if="$dir/flywheel" bs=8192 count=1 2>/dev/null | shasum -a 1 | awk '{print $1}')"
-          current_stamp="$(binary_stamp "$dir/flywheel")"
-          stale="$(stale_host_rows "$health" "$current_hash" "$current_stamp" | grep -c . || true)"
-          if [ "$stale" -gt 0 ]; then
-            echo "stale live hosts: $stale generation(s) differ from $dir/flywheel"
-          fi
-        fi
-      else
-        echo "hosts: none"
-      fi
-    else
-      printf '%s\n' "$health"
+      echo "legacy supervise units: none loaded"
     fi
   else
-    echo "doorbell health unreachable at $DOORBELL_URL; the doorbell runs inside flywheel"
+    echo "supervise units: unknown (no launchctl on this host)"
   fi
 
   echo
@@ -583,10 +440,6 @@ do_install() {
 
   echo "installing flywheel from $FLYWHEEL_SOURCE"
   run "${CARGO_CMD_ARR[@]}" install --path "$FLYWHEEL_SOURCE" --force
-  if [ "${INSTALL_LEGACY_DOORBELL:-0}" -eq 1 ] && [ -f "$FLYWHEEL_SOURCE/crates/doorbell-cli/Cargo.toml" ]; then
-    echo "installing standalone doorbell from $FLYWHEEL_SOURCE/crates/doorbell-cli"
-    run "${CARGO_CMD_ARR[@]}" install --path "$FLYWHEEL_SOURCE/crates/doorbell-cli" --force
-  fi
   if [ "$SKIP_TORON" -eq 0 ]; then
     echo "installing toron from $TORON_SOURCE_RESOLVED/crates/toron-cli"
     run "${CARGO_CMD_ARR[@]}" install --path "$TORON_SOURCE_RESOLVED/crates/toron-cli" --force
@@ -641,9 +494,6 @@ do_install() {
   fi
 
   if [ "$DRY_RUN" -eq 0 ] && [ "$NO_RESTART" -eq 0 ]; then
-    # Keepalive needs a beat to bind and publish /health.
-    sleep 2
-    recover_stale_hosts
     recover_pre_binary_dispatchers
     sleep 1
     if [ -n "$RESTART_FAILURES" ]; then
