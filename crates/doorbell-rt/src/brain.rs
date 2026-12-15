@@ -530,7 +530,7 @@ impl<H: Host> Brain<H> {
     /// channel; the wake it should have drained waited with it. Statuses are
     /// small, idempotent and edge-triggered, so letting them overtake mail is
     /// safe in the direction that matters — a drain never clears mail the fold
-    /// has not seen (DeferredQueueLanes.tla's `drain-unreceived` fixture).
+    /// has not seen (`spec/doorbell/deferred_queue_lanes.spock`, `bug_drain_unreceived`).
     pub async fn run_with_status(
         mut self,
         mut rx: tokio::sync::mpsc::Receiver<BrainMsg>,

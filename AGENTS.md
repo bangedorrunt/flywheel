@@ -134,8 +134,9 @@ cmds. Prove each test can fail: show it red on the unfixed code.
 - Named filters miss integration tests: a change to doorbell code also runs
   `doorbell_host::` and every `tests/doorbell_*.rs`.
 - Crews run the specs and models their change touches; the captain runs all
-  of them in clean-proof. bd-82tyn moves the TLA+ models to `spec/`; until
-  it lands, `scripts/verify-formal.sh` still runs.
+  of them in clean-proof. Every model lives in `spec/` and runs through
+  `scripts/verify-spock.sh`; the TLA+ models and everystate are retired
+  (bd-82tyn).
 
 ## Details
 

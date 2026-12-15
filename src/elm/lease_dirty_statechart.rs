@@ -3,7 +3,7 @@
 //! A live hold survives its TTL only while the holder still has uncommitted
 //! changes in the path. Commit starts a short grace; past it the lease expires
 //! and the waitlist hands the path over. Pure fold; mirrors the dirty half of
-//! toron's `ToronLeaseResolution.tla`.
+//! toron's `spec/leases/lease_resolution.spock`.
 
 use serde::{Deserialize, Serialize};
 use toron_core::kernel::{ActionQueue, Cmd as CmdTrait, Durability, Machine, StatechartDefinition};

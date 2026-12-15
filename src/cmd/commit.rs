@@ -1932,9 +1932,37 @@ mod tests {
             trace.observe(event);
         }
         let last = trace.observations.last().unwrap();
-        assert_eq!(last["headRows"], serde_json::json!(["r1", "r2"]));
+        assert_eq!(last["state"]["head_rows"], serde_json::json!(["r1", "r2"]));
+        let recorded = trace.to_jsonl();
         if let Ok(path) = std::env::var("CAS_TRACE_OUT") {
-            std::fs::write(path, trace.to_jsonl()).expect("write CAS trace");
+            std::fs::write(path, &recorded).expect("write CAS trace");
+        }
+
+        // bd-82tyn: the real race conforms to spec/journal/tracker_cas.spock.
+        // Runs `spock` when it is on PATH (override with FLYWHEEL_SPOCK).
+        let trace_path = dir.join("TrackerCas.real.jsonl");
+        fs::write(&trace_path, &recorded).unwrap();
+        let spec =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("spec/journal/tracker_cas.spock");
+        let spock = std::env::var("FLYWHEEL_SPOCK").unwrap_or_else(|_| "spock".into());
+        match std::process::Command::new(&spock)
+            .arg("trace")
+            .arg(&spec)
+            .arg(&trace_path)
+            .arg("--model")
+            .arg("fixed")
+            .output()
+        {
+            Ok(out) => assert!(
+                out.status.success(),
+                "the real CAS race must conform: {}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            ),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                eprintln!("spock binary not found; skipping spock trace check");
+            }
+            Err(e) => panic!("spock trace: {e}"),
         }
     }
 }

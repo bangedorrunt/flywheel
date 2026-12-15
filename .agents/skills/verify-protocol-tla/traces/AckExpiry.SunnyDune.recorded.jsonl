@@ -1,6 +1,0 @@
-{"arrived": false, "queued": false, "rung": false, "escalated": false, "clock": 0, "rings": 0, "pinKnown": true, "read": false, "asked": false, "answered": false, "pulled": false}
-{"arrived": true, "queued": true, "rung": false, "escalated": false, "clock": 0, "rings": 0, "pinKnown": true, "read": false, "asked": false, "answered": false, "pulled": false, "action": "Arrive"}
-{"arrived": true, "queued": true, "rung": false, "escalated": false, "clock": 0, "rings": 0, "pinKnown": true, "read": false, "asked": false, "answered": false, "pulled": true, "action": "Pull"}
-{"arrived": true, "queued": true, "rung": false, "escalated": false, "clock": 0, "rings": 0, "pinKnown": true, "read": false, "asked": true, "answered": false, "pulled": true, "action": "Ask"}
-{"arrived": true, "queued": true, "rung": false, "escalated": false, "clock": 0, "rings": 0, "pinKnown": true, "read": false, "asked": true, "answered": true, "pulled": true, "action": "Answer"}
-{"arrived": true, "queued": false, "rung": false, "escalated": false, "clock": 0, "rings": 0, "pinKnown": true, "read": true, "asked": true, "answered": true, "pulled": true, "action": "Read"}

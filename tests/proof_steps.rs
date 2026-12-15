@@ -251,55 +251,44 @@ fn proof_builds_into_a_target_dir_it_owns() {
 
 /// The reservation board's fence (bd-0uzrq.12): the Rust fix lives in toron
 /// (@51e27bde, pinned), and this model is what says a truncated read may not
-/// grant. TLC runs in verify-formal, not in this gate, so this pins the two
+/// grant. spock runs in verify-spock, not in this gate, so this pins the two
 /// halves that would otherwise drift silently: the grant guard and the
-/// registration of both violations.
+/// registration of both violations. bd-82tyn: the TLA+ model and everystate
+/// are retired; the spock port is the only model.
 #[test]
 fn proof_reservation_board_model_fences_the_grant() {
-    let models = format!("{}/.agents/skills/verify-protocol-tla/models", root());
-    let model = std::fs::read_to_string(format!("{models}/ReservationBoard.tla"))
-        .expect("ReservationBoard.tla");
-    assert!(
-        model.contains(
-            r#"[] OTHER                    -> v.status = "complete" /\ v.seen = {} /\ held = {}"#
-        ),
-        "a grant must need a complete read AND an empty board (the per-coordinate lock)"
-    );
-    let formal = std::fs::read_to_string(format!("{}/scripts/verify-formal.sh", root()))
-        .expect("scripts/verify-formal.sh");
-    assert!(
-        formal.contains("for tla in \"$MODELS\"/*.tla"),
-        "the model must be discovered positively in verify-formal"
-    );
-    assert!(
-        formal.contains("for cfg in \"$MODELS\"/*.broken-*.cfg"),
-        "broken cfgs must be discovered in verify-formal"
-    );
-    for (broken, invariant) in [
-        ("broken-truncated-grants", "NoGrantWithoutCompleteBoard"),
-        ("broken-no-refresh", "AtMostOneHolder"),
-    ] {
-        let cfg = std::fs::read_to_string(format!("{models}/ReservationBoard.{broken}.cfg"))
-            .unwrap_or_else(|_| panic!("the {broken} fixture must exist"));
-        assert_eq!(
-            cfg.lines().next(),
-            Some(format!("\\* expect: {invariant}").as_str()),
-            "the {broken} fixture must name {invariant} on its first line"
-        );
-    }
-
-    // bd-82tyn.5: the spock port fences the same grant, and verify-spock
-    // discovers its traces from file names (the everystate checks above
-    // stay until the captain deletes them).
     let spock_model =
         std::fs::read_to_string(format!("{}/spec/journal/reservation_board.spock", root()))
             .expect("spec/journal/reservation_board.spock");
     assert!(
         spock_model.contains("v.status == Complete && v.seen.len() == 0"),
-        "the spock grant guard must need a complete, empty view"
+        "a grant must need a complete read AND an empty board (the per-coordinate lock)"
     );
+    // Both violations stay registered as bug models that must fail on the
+    // invariant they break.
+    for (bug, invariant) in [
+        (
+            "bug_truncated_grants",
+            "State::no_grant_without_complete_board",
+        ),
+        ("bug_no_refresh", "State::at_most_one_holder"),
+    ] {
+        let start = spock_model
+            .find(&format!("model {bug} {{"))
+            .unwrap_or_else(|| panic!("the {bug} model must exist"));
+        let body = &spock_model[start..];
+        let body = &body[..body.find("\n}").map_or(body.len(), |e| e + 2)];
+        assert!(
+            body.contains(&format!("expect = invariant({invariant});")),
+            "the {bug} model must expect {invariant} to fail"
+        );
+    }
     let spock_script = std::fs::read_to_string(format!("{}/scripts/verify-spock.sh", root()))
         .expect("scripts/verify-spock.sh");
+    assert!(
+        spock_script.contains(r#""$SPOCK" check "$SPEC_DIR" --quiet"#),
+        "every model, bug models included, must be checked in verify-spock"
+    );
     assert!(
         spock_script.contains(r#"for trace in "$TRACES"/*.jsonl"#),
         "traces must be discovered in verify-spock"

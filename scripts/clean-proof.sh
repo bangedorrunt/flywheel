@@ -5,7 +5,7 @@
 #   build (warnings are errors) · `test --workspace --no-run` (every target,
 #   tests/ included) · full `-p flywheel --bin flywheel` suite · `workflow
 #   verify` with a hermetic XDG_CONFIG_HOME · doorbell crates · verify-clippy ·
-#   verify-formal (everystate) · verify-spock · verify-coverage (the ledger).
+#   verify-spock · verify-coverage (the ledger).
 #
 # Siblings come from proof.toml (path + rev), read from the PROVEN revision
 # (bd-gmrxv: a dirty working-tree pin cannot move the proof); their rev is
@@ -554,7 +554,6 @@ suite_failed_tests >"$TMP/suite-failed-tests.txt" || true
 [ -n "$FAILED_STEP" ] || run_step doorbell \
   "${MBX[@]}" test -p doorbell-cli -p doorbell-rt -p doorbell-core || true
 [ -n "$FAILED_STEP" ] || run_step stack-recover bash scripts/test-stack-recover.sh || true
-[ -n "$FAILED_STEP" ] || run_step verify-formal bash scripts/verify-formal.sh || true
 [ -n "$FAILED_STEP" ] || run_step verify-spock bash scripts/verify-spock.sh || true
 [ -n "$FAILED_STEP" ] || run_step verify-coverage bash scripts/verify-coverage.sh || true
 

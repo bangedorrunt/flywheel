@@ -4,7 +4,7 @@
 //! assign with a typed refusal; `--reassign` replaces the holder and
 //! notifies whoever it replaces; a newer brief withdraws the live one so
 //! the crew never acts on a stale instruction. Pure fold; commands are
-//! descriptive only. Mirrors `AssignBrief.tla`.
+//! descriptive only. Mirrors `spec/fleet/assign_brief.spock`.
 
 use serde::{Deserialize, Serialize};
 use toron_core::kernel::{ActionQueue, Cmd as CmdTrait, Durability, Machine, StatechartDefinition};

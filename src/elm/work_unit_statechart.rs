@@ -4,7 +4,7 @@
 //! objective plus its verify command, verify green, then close exactly one
 //! way (ship land for a bead, commit plus journal receipt without one). A
 //! handoff mints the bead, and only a handoff does. Pure fold; commands are
-//! descriptive only. Mirrors `WorkUnit.tla` (event names match the spec
+//! descriptive only. Mirrors `spec/fleet/work_unit.spock` (event names match the spec
 //! actions one for one so the conformance trace is a direct reading).
 
 use serde::{Deserialize, Serialize};

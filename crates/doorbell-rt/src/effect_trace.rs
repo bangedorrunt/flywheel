@@ -293,9 +293,10 @@ pub enum TrackerEvent<'a> {
     },
 }
 
-/// Running conversion of a CAS run to `TrackerCas.tla` observations. The
-/// initial observation is the model's Init; each later one names the action,
-/// its lander param and the full state after the step.
+/// Running conversion of a CAS run to `spock trace` observations against
+/// `spec/journal/tracker_cas.spock` (bd-82tyn: everystate retired). The
+/// initial observation is the model's init; each later one names the action,
+/// its lander arg and the full state after the step.
 pub struct TrackerCasTrace {
     pub observations: Vec<Value>,
     head_rows: BTreeSet<String>,
@@ -322,7 +323,7 @@ impl TrackerCasTrace {
             ver: 0,
             phase: landers
                 .iter()
-                .map(|l| (l.to_string(), "init".into()))
+                .map(|l| (l.to_string(), "Init".into()))
                 .collect(),
             read_ver: landers.iter().map(|l| (l.to_string(), 0)).collect(),
             splice_rows: landers
@@ -337,20 +338,20 @@ impl TrackerCasTrace {
     }
 
     fn push(&mut self, action: Option<&str>, lander: Option<&str>) {
-        let mut obs = json!({
-            "headRows": self.head_rows.iter().cloned().collect::<Vec<_>>(),
+        let mut obs = json!({ "state": {
+            "head_rows": self.head_rows.iter().cloned().collect::<Vec<_>>(),
             "ver": self.ver,
             "phase": self.phase,
-            "readVer": self.read_ver,
-            "spliceRows": self.splice_rows,
+            "read_ver": self.read_ver,
+            "splice_rows": self.splice_rows,
             "attempts": self.attempts,
             "done": self.done,
-        });
+        }});
         if let Some(action) = action {
             obs["action"] = json!(action);
         }
         if let Some(lander) = lander {
-            obs["params"] = json!([lander]);
+            obs["args"] = json!([lander]);
         }
         self.observations.push(obs);
     }
@@ -367,14 +368,14 @@ impl TrackerCasTrace {
                     lander.to_string(),
                     splice.iter().map(|s| s.to_string()).collect(),
                 );
-                self.phase.insert(lander.to_string(), "ready".into());
-                self.push(Some("Refresh"), Some(lander));
+                self.phase.insert(lander.to_string(), "Ready".into());
+                self.push(Some("refresh"), Some(lander));
             }
             TrackerEvent::CasFail { lander } => {
                 let n = self.attempts.get(*lander).copied().unwrap_or(0) + 1;
                 self.attempts.insert(lander.to_string(), n);
-                self.phase.insert(lander.to_string(), "retry".into());
-                self.push(Some("CasFail"), Some(lander));
+                self.phase.insert(lander.to_string(), "Retry".into());
+                self.push(Some("cas_fail"), Some(lander));
             }
             TrackerEvent::CasOk { lander } => {
                 self.head_rows = self
@@ -386,8 +387,8 @@ impl TrackerCasTrace {
                     .collect();
                 self.ver += 1;
                 self.done.insert(lander.to_string(), true);
-                self.phase.insert(lander.to_string(), "done".into());
-                self.push(Some("CasOk"), Some(lander));
+                self.phase.insert(lander.to_string(), "Done".into());
+                self.push(Some("cas_ok"), Some(lander));
             }
         }
     }
@@ -428,20 +429,23 @@ mod cas_tests {
         });
         trace.observe(&TrackerEvent::CasOk { lander: "l1" });
         let last = trace.observations.last().unwrap();
-        assert_eq!(last["headRows"], json!(["r1", "r2"]));
-        assert_eq!(last["ver"], 2);
-        assert_eq!(last["done"]["l1"], true);
+        assert_eq!(last["state"]["head_rows"], json!(["r1", "r2"]));
+        assert_eq!(last["state"]["ver"], 2);
+        assert_eq!(last["state"]["done"]["l1"], true);
+        let recorded = trace.to_jsonl();
         if let Ok(path) = std::env::var("CAS_TRACE_OUT") {
-            std::fs::write(path, trace.to_jsonl()).expect("write CAS trace");
+            std::fs::write(path, &recorded).expect("write CAS trace");
         }
         // Doctored regression: on retry the lander reused the FIRST splice
         // and did NOT re-read the moved HEAD — so the Refresh step is absent
-        // and CasOk fires from phase "retry". The spec forbids that step.
+        // and cas_ok fires from phase Retry. The spec forbids that step.
         let stale: Vec<Value> = trace
             .observations
             .into_iter()
             .filter(|o| {
-                !(o["action"] == "Refresh" && o["params"] == json!(["l1"]) && o["ver"] == 1)
+                !(o["action"] == "refresh"
+                    && o["args"] == json!(["l1"])
+                    && o["state"]["read_ver"]["l1"] == 1)
             })
             .collect();
         let jsonl = stale
@@ -451,14 +455,36 @@ mod cas_tests {
             .join("\n")
             + "\n";
         if let Ok(path) = std::env::var("CAS_BAD_TRACE_OUT") {
-            std::fs::write(path, jsonl).expect("write stale-splice trace");
+            std::fs::write(path, &jsonl).expect("write stale-splice trace");
         }
+        // bd-82tyn: the checked-in spock fixtures are this run, byte for byte
+        // up to JSON key order. spock itself runs in verify-spock and in the
+        // real-run test in flywheel's commit.rs.
+        let parse = |text: &str| -> Vec<Value> {
+            text.lines()
+                .filter(|l| !l.trim().is_empty())
+                .map(|l| serde_json::from_str(l).expect("trace json"))
+                .collect()
+        };
+        let traces = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../spec/traces");
+        assert_eq!(
+            parse(&std::fs::read_to_string(traces.join("TrackerCas.recorded.jsonl")).unwrap()),
+            parse(&recorded),
+            "TrackerCas.recorded.jsonl drifted from the converter"
+        );
+        assert_eq!(
+            parse(&std::fs::read_to_string(traces.join("TrackerCas.stale-splice.jsonl")).unwrap()),
+            parse(&jsonl),
+            "TrackerCas.stale-splice.jsonl drifted from the converter"
+        );
     }
 }
 
-/// Ordered effect-journal recording for the WakeClaim model (bd-svw08).
-/// One wake id is tracked (`w1`); `w2` stays at its initial state. Each
-/// journal decision becomes the model actions it implies, in order.
+/// Ordered effect-journal recording for the WakeClaim model (bd-svw08),
+/// as `spock trace` observations against `spec/doorbell/wake_claim.spock`
+/// (bd-82tyn: everystate retired). One wake id is tracked (`w1`); `w2` stays
+/// at its initial state. Each journal decision becomes the model actions it
+/// implies, in order; a row that implies none is a stutter (no `action`).
 pub struct WakeClaimTrace {
     pub observations: Vec<Value>,
     stage: &'static str,
@@ -481,13 +507,13 @@ impl WakeClaimTrace {
     pub fn with_double_ring(double_ring: bool) -> Self {
         let mut this = Self {
             observations: Vec::new(),
-            stage: "free",
+            stage: "Free",
             double_ring,
             id: "w1",
-            owner: "none",
+            owner: "Unowned",
             pin: String::new(),
             line: String::new(),
-            terminal: "none",
+            terminal: "NoTerminal",
             ring: 0,
         };
         this.push(None);
@@ -496,28 +522,32 @@ impl WakeClaimTrace {
 
     fn state(&self) -> Value {
         let other = "w2";
-        let phase = |s: &str| json!({ self.id: s, other: "free" });
-        let owner = |s: &str| json!({ self.id: s, other: "none" });
+        let phase = |s: &str| json!({ self.id: s, other: "Free" });
+        let owner = |s: &str| json!({ self.id: s, other: "Unowned" });
         let flag = |b: bool| json!({ self.id: b, other: false });
         let num = |n: u64| json!({ self.id: n, other: 0 });
-        let terminal = |s: &str| json!({ self.id: s, other: "none" });
+        let terminal = |s: &str| json!({ self.id: s, other: "NoTerminal" });
         json!({
-            "phase": phase(self.stage),
-            "owner": owner(self.owner),
-            "hadIntent": flag(self.stage != "free"),
-            "sent": flag(matches!(self.stage, "queued" | "done")),
-            "terminal": terminal(self.terminal),
             "age": num(0),
+            "had_intent": flag(self.stage != "Free"),
+            "our_ring": flag(self.ring > 0),
+            "owner": owner(self.owner),
+            "phase": phase(self.stage),
             "ring": num(self.ring),
-            "ourRing": flag(self.ring > 0),
-            "theirRing": flag(false),
+            "sent": flag(matches!(self.stage, "Queued" | "DonePhase")),
+            "terminal": terminal(self.terminal),
+            "their_ring": flag(false),
+            "fallback": flag(false),
+            "ack_timed_out": flag(false),
+            "cursor_unread": flag(false),
         })
     }
 
     fn push(&mut self, action: Option<&str>) {
-        let mut obs = self.state();
+        let mut obs = json!({ "state": self.state() });
         if let Some(action) = action {
             obs["action"] = json!(action);
+            obs["args"] = json!([self.id]);
         }
         self.observations.push(obs);
     }
@@ -532,33 +562,33 @@ impl WakeClaimTrace {
                     .as_str()
                     .unwrap_or("wake")
                     .to_string();
-                self.stage = "intent";
-                self.push(Some("WatchIntent"));
+                self.stage = "Intent";
+                self.push(Some("watch_intent"));
             }
             "decided" => {
-                self.stage = "claimed";
-                self.owner = "ours";
-                self.push(Some("Claim"));
-                self.stage = "decided";
-                self.push(Some("Journal"));
-                self.stage = "durable";
-                self.push(Some("Fsync"));
+                self.stage = "Claimed";
+                self.owner = "Ours";
+                self.push(Some("claim"));
+                self.stage = "Decided";
+                self.push(Some("journal"));
+                self.stage = "Durable";
+                self.push(Some("fsync"));
             }
             "delivered" => {
-                self.stage = "queued";
-                self.push(Some("Queue"));
+                self.stage = "Queued";
+                self.push(Some("queue"));
                 self.ring += 1;
-                self.push(Some("OurRing"));
+                self.push(Some("our_ring_act"));
                 if self.double_ring {
                     // Doctored regression: a second ring for the same wake.
                     self.ring += 1;
-                    self.push(Some("OurRing"));
+                    self.push(Some("our_ring_act"));
                 }
-                self.stage = "done";
+                self.stage = "DonePhase";
                 self.terminal = "Delivered";
-                self.push(Some("RecordDelivered"));
+                self.push(Some("record_delivered"));
             }
-            _ => self.push(Some("Idle")),
+            _ => self.push(None),
         }
     }
 

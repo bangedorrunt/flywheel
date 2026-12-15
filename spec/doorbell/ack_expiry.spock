@@ -49,46 +49,83 @@ struct State {
 impl State {
     action init() -> State {
         State {
-            arrived: false, held: false, fallback: false, rung: false, escalated: false,
-            clock: 0, rings: 0, pin_known: true, read: false, asked: false, answered: false,
-            pulled: false, busy: false, typed_after_read: false, rang_busy: false,
+            arrived: false,
+            held: false,
+            fallback: false,
+            rung: false,
+            escalated: false,
+            clock: 0,
+            rings: 0,
+            pin_known: true,
+            read: false,
+            asked: false,
+            answered: false,
+            pulled: false,
+            busy: false,
+            typed_after_read: false,
+            rang_busy: false,
         }
     }
 
     // The seat pulls the mail with toron next; a fact of the world.
     action pull(self) -> State {
         require !self.pulled;
-        Self { ..self, pulled: true }
+        Self {
+            ..self,
+            pulled: true,
+        }
     }
 
     // One journaled ReadToronCursor for the held wake.
     action ask(self) -> State {
         require self.held && !self.asked;
-        Self { ..self, asked: true }
+        Self {
+            ..self,
+            asked: true,
+        }
     }
 
     // A fresh answer arrives only after the ask.
     action answer(self) -> State {
         require self.asked && !self.answered;
-        Self { ..self, answered: true }
+        Self {
+            ..self,
+            answered: true,
+        }
     }
 
     action read_cursor(self) -> State {
         require (self.held || self.fallback) && self.pulled && !self.read;
         require self.answered || BUG == StaleRead;
         if BUG == ReadIgnored {
-            Self { ..self, read: true }
+            Self {
+                ..self,
+                read: true,
+            }
         } else {
-            Self { ..self, read: true, held: false, fallback: false }
+            Self {
+                ..self,
+                read: true,
+                held: false,
+                fallback: false,
+            }
         }
     }
 
     action arrive(self) -> State {
         require !self.arrived;
         if self.clock > ACK_BOUND && BUG != NoExpiry {
-            Self { ..self, arrived: true, fallback: true }
+            Self {
+                ..self,
+                arrived: true,
+                fallback: true,
+            }
         } else {
-            Self { ..self, arrived: true, held: true }
+            Self {
+                ..self,
+                arrived: true,
+                held: true,
+            }
         }
     }
 
@@ -99,11 +136,24 @@ impl State {
         let expire = self.clock == ACK_BOUND && self.held && BUG != NoExpiry;
         let gone = NO_PANE || !self.pin_known;
         if expire && gone {
-            Self { ..self, clock: self.clock + 1, held: false, escalated: true }
+            Self {
+                ..self,
+                clock: self.clock + 1,
+                held: false,
+                escalated: true,
+            }
         } else if expire {
-            Self { ..self, clock: self.clock + 1, held: false, fallback: true }
+            Self {
+                ..self,
+                clock: self.clock + 1,
+                held: false,
+                fallback: true,
+            }
         } else {
-            Self { ..self, clock: self.clock + 1 }
+            Self {
+                ..self,
+                clock: self.clock + 1,
+            }
         }
     }
 
@@ -123,7 +173,10 @@ impl State {
         require !self.busy || BUG == RingBusy;
         require self.rings < 3;
         if self.rung && BUG != ExpirySkipsRung {
-            Self { ..self, fallback: false }
+            Self {
+                ..self,
+                fallback: false,
+            }
         } else {
             let n = if BUG == DoubleRing { 2 } else { 1 };
             Self {
@@ -139,17 +192,27 @@ impl State {
 
     action escalate(self) -> State {
         require self.fallback && (NO_PANE || !self.pin_known);
-        Self { ..self, fallback: false, escalated: true }
+        Self {
+            ..self,
+            fallback: false,
+            escalated: true,
+        }
     }
 
     action set_busy(self, busy: Bool) -> State {
         require self.busy != busy;
-        Self { ..self, busy: busy }
+        Self {
+            ..self,
+            busy: busy,
+        }
     }
 
     action forget_pin(self) -> State {
         require self.pin_known;
-        Self { ..self, pin_known: false }
+        Self {
+            ..self,
+            pin_known: false,
+        }
     }
 
     action next(self) -> State {
@@ -164,31 +227,44 @@ impl State {
             self.fallback_rings(),
             self.escalate(),
             self.set_busy(busy),
-            self.forget_pin()
+            self.forget_pin(),
         }
     }
 
-    fn no_double_ring(self) -> Bool { self.rings <= 1 }
+    fn no_double_ring(self) -> Bool {
+        self.rings <= 1
+    }
 
     // A wake is never held for the pump after the ack window closed.
-    fn no_ack_overrun(self) -> Bool { self.clock <= ACK_BOUND || !self.held }
+    fn no_ack_overrun(self) -> Bool {
+        self.clock <= ACK_BOUND || !self.held
+    }
 
     fn no_lost_wake(self) -> Bool {
         !self.arrived || self.held || self.fallback || self.rung || self.escalated || self.read
     }
 
     fn unknown_escalates(self) -> Bool {
-        !(!self.pin_known && !self.held && !self.fallback && self.arrived && !self.rung && !self.read)
-            || self.escalated
+        !(
+            !self.pin_known && !self.held && !self.fallback && self.arrived && !self.rung
+            && !self.read
+        )
+        || self.escalated
     }
 
     // Once the seat pulled the mail, the fallback never types it.
-    fn no_ring_after_read(self) -> Bool { !self.typed_after_read }
+    fn no_ring_after_read(self) -> Bool {
+        !self.typed_after_read
+    }
 
-    fn no_stale_read(self) -> Bool { !self.read || self.answered }
+    fn no_stale_read(self) -> Bool {
+        !self.read || self.answered
+    }
 
     // The fallback never types into a working pane.
-    fn no_ring_busy(self) -> Bool { !self.rang_busy }
+    fn no_ring_busy(self) -> Bool {
+        !self.rang_busy
+    }
 }
 
 model fixed {
@@ -198,8 +274,12 @@ model fixed {
     init = State::init;
     next = State::next;
     invariants = [
-        State::no_double_ring, State::no_ack_overrun, State::no_lost_wake,
-        State::unknown_escalates, State::no_ring_after_read, State::no_stale_read,
+        State::no_double_ring,
+        State::no_ack_overrun,
+        State::no_lost_wake,
+        State::unknown_escalates,
+        State::no_ring_after_read,
+        State::no_stale_read,
         State::no_ring_busy,
     ];
     deadlock = false;

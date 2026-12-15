@@ -1,7 +1,9 @@
 //! WakeClaim conformance over one real journal (bd-svw08, ADR-0024).
 //! Drive the real Brain, read its ordered effect journal, convert it with
 //! `doorbell_rt::effect_trace::WakeClaimTrace`, and check the recording with
-//! `everystate conform`. A doctored second ring must be rejected with exit 20.
+//! `spock trace` against `spec/doorbell/wake_claim.spock` (bd-82tyn: everystate
+//! retired). A doctored second ring must be rejected with exit 14. The test
+//! runs `spock` itself when it is on PATH (override with `FLYWHEEL_SPOCK`).
 
 use doorbell_rt::{
     Brain, BrainConfig, BrainMsg, Effect, FileStore, MockHost, MockSink, SinkManager,
@@ -74,10 +76,24 @@ async fn recorded_wake_run_conforms_to_the_model() {
     for row in journal_rows(&dir, workspace) {
         trace.observe(&row);
     }
+    let parse_jsonl = |text: &str| -> Vec<serde_json::Value> {
+        text.lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| serde_json::from_str(l).expect("trace json"))
+            .collect()
+    };
     let good = dir.join("good.jsonl");
     std::fs::write(&good, trace.jsonl()).expect("write good trace");
     if let Ok(path) = std::env::var("WAKE_CLAIM_TRACE_OUT") {
         std::fs::write(path, trace.jsonl()).expect("write repo trace");
+    } else {
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("spec/traces/WakeClaim.recorded.jsonl");
+        assert_eq!(
+            parse_jsonl(&std::fs::read_to_string(&fixture).expect("checked-in recorded trace")),
+            parse_jsonl(&trace.jsonl()),
+            "the recorded trace drifted from the real run; regenerate the fixture"
+        );
     }
     let mut doctored = doorbell_rt::effect_trace::WakeClaimTrace::with_double_ring(true);
     for row in journal_rows(&dir, workspace) {
@@ -86,32 +102,37 @@ async fn recorded_wake_run_conforms_to_the_model() {
     let bad = dir.join("double-ring.jsonl");
     std::fs::write(&bad, doctored.jsonl()).expect("write bad trace");
 
-    let Some(checker) = std::env::var("FLYWHEEL_EVERYSTATE").ok() else {
-        return;
-    };
-    let models = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join(".agents/skills/verify-protocol-tla/models");
+    let spock = std::env::var("FLYWHEEL_SPOCK").unwrap_or_else(|_| "spock".into());
+    let spec =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("spec/doorbell/wake_claim.spock");
     let conform = |trace: &std::path::Path| {
-        std::process::Command::new(&checker)
-            .arg("conform")
-            .arg("-trace")
+        std::process::Command::new(&spock)
+            .arg("trace")
+            .arg(&spec)
             .arg(trace)
-            .arg("-config")
-            .arg(models.join("WakeClaim.cfg"))
-            .arg(models.join("WakeClaim.tla"))
+            .arg("--model")
+            .arg("fixed")
             .output()
-            .expect("everystate conform")
     };
-    let ok = conform(&good);
+    let ok = match conform(&good) {
+        Ok(out) => out,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            eprintln!("spock binary not found; skipping spock trace check");
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+        Err(e) => panic!("spock trace: {e}"),
+    };
     assert!(
         ok.status.success(),
-        "recorded run must conform: {}",
-        String::from_utf8_lossy(&ok.stdout)
+        "recorded run must conform: {}{}",
+        String::from_utf8_lossy(&ok.stdout),
+        String::from_utf8_lossy(&ok.stderr)
     );
-    let no = conform(&bad);
+    let no = conform(&bad).expect("spock trace");
     assert_eq!(
         no.status.code(),
-        Some(20),
+        Some(14),
         "a second ring after Delivered must be rejected: {}",
         String::from_utf8_lossy(&no.stdout)
     );

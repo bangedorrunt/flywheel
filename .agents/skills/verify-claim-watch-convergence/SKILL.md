@@ -13,21 +13,21 @@ This skill verifies the `ClaimWatch` and post-close convergence state machine in
 
 ### 1. `NonTerminalPauseNeverReopensOrDropsLocks`
 - **Plain statement**: A watched bead that leaves `ready` and `in_progress` because it entered a non-terminal paused state (`Blocked`, `DeferredFuture`, or `CaptainHeld`) must never be treated as a closed bead (`ClaimWatchAction::ReleaseReservations`), reopened via `__reopen-bead`, or stripped of its file reservations via `__release-bead-locks`.
-- **TLA+ invariant**: `(ledger_state \in {"Blocked", "CaptainHeld"}) => (~reopened_by_loop /\ ~locks_released)`.
+- **Spock invariant**: `State::non_terminal_pause_never_reopens_or_drops_locks`.
 - **Rust correspondence**: `claim_watch_step_with_known` (`src/durable.rs:4661-4787`), `partition_ready` (`src/durable.rs:6514`), and the `ClaimWatchAction::ReleaseReservations` handler (`src/durable.rs:6822-7081`).
-- **Current status**: **Verified & Passing** on `FlywheelClaimWatch.fixed.cfg`. In unpatched code at `2e4f63bb` it was violated in 3 steps (`WorkerClaim -> PauseAsBlocked -> SwarmReleaseReservationsStep`) because `swarm_loop` (`src/durable.rs:6514`) computes `let (dispatchable, not_ready) = partition_ready(&ready);`. `ready` comes from `br ready --json`, which already excludes `Blocked`, future-`Deferred`, and `captain_holds` beads. When an `in_progress` watched bead transitions to `Blocked` or `CaptainHeld`, it is absent from `ready`, `inprog`, AND `not_ready`, so `claim_watch_step_with_known` hits `(None, None)` (`src/durable.rs:4776`) and emits `ClaimWatchAction::ReleaseReservations`, triggering `__close-check` (`no-commit` / `missing`), `__reopen-bead`, `__verify-dispatch`, and `__release-bead-locks`.
+- **Current status**: **Verified & Passing** on the `fixed` model. In unpatched code at `2e4f63bb` it was violated in 3 steps (`WorkerClaim -> PauseAsBlocked -> SwarmReleaseReservationsStep`) because `swarm_loop` (`src/durable.rs:6514`) computes `let (dispatchable, not_ready) = partition_ready(&ready);`. `ready` comes from `br ready --json`, which already excludes `Blocked`, future-`Deferred`, and `captain_holds` beads. When an `in_progress` watched bead transitions to `Blocked` or `CaptainHeld`, it is absent from `ready`, `inprog`, AND `not_ready`, so `claim_watch_step_with_known` hits `(None, None)` (`src/durable.rs:4776`) and emits `ClaimWatchAction::ReleaseReservations`, triggering `__close-check` (`no-commit` / `missing`), `__reopen-bead`, `__verify-dispatch`, and `__release-bead-locks`.
   *Fix*: Added `status` inspection in `close_check` returning `CloseCheck::NotClosed { status }`; `ReleaseReservations` preserves locks (`release_locks = false`) and maintains `WaitReason::Blocked`. Regression witness: `verdict::tests::close_check_not_closed_when_bead_status_is_not_closed` and `durable::tests::close_path_not_closed_preserves_locks_and_gates_verifier`.
 
 ### 2. `VerifierDispatchedOnlyOnLegalClose`
 - **Plain statement**: The independent reviewer pane (`__verify-dispatch`) must only be dispatched when `__close-check` confirms a legal close (`status == "legal"`), never when `__close-check` reports `"no-commit"` or `"missing"` (during `WorkerReceipt` grace ticks or when reopening an unverified close).
-- **TLA+ invariant**: `(ledger_state \in {"ClosedNoCommit", "ClosedMissingVerdict"}) => ~verifier_dispatched`.
+- **Spock invariant**: `State::verifier_dispatched_only_on_legal_close`.
 - **Rust correspondence**: `ClaimWatchAction::ReleaseReservations` handler in `src/durable.rs:6822-7067`.
-- **Current status**: **Verified & Passing** on `FlywheelClaimWatch.fixed.cfg`. In unpatched code at `2e4f63bb` it was violated in 3 steps (`WorkerClaim -> WorkerCloseMissingVerdict -> SwarmReleaseReservationsStep`) because `if swarm.mark_verifier_dispatched(&bead_id)` (`src/durable.rs:7042`) executes unconditionally after the `match status` block instead of only inside the `"legal"` arm (`src/durable.rs:6855`).
+- **Current status**: **Verified & Passing** on the `fixed` model. In unpatched code at `2e4f63bb` it was violated in 3 steps (`WorkerClaim -> WorkerCloseMissingVerdict -> SwarmReleaseReservationsStep`) because `if swarm.mark_verifier_dispatched(&bead_id)` (`src/durable.rs:7042`) executes unconditionally after the `match status` block instead of only inside the `"legal"` arm (`src/durable.rs:6855`).
   *Fix*: Explicit `dispatch_verifier` flag required before calling `mark_verifier_dispatched`. Regression witness: `durable::tests::close_path_not_closed_preserves_locks_and_gates_verifier`.
 
 ## Coverage Record
 
-| Code Symbol / Step | File & Lines | TLA+ Action / Operator |
+| Code Symbol / Step | File & Lines | Model step (spec/fleet/flywheel_claim_watch.spock) |
 |---|---|---|
 | `claim_watch_step_with_known` | `src/durable.rs:4661-4787` | `PollUnclaimed`, `PollNotReadyOpen`, `SwarmReleaseReservationsStep` |
 | `partition_ready` | `src/durable.rs:4337-4355, 6514` | `StripVerifyFence`, `PollNotReadyOpen` |
@@ -37,12 +37,20 @@ This skill verifies the `ClaimWatch` and post-close convergence state machine in
 
 ## How to Run the Verification
 
-### 1. Model Check the TLA+ Specification with `/statechart`
+### 1. Model Check the Spock Specification
 
-Copy `.agents/skills/verify-claim-watch-convergence/models/FlywheelClaimWatch.tla`, `FlywheelClaimWatch.cfg` (or `FlywheelClaimWatch.fixed.cfg` when verifying a candidate fix), and `FlywheelClaimWatch.view.ts` to a scratch directory outside the repo, run the `/statechart` skill on `FlywheelClaimWatch.tla`, and read every result with the `/statechart` skill:
+bd-82tyn retired the TLA+ model; `spec/fleet/flywheel_claim_watch.spock` is the
+port. The TLA+ constant `FixPauseAndVerifierGating` is now one bug model per gate:
 
-- With `FlywheelClaimWatch.cfg` (`FixPauseAndVerifierGating = FALSE`, matching the unpatched code at `2e4f63bb`), TLC explores 30 states and reports the 3-step `NonTerminalPauseNeverReopensOrDropsLocks` and `VerifierDispatchedOnlyOnLegalClose` counterexamples.
-- With `FlywheelClaimWatch.fixed.cfg` (`FixPauseAndVerifierGating = TRUE`), TLC explores all reachable states with 0 invariant violations and `NoDeadlock` holding.
+```bash
+spock check spec/fleet/flywheel_claim_watch.spock
+```
+
+- `fixed` (gating on, the old `FlywheelClaimWatch.fixed.cfg`) holds both invariants.
+- `bug_pause_reopens_and_drops_locks` must fail on `non_terminal_pause_never_reopens_or_drops_locks`.
+- `bug_verifier_on_nonlegal_close` must fail on `verifier_dispatched_only_on_legal_close`.
+
+`bash scripts/verify-spock.sh` runs this with every other spec.
 
 ### 2. Run the Rust Unit Tests (`flywheel`)
 
@@ -60,7 +68,7 @@ mbx +nightly-aarch64-apple-darwin test --lib durable::tests::claim_watch
 
 ## When to Update This Skill
 
-Update `models/FlywheelClaimWatch.tla` and the coverage table above whenever:
+Update `spec/fleet/flywheel_claim_watch.spock` and the coverage table above whenever:
 - `claim_watch_step_with_known` (`src/durable.rs:4661-4787`) adds or changes branches or parameters.
 - `swarm_loop` (`src/durable.rs:6514, 6733-6742`) changes how `not_ready` or non-terminal paused beads are passed to `claim_watch_step_with_known`.
 - The `ClaimWatchAction::ReleaseReservations` handler (`src/durable.rs:6822-7081`) changes how `"legal"`, `"no-commit"`, `"missing"`, `mark_verifier_dispatched`, or `release_locks` are gated.

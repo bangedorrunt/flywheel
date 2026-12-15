@@ -361,27 +361,16 @@ mod tests {
     }
 
     /// bd-vk0do: a real book run (open, supersede, done) conforms to
-    /// AssignBrief; briefing the live id twice is rejected naming Brief.
-    /// With FLYWHEEL_EVERYSTATE set the checker runs, so a plain
-    /// `cargo test` proves the trace end to end.
+    /// `spec/fleet/assign_brief.spock`; briefing the live id twice is
+    /// rejected. bd-82tyn: checked with `spock trace` (everystate retired).
+    /// The book owns only the live set, so each observation carries `live`
+    /// and leaves the grant and notice sets (cmd_assign's and the mail's) to
+    /// the model; `spock trace` treats an absent field as unknown. The test
+    /// runs `spock` itself when it is on PATH (override with `FLYWHEEL_SPOCK`).
     #[test]
     fn a_recorded_open_supersede_done_conforms() {
         use serde_json::json;
 
-        fn holders_of(book: &BriefBook) -> Vec<&str> {
-            let mut holders: Vec<&str> = book
-                .briefs
-                .iter()
-                .filter(|b| b.closed_ts_us.is_none() && b.withdrawn_ts_us.is_none())
-                .filter(|b| {
-                    book.live_for_bead("bd-x").map(|l| l.id.as_str()) == Some(b.id.as_str())
-                })
-                .map(|b| b.pin.as_str())
-                .collect();
-            holders.sort();
-            holders.dedup();
-            holders
-        }
         fn live_of(book: &BriefBook) -> Vec<&str> {
             let mut live: Vec<&str> = book
                 .briefs
@@ -393,63 +382,39 @@ mod tests {
             live.sort();
             live
         }
-        fn withdrawn_of(book: &BriefBook) -> Vec<&str> {
-            let mut withdrawn: Vec<&str> = book
-                .briefs
-                .iter()
-                .filter(|b| b.withdrawn_ts_us.is_some())
-                .map(|b| b.pin.as_str())
-                .collect();
-            withdrawn.sort();
-            withdrawn
-        }
-        fn obs(book: &BriefBook, action: &str, params: serde_json::Value) -> serde_json::Value {
-            json!({
-                "action": action,
-                "params": params,
-                "holders": holders_of(book),
-                "live": live_of(book),
-                "withdrawnPins": withdrawn_of(book),
-                "notified": withdrawn_of(book),
-            })
+        fn obs(book: &BriefBook, action: &str, args: serde_json::Value) -> serde_json::Value {
+            json!({ "action": action, "args": args, "state": { "live": live_of(book) } })
         }
 
         let mut book = BriefBook::default();
-        let mut trace = vec![json!({
-            "holders": [], "live": [], "withdrawnPins": [], "notified": [],
-        })];
+        let mut trace = vec![json!({ "state": { "live": live_of(&book) } })];
         // Open for A: the grant, then the brief.
-        trace.push(obs(&book, "Assign", json!(["p1", false])));
+        trace.push(obs(&book, "assign", json!(["p1", false])));
         book.reduce(Msg::Opened {
             brief: bead_brief("b1", "p1", "bd-x", 1),
             now_us: 1,
         });
-        trace.push(obs(&book, "Brief", json!(["b1"])));
-        // Open for B: a re-grant that withdraws, then the superseding brief.
-        trace.push(obs(&book, "Assign", json!(["p2", true])));
+        trace.push(obs(&book, "brief", json!(["b1"])));
+        // Open for B: a re-grant, then the superseding brief withdraws b1.
+        trace.push(obs(&book, "assign", json!(["p2", true])));
         book.reduce(Msg::Opened {
             brief: bead_brief("b2", "p2", "bd-x", 2),
             now_us: 2,
         });
-        trace.push(obs(&book, "Brief", json!(["b2"])));
+        assert!(
+            book.briefs
+                .iter()
+                .any(|b| b.id == "b1" && b.withdrawn_ts_us.is_some()),
+            "the superseding brief must withdraw b1"
+        );
+        trace.push(obs(&book, "brief", json!(["b2"])));
         // Close the live brief.
         book.reduce(Msg::Done {
             id: "b2".into(),
             receipt: "done".into(),
             now_us: 3,
         });
-        trace.push(obs(&book, "Done", json!(["b2"])));
-
-        let actions: Vec<&str> = trace
-            .iter()
-            .skip(1)
-            .filter_map(|o| o["action"].as_str())
-            .collect();
-        assert_eq!(
-            actions,
-            vec!["Assign", "Brief", "Assign", "Brief", "Done"],
-            "the run grants, briefs, re-grants, supersedes, closes: {actions:?}"
-        );
+        trace.push(obs(&book, "done", json!(["b2"])));
 
         let to_jsonl = |trace: &[serde_json::Value]| {
             trace
@@ -459,76 +424,84 @@ mod tests {
                 .join("\n")
                 + "\n"
         };
-        let out_path = |var: &str, fallback: &str| {
-            std::env::var(var)
-                .map(std::path::PathBuf::from)
-                .unwrap_or_else(|_| std::env::temp_dir().join(fallback))
+        // The checked-in fixture is the model's full trace; the real run must
+        // agree with it on every action and on the live set.
+        let project = |text: &str| -> Vec<serde_json::Value> {
+            text.lines()
+                .filter(|l| !l.trim().is_empty())
+                .map(|l| {
+                    let v: serde_json::Value = serde_json::from_str(l).expect("trace json");
+                    let mut o = json!({ "state": { "live": v["state"]["live"] } });
+                    if let Some(action) = v.get("action") {
+                        o["action"] = action.clone();
+                        o["args"] = v["args"].clone();
+                    }
+                    o
+                })
+                .collect()
         };
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
         let good_jsonl = to_jsonl(&trace);
-        let good = out_path("CONFORM_TRACE_OUT", "ab-recorded.jsonl");
-        if std::env::var("CONFORM_TRACE_OUT").is_err()
-            && std::env::var("FLYWHEEL_EVERYSTATE").is_err()
-        {
-            let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join(".agents/skills/verify-protocol-tla/traces/AssignBrief.recorded.jsonl");
-            assert_eq!(
-                std::fs::read_to_string(&fixture).expect("checked-in recorded trace"),
-                good_jsonl,
-                "the recorded trace drifted from the real run; regenerate the fixture"
-            );
-        }
-        std::fs::write(&good, &good_jsonl).expect("write trace");
-
+        assert_eq!(
+            project(
+                &std::fs::read_to_string(root.join("spec/traces/AssignBrief.recorded.jsonl"))
+                    .expect("checked-in recorded trace")
+            ),
+            project(&good_jsonl),
+            "the recorded trace drifted from the real run; regenerate the fixture"
+        );
         // Doctored: brief the live id twice. The spec forbids it.
         let mut bad = trace[..3].to_vec();
         bad.push(trace[2].clone());
         let bad_jsonl = to_jsonl(&bad);
-        let bad_path = out_path("CONFORM_BAD_TRACE_OUT", "ab-double-brief.jsonl");
-        if std::env::var("CONFORM_BAD_TRACE_OUT").is_err()
-            && std::env::var("FLYWHEEL_EVERYSTATE").is_err()
-        {
-            let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join(".agents/skills/verify-protocol-tla/traces/AssignBrief.double-brief.jsonl");
-            assert_eq!(
-                std::fs::read_to_string(&fixture).expect("checked-in doctored trace"),
-                bad_jsonl,
-                "the doctored trace drifted; regenerate the fixture"
-            );
-        }
-        std::fs::write(&bad_path, bad_jsonl).expect("write bad trace");
+        assert_eq!(
+            project(
+                &std::fs::read_to_string(root.join("spec/traces/AssignBrief.double-brief.jsonl"))
+                    .expect("checked-in doctored trace")
+            ),
+            project(&bad_jsonl),
+            "the doctored trace drifted; regenerate the fixture"
+        );
 
-        let Some(checker) = std::env::var("FLYWHEEL_EVERYSTATE").ok() else {
-            return;
-        };
-        let models = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join(".agents/skills/verify-protocol-tla/models");
+        let dir = std::env::temp_dir().join(format!("assign-brief-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("trace dir");
+        let good = dir.join("recorded.jsonl");
+        let bad_path = dir.join("double-brief.jsonl");
+        std::fs::write(&good, &good_jsonl).expect("write trace");
+        std::fs::write(&bad_path, &bad_jsonl).expect("write bad trace");
+        let spock = std::env::var("FLYWHEEL_SPOCK").unwrap_or_else(|_| "spock".into());
+        let spec = root.join("spec/fleet/assign_brief.spock");
         let run = |trace: &std::path::Path| {
-            std::process::Command::new(&checker)
-                .arg("conform")
-                .arg("-trace")
+            std::process::Command::new(&spock)
+                .arg("trace")
+                .arg(&spec)
                 .arg(trace)
-                .arg("-config")
-                .arg(models.join("AssignBrief.cfg"))
-                .arg(models.join("AssignBrief.tla"))
+                .arg("--model")
+                .arg("fixed")
                 .output()
-                .expect("everystate conform")
         };
-        let ok = run(&good);
+        let ok = match run(&good) {
+            Ok(out) => out,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                eprintln!("spock binary not found; skipping spock trace check");
+                let _ = std::fs::remove_dir_all(&dir);
+                return;
+            }
+            Err(e) => panic!("spock trace: {e}"),
+        };
         assert!(
             ok.status.success(),
-            "recorded trace must conform: {}",
-            String::from_utf8_lossy(&ok.stdout)
+            "recorded trace must conform: {}{}",
+            String::from_utf8_lossy(&ok.stdout),
+            String::from_utf8_lossy(&ok.stderr)
         );
-        let bad_out = run(&bad_path);
-        assert_eq!(bad_out.status.code(), Some(20), "double brief must fail");
-        let text = format!(
-            "{}{}",
-            String::from_utf8_lossy(&bad_out.stdout),
-            String::from_utf8_lossy(&bad_out.stderr)
+        let bad_out = run(&bad_path).expect("spock trace");
+        assert_eq!(
+            bad_out.status.code(),
+            Some(14),
+            "double brief must fail: {}",
+            String::from_utf8_lossy(&bad_out.stdout)
         );
-        assert!(
-            text.contains("Brief"),
-            "the rejection names the step: {text}"
-        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

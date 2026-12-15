@@ -82,7 +82,7 @@ def test_exists(spec: str) -> bool:
 
 
 def formal_exists(spec: str) -> bool:
-    """A formal entry is a TLA model file plus its .cfg, or a workflow-verify chart."""
+    """A formal entry is a spock spec file (or a model::config pair), or a workflow-verify chart."""
     parts = spec.split("::")
     if len(parts) == 2:
         model = root / parts[0]

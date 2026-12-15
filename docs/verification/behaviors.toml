@@ -15,7 +15,7 @@ id = "doorbell.busy-deferral"
 owner = "crates/doorbell-core/src/lib.rs"
 status = "proven"
 concurrent = true
-formal = ".agents/skills/verify-protocol-tla/models/DeferredHandoff.tla::.agents/skills/verify-protocol-tla/models/DeferredHandoff.cfg"
+formal = "spec/doorbell/deferred_handoff.spock"
 tests = [
   "crates/doorbell-core/src/lib.rs::prompt_refused_defers_then_rings_once_at_prompt",
   "crates/doorbell-rt/src/sinks.rs::busy_refusal_defers_and_never_parks_the_sink",
@@ -27,7 +27,7 @@ id = "doorbell.reap-plane-guard"
 owner = "src/cmd/doorbell.rs"
 status = "proven"
 concurrent = true
-formal = ".agents/skills/verify-protocol-tla/models/DispatcherReap.tla::.agents/skills/verify-protocol-tla/models/DispatcherReap.cfg"
+formal = "spec/fleet/dispatcher_reap.spock"
 tests = [
   "src/cmd/doorbell.rs::hc_fallback_list_with_session_doors_reaps_nothing",
   "src/cmd/doorbell.rs::label_door_is_kept_when_it_is_the_only_door",
@@ -39,7 +39,7 @@ id = "doorbell.journal-append-atomic"
 owner = "crates/doorbell-rt/src/store.rs"
 status = "proven"
 concurrent = true
-formal = ".agents/skills/verify-protocol-tla/models/JournalAppend.tla::.agents/skills/verify-protocol-tla/models/JournalAppend.cfg"
+formal = "spec/journal/journal_append.spock"
 tests = [
   "crates/doorbell-rt/src/store.rs::append_waits_for_the_journal_lock_then_lands_exactly_once",
   "crates/doorbell-rt/src/store.rs::concurrent_appends_lose_no_rows",
@@ -91,7 +91,7 @@ id = "p2p.delivery"
 owner = "src/cmd/peer.rs"
 status = "proven"
 concurrent = true
-formal = ".agents/skills/verify-protocol-tla/models/P2pDelivery.tla::.agents/skills/verify-protocol-tla/models/P2pDelivery.cfg"
+formal = "spec/doorbell/p2p_delivery.spock"
 tests = [
   "src/cmd/peer.rs::a_busy_target_defers_through_the_handoff",
   "src/cmd/peer.rs::intent_targets_overlapping_reservation_holders",
@@ -182,7 +182,7 @@ id = "supervisor.retire-plist"
 owner = "src/doorbell_supervise.rs"
 status = "proven"
 concurrent = false
-formal = ".agents/skills/verify-protocol-tla/models/SupervisorRetire.tla::.agents/skills/verify-protocol-tla/models/SupervisorRetire.cfg"
+formal = "spec/fleet/supervisor_retire.spock"
 tests = [
   "src/doorbell_supervise.rs::unload_retires_units_and_stops_children",
   "src/doorbell_supervise.rs::single_owner_ensures_children_and_installs_no_units",
@@ -210,7 +210,7 @@ id = "doorbell.mail-push-rings-idle"
 owner = "crates/doorbell-core/src/lib.rs"
 status = "proven"
 concurrent = true
-formal = ".agents/skills/verify-protocol-tla/models/DoorbellMailPush.tla::.agents/skills/verify-protocol-tla/models/DoorbellMailPush.cfg"
+formal = "spec/doorbell/doorbell_mail_push.spock"
 tests = [
   "crates/doorbell-core/src/lib.rs::mail_delivered_watch_rings_once_then_poll_dedups",
   "crates/doorbell-core/src/lib.rs::two_mails_on_one_thread_to_idle_pin_give_two_rings",
@@ -410,10 +410,10 @@ tests = [
 
 [[behavior]]
 id = "reservation.board-fail-closed"
-owner = "scripts/verify-formal.sh"
+owner = "scripts/verify-spock.sh"
 status = "proven"
 concurrent = true
-formal = ".agents/skills/verify-protocol-tla/models/ReservationBoard.tla::.agents/skills/verify-protocol-tla/models/ReservationBoard.cfg"
+formal = "spec/journal/reservation_board.spock"
 tests = [
   "tests/proof_steps.rs::proof_reservation_board_model_fences_the_grant",
 ]
@@ -914,7 +914,7 @@ id = "ship.tracker-commit-only-this-beads-rows"
 owner = "src/cmd/ship.rs"
 status = "proven"
 concurrent = true
-formal = ".agents/skills/verify-protocol-tla/models/TrackerCas.tla::.agents/skills/verify-protocol-tla/models/TrackerCas.cfg"
+formal = "spec/journal/tracker_cas.spock"
 tests = [
   "tests/ship_land.rs::a_neighbours_dirty_tracker_row_is_not_committed_with_this_bead",
   "tests/ship_land.rs::a_racer_landing_between_build_and_update_ref_is_not_reverted",
@@ -1001,7 +1001,7 @@ id = "commit.private-index-cas"
 owner = "src/cmd/commit.rs"
 status = "proven"
 concurrent = true
-formal = ".agents/skills/verify-protocol-tla/models/TrackerCas.tla::.agents/skills/verify-protocol-tla/models/TrackerCas.cfg"
+formal = "spec/journal/tracker_cas.spock"
 tests = [
   "src/cmd/commit.rs::concurrent_head_move_is_retried_not_overwritten",
   "src/cmd/commit.rs::shared_index_staged_files_are_never_swept",

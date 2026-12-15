@@ -1,4 +1,0 @@
-{"arrived": false, "queued": false, "rung": false, "escalated": false, "clock": 0, "rings": 0, "pinKnown": true, "read": false, "asked": false, "answered": false, "pulled": false}
-{"action": "Arrive", "arrived": true, "queued": true, "rung": false, "escalated": false, "clock": 0, "rings": 0, "pinKnown": true, "read": false, "asked": false, "answered": false, "pulled": false}
-{"action": "ForgetPin", "arrived": true, "queued": true, "rung": false, "escalated": false, "clock": 0, "rings": 0, "pinKnown": false, "read": false, "asked": false, "answered": false, "pulled": false}
-{"action": "Tick", "arrived": true, "queued": false, "rung": false, "escalated": true, "clock": 1, "rings": 0, "pinKnown": false, "read": false, "asked": false, "answered": false, "pulled": false}

@@ -2,7 +2,7 @@
 //
 // The embedded brain reads one channel today; the .17 fix adds a status-only lane
 // polled `biased` first, so a status can overtake a mail that is still sitting in
-// the other lane. DeferredQueue.tla already interleaves arrival and the idle edge
+// the other lane. deferred_queue.spock already interleaves arrival and the idle edge
 // freely, so the INVARIANTS there are order-independent; this model makes the two
 // lanes explicit, so the ordering is a modelled choice instead of an accident, and
 // pins the one order that would actually be wrong: a drain that clears mail it has

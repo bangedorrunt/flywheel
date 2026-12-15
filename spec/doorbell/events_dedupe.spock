@@ -28,13 +28,18 @@ struct State {
 
 impl State {
     action init() -> State {
-        State { rung: {}, deferred: {}, rings: { m -> 0 for m: Mail } }
+        State { rung: {}, deferred: {}, rings: {m -> 0 for m: Mail} }
     }
 
     // Whether any identity this route's wake carries is already rung.
     fn rung_hit(self, m: Mail, r: Route, by_mid: Bool) -> Bool {
         (m, r, BusId) in self.rung
-            || (by_mid && exists r2: Route { (m, r2, Mid) in self.rung })
+        || (
+            by_mid
+            && exists r2: Route {
+                (m, r2, Mid) in self.rung
+            }
+        )
     }
 
     fn mark(self, m: Mail, r: Route) -> Set<(Mail, Route, Key)> {
@@ -42,19 +47,26 @@ impl State {
     }
 
     // A route rings now, through the shared check.
-    action ring(self, m: Mail, r: Route, by_mid: Bool) -> State {
+    action ring(self, m: Mail, r: Route, by_mid: Bool, ring_checks: Bool) -> State {
         require self.rings[m] < 3;
-        if self.rung_hit(m, r, by_mid) {
+        if ring_checks && self.rung_hit(m, r, by_mid) {
             self
         } else {
-            Self { ..self, rung: self.mark(m, r), rings: self.rings.update(m, self.rings[m] + 1) }
+            Self {
+                ..self,
+                rung: self.mark(m, r),
+                rings: self.rings.update(m, self.rings[m] + 1),
+            }
         }
     }
 
     // An events-door seat defers the wake; the drain rings it later.
     action defer(self, m: Mail, r: Route) -> State {
         require !((m, r) in self.deferred);
-        Self { ..self, deferred: self.deferred | {(m, r)} }
+        Self {
+            ..self,
+            deferred: self.deferred | {(m, r)},
+        }
     }
 
     action drain(self, m: Mail, r: Route, by_mid: Bool, drain_checks: Bool) -> State {
@@ -62,7 +74,10 @@ impl State {
         require self.rings[m] < 3;
         let left = self.deferred - {(m, r)};
         if drain_checks && self.rung_hit(m, r, by_mid) {
-            Self { ..self, deferred: left }
+            Self {
+                ..self,
+                deferred: left,
+            }
         } else {
             Self {
                 ..self,
@@ -74,19 +89,23 @@ impl State {
     }
 
     fn at_most_once(self) -> Bool {
-        all m: Mail { self.rings[m] <= 1 }
+        all m: Mail {
+            self.rings[m] <= 1
+        }
     }
 }
 
 const BY_MID: Bool;
 const DRAIN_CHECKS: Bool;
+const RING_CHECKS: Bool;
 
 impl State {
     action next(self) -> State {
-        any m: Mail, r: Route {
-            self.ring(m, r, BY_MID),
+        any m: Mail,
+        r: Route {
+            self.ring(m, r, BY_MID, RING_CHECKS),
             self.defer(m, r),
-            self.drain(m, r, BY_MID, DRAIN_CHECKS)
+            self.drain(m, r, BY_MID, DRAIN_CHECKS),
         }
     }
 }
@@ -95,6 +114,7 @@ model fixed {
     type Mail = {m1, m2};
     const BY_MID = true;
     const DRAIN_CHECKS = true;
+    const RING_CHECKS = true;
     init = State::init;
     next = State::next;
     invariants = [State::at_most_once];
@@ -113,5 +133,13 @@ model bug_bus_id_only {
 model bug_drain_skips_check {
     ..fixed;
     const DRAIN_CHECKS = false;
+    expect = invariant(State::at_most_once);
+}
+
+// bd-82tyn (from the TLA+ ring-twice fixture): a route rings without
+// consulting the rung set, so a mail reached by two routes rings twice.
+model bug_ring_skips_check {
+    ..fixed;
+    const RING_CHECKS = false;
     expect = invariant(State::at_most_once);
 }

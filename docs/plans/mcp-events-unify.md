@@ -185,7 +185,7 @@ Proof: fixture-based migration tests per adapter; restart-after-migration test a
 | Lane | Scope / file ownership | Depends on | Land order | Proof |
 |---|---|---|---|---|
 | **L0 Plan** (this) | `docs/plans/mcp-events-unify.md` | none | now | doc committed, brief mailed |
-| **L1 Core** | `packages/core/**`, `docs/conformance.md`, `docs/state-layout.md`, migration fixtures, TLA+ model/specs | L0 | 1 | `npm test` core; property/unit tests for seen no-repeat/no-loss; store-before-ack crash-point test; migration fixture tests for 4 legacy layouts; verify-formal model passes |
+| **L1 Core** | `packages/core/**`, `docs/conformance.md`, `docs/state-layout.md`, migration fixtures, TLA+ model/specs | L0 | 1 | `npm test` core; property/unit tests for seen no-repeat/no-loss; store-before-ack crash-point test; migration fixture tests for 4 legacy layouts; verify-spock model passes |
 | **L2 Adapters: pi+claude** | `adapters/pi/**`, `adapters/claude/**`, their plugin manifests/build outputs | L1 state/API contract | 2 (parallel with L3) | adapter unit/integration tests; `claude plugin validate`; pi integration tests; legacy->v1 migration tests; no npm upstream dep in claude |
 | **L3 Adapters: opencode+agy** | `adapters/opencode/**`, `adapters/agy/**` | L1 | 2 (parallel with L2) | adapter tests; opencode build/check; `agy plugin validate --strict`; seat-shared lock+delivered-ids regression; queue|steer preserved |
 | **L4 Flywheel cutover** | `proof.toml`, `scripts/plugin-pins.sh`, `src/events_proof.rs`, `src/harness_registry.rs`, spawn/install docs, mutation specs | L1 schema frozen, L2+L3 artifact paths stable | 3 | `mbx test -p flywheel events_proof*`; `bash scripts/plugin-pins.sh` temp install; mutation spec RED on prod; fresh 4-harness `live_events_delivery`; e2e-live |
@@ -194,7 +194,7 @@ Parallelism: L2 and L3 run concurrently after L1 publishes core package/API and 
 
 ## 4. Test / proof matrix
 
-Bead verify: `bash scripts/verify-mutations.sh scripts/mutations/bd-events-plugins-uniform.spec.sh && bash scripts/verify-formal.sh && FLYWHEEL_LIVE_E2E=1 bash scripts/e2e-live.sh`
+Bead verify: `bash scripts/verify-mutations.sh scripts/mutations/bd-events-plugins-uniform.spec.sh && bash scripts/verify-spock.sh && FLYWHEEL_LIVE_E2E=1 bash scripts/e2e-live.sh`
 
 Per-scope minimum:
 - **Core:** unit tests for v1 read/write/fsync/lock; seen bounded dedup; restart no-repeat; store-before-ack before cursor advance.
