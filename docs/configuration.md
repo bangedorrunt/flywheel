@@ -44,7 +44,7 @@ beads_poller = true             # ready-bead/hold sensor, default on (false opts
 cron_doorbell_sink = false
 ```
 
-Also supported: `[mail.toron]` url+token, `[backend]` multiplexer/mail,
+Also supported: `[mail.toron] token`, `[agent_mail] name`,
 `[crew] max` (default 5), `[loop]`
 thresholds (unknown_diagnose, respawn_budget, detect_grace, drain_grace,
 claim_nudge), `socket_path`, `workspace_root`,

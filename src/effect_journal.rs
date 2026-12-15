@@ -616,7 +616,7 @@ pub fn run_journal(store: WorkflowEffectStore) -> RunJournal {
 /// wire that cannot carry `corr == effect_key`. Sinks with no provider fail
 /// closed in the runner (bd-v9em) instead of running unjournaled.
 ///
-/// A remote `[mail.toron] url` is refused deliberately: the daemon's wire
+/// A remote `toron_url` is refused deliberately: the daemon's wire
 /// surface cannot carry the `corr` tag the journal needs (Spec 5.4, and
 /// `mail` refuses that same send), and the journal's index is the LOCAL
 /// one — sending here would land a message the daemon's mailbox never reads.

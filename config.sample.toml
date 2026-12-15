@@ -21,21 +21,16 @@
 # [kinds]
 # claude = "claude"
 
-# backend selection (defaults: multiplexer=auto with the rex backend compiled
-# in, else hc; mail=toron). Values: hc | superlogical | auto.
-# Env overrides: FLYWHEEL_BACKEND / FLYWHEEL_MAIL.
-# [backend]
-# multiplexer = "hc"
-# mail = "toron"
+# The multiplexer plane (auto | rex | superlogical | hc) is `plane` in
+# stack.toml (`toron stack init --plane`); env override FLYWHEEL_BACKEND.
 
-# mail transport (single-backend toron since bd-euav).
-# [mail.toron] url set = remote daemon; absent = embedded in-process.
-# Env overrides: FLYWHEEL_TORON_URL / FLYWHEEL_TORON_TOKEN / FLYWHEEL_MAIL_NAME.
+# toron mail. The daemon's address is `toron_url` in stack.toml
+# (`toron stack init`; env TORON_MCP_URL); none = embedded in-process.
+# Env overrides: FLYWHEEL_TORON_TOKEN / FLYWHEEL_MAIL_NAME.
 # [mail.toron]
-# url = "http://127.0.0.1:18080"
 # token = ""
 # [agent_mail]
-# name = "DustySparrow"   # shared orchestrator identity (legacy section)
+# name = "DustySparrow"   # the identity flywheel acts as on mail
 
 # doorbell plane-D daemon (ADR-0012 D2). Section present (even empty) selects
 # the daemon host; absent section = embedded in-process host.

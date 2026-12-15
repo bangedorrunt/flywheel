@@ -2094,6 +2094,48 @@ pub(crate) fn spawn_child_handle(
     Ok(child)
 }
 
+/// One dispatcher per project: starting one for `workspace` retires every
+/// other workspace's dispatcher recorded for the same project (a respawn
+/// moves a project to a new session, and the old dispatcher would keep
+/// typing into, or failing against, the dead one). Returns the workspaces
+/// retired. Called by spawn only: other callers ensure the live workspace.
+pub(crate) fn retire_other_workspaces(
+    state_dir: &Path,
+    project: &str,
+    workspace: &str,
+) -> Vec<String> {
+    let mut retired = Vec::new();
+    let Ok(entries) = fs::read_dir(state_dir.join("doorbell")) else {
+        return retired;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let Some(other) = name.strip_suffix(".state.json") else {
+            continue;
+        };
+        if other == workspace {
+            continue;
+        }
+        let Some(state) = read_state(state_dir, other) else {
+            continue;
+        };
+        if state.project.as_deref() != Some(project) {
+            continue;
+        }
+        if let Some(pid) = state.pid
+            && pid_is_our_dispatcher(pid, other)
+        {
+            kill_pid(pid);
+        }
+        let path = state_file(state_dir, other);
+        if let Ok(_lock) = lock_state(&path) {
+            let _ = fs::remove_file(&path);
+        }
+        retired.push(other.to_string());
+    }
+    retired
+}
+
 /// Start or attach the detached `__doorbell` child. Never forks a second
 /// live process for the same workspace lock — and never attaches to a
 /// watcher whose generation predates `exe` (bd-stale-doorbell-wake-0fic):
@@ -5213,6 +5255,31 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// A respawn into a new workspace leaves exactly one dispatcher per
+    /// project: the old workspace's record is retired, another project's
+    /// record and this workspace's own are kept.
+    #[test]
+    fn starting_a_dispatcher_retires_the_same_projects_other_workspaces() {
+        let dir = tempfile::tempdir().expect("state dir");
+        let state_dir = dir.path();
+        fs::create_dir_all(state_dir.join("doorbell")).unwrap();
+        let write = |ws: &str, project: &str| {
+            fs::write(
+                state_file(state_dir, ws),
+                serde_json::json!({"pid": 999_999_999u32, "project": project}).to_string(),
+            )
+            .unwrap();
+        };
+        write("session:old", "wm");
+        write("session:new", "wm");
+        write("session:other", "elsewhere");
+        let retired = retire_other_workspaces(state_dir, "wm", "session:new");
+        assert_eq!(retired, vec!["session:old".to_string()]);
+        assert!(read_state(state_dir, "session:old").is_none());
+        assert!(read_state(state_dir, "session:new").is_some());
+        assert!(read_state(state_dir, "session:other").is_some());
+    }
+
     #[cfg(unix)]
     #[test]
     fn ensure_running_nudges_and_spawns_nothing_while_the_owner_lease_is_live() {
@@ -5272,7 +5339,7 @@ mod tests {
         let vars = [
             ("AGENT_NAME", "GateCaptain"),
             ("FLYWHEEL_ROOT", "/r"),
-            ("FLYWHEEL_TORON_URL", "http://127.0.0.1:1"),
+            ("FLYWHEEL_STATE_DIR", "/s"),
             ("TORON_MCP_URL", "http://127.0.0.1:2"),
             ("REX_BLOCK", "block:1"),
             ("XDG_STATE_HOME", "/x"),
@@ -5290,7 +5357,7 @@ mod tests {
             [
                 "AGENT_NAME",
                 "FLYWHEEL_ROOT",
-                "FLYWHEEL_TORON_URL",
+                "FLYWHEEL_STATE_DIR",
                 "REX_BLOCK",
                 "TORON_MCP_URL",
                 "XDG_STATE_HOME"

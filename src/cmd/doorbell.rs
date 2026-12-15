@@ -4397,7 +4397,9 @@ mod start_sites_one_key_tests {
             "spawn/add must not start a dispatcher by the swarm label"
         );
         assert_eq!(
-            spawn.matches("dispatcher_workspace(&ws, &label),").count(),
+            spawn
+                .matches("let workspace = dispatcher_workspace(&ws, &label);")
+                .count(),
             2,
             "spawn and add both route through the one key fn"
         );

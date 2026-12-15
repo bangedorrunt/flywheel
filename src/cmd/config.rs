@@ -87,19 +87,9 @@ pub(crate) const SETTINGS: &[Setting] = &[
         default_hint: "5",
     },
     Setting {
-        key: "backend.multiplexer",
-        summary: "Who owns panes. hc is the supported multiplexer.",
-        default_hint: "hc",
-    },
-    Setting {
-        key: "backend.mail",
-        summary: "Who owns mail. toron is the mail backend.",
-        default_hint: "toron",
-    },
-    Setting {
-        key: "mail.toron.url",
-        summary: "Toron daemon base URL. Leave unset to run toron inside the flywheel process.",
-        default_hint: "unset (embedded)",
+        key: "mail.toron.token",
+        summary: "Bearer token for the toron daemon. The daemon's address is toron_url in stack.toml.",
+        default_hint: "unset",
     },
     Setting {
         key: "doorbell.url",
@@ -191,22 +181,12 @@ fn effective_setting(cfg: &Config, key: &str) -> String {
             .and_then(|c| c.max)
             .map(|n| n.to_string())
             .unwrap_or_else(|| "5".into()),
-        "backend.multiplexer" => cfg
-            .backend
-            .as_ref()
-            .map(|b| b.multiplexer.clone())
-            .unwrap_or_else(|| "hc".into()),
-        "backend.mail" => cfg
-            .backend
-            .as_ref()
-            .map(|b| b.mail.clone())
-            .unwrap_or_else(|| "toron".into()),
-        "mail.toron.url" => cfg
+        "mail.toron.token" => cfg
             .mail
             .as_ref()
             .and_then(|m| m.toron.as_ref())
-            .and_then(|t| t.url.clone())
-            .unwrap_or_else(|| "(embedded)".into()),
+            .and_then(|t| t.token.as_ref())
+            .map_or_else(|| "(unset)".into(), |_| "(set)".into()),
         "doorbell.url" => cfg.doorbell_url().unwrap_or_else(|| "(embedded)".into()),
         "comms.inbox_log" => crate::comms_send::enabled(cfg).to_string(),
         "doorbell.beads_poller" => cfg.doorbell_beads_poller().to_string(),

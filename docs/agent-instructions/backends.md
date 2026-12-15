@@ -25,16 +25,17 @@ A wake's delivery route is decided once in `harness_caps::wake_route_for` — an
 
 ## Selection
 
-**flag > env > `.env` > `config.toml` `[backend]` > default**
+**flag > env > `.env` > `stack.toml` > default**
 
 | Var / key | Values | Default |
 |-----------|--------|---------|
-| `FLYWHEEL_BACKEND` / `[backend] multiplexer` | hc | rex | superlogical | auto | auto |
-| `FLYWHEEL_MAIL` / `[backend] mail` | toron | toron |
-| `FLYWHEEL_TORON_URL` / `TOKEN` | `[mail.toron]` only | config.toml |
-| `FLYWHEEL_MAIL_NAME` | `[agent_mail] name` | `flywheel` |
+| `FLYWHEEL_BACKEND` / `stack.toml` `plane` | hc | rex | superlogical | auto | auto |
+| `FLYWHEEL_MAIL` | toron | toron |
+| `TORON_MCP_URL` / `stack.toml` `toron_url` | daemon URL | unset = in-process embed |
+| `FLYWHEEL_TORON_TOKEN` / `[mail.toron] token` | bearer token | none |
+| `FLYWHEEL_MAIL_NAME` / `[agent_mail] name` | identity | `flywheel` |
 
-`[mail.toron] url` = daemon. Absent = in-process embed. Legacy `[agent_mail] url` is not a routing source.
+`stack.toml` (`toron stack init`, `toron stack show`) is the one place the address and plane live; config.toml refuses `[backend]` and `url` keys.
 
 Ack-overdue reads (`flywheel __ack-overdue`, `Mail::ack_overdue`) are **in-process only**: they read per-recipient `message_reads` state through the mailbox projection, and the remote daemon exposes no ack-overdue tool, so the call fails loudly instead of answering an empty set. The blocked escalation's ack gate (see [loop.md](loop.md)) treats that as "not acked" and keeps its time ladder.
 
@@ -93,7 +94,7 @@ Manual rex crews (the escape hatch for a harness with no spawn recipe): `rex new
 flywheel backend list --json
 flywheel backend status
 flywheel backend schema
-flywheel backend default <multiplexer|mail> <name>
+toron stack init --plane <auto|rex|superlogical|hc>
 ```
 
 `backend schema` prints the rex contract from `toron_plane::backend::rex_schema`

@@ -312,9 +312,8 @@ fn toron_status() -> (Option<Value>, Option<String>) {
     }
 }
 
-/// bd-4bxtl: the address flywheel actually routes to. `FLYWHEEL_TORON_URL`
-/// wins (the documented override), then `[mail.toron] url`, then toron's
-/// default. A build record is not health — probe the address itself.
+/// bd-4bxtl: the address flywheel actually routes to (`TORON_MCP_URL`,
+/// else `stack.toml` `toron_url`), then toron's default. A build record is not health — probe the address itself.
 fn toron_addr_from_url(url: &str) -> Option<String> {
     let (without_scheme, default_port) = if let Some(rest) = url.strip_prefix("https://") {
         (rest, 443)
@@ -337,10 +336,8 @@ fn toron_addr_from_url(url: &str) -> Option<String> {
 }
 
 pub(crate) fn toron_addr(cfg: &Config) -> String {
-    std::env::var("FLYWHEEL_TORON_URL")
-        .ok()
-        .filter(|s| !s.is_empty())
-        .or_else(|| cfg.toron_mail_config().url.clone())
+    cfg.toron_url
+        .clone()
         .and_then(|url| toron_addr_from_url(&url))
         .unwrap_or_else(|| "127.0.0.1:18080".to_string())
 }

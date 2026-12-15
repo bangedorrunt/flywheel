@@ -11,7 +11,7 @@
 //!   `Mail` construction (`init_mailbox`, se2.1 Phase A).
 //! - REMOTE-DAEMON (OPTIONAL, bd-o8j.3): a standalone `toron serve --mcp-http
 //!   <addr>` over Streamable HTTP (MCP), driven by a minimal MCP client
-//!   (`crate::mcp_http::McpClient`). Selected when `[mail.toron] url` is set
+//!   (`crate::mcp_http::McpClient`). Selected when the stack names a `toron_url`
 //!   (`Config::toron_mail_config`); the legacy `[agent_mail] url` is never a
 //!   routing source (bd-euav, ADR-0003 V2/V3).
 //!
@@ -744,9 +744,9 @@ impl Mail {
         self
     }
 
-    /// Construct the mail facade from `Config::toron_mail_config()` — shared
-    /// identity `name` from `[agent_mail]`, transport `url` from
-    /// `[mail.toron]` only. Picks the backend: `cfg.url` Some → remote-daemon
+    /// Construct the mail facade from `Config::toron_mail_config()` —
+    /// identity `name` from `[agent_mail]`, daemon `url` from the stack.
+    /// Picks the backend: `cfg.url` Some → remote-daemon
     /// (bd-o8j.3); None/unset → integrated in-process mailbox (default). The
     /// config section stays OPTIONAL — no config means the integrated mailbox
     /// with identity `flywheel`.
@@ -1510,7 +1510,7 @@ impl Mail {
         guard_targets(&targets, |name| self.whois(project_key, name).ok())?;
         if corr.is_some() && matches!(self.backend, BackendKind::Remote(_)) {
             bail!(
-                "mail resend requires the in-process toron mailbox (no [mail.toron] url) — \
+                "mail resend requires the in-process toron mailbox (no toron_url) — \
                  the remote wire surface cannot carry a corr tag"
             );
         }
@@ -1518,7 +1518,7 @@ impl Mail {
             && matches!(self.backend, BackendKind::Remote(_))
         {
             bail!(
-                "mail --resolve-bead requires the in-process toron mailbox (no [mail.toron] url) — \
+                "mail --resolve-bead requires the in-process toron mailbox (no toron_url) — \
                  the remote wire surface cannot carry a bead tag; use `toron mail send --resolve-bead` directly"
             );
         }
@@ -2848,7 +2848,7 @@ fn store_verdict(
         toron_core::store_id::compare_store_ids(expected, Some(reported))
     {
         bail!(
-            "the toron daemon serves another store (id {reported}, data root {data_root}), not the one flywheel opens ({}, id {expected}); stop that serve or point [mail.toron] url at the right one",
+            "the toron daemon serves another store (id {reported}, data root {data_root}), not the one flywheel opens ({}, id {expected}); stop that serve or point stack.toml toron_url at the right one",
             local_root.display()
         );
     }
@@ -3500,17 +3500,17 @@ mod tests {
     }
 
     /// Live remote-daemon smoke: with a `toron serve --mcp-http` daemon up and
-    /// `FLYWHEEL_TORON_URL` set, exercises the facade's remote path
+    /// `TORON_MCP_URL` set, exercises the facade's remote path
     /// end-to-end — `health` carries the `http` transport marker and
     /// `list_agents` returns `[]` from the daemon's fresh mailbox.
     #[test]
-    #[ignore = "requires a live toron serve --mcp-http daemon (FLYWHEEL_TORON_URL)"]
+    #[ignore = "requires a live toron serve --mcp-http daemon (TORON_MCP_URL)"]
     fn remote_facade_against_live_daemon() {
-        let Some(url) = std::env::var("FLYWHEEL_TORON_URL")
+        let Some(url) = std::env::var("TORON_MCP_URL")
             .ok()
             .filter(|s| !s.is_empty())
         else {
-            eprintln!("skipping: FLYWHEEL_TORON_URL not set");
+            eprintln!("skipping: TORON_MCP_URL not set");
             return;
         };
         let cfg = MailConfig {

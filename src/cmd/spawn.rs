@@ -3722,13 +3722,12 @@ the panes may still be live in hc; `--no-verify` skips this check in scripts"
 
     if peer_aware {
         let exe = crate::self_exe().unwrap_or_else(|_| PathBuf::from("flywheel"));
-        doorbell::ensure_running(
-            &exe,
-            &config::state_dir(),
-            dispatcher_workspace(&ws, &label),
-            project,
-        )
-        .context("doorbell dispatcher")?;
+        let workspace = dispatcher_workspace(&ws, &label);
+        for old in doorbell::retire_other_workspaces(&config::state_dir(), project, workspace) {
+            eprintln!("flywheel: retired {project}'s doorbell for old workspace {old}");
+        }
+        doorbell::ensure_running(&exe, &config::state_dir(), workspace, project)
+            .context("doorbell dispatcher")?;
     }
 
     println!(
@@ -4670,13 +4669,12 @@ pub(crate) fn cmd_spawn_rex(
 
     if peer_aware {
         let exe = crate::self_exe().unwrap_or_else(|_| PathBuf::from("flywheel"));
-        doorbell::ensure_running(
-            &exe,
-            &config::state_dir(),
-            dispatcher_workspace(&ws, &label),
-            project,
-        )
-        .context("doorbell dispatcher")?;
+        let workspace = dispatcher_workspace(&ws, &label);
+        for old in doorbell::retire_other_workspaces(&config::state_dir(), project, workspace) {
+            eprintln!("flywheel: retired {project}'s doorbell for old workspace {old}");
+        }
+        doorbell::ensure_running(&exe, &config::state_dir(), workspace, project)
+            .context("doorbell dispatcher")?;
     }
 
     println!(

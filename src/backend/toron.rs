@@ -36,15 +36,15 @@ use crate::mail::{Mail, MailInboxFilter, MailSearchFilter};
 use toron_core::mailbox::unwrap::ContactPolicy;
 
 /// Toron mail backend: delegates to the toron `Mail` facade (`Mail::from_config`
-/// picks embedded in-process vs the remote `[mail.toron]` daemon).
+/// picks embedded in-process vs the daemon at the stack's `toron_url`).
 pub struct ToronMailBackend {
     mail: Mail,
 }
 
 impl ToronMailBackend {
     /// Construct from the `Mail` facade (which `Mail::from_config` builds;
-    /// `[mail.toron]` config is optional — in-process by default, remote
-    /// daemon when `url` is set).
+    /// in-process by default, the remote daemon when the stack names a
+    /// `toron_url`).
     pub fn new(mail: Mail) -> Self {
         Self { mail }
     }

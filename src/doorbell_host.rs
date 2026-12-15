@@ -479,8 +479,10 @@ fn spawn_events_pumps(cfg: &Config, project: &str, tx: &mpsc::Sender<BrainMsg>) 
     if !cfg.doorbell_toron_events() {
         return;
     }
-    let url = std::env::var("FLYWHEEL_TORON_URL")
-        .unwrap_or_else(|_| "http://127.0.0.1:18080".to_string());
+    let url = cfg
+        .toron_url
+        .clone()
+        .unwrap_or_else(|| "http://127.0.0.1:18080".to_string());
     let state_dir = config::state_dir();
     EVENTS_STOP.store(false, std::sync::atomic::Ordering::Relaxed);
     let seats: Vec<(String, Option<String>, bool)> = state::load_spawn_registry(project)
@@ -5040,12 +5042,7 @@ mod parity_tests {
 
         fn remote_cfg() -> crate::config::Config {
             crate::config::Config {
-                mail: Some(crate::config::MailSections {
-                    toron: Some(crate::config::MailServerConfig {
-                        url: Some("http://127.0.0.1:9/mcp".into()),
-                        token: None,
-                    }),
-                }),
+                toron_url: Some("http://127.0.0.1:9/mcp".into()),
                 ..Default::default()
             }
         }
@@ -6917,12 +6914,7 @@ mod off_runtime_tests {
         )
         .unwrap();
         let cfg = Config {
-            mail: Some(crate::config::MailSections {
-                toron: Some(crate::config::MailServerConfig {
-                    url: Some("http://127.0.0.1:9/mcp".into()),
-                    token: None,
-                }),
-            }),
+            toron_url: Some("http://127.0.0.1:9/mcp".into()),
             ..Default::default()
         };
         let _mail = crate::mail::Mail::from_config(Some(&cfg.toron_mail_config()));

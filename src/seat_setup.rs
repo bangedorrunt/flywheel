@@ -307,9 +307,8 @@ pub fn gather_edge(kind: &str, state_dir: &Path) -> EdgeSnapshot {
         .filter(|v| !v.trim().is_empty())
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| std::path::Path::new(&home).join(".local/share"));
-    let toron_mcp_url = crate::cmd::spawn::normalize_toron_mcp_url(
-        &std::env::var("TORON_MCP_URL").unwrap_or_default(),
-    );
+    let toron_mcp_url =
+        crate::cmd::spawn::normalize_toron_mcp_url(&crate::config::toron_url().unwrap_or_default());
     let opencode_plugin_package = format!(
         "file://{}",
         crate::harness_registry::opencode_plugin_path(&data_home).display()

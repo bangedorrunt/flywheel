@@ -645,7 +645,7 @@ live_leg() { # mutant (1 = suppress the seat arm after spawn)
     live_fail "the sandboxed toron daemon did not come up (log $SANDBOX/toron.log)"
     return 1
   fi
-  export FLYWHEEL_TORON_URL="http://127.0.0.1:$PORT"
+  export TORON_MCP_URL="http://127.0.0.1:$PORT/mcp"
 
   "$REX_BIN" kill "$session" >/dev/null 2>&1 || true
   "$FLYWHEEL_BIN" init "$project" >>"$LOG" 2>&1
@@ -725,7 +725,7 @@ idle_leg() {
     live_fail "the sandboxed toron daemon did not come up (log $SANDBOX/toron.log)"
     return 1
   fi
-  export FLYWHEEL_TORON_URL="http://127.0.0.1:$PORT"
+  export TORON_MCP_URL="http://127.0.0.1:$PORT/mcp"
 
   "$REX_BIN" kill "$session" >/dev/null 2>&1 || true
   "$FLYWHEEL_BIN" init "$project" >>"$LOG" 2>&1
@@ -861,7 +861,6 @@ contention_legs() {
     live_fail "the sandboxed toron daemon did not come up (log $SANDBOX/toron.log)"
     return 1
   fi
-  export FLYWHEEL_TORON_URL="http://127.0.0.1:$PORT"
   # The toron CLI resolves its source by precedence, and TORON_DATA_DIR alone
   # does NOT keep it off a running daemon: the durable default :18080 answers,
   # and these legs would then claim leases in the OPERATOR store. TORON_MCP_URL

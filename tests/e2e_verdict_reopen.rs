@@ -63,7 +63,7 @@ impl Scratch {
         std::fs::create_dir_all(&s.cfg).unwrap();
         std::fs::write(
             s.cfg.join("config.toml"),
-            "[backend]\nmultiplexer = \"hc\"\nmail = \"toron\"\n\n[agent_mail]\nname = \"e2e-planner\"\n",
+            "[agent_mail]\nname = \"e2e-planner\"\n",
         )
         .unwrap();
         s
@@ -78,6 +78,7 @@ impl Scratch {
             ),
             ("TORON_MCP_DATA_DIR", self.mailbox.to_str().unwrap()),
             ("FLYWHEEL_MAIL_NAME", "e2e-planner"),
+            ("FLYWHEEL_BACKEND", "hc"),
         ]
     }
 

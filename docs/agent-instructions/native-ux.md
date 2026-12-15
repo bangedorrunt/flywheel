@@ -61,7 +61,6 @@ forms, never a silent off/default. `Today` marks what the code currently does:
 | `FLYWHEEL_BACKEND` | `auto` (rex when CLI present, else hc + reason) | S: unknown names refuse naming `auto\|rex\|superlogical\|hc` |
 | `FLYWHEEL_MAIL` | `toron` (only backend) | S: unknown names refuse |
 | `FLYWHEEL_MAIL_NAME` | unset → shared default | L: empty ignored |
-| `FLYWHEEL_TORON_URL` | unset → in-process embed | L: empty ignored |
 | `FLYWHEEL_TORON_TOKEN` | unset → none | L: empty ignored |
 | `FLYWHEEL_TIMEOUT` | 1_800_000 ms (`DEFAULT_TIMEOUT_MS`) | S: non-number refuses naming ms |
 | `FLYWHEEL_ALLOW_EXEC` | on (only `0` opts out) | L today: any other value stays on (contract keeps this exact spelling) |

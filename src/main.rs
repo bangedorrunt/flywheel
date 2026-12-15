@@ -1624,8 +1624,8 @@ enum Commands {
         #[arg(long)]
         dry_run: bool,
         /// also point flywheel's OWN mail backend at the same toron URL
-        /// (writes `[mail.toron] url` in the flywheel config.toml, so flywheel
-        /// + all agents share one mailbox)
+        /// (writes `toron_url` in stack.toml, so flywheel + all agents share
+        /// one mailbox)
         #[arg(long)]
         flywheel: bool,
     },
@@ -10437,7 +10437,7 @@ mod peer_encoding_tests {
 /// spawn still succeeded — log a warning and continue. The agent becomes
 /// addressable by name in mail once registered.
 ///
-/// bd-627z.2: a CONFIGURED-but-unreachable daemon (the [mail.toron] url is
+/// bd-627z.2: a CONFIGURED-but-unreachable daemon (toron_url is
 /// set, the daemon is down) is NOT a silent skip — it gets a prominent
 /// warning that the agents will have no mail identities until the daemon
 /// recovers, with the remediation (start the daemon; the loop/assign
@@ -15665,10 +15665,8 @@ fn cmd_mcp_events(
     // bd-si4b5 Phase B: the real SEP-3415 client is the transport behind the
     // port. A missing token keeps the stdio seam usable (initialize/probe) but
     // degrades to the no-op port with a loud stderr note — never a silent lie.
-    let url = std::env::var("FLYWHEEL_TORON_URL")
-        .unwrap_or_else(|_| "http://127.0.0.1:18080".to_string());
+    let url = config::toron_url().unwrap_or_else(|| "http://127.0.0.1:18080".to_string());
     // bd-5vi2x: the bridge reads the token FILE, never a plaintext env value.
-    // FLYWHEEL_TORON_TOKEN is still honoured as a fallback for hand-run seats.
     let token_file = std::env::var("FLYWHEEL_TORON_TOKEN_FILE")
         .ok()
         .filter(|t| !t.is_empty());
@@ -15883,7 +15881,7 @@ fn cmd_assign(
 ) -> Result<()> {
     let mail = mail::Mail::from_config(Some(&cfg.toron_mail_config()))?.ok_or_else(|| {
         anyhow!(
-            "agent-mail (toron) not configured — set [mail.toron] url in {}",
+            "agent-mail (toron) not configured — set toron_url in stack.toml (toron stack init) or TORON_MCP_URL; config {}",
             config::config_file().display()
         )
     })?;
@@ -19204,7 +19202,7 @@ fn cmd_loop(
                                 );
                                 println!("{} {name} → mail alert", dim("[loop] blocked"));
                             } else {
-                                eprintln!("flywheel: --on-blocked mail needs [mail.toron] config");
+                                eprintln!("flywheel: --on-blocked mail needs a toron mailbox");
                             }
                         }
                         _ => {
@@ -19819,7 +19817,7 @@ fn toron_setup_mcp(
         println!("restart the agent editor for a new session to pick up the MCP server.");
         if flywheel {
             println!(
-                "flywheel backend: next session routes mail through {url} (env FLYWHEEL_TORON_URL overrides config)."
+                "flywheel backend: next session routes mail through {url} (env TORON_MCP_URL overrides stack.toml)."
             );
         }
     } else {
@@ -20056,66 +20054,26 @@ fn boot_toron_server(port: u16) -> Result<()> {
     Ok(())
 }
 
-/// Point flywheel's OWN mail backend at the toron URL.
-///
-/// Writes/updates the `[mail.toron] url` line in the flywheel config.toml so
-/// flywheel and all registered agents converge on ONE toron mailbox (the
-/// shared `[agent_mail]` section keeps the identity name). The env
-/// `FLYWHEEL_TORON_URL` still wins at load time (config.rs merges env over
-/// the file) — config.toml is the durable default, env is the per-session
-/// override. Idempotent; only touches the `[mail.toron]` block's `url`.
+/// Point flywheel's OWN mail backend at the toron URL: writes `toron_url`
+/// in `stack.toml` (the one address toron and flywheel both read), keeping
+/// every other key. Idempotent.
 fn setup_flywheel_backend(url: &str, dry: bool) -> Result<String> {
-    let path = config::config_file();
-    let text = std::fs::read_to_string(&path).unwrap_or_default();
-    let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
-
-    let mut in_mail = false;
-    let mut url_line: Option<usize> = None;
-    let mut section_idx: Option<usize> = None;
-    for (i, l) in lines.iter().enumerate() {
-        let t = l.trim();
-        if t.starts_with('[') && t.ends_with(']') && t != "[mail.toron]" {
-            break;
-        }
-        if t == "[mail.toron]" {
-            in_mail = true;
-            section_idx = Some(i);
-        }
-        if in_mail && t.starts_with("url =") {
-            url_line = Some(i);
-        }
-    }
-
-    let action = match url_line {
-        Some(i) => {
-            let existing = lines[i].trim();
-            if existing == format!("url = \"{url}\"") {
-                return Ok("flywheel unchanged".to_string());
-            }
-            lines[i] = format!("url = \"{url}\"");
-            "updated".to_string()
-        }
-        None => {
-            if let Some(i) = section_idx {
-                lines.insert(i + 1, format!("url = \"{url}\""));
-                "added url".to_string()
-            } else {
-                lines.push(String::from("[agent_mail]"));
-                lines.push(String::from("name = \"flywheel\""));
-                lines.push(String::new());
-                lines.push(String::from("[mail.toron]"));
-                lines.push(format!("url = \"{url}\""));
-                lines.push(String::new());
-                "added section".to_string()
-            }
-        }
+    use toron_core::config::stack;
+    let path = stack::stack_path().context("no stack.toml path (HOME unset?)")?;
+    let mut file = stack::load_from(&path)?;
+    let action = match file.toron_url.as_deref() {
+        Some(old) if old == url => return Ok("stack.toml unchanged".to_string()),
+        Some(_) => "updated",
+        None => "added",
     };
-
-    if dry {
-        return Ok(format!("flywheel backend {action}"));
+    file.toron_url = Some(url.to_string());
+    if !dry {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(&path, file.render())?;
     }
-    std::fs::write(&path, lines.join("\n") + "\n")?;
-    Ok(format!("flywheel backend {action}"))
+    Ok(format!("stack.toml toron_url {action}"))
 }
 
 #[cfg(test)]
@@ -20304,14 +20262,12 @@ fn orchestrator_mail_name(cfg: &Config) -> String {
 #[cfg(test)]
 mod mail_name_tests {
     use super::*;
-    use config::MailConfig;
+    use config::AgentMailSection;
 
     #[test]
     fn configured_name_wins() {
         let cfg = Config {
-            agent_mail: Some(MailConfig {
-                url: Some("http://x".into()),
-                token: None,
+            agent_mail: Some(AgentMailSection {
                 name: Some("Orchid".into()),
             }),
             ..Default::default()
@@ -20323,11 +20279,7 @@ mod mail_name_tests {
     fn default_name_is_flywheel() {
         assert_eq!(orchestrator_mail_name(&Config::default()), "flywheel");
         let cfg = Config {
-            agent_mail: Some(MailConfig {
-                url: Some("http://x".into()),
-                token: None,
-                name: None,
-            }),
+            agent_mail: Some(AgentMailSection { name: None }),
             ..Default::default()
         };
         assert_eq!(orchestrator_mail_name(&cfg), "flywheel");
@@ -20528,7 +20480,10 @@ fn cmd_deps(cfg: &Config, ensure: bool) -> Result<()> {
                 println!("mail (toron): {} ({e:#})", error("FAIL"));
             }
         },
-        Ok(None) => println!("mail (toron): {}", dim("not configured (set [mail.toron])")),
+        Ok(None) => println!(
+            "mail (toron): {}",
+            dim("not configured (set toron_url in stack.toml)")
+        ),
         Err(e) => {
             ok = false;
             println!("agent-mail: {} ({e:#})", error("FAIL"));

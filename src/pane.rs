@@ -7347,20 +7347,17 @@ mod rex_door_tests {
     fn the_door_follows_the_resolved_plane_not_rex_session() {
         let _guard = crate::config::lock_env();
         unsafe { std::env::set_var("REX_SESSION", "sess-1") };
-        let mut cfg = crate::config::Config {
-            backend: Some(crate::config::BackendConfig {
-                multiplexer: "hc".to_string(),
-                mail: "toron".to_string(),
-            }),
-            ..Default::default()
-        };
+        let prev = std::env::var_os("FLYWHEEL_BACKEND");
+        let cfg = crate::config::Config::default();
+        unsafe { std::env::set_var("FLYWHEEL_BACKEND", "hc") };
         assert!(!rex_door_selected(&cfg), "an hc pin wins over REX_SESSION");
-        cfg.backend = Some(crate::config::BackendConfig {
-            multiplexer: "superlogical".to_string(),
-            mail: "toron".to_string(),
-        });
+        unsafe { std::env::set_var("FLYWHEEL_BACKEND", "superlogical") };
         assert!(rex_door_selected(&cfg), "an explicit rex pin selects rex");
         unsafe { std::env::remove_var("REX_SESSION") };
+        match prev {
+            Some(v) => unsafe { std::env::set_var("FLYWHEEL_BACKEND", v) },
+            None => unsafe { std::env::remove_var("FLYWHEEL_BACKEND") },
+        }
     }
 
     /// program_status readiness: idle/working pass, anything else does not.
@@ -7808,7 +7805,7 @@ steps:
         .expect("parse approval workflow")
     }
 
-    /// The in-process facade (no `[mail.toron] url`) with both fixture pins
+    /// The in-process facade (no `toron_url`) with both fixture pins
     /// registered. Built OUTSIDE any runtime, as a CLI caller would.
     fn in_process_mail(project: &str, pins: [&str; 2]) -> crate::mail::Mail {
         let mail = crate::mail::Mail::from_config(None)

@@ -56,7 +56,7 @@ Everyone else puts the need in mail.
 
 ## Pane plane
 
-`FLYWHEEL_BACKEND` / `[backend] multiplexer` in `{auto,rex,superlogical,hc}`;
+`FLYWHEEL_BACKEND` / `stack.toml` `plane` in `{auto,rex,superlogical,hc}`;
 default `rex`, `hc` fallback. One resolution via `toron_core::backend::plane`;
 status from the plane's `program_status` records (the harness's OSC 7501
 report), never the screen (`docs/agent-instructions/backends.md`).

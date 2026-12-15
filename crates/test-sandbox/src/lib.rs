@@ -21,7 +21,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 /// The operator's live routing env: never inherited by a sandboxed child.
 pub const SCRUBBED: &[&str] = &[
     "TORON_MCP_URL",
-    "FLYWHEEL_TORON_URL",
     "TORON_URL",
     "REX_SERVER",
     "REX_SESSION",

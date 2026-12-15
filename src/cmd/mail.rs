@@ -1171,7 +1171,7 @@ mod inbox_filter_tests {
 pub(crate) fn mail_or_die(cfg: &Config) -> Result<mail::Mail> {
     mail::Mail::from_config(Some(&cfg.toron_mail_config()))?.ok_or_else(|| {
         anyhow::anyhow!(
-            "toron mail not configured — set [mail.toron] url in {}",
+            "toron mail not configured — set toron_url in stack.toml (toron stack init) or TORON_MCP_URL; config {}",
             crate::config::config_file().display()
         )
     })

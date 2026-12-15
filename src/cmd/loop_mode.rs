@@ -282,12 +282,7 @@ mod verifier_dispatch_tests {
     /// degrade test never stalls on a real relay round-trip.
     fn no_mail_cfg() -> Config {
         Config {
-            mail: Some(crate::config::MailSections {
-                toron: Some(crate::config::MailServerConfig {
-                    url: Some("http://127.0.0.1:1".to_string()),
-                    token: None,
-                }),
-            }),
+            toron_url: Some("http://127.0.0.1:1".to_string()),
             ..Default::default()
         }
     }
@@ -452,12 +447,7 @@ mod loop_run_verify_tests {
 
     fn no_mail_cfg() -> Config {
         Config {
-            mail: Some(crate::config::MailSections {
-                toron: Some(crate::config::MailServerConfig {
-                    url: Some("http://127.0.0.1:1".to_string()),
-                    token: None,
-                }),
-            }),
+            toron_url: Some("http://127.0.0.1:1".to_string()),
             ..Default::default()
         }
     }

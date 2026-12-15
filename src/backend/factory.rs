@@ -16,9 +16,8 @@
 //!
 //! Mail backend routing (ADR-0003 V2/V3 — fixes the BUG1 shared-url misroute):
 //! `FLYWHEEL_MAIL=toron` (the default and only backend) → the toron facade
-//! (`src/backend/toron.rs` over `mail::Mail`), reading `[mail.toron]`
-//! (absent → embedded in-process). The old `[agent_mail]` url is never a
-//! routing source.
+//! (`src/backend/toron.rs` over `mail::Mail`), reaching the daemon at the
+//! stack's `toron_url` (absent → embedded in-process).
 //!
 //! An unrecognized name returns a clear error so a user who typos the env var
 //! gets an actionable message, not a silent fallback.
@@ -36,41 +35,25 @@ pub const DEFAULT_BACKEND: &str = "auto";
 /// Default mail backend name.
 pub const DEFAULT_MAIL: &str = "toron";
 
-/// Resolve the active multiplexer backend name from config (precedence:
-/// `FLYWHEEL_BACKEND` env > `stack.toml` `plane` > `[backend] multiplexer`
-/// config field > default). A disagreeing `[backend] multiplexer` is named
-/// once on stderr.
-pub fn resolve_backend_name(cfg: &Config) -> String {
-    let legacy = cfg.backend.as_ref().map(|b| b.multiplexer.clone());
-    let stack = toron_core::config::stack::current().plane.clone();
-    if let (Some(legacy), Some(stack)) = (&legacy, &stack) {
-        toron_core::config::stack::report_shadowed(
-            "flywheel [backend] multiplexer",
-            "plane",
-            legacy,
-            stack,
-        );
-    }
+/// The active multiplexer plane name: `FLYWHEEL_BACKEND` env, else
+/// `stack.toml` `plane`, else `auto`.
+pub fn resolve_backend_name(_cfg: &Config) -> String {
     let env = std::env::var("FLYWHEEL_BACKEND")
         .ok()
         .filter(|s| !s.is_empty());
-    pick_backend_name(env, stack, legacy)
+    pick_backend_name(env, toron_core::config::stack::current().plane.clone())
 }
 
-/// Pure: env > `stack.toml` > flywheel config > default.
-fn pick_backend_name(env: Option<String>, stack: Option<String>, legacy: Option<String>) -> String {
-    env.or(stack)
-        .or(legacy)
-        .unwrap_or_else(|| DEFAULT_BACKEND.to_string())
+/// Pure: env > `stack.toml` > default.
+fn pick_backend_name(env: Option<String>, stack: Option<String>) -> String {
+    env.or(stack).unwrap_or_else(|| DEFAULT_BACKEND.to_string())
 }
 
-/// Resolve the active mail backend name from config (precedence:
-/// `FLYWHEEL_MAIL` env > `[backend] mail` config field > default).
-pub fn resolve_mail_name(cfg: &Config) -> String {
+/// The active mail backend name: `FLYWHEEL_MAIL` env, else `toron`.
+pub fn resolve_mail_name(_cfg: &Config) -> String {
     std::env::var("FLYWHEEL_MAIL")
         .ok()
         .filter(|s| !s.is_empty())
-        .or_else(|| cfg.backend.as_ref().map(|b| b.mail.clone()))
         .unwrap_or_else(|| DEFAULT_MAIL.to_string())
 }
 
@@ -194,20 +177,18 @@ mod tests {
         unsafe { std::env::remove_var("FLYWHEEL_MAIL") };
     }
 
-    /// Empty env falls back to config (env present-but-empty = unset).
+    /// Empty env counts as unset; `stack.toml` then wins over the default.
     #[test]
-    fn empty_env_falls_back_to_config() {
-        let _g = lock_env();
-        unsafe { std::env::set_var("FLYWHEEL_BACKEND", "") };
-        let cfg = Config {
-            backend: Some(crate::config::BackendConfig {
-                multiplexer: "superlogical".into(),
-                mail: "toron".into(),
-            }),
-            ..Config::default()
-        };
-        assert_eq!(resolve_backend_name(&cfg), "superlogical");
-        unsafe { std::env::remove_var("FLYWHEEL_BACKEND") };
+    fn empty_env_falls_back_to_the_stack_plane() {
+        assert_eq!(
+            pick_backend_name(None, Some("superlogical".into())),
+            "superlogical"
+        );
+        assert_eq!(
+            pick_backend_name(Some("hc".into()), Some("rex".into())),
+            "hc"
+        );
+        assert_eq!(pick_backend_name(None, None), "auto");
     }
 
     /// bd-mknvb: `auto` on a host without the rex CLI resolves to the HC
@@ -427,19 +408,5 @@ mod spawn_gate_tests {
             }
             other => panic!("a typo must be a typed spawn refusal, got {other:?}"),
         }
-    }
-}
-
-#[cfg(test)]
-mod stack_precedence_tests {
-    use super::pick_backend_name;
-
-    #[test]
-    fn env_then_stack_then_flywheel_config_then_default() {
-        let s = |v: &str| Some(v.to_string());
-        assert_eq!(pick_backend_name(s("hc"), s("rex"), s("auto")), "hc");
-        assert_eq!(pick_backend_name(None, s("rex"), s("hc")), "rex");
-        assert_eq!(pick_backend_name(None, None, s("hc")), "hc");
-        assert_eq!(pick_backend_name(None, None, None), super::DEFAULT_BACKEND);
     }
 }

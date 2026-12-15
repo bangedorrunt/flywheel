@@ -14,7 +14,7 @@
 //! as backup, and all later writes go through XDG (`config_file()`).
 
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -224,30 +224,32 @@ pub fn test_state_home() -> TestStateHome {
 
 pub const DEFAULT_TIMEOUT_MS: u64 = 1_800_000;
 
-/// `[agent_mail]` section — the SHARED mail identity (ADR-0003 V3). Keeps only
-/// the identity/name (and shared token); mail transport lives in
-/// `[mail.toron]` (toron daemon; absent → embedded in-process).
-/// `url` is tolerated on load for legacy-config migration but is no
-/// longer the source of truth for routing.
+/// The effective toron mail config (`Config::toron_mail_config`): the
+/// daemon address from the stack, the bearer token from `[mail.toron]`, the
+/// identity from `[agent_mail]`. No address → embedded in-process toron.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct MailConfig {
-    /// Legacy field: the pre-split single transport URL. Backends read their
-    /// own `[mail.*]` section now; kept so old configs still parse. The toron
-    /// facade uses it as a fallback until migrated (bd-am3).
+    /// toron daemon URL (`TORON_MCP_URL`, else `stack.toml` `toron_url`)
     pub url: Option<String>,
-    /// bearer token (shared; also carried by each `[mail.*]` section)
+    /// bearer token for the daemon's MCP endpoint
     pub token: Option<String>,
     /// agent identity (adjective+noun) used when registering/messaging
     pub name: Option<String>,
 }
 
-/// Mail transport section under `[mail.toron]` (ADR-0003 V3): the toron
-/// daemon (`http://127.0.0.1:18080`; absent → embedded in-process).
+/// `[agent_mail]` section: the identity flywheel acts as on mail.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentMailSection {
+    /// agent identity (adjective+noun) used when registering/messaging
+    pub name: Option<String>,
+}
+
+/// `[mail.toron]` section: the bearer token for the toron daemon. The
+/// daemon's address lives in `stack.toml` (`toron_url`), not here.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct MailServerConfig {
-    /// daemon base URL (e.g. `http://127.0.0.1:18080`). Unset → toron
-    /// runs embedded in-process.
-    pub url: Option<String>,
     /// bearer token for the daemon's MCP endpoint
     pub token: Option<String>,
 }
@@ -324,30 +326,16 @@ fn default_service_rate() -> u32 {
 fn default_true() -> bool {
     true
 }
-/// `[mail]` section — the mail transport table (ADR-0003 V3, bd-euav:
-/// single-backend toron; the agentmail backend is deleted). Splitting
-/// the old shared `[agent_mail] url` fixes the BUG1 misroute: toron
-/// reads ONLY its own section.
+/// `[mail]` section: `[mail.toron]` holds the daemon's bearer token.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct MailSections {
-    /// `[mail.toron]` — toron daemon (18080); absent → embedded in-process.
+    /// `[mail.toron]` — the toron daemon's bearer token.
     pub toron: Option<MailServerConfig>,
 }
 
-/// Backend selection (ADR-0002). `[backend] multiplexer` / `[backend] mail` in
-/// config.toml; overridden by `FLYWHEEL_BACKEND` / `FLYWHEEL_MAIL` env (which
-/// may themselves be set by `.env`). Defaults: auto (rex-first + hc
-/// fallback) with the rex backend compiled in, else hc / toron.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct BackendConfig {
-    /// multiplexer backend name (`auto` default with the rex backend
-    /// compiled in, else `hc`; `superlogical` pins rex without fallback)
-    pub multiplexer: String,
-    /// mail backend name (`toron`; the agentmail backend is deleted, bd-euav)
-    pub mail: String,
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Config {
     /// hc/herdr-core session socket (HC_SOCKET_PATH / XDG state; see socket_path())
     pub socket_path: Option<String>,
@@ -358,19 +346,20 @@ pub struct Config {
     pub workspace_root: Option<String>,
     /// default --wait timeout in ms for send/watch (default 1800000)
     pub default_timeout_ms: Option<u64>,
-    /// optional mail config (in-process by default; remote daemon when
-    /// `agent_mail.url` is set — bd-o8j.2/.3)
-    pub agent_mail: Option<MailConfig>,
-    /// per-backend mail transport (ADR-0003 V3, bd-euav single-backend):
-    /// `[mail.toron]` for the toron daemon
+    /// `[agent_mail]`: the identity flywheel acts as on mail
+    pub agent_mail: Option<AgentMailSection>,
+    /// `[mail.toron]`: the toron daemon's bearer token
     pub mail: Option<MailSections>,
+    /// The toron daemon address, resolved at load from `TORON_MCP_URL`, else
+    /// `stack.toml` `toron_url`. Never read from config.toml. `None` → the
+    /// mailbox embeds in-process.
+    #[serde(skip)]
+    pub toron_url: Option<String>,
     /// `[doorbell]` — doorbell plane-D daemon: explicit `url` selects the
     /// daemon host. Absent `url` selects embedded (no health probe).
     pub doorbell: Option<DoorbellSection>,
     /// short name -> hc agent kind (default: oc=opencode, pi=pi, gk=grok)
     pub kinds: Option<BTreeMap<String, String>>,
-    /// backend selection (ADR-0002)
-    pub backend: Option<BackendConfig>,
     /// durable-loop self-heal knobs (bd-event-self-heal-unknown)
     #[serde(default)]
     pub r#loop: Option<LoopConfig>,
@@ -656,18 +645,10 @@ impl Config {
     pub fn load() -> Result<Self> {
         let _ = dotenvy::dotenv();
         let xdg = config_file();
-        let legacy = legacy_config_file();
         let mut cfg: Self = if xdg.exists() {
             let raw =
                 std::fs::read_to_string(&xdg).with_context(|| format!("read {}", xdg.display()))?;
             toml::from_str(&raw).with_context(|| format!("parse {}", xdg.display()))?
-        } else if legacy.exists() {
-            let raw = std::fs::read_to_string(&legacy)
-                .with_context(|| format!("read {}", legacy.display()))?;
-            let parsed: Self =
-                toml::from_str(&raw).with_context(|| format!("parse {}", legacy.display()))?;
-            migrate_legacy_config(&legacy, &xdg);
-            parsed
         } else {
             Self::default()
         };
@@ -685,21 +666,14 @@ impl Config {
                 anyhow::anyhow!("FLYWHEEL_TIMEOUT={v:?} is not a number of ms: {e}")
             })?);
         }
-        let (toron_url, toron_token, mail_name) = Self::mail_env_overrides();
-        if toron_url.is_some() || toron_token.is_some() {
-            let mut toron = cfg
-                .mail
-                .as_mut()
-                .map(|m| m.toron.clone())
-                .unwrap_or_default()
-                .unwrap_or_default();
-            if let Some(v) = toron_url {
-                toron.url = Some(v);
-            }
-            if let Some(v) = toron_token {
-                toron.token = Some(v);
-            }
-            cfg.mail.get_or_insert_with(Default::default).toron = Some(toron);
+        cfg.toron_url = toron_url();
+        let (toron_token, mail_name) = Self::mail_env_overrides();
+        if let Some(v) = toron_token {
+            cfg.mail
+                .get_or_insert_with(Default::default)
+                .toron
+                .get_or_insert_with(Default::default)
+                .token = Some(v);
         }
         if let Some(v) = mail_name {
             let mut mail_cfg = cfg.agent_mail.clone().unwrap_or_default();
@@ -746,15 +720,11 @@ impl Config {
         Ok(())
     }
 
-    /// Toron env overrides: `FLYWHEEL_TORON_URL` / `FLYWHEEL_TORON_TOKEN`
-    /// feed `[mail.toron]`; `FLYWHEEL_MAIL_NAME` feeds the shared
-    /// `[agent_mail]` identity. Empty values count as unset
-    /// (matching the factory's `.filter(|s| !s.is_empty())` rule).
-    pub fn mail_env_overrides() -> (Option<String>, Option<String>, Option<String>) {
+    /// Mail env overrides: `FLYWHEEL_TORON_TOKEN` feeds `[mail.toron]
+    /// token`; `FLYWHEEL_MAIL_NAME` feeds the `[agent_mail]` identity. Empty
+    /// values count as unset.
+    pub fn mail_env_overrides() -> (Option<String>, Option<String>) {
         (
-            std::env::var("FLYWHEEL_TORON_URL")
-                .ok()
-                .filter(|s| !s.is_empty()),
             std::env::var("FLYWHEEL_TORON_TOKEN")
                 .ok()
                 .filter(|s| !s.is_empty()),
@@ -764,46 +734,19 @@ impl Config {
         )
     }
 
-    /// Effective toron facade config: identity `name` from the shared
-    /// `[agent_mail]`, transport url/token from `[mail.toron]` ONLY (no
-    /// legacy `[agent_mail] url` fallback — the shared url is never a routing
-    /// source, ADR-0003 V2/V3). No `[mail.toron]` url anywhere → embedded
-    /// in-process toron. (bd-euav: the agentmail backend is deleted; the
-    /// `[mail.agentmail]` section no longer routes anything.) The shared
-    /// `stack.toml` `toron_url` wins over `[mail.toron] url`, loudly when
-    /// they disagree.
+    /// Effective toron facade config: the daemon address resolved at load
+    /// (`toron_url`), the token from `[mail.toron]`, the identity from
+    /// `[agent_mail]`. No address → embedded in-process toron.
     pub fn toron_mail_config(&self) -> MailConfig {
-        let sec = self.mail.as_ref().and_then(|m| m.toron.as_ref());
-        let legacy = self.agent_mail.as_ref();
-        let legacy_url = sec.and_then(|c| c.url.clone()).filter(|s| !s.is_empty());
-        let stack_url = toron_core::config::stack::current().toron_url.clone();
-        // Both clients accept a URL with or without `/mcp`, so the two
-        // spellings of one address are not a disagreement worth a warning.
-        let same_address = |a: &str, b: &str| {
-            let norm = |u: &str| u.trim_end_matches('/').trim_end_matches("/mcp").to_string();
-            norm(a) == norm(b)
-        };
-        if let (Some(legacy), Some(stack)) = (&legacy_url, &stack_url)
-            && !same_address(legacy, stack)
-        {
-            toron_core::config::stack::report_shadowed(
-                "flywheel [mail.toron] url",
-                "toron_url",
-                legacy,
-                stack,
-            );
-        }
         MailConfig {
-            url: stack_url.or(legacy_url),
-            token: sec
+            url: self.toron_url.clone(),
+            token: self
+                .mail
+                .as_ref()
+                .and_then(|m| m.toron.as_ref())
                 .and_then(|c| c.token.clone())
-                .filter(|s| !s.is_empty())
-                .or_else(|| {
-                    legacy
-                        .and_then(|c| c.token.clone())
-                        .filter(|s| !s.is_empty())
-                }),
-            name: legacy.and_then(|c| c.name.clone()),
+                .filter(|s| !s.is_empty()),
+            name: self.agent_mail.as_ref().and_then(|c| c.name.clone()),
         }
     }
 
@@ -1047,39 +990,27 @@ pub fn config_file() -> PathBuf {
     config_dir().join("config.toml")
 }
 
-/// Legacy pre-XDG config dir: on macOS `dirs::config_dir()` returned
-/// `~/Library/Application Support`, so old flywheel configs live there.
-/// `Config::load()` falls back to this path and migrates it to XDG on first
-/// success (ADR-0003 V5). On non-macOS this is just a path that won't exist
-/// (XDG is the canonical location there already).
-pub fn legacy_config_dir() -> PathBuf {
-    dirs::home_dir()
-        .unwrap_or_else(|| PathBuf::from("~"))
-        .join("Library/Application Support/flywheel")
-}
-
-pub fn legacy_config_file() -> PathBuf {
-    legacy_config_dir().join("config.toml")
-}
-
-/// Copy the legacy config to the real XDG path (COPY, never atomic-move —
-/// ADR-0003 V5: rename across volumes fails and a crash mid-move loses the
-/// config; copying keeps the legacy file as a backup). Creates the XDG dir.
-/// Best-effort: a copy failure must not fail startup (the legacy file remains
-/// the load source until a later run succeeds).
-fn migrate_legacy_config(legacy: &Path, xdg: &Path) {
-    if let Err(e) = (|| -> std::io::Result<()> {
-        if let Some(parent) = xdg.parent() {
-            std::fs::create_dir_all(parent)?;
+/// The toron daemon address: `TORON_MCP_URL` (said on stderr when it
+/// overrides a different `stack.toml` value), else `stack.toml`
+/// `toron_url`. `None` → the mailbox embeds in-process.
+pub fn toron_url() -> Option<String> {
+    let env = std::env::var("TORON_MCP_URL")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+    let file = toron_core::config::stack::current().toron_url.clone();
+    match (env, file) {
+        (Some(env), Some(file)) => {
+            if env != file {
+                toron_core::config::stack::report_override(
+                    "TORON_MCP_URL",
+                    "toron_url",
+                    &env,
+                    &file,
+                );
+            }
+            Some(env)
         }
-        std::fs::copy(legacy, xdg)?;
-        Ok(())
-    })() {
-        eprintln!(
-            "flywheel: could not copy legacy config {} -> {}: {e}",
-            legacy.display(),
-            xdg.display()
-        );
+        (env, file) => env.or(file),
     }
 }
 
@@ -1447,7 +1378,7 @@ daily = [
     /// bd-docs-backend-abstraction: ship `.env.example`; real `.env` stays gitignored.
     #[test]
     fn env_example_shipped_and_env_gitignored() {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
         let example = root.join(".env.example");
         assert!(
             example.is_file(),
@@ -1469,7 +1400,7 @@ daily = [
     /// bd-docs-collab-spine-recipes: no stale poll-only / v18 framing.
     #[test]
     fn collab_docs_have_no_stale_tokens() {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
         for rel in ["AGENTS.md", "README.md"] {
             let body = std::fs::read_to_string(root.join(rel)).unwrap_or_default();
             let lower = body.to_ascii_lowercase();
@@ -1486,21 +1417,6 @@ daily = [
             root.join("docs/collab/recipes.md").is_file(),
             "recipe catalog missing"
         );
-    }
-
-    #[test]
-    fn mail_env_overrides_read_all_vars() {
-        let _g = lock_env();
-        unsafe { std::env::set_var("FLYWHEEL_TORON_URL", "http://127.0.0.1:18080") };
-        unsafe { std::env::set_var("FLYWHEEL_TORON_TOKEN", "secret") };
-        unsafe { std::env::set_var("FLYWHEEL_MAIL_NAME", "Orchid") };
-        let (url, token, name) = Config::mail_env_overrides();
-        assert_eq!(url.as_deref(), Some("http://127.0.0.1:18080"));
-        assert_eq!(token.as_deref(), Some("secret"));
-        assert_eq!(name.as_deref(), Some("Orchid"));
-        unsafe { std::env::remove_var("FLYWHEEL_TORON_URL") };
-        unsafe { std::env::remove_var("FLYWHEEL_TORON_TOKEN") };
-        unsafe { std::env::remove_var("FLYWHEEL_MAIL_NAME") };
     }
 
     /// bd-uu58: `lock_env()` must be hermetic on its own, because it is the
@@ -1637,85 +1553,6 @@ daily = [
             unsafe { std::env::set_var("XDG_STATE_HOME", a) };
         }
         let _ = std::fs::remove_dir_all(&ours);
-    }
-
-    #[test]
-    fn mail_env_overrides_ignore_empty_values() {
-        let _g = ENV_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        unsafe { std::env::set_var("FLYWHEEL_TORON_URL", "") };
-        let (url, token, name) = Config::mail_env_overrides();
-        assert_eq!(url, None, "empty url counts as unset");
-        assert_eq!(token, None);
-        assert_eq!(name, None);
-        unsafe { std::env::remove_var("FLYWHEEL_TORON_URL") };
-    }
-
-    #[test]
-    fn mail_env_overrides_nothing_set() {
-        let _g = ENV_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        unsafe { std::env::remove_var("FLYWHEEL_TORON_URL") };
-        unsafe { std::env::remove_var("FLYWHEEL_TORON_TOKEN") };
-        unsafe { std::env::remove_var("FLYWHEEL_MAIL_NAME") };
-        let (url, token, name) = Config::mail_env_overrides();
-        assert_eq!((url, token, name), (None, None, None));
-    }
-
-    /// Toron config isolation (ADR-0003 V3, BUG1; bd-euav single-backend):
-    /// `[mail.toron]` carries its OWN url — the shared `[agent_mail]` url can
-    /// never route toron. `toron_mail_config()` defaults to embedded
-    /// in-process (no url).
-    #[test]
-    fn per_backend_config_split_isolates_urls() {
-        let cfg = Config {
-            agent_mail: Some(MailConfig {
-                url: Some("http://127.0.0.1:18080".into()),
-                token: Some("shared".into()),
-                name: Some("Orchid".into()),
-            }),
-            mail: Some(MailSections {
-                toron: Some(MailServerConfig {
-                    url: Some("http://127.0.0.1:18080".into()),
-                    token: Some("toron-token".into()),
-                }),
-            }),
-            ..Default::default()
-        };
-        let toron = cfg.toron_mail_config();
-        assert_eq!(toron.url.as_deref(), Some("http://127.0.0.1:18080"));
-        assert_eq!(toron.token.as_deref(), Some("toron-token"));
-        assert_eq!(toron.name.as_deref(), Some("Orchid"));
-    }
-
-    /// The legacy `[agent_mail] url` never routes toron (no
-    /// backward-compat bridge — ADR-0003 V2/V3 BUG1 fix): with no
-    /// `[mail.toron]`, toron is embedded in-process. The shared
-    /// `[agent_mail] token` IS inherited by toron
-    /// (ADR-0003 V3: "[agent_mail] keeps … token if shared").
-    #[test]
-    fn legacy_agent_mail_url_never_routes() {
-        let cfg = Config {
-            agent_mail: Some(MailConfig {
-                url: Some("http://127.0.0.1:18080".into()),
-                token: Some("shared".into()),
-                name: Some("Orchid".into()),
-            }),
-            ..Default::default()
-        };
-        let toron = cfg.toron_mail_config();
-        assert_eq!(
-            toron.url, None,
-            "no [mail.toron] -> embedded in-process, legacy url ignored"
-        );
-        assert_eq!(
-            toron.token.as_deref(),
-            Some("shared"),
-            "toron inherits the SHARED token (V3)"
-        );
-        assert_eq!(toron.name.as_deref(), Some("Orchid"));
     }
 
     /// Zero-config default build: no sections at all → toron is embedded
@@ -1924,99 +1761,54 @@ daily = [
         let _ = std::fs::remove_dir_all(&home);
     }
 
-    /// legacy file as backup. The live `[agent_mail]` block survives the copy.
+    /// The toron address is the stack's, never config.toml's: a stale
+    /// `[mail.toron] url` or `[agent_mail] url` is refused at parse, and the
+    /// effective config carries the address resolved at load.
     #[test]
-    fn load_migrates_legacy_config_to_xdg_copying() {
-        let _g = ENV_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let home =
-            std::env::temp_dir().join(format!("flywheel-legacy-home-{}", std::process::id()));
-        let xdg = std::env::temp_dir().join(format!("flywheel-xdg-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&home);
-        let _ = std::fs::remove_dir_all(&xdg);
-        let prev_home = std::env::var_os("HOME");
-        let prev_xdg = std::env::var_os("XDG_CONFIG_HOME");
-        unsafe { std::env::set_var("HOME", &home) };
-        unsafe { std::env::set_var("XDG_CONFIG_HOME", &xdg) };
-        let legacy_dir = home.join("Library/Application Support/flywheel");
-        std::fs::create_dir_all(&legacy_dir).unwrap();
-        std::fs::write(
-            legacy_dir.join("config.toml"),
-            "[agent_mail]\nname = \"Orchid\"\n",
-        )
-        .unwrap();
-
-        let cfg = Config::load().expect("load falls back to legacy");
-        assert_eq!(
-            cfg.agent_mail.as_ref().and_then(|m| m.name.as_deref()),
-            Some("Orchid"),
-            "live [agent_mail] block survives migration"
-        );
-        let xdg_file = xdg.join("flywheel/config.toml");
-        assert!(xdg_file.exists(), "legacy config copied to XDG");
-        assert!(
-            legacy_dir.join("config.toml").exists(),
-            "legacy file kept as backup (copy, not move)"
-        );
-        let copied = std::fs::read_to_string(&xdg_file).unwrap();
-        assert!(copied.contains("Orchid"), "copied body intact");
-        match prev_home {
-            Some(v) => unsafe { std::env::set_var("HOME", v) },
-            None => unsafe { std::env::remove_var("HOME") },
+    fn toron_mail_config_takes_the_stack_address_and_the_section_token() {
+        for stale in [
+            "[mail.toron]\nurl = \"http://127.0.0.1:18080\"\n",
+            "[agent_mail]\nurl = \"http://127.0.0.1:18080\"\n",
+            "[agent_mail]\ntoken = \"shared\"\n",
+        ] {
+            let err = toml::from_str::<Config>(stale).unwrap_err().to_string();
+            assert!(
+                err.contains("unknown field"),
+                "{stale:?} must be refused: {err}"
+            );
         }
-        match prev_xdg {
-            Some(v) => unsafe { std::env::set_var("XDG_CONFIG_HOME", v) },
-            None => unsafe { std::env::remove_var("XDG_CONFIG_HOME") },
-        }
+        let mut cfg: Config =
+            toml::from_str("[agent_mail]\nname = \"Orchid\"\n[mail.toron]\ntoken = \"t\"\n")
+                .unwrap();
+        assert_eq!(cfg.toron_mail_config().url, None, "no address -> embedded");
+        cfg.toron_url = Some("http://127.0.0.1:18080/mcp".into());
+        let toron = cfg.toron_mail_config();
+        assert_eq!(toron.url.as_deref(), Some("http://127.0.0.1:18080/mcp"));
+        assert_eq!(toron.token.as_deref(), Some("t"));
+        assert_eq!(toron.name.as_deref(), Some("Orchid"));
     }
 
-    /// XDG beats legacy when both exist (precedence XDG > legacy > default).
+    /// `TORON_MCP_URL` is the one environment override of the address;
+    /// an empty value counts as unset.
     #[test]
-    fn load_prefers_xdg_over_legacy() {
+    fn toron_url_reads_toron_mcp_url_only() {
         let _g = lock_env();
-        let id = uuid::Uuid::new_v4();
-        let home = std::env::temp_dir().join(format!("flywheel-pref-home-{id}"));
-        let xdg = std::env::temp_dir().join(format!("flywheel-pref-xdg-{id}"));
-        let _ = std::fs::remove_dir_all(&home);
-        let _ = std::fs::remove_dir_all(&xdg);
-        let prev_home = std::env::var_os("HOME");
-        let prev_xdg = std::env::var_os("XDG_CONFIG_HOME");
-        unsafe { std::env::set_var("HOME", &home) };
-        unsafe { std::env::set_var("XDG_CONFIG_HOME", &xdg) };
-        std::fs::create_dir_all(home.join("Library/Application Support/flywheel")).unwrap();
-        std::fs::write(
-            home.join("Library/Application Support/flywheel/config.toml"),
-            "[agent_mail]\nname = \"Legacy\"\n",
-        )
-        .unwrap();
-        std::fs::create_dir_all(xdg.join("flywheel")).unwrap();
-        std::fs::write(
-            xdg.join("flywheel/config.toml"),
-            "[agent_mail]\nname = \"Xdg\"\n",
-        )
-        .unwrap();
-
-        let cfg = Config::load().expect("load reads XDG");
-        let xdg_path = config_file();
+        let prev = std::env::var_os("TORON_MCP_URL");
+        unsafe { std::env::set_var("TORON_MCP_URL", "http://127.0.0.1:9/mcp") };
+        assert_eq!(toron_url().as_deref(), Some("http://127.0.0.1:9/mcp"));
+        unsafe { std::env::set_var("TORON_MCP_URL", " ") };
+        assert_eq!(toron_url(), None, "a test never reads the real stack.toml");
+        unsafe { std::env::set_var("FLYWHEEL_TORON_URL", "http://127.0.0.1:9") };
         assert_eq!(
-            cfg.agent_mail.as_ref().and_then(|m| m.name.as_deref()),
-            Some("Xdg"),
-            "XDG wins over legacy (xdg_path={:?}, exists={}, env_xdg={:?})",
-            xdg_path,
-            xdg_path.exists(),
-            std::env::var_os("XDG_CONFIG_HOME"),
+            toron_url(),
+            None,
+            "FLYWHEEL_TORON_URL is not an address source"
         );
-        match prev_home {
-            Some(v) => unsafe { std::env::set_var("HOME", v) },
-            None => unsafe { std::env::remove_var("HOME") },
+        unsafe { std::env::remove_var("FLYWHEEL_TORON_URL") };
+        match prev {
+            Some(v) => unsafe { std::env::set_var("TORON_MCP_URL", v) },
+            None => unsafe { std::env::remove_var("TORON_MCP_URL") },
         }
-        match prev_xdg {
-            Some(v) => unsafe { std::env::set_var("XDG_CONFIG_HOME", v) },
-            None => unsafe { std::env::remove_var("XDG_CONFIG_HOME") },
-        }
-        let _ = std::fs::remove_dir_all(&home);
-        let _ = std::fs::remove_dir_all(&xdg);
     }
 
     #[test]

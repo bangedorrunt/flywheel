@@ -1,6 +1,6 @@
 //! `flywheel backend` subcommand types (split from `main.rs`, bd-qbi8).
 
-use anyhow::{Result, bail};
+use anyhow::Result;
 use clap::Subcommand;
 use serde_json::{Value, json};
 
@@ -18,13 +18,6 @@ pub(crate) enum BackendCmd {
     Status,
     /// Print the versioned rex API schema contract (adopted + candidate methods)
     Schema,
-    /// Persist a backend default to config.toml [backend] (env/flag still override)
-    Default {
-        /// multiplexer | mail
-        kind: String,
-        /// backend name (hc|superlogical|toron)
-        name: String,
-    },
 }
 
 /// The rex contract is OWNED by toron-plane. This command is a view, never a
@@ -89,25 +82,13 @@ pub(crate) fn cmd_backend(cfg: &Config, cmd: &BackendCmd) -> Result<()> {
             let mux_source = if std::env::var_os("FLYWHEEL_BACKEND").is_some_and(|v| !v.is_empty())
             {
                 "env"
-            } else if cfg
-                .backend
-                .as_ref()
-                .map(|b| b.multiplexer.as_str())
-                .is_some_and(|b| b == mux)
-            {
-                "config"
+            } else if toron_core::config::stack::current().plane.is_some() {
+                "stack.toml"
             } else {
                 "default"
             };
             let mail_source = if std::env::var_os("FLYWHEEL_MAIL").is_some_and(|v| !v.is_empty()) {
                 "env"
-            } else if cfg
-                .backend
-                .as_ref()
-                .map(|b| b.mail.as_str())
-                .is_some_and(|b| b == mail)
-            {
-                "config"
             } else {
                 "default"
             };
@@ -128,32 +109,6 @@ pub(crate) fn cmd_backend(cfg: &Config, cmd: &BackendCmd) -> Result<()> {
         }
         BackendCmd::Schema => {
             print_json(&rex_schema_contract());
-        }
-        BackendCmd::Default { kind, name } => {
-            let path = crate::config::config_file();
-            let raw = if path.exists() {
-                std::fs::read_to_string(&path)?
-            } else {
-                String::new()
-            };
-            let mut cfg_w: crate::config::Config = toml::from_str(&raw).unwrap_or_default();
-            let bc = cfg_w.backend.get_or_insert_with(Default::default);
-            match kind.as_str() {
-                "multiplexer" => bc.multiplexer = name.clone(),
-                "mail" => bc.mail = name.clone(),
-                other => bail!("unknown backend kind: {other} (multiplexer|mail)"),
-            }
-            if bc.multiplexer.is_empty() {
-                bc.multiplexer = crate::backend::resolve_backend_name(cfg);
-            }
-            if bc.mail.is_empty() {
-                bc.mail = crate::backend::resolve_mail_name(cfg);
-            }
-            if let Some(parent) = path.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
-            std::fs::write(&path, toml::to_string_pretty(&cfg_w)?)?;
-            println!("default {kind} = {name}");
         }
     }
     Ok(())

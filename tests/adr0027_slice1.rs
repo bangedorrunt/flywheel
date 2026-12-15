@@ -92,7 +92,7 @@ impl Scratch {
         std::fs::create_dir_all(&s.mailbox).unwrap();
         std::fs::write(
             s.cfg.join("config.toml"),
-            "[backend]\nmultiplexer = \"hc\"\nmail = \"toron\"\n\n[agent_mail]\nname = \"adr27-tester\"\n",
+            "[agent_mail]\nname = \"adr27-tester\"\n",
         )
         .unwrap();
         s
@@ -108,6 +108,7 @@ impl Scratch {
                 self.mailbox.to_string_lossy().into_owned(),
             ),
             ("FLYWHEEL_MAIL_NAME".to_string(), "adr27-tester".to_string()),
+            ("FLYWHEEL_BACKEND".to_string(), "hc".to_string()),
         ]
     }
     fn run(&self, bin: &str, args: &[&str]) -> Output {

@@ -42,7 +42,7 @@ const LEDGER: &[(&str, &str, &str)] = &[
     (
         "bypassed-sink-uncovered",
         "KEEP",
-        "remote [mail.toron] url: mailbox leaves the wire cannot corr",
+        "remote toron_url: mailbox leaves the wire cannot corr",
     ),
     (
         "unroutable pin Digest",

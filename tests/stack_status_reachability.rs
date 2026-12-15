@@ -29,7 +29,7 @@ fn stack_check_fails_when_the_toron_address_refuses_connections() {
     let out = Command::new(env!("CARGO_BIN_EXE_flywheel"))
         .args(["stack", "status", "--check"])
         .env("CARGO_INSTALL_ROOT", sandbox.root().join("cargo"))
-        .env("FLYWHEEL_TORON_URL", "http://127.0.0.1:1/never-a-daemon")
+        .env("TORON_MCP_URL", "http://127.0.0.1:1/never-a-daemon")
         .output()
         .expect("run flywheel stack status --check");
 

@@ -142,7 +142,7 @@ fn doctor(sandbox: &TestSandbox, addr: &str, fix: bool) -> std::process::Output 
     let mut cmd = sandbox.command(env!("CARGO_BIN_EXE_flywheel"));
     cmd.env("PATH", sandbox.path_env())
         .env("CARGO_INSTALL_ROOT", sandbox.root().join("cargo"))
-        .env("FLYWHEEL_TORON_URL", format!("http://{addr}"))
+        .env("TORON_MCP_URL", format!("http://{addr}/mcp"))
         .env(
             "FLYWHEEL_SERVE_PORT",
             addr.rsplit(':').next().unwrap_or("8787"),
