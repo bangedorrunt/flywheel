@@ -346,6 +346,14 @@ fn poll_once(
         }
         match backend.wake_prompt(&entry.pane_id, &text) {
             Ok(_) => {
+                crate::wake_measure::ring(
+                    crate::wake_measure::MAIL_WAKE,
+                    project,
+                    &pin,
+                    &row.id,
+                    None,
+                    u64::try_from(row.created_ts_us / 1000).ok(),
+                );
                 high_water.0.insert(pin.clone(), row.created_ts_us);
                 last_try.remove(&pin);
                 changed = true;

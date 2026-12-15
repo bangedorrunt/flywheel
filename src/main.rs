@@ -159,6 +159,7 @@ mod unanswered_triage;
 mod upstream_parity;
 mod verdict;
 mod wake_liveness;
+mod wake_measure;
 mod wake_rung;
 mod work;
 mod work_unit;

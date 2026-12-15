@@ -1657,7 +1657,18 @@ fn deliver_prompt_wake(
     if crate::pane::rex_door_selected(cfg) {
         #[cfg(feature = "backend-superlogical")]
         {
-            return deliver_prompt_wake_rex(cfg, project, pin, urgent, wm);
+            let out = deliver_prompt_wake_rex(cfg, project, pin, urgent, wm);
+            if out.is_ok() {
+                crate::wake_measure::ring(
+                    crate::wake_measure::CREW_PROMPT,
+                    project,
+                    pin,
+                    &format!("wm-{wm:x}"),
+                    None,
+                    None,
+                );
+            }
+            return out;
         }
         #[cfg(not(feature = "backend-superlogical"))]
         {
@@ -1665,7 +1676,18 @@ fn deliver_prompt_wake(
             bail!("rex backend selected but backend-superlogical feature is not enabled");
         }
     }
-    deliver_prompt_wake_hc(cfg, project, pin, urgent, wm)
+    let out = deliver_prompt_wake_hc(cfg, project, pin, urgent, wm);
+    if out.is_ok() {
+        crate::wake_measure::ring(
+            crate::wake_measure::CREW_PROMPT,
+            project,
+            pin,
+            &format!("wm-{wm:x}"),
+            None,
+            None,
+        );
+    }
+    out
 }
 
 /// Where the brief book lives: per project, beside the other state.

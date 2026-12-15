@@ -681,6 +681,14 @@ pub async fn ring_with_route(
     } else {
         typer_line()?;
     }
+    crate::wake_measure::ring(
+        crate::wake_measure::COMMS_DIRECT,
+        project,
+        pin,
+        &format!("wm-{:x}", wm.0),
+        None,
+        None,
+    );
     crate::log(
         project,
         crate::state::EventKind::Send,

@@ -7389,7 +7389,16 @@ impl doorbell_rt::PromptSink for PlanePromptSink {
         // answer the dialog (`wake_prompt`, not the operator's `prompt`).
         backend
             .wake_prompt(&pane, line)
-            .map(|_| ())
+            .map(|_| {
+                crate::wake_measure::ring(
+                    crate::wake_measure::DOORBELL,
+                    &self.project,
+                    pin,
+                    "",
+                    None,
+                    None,
+                );
+            })
             .map_err(|e| wake_send_error(pin, &e))
     }
 

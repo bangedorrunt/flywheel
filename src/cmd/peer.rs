@@ -493,6 +493,14 @@ fn deliver_p2p_wake_hc(
     ) {
         crate::cmd::peer::defer_busy_p2p_wake(directive, pin, &line, &e)?;
     } else {
+        crate::wake_measure::ring(
+            crate::wake_measure::PEER_WAKE,
+            &directive.project,
+            pin,
+            &format!("wm-{wm:x}"),
+            None,
+            None,
+        );
         // brief AmberGorge-1796301091737137: every directly typed ring is
         // journaled in the project log, so `doorbell why` can attribute a
         // ring no doorbell-journal row typed.
@@ -558,6 +566,14 @@ fn deliver_p2p_wake_rex(
     ) {
         defer_busy_p2p_wake(directive, pin, &line, &e)?;
     } else {
+        crate::wake_measure::ring(
+            crate::wake_measure::PEER_WAKE,
+            &directive.project,
+            pin,
+            &format!("wm-{wm:x}"),
+            None,
+            None,
+        );
         // brief AmberGorge-1796301091737137: every directly typed ring is
         // journaled in the project log, so `doorbell why` can attribute a
         // ring no doorbell-journal row typed.

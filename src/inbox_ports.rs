@@ -775,6 +775,21 @@ pub(crate) fn ring_wake(
             inject,
         )
         .map_err(|e| e.to_string())?;
+        let carried = match taken {
+            crate::harness_api::RouteTaken::Api => Some("api"),
+            crate::harness_api::RouteTaken::Inject => Some("inject"),
+            _ => None,
+        };
+        if carried.is_some() {
+            crate::wake_measure::ring(
+                crate::wake_measure::INBOX_HOST,
+                project,
+                pin,
+                &seed,
+                carried,
+                None,
+            );
+        }
         return Ok(match taken {
             crate::harness_api::RouteTaken::Api | crate::harness_api::RouteTaken::Inject => {
                 RingDone::Typed
@@ -802,6 +817,14 @@ pub(crate) fn ring_wake(
         return Ok(RingDone::Deferred(why));
     }
     inject().map_err(|e| e.to_string())?;
+    crate::wake_measure::ring(
+        crate::wake_measure::INBOX_HOST,
+        project,
+        pin,
+        &format!("wm-{wm:x}"),
+        Some("inject"),
+        None,
+    );
     Ok(RingDone::Typed)
 }
 
