@@ -769,12 +769,24 @@ impl Config {
     /// legacy `[agent_mail] url` fallback — the shared url is never a routing
     /// source, ADR-0003 V2/V3). No `[mail.toron]` url anywhere → embedded
     /// in-process toron. (bd-euav: the agentmail backend is deleted; the
-    /// `[mail.agentmail]` section no longer routes anything.)
+    /// `[mail.agentmail]` section no longer routes anything.) The shared
+    /// `stack.toml` `toron_url` wins over `[mail.toron] url`, loudly when
+    /// they disagree.
     pub fn toron_mail_config(&self) -> MailConfig {
         let sec = self.mail.as_ref().and_then(|m| m.toron.as_ref());
         let legacy = self.agent_mail.as_ref();
+        let legacy_url = sec.and_then(|c| c.url.clone()).filter(|s| !s.is_empty());
+        let stack_url = toron_core::config::stack::current().toron_url.clone();
+        if let (Some(legacy), Some(stack)) = (&legacy_url, &stack_url) {
+            toron_core::config::stack::report_shadowed(
+                "flywheel [mail.toron] url",
+                "toron_url",
+                legacy,
+                stack,
+            );
+        }
         MailConfig {
-            url: sec.and_then(|c| c.url.clone()).filter(|s| !s.is_empty()),
+            url: stack_url.or(legacy_url),
             token: sec
                 .and_then(|c| c.token.clone())
                 .filter(|s| !s.is_empty())

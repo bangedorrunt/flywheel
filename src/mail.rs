@@ -294,6 +294,7 @@ pub fn mailbox_roots() -> (PathBuf, PathBuf) {
     }
     let env = toron_core::config::DataRootEnv {
         toron_data_dir,
+        stack_data_root: toron_core::config::stack::current().data_root.clone(),
         xdg_data_home: env_non_empty_os("XDG_DATA_HOME"),
         home: env_non_empty_os("HOME"),
         sandbox: toron_core::config::DataRootEnv::from_ambient().sandbox,
@@ -3144,6 +3145,7 @@ mod tests {
         use toron_core::config::{DataRootEnv, Sandbox, SandboxKind, resolve_data_root};
         let env = DataRootEnv {
             toron_data_dir: Some(PathBuf::from("/env/root")),
+            stack_data_root: None,
             xdg_data_home: None,
             home: Some(PathBuf::from("/home/alice")),
             sandbox: Some(Sandbox {
@@ -3155,6 +3157,7 @@ mod tests {
         assert_eq!(resolve_data_root(&env), PathBuf::from("/env/root"));
         let env = DataRootEnv {
             toron_data_dir: None,
+            stack_data_root: None,
             xdg_data_home: None,
             home: Some(PathBuf::from("/home/alice")),
             sandbox: None,

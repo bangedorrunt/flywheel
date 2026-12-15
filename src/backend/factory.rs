@@ -37,12 +37,30 @@ pub const DEFAULT_BACKEND: &str = "auto";
 pub const DEFAULT_MAIL: &str = "toron";
 
 /// Resolve the active multiplexer backend name from config (precedence:
-/// `FLYWHEEL_BACKEND` env > `[backend] multiplexer` config field > default).
+/// `FLYWHEEL_BACKEND` env > `stack.toml` `plane` > `[backend] multiplexer`
+/// config field > default). A disagreeing `[backend] multiplexer` is named
+/// once on stderr.
 pub fn resolve_backend_name(cfg: &Config) -> String {
-    std::env::var("FLYWHEEL_BACKEND")
+    let legacy = cfg.backend.as_ref().map(|b| b.multiplexer.clone());
+    let stack = toron_core::config::stack::current().plane.clone();
+    if let (Some(legacy), Some(stack)) = (&legacy, &stack) {
+        toron_core::config::stack::report_shadowed(
+            "flywheel [backend] multiplexer",
+            "plane",
+            legacy,
+            stack,
+        );
+    }
+    let env = std::env::var("FLYWHEEL_BACKEND")
         .ok()
-        .filter(|s| !s.is_empty())
-        .or_else(|| cfg.backend.as_ref().map(|b| b.multiplexer.clone()))
+        .filter(|s| !s.is_empty());
+    pick_backend_name(env, stack, legacy)
+}
+
+/// Pure: env > `stack.toml` > flywheel config > default.
+fn pick_backend_name(env: Option<String>, stack: Option<String>, legacy: Option<String>) -> String {
+    env.or(stack)
+        .or(legacy)
         .unwrap_or_else(|| DEFAULT_BACKEND.to_string())
 }
 
@@ -409,5 +427,19 @@ mod spawn_gate_tests {
             }
             other => panic!("a typo must be a typed spawn refusal, got {other:?}"),
         }
+    }
+}
+
+#[cfg(test)]
+mod stack_precedence_tests {
+    use super::pick_backend_name;
+
+    #[test]
+    fn env_then_stack_then_flywheel_config_then_default() {
+        let s = |v: &str| Some(v.to_string());
+        assert_eq!(pick_backend_name(s("hc"), s("rex"), s("auto")), "hc");
+        assert_eq!(pick_backend_name(None, s("rex"), s("hc")), "rex");
+        assert_eq!(pick_backend_name(None, None, s("hc")), "hc");
+        assert_eq!(pick_backend_name(None, None, None), super::DEFAULT_BACKEND);
     }
 }
