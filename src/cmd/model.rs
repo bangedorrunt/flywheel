@@ -59,7 +59,7 @@ pub(crate) enum ModelCmd {
         /// default provider; must be a registered id)
         id: String,
         /// target slot: cheap | standard | premium (TTY without --slot
-        /// prompts; grok is closed-source — it has no slot)
+        /// prompts)
         #[arg(long)]
         slot: Option<String>,
         /// never prompt (non-interactive)
@@ -78,7 +78,7 @@ pub(crate) enum ModelCmd {
         /// concrete model id (provider/model or bare; must be registered)
         #[arg(long)]
         model: Option<String>,
-        /// harness (pi | omp | opencode | grok | ...)
+        /// harness (pi | omp | opencode | ...)
         #[arg(long)]
         harness: Option<String>,
         /// never prompt (non-interactive; missing halves are an error)
@@ -256,11 +256,6 @@ pub(crate) fn cmd_models(cmd: &ModelCmd) -> Result<()> {
                 .ok_or_else(|| anyhow!("unknown model {id:?} — register it first: flywheel model add {id} --provider <p>"))?;
             let entry = reg.models.get(&key).cloned();
             let entry = entry.ok_or_else(|| anyhow!("unknown model {id:?}"))?;
-            if entry.caps.len() == 1 && entry.caps[0] == "grok" {
-                bail!(
-                    "model {key} is grok-only — grok is closed-source with its own proprietary model and cannot serve as a slot default"
-                );
-            }
             let slot_name = match slot.as_deref().map(str::trim) {
                 Some(s) if !s.is_empty() => s.to_string(),
                 _ => {
@@ -333,7 +328,7 @@ pub(crate) fn cmd_models(cmd: &ModelCmd) -> Result<()> {
             }
             if harness_id.is_empty() {
                 harness_id = dialoguer::Input::new()
-                    .with_prompt("default harness (pi | omp | opencode | grok | ...)")
+                    .with_prompt("default harness (pi | omp | opencode | ...)")
                     .interact_text()?;
             }
             let (model_id, harness_id) =

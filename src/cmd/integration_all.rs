@@ -37,7 +37,6 @@ pub(crate) enum Part {
 pub(crate) enum Presence {
     Present,
     Absent,
-    Parked,
 }
 
 /// One harness the installer knows. Registry harnesses use their canonical
@@ -108,19 +107,8 @@ pub(crate) const TARGETS: &[Target] = &[
         mcp: false,
         hooks: false,
     },
-    Target {
-        name: "grok",
-        cli: "grok",
-        config_dir: ".grok",
-        prompts: None,
-        mcp: false,
-        hooks: false,
-    },
 ];
 
-/// Harnesses the installer does not wire. grok is switched off until further
-/// notice (2026-12-15); it stays listed so `status` says so plainly.
-pub(crate) const PARKED: &[&str] = &["grok"];
 #[cfg(test)]
 pub(crate) const NO_INTEGRATION: &[&str] = &[];
 
@@ -156,10 +144,8 @@ fn target(name: &str) -> Option<&'static Target> {
     TARGETS.iter().find(|t| t.name == name)
 }
 
-pub(crate) fn presence(name: &str, cli_on_path: bool, config_dir_exists: bool) -> Presence {
-    if PARKED.contains(&name) {
-        Presence::Parked
-    } else if cli_on_path || config_dir_exists {
+pub(crate) fn presence(cli_on_path: bool, config_dir_exists: bool) -> Presence {
+    if cli_on_path || config_dir_exists {
         Presence::Present
     } else {
         Presence::Absent
@@ -343,7 +329,6 @@ fn state_word(st: InstallStatus) -> &'static str {
 pub(crate) fn render_row(row: &Row, global: bool) -> String {
     match row.presence {
         Presence::Absent => format!("{}: absent (skipped)", row.name),
-        Presence::Parked => format!("{}: parked (skipped)", row.name),
         Presence::Present => {
             let cell = |part: Part| {
                 row.parts
@@ -768,7 +753,7 @@ fn plugin_state(name: &str, env: &Env) -> Option<InstallStatus> {
 
 fn row_for(t: &'static Target, env: &Env) -> Result<Row> {
     let on_path = env.on_path.as_ref().is_some_and(|f| f(t.cli));
-    let presence = presence(t.name, on_path, config_dir(t, env).is_dir());
+    let presence = presence(on_path, config_dir(t, env).is_dir());
     let mut parts = Vec::new();
     if presence == Presence::Present {
         if let Some(st) = plugin_state(t.name, env) {
@@ -972,17 +957,15 @@ mod tests {
                 ".codex",
                 ".omp",
                 ".prime",
-                ".grok",
             ],
         );
     }
 
     #[test]
-    fn presence_follows_cli_or_config_dir_and_parks_grok() {
-        assert_eq!(presence("pi", true, false), Presence::Present);
-        assert_eq!(presence("pi", false, true), Presence::Present);
-        assert_eq!(presence("pi", false, false), Presence::Absent);
-        assert_eq!(presence("grok", true, true), Presence::Parked);
+    fn presence_follows_cli_or_config_dir() {
+        assert_eq!(presence(true, false), Presence::Present);
+        assert_eq!(presence(false, true), Presence::Present);
+        assert_eq!(presence(false, false), Presence::Absent);
     }
 
     #[test]
@@ -1021,12 +1004,11 @@ mod tests {
         for t in TARGETS {
             let in_registry = harness_registry::spec(t.name).is_some();
             assert!(
-                in_registry || matches!(t.name, "omp" | "pa") || PARKED.contains(&t.name),
+                in_registry || matches!(t.name, "omp" | "pa"),
                 "{} is neither registry nor prompt-only",
                 t.name
             );
         }
-        assert!(PARKED.iter().all(|p| TARGETS.iter().any(|t| t.name == *p)));
     }
 
     #[test]
@@ -1066,10 +1048,6 @@ mod tests {
             lines.iter().any(|l| l.starts_with("pi: absent")),
             "{lines:?}"
         );
-        assert!(
-            lines.iter().any(|l| l.starts_with("grok: parked")),
-            "{lines:?}"
-        );
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -1106,10 +1084,6 @@ mod tests {
         assert!(
             !root.join(".claude.json").exists(),
             "claude stays per-seat --plugin-dir"
-        );
-        assert!(
-            !root.join(".grok/hooks").exists() && !root.join(".grok/config.toml").exists(),
-            "grok is parked"
         );
 
         let before = snapshot(&root);

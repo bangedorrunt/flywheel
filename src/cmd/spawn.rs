@@ -453,8 +453,7 @@ pub(crate) fn cmd_add_rex(
                     ),
                 )));
             }
-            let harness_session = fresh_session_id(&kind)
-                .or_else(|| crate::captain_directory::capture_harness_session(&kind));
+            let harness_session = fresh_session_id(&kind);
             let setup = crate::seat_setup::derive(&crate::seat_setup::SeatInputs {
                 project_slug: project.to_string(),
                 pin: mail_identity.as_deref().unwrap_or(&name).to_string(),
@@ -827,8 +826,7 @@ pub(crate) fn cmd_add(cfg: &Config, project: &str, opts: AddOpts) -> Result<()> 
                     ),
                 )));
             }
-            let harness_session = fresh_session_id(&kind)
-                .or_else(|| crate::captain_directory::capture_harness_session(&kind));
+            let harness_session = fresh_session_id(&kind);
             let setup = crate::seat_setup::derive(&crate::seat_setup::SeatInputs {
                 project_slug: project.to_string(),
                 pin: mail_identity.as_deref().unwrap_or(&name).to_string(),
@@ -3255,8 +3253,7 @@ projects available: {}",
                     ),
                 )));
             }
-            let harness_session = fresh_session_id(&kind)
-                .or_else(|| crate::captain_directory::capture_harness_session(&kind));
+            let harness_session = fresh_session_id(&kind);
             let setup = crate::seat_setup::derive(&crate::seat_setup::SeatInputs {
                 project_slug: project.to_string(),
                 pin: mail_identity.as_deref().unwrap_or(&name).to_string(),
@@ -4261,8 +4258,7 @@ pub(crate) fn cmd_spawn_rex(
                     ),
                 )));
             }
-            let harness_session = fresh_session_id(&kind)
-                .or_else(|| crate::captain_directory::capture_harness_session(&kind));
+            let harness_session = fresh_session_id(&kind);
             let setup = crate::seat_setup::derive(&crate::seat_setup::SeatInputs {
                 project_slug: project.to_string(),
                 pin: mail_identity.as_deref().unwrap_or(&name).to_string(),

@@ -15,7 +15,7 @@ use std::collections::HashSet;
 
 /// Harnesses hc can inject. A pin hc cannot inject has no hc terminal by
 /// design, so a missing pane is never evidence against it.
-pub const HC_INJECTABLE: [&str; 3] = ["opencode", "pi", "grok"];
+pub const HC_INJECTABLE: [&str; 2] = ["opencode", "pi"];
 
 /// May this pane binding be cleared? True only on positive evidence: the
 /// active backend is hc, the harness is one hc injects, the binding
@@ -110,7 +110,7 @@ mod tests {
             "w1:p1",
             Some(&none_live)
         ));
-        for kind in ["opencode", "pi", "grok"] {
+        for kind in HC_INJECTABLE {
             assert!(
                 pane_binding_may_clear(kind, "hc", "w1:p1", Some(&none_live)),
                 "{kind} is hc injectable"

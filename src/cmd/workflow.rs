@@ -208,7 +208,7 @@ pub(crate) enum WorkflowCmd {
         /// composed role spawns on KIND (e.g. `opencode`). Removes the need to
         /// mutate `~/.config/flywheel/profiles.toml` for a one-off run.
         /// Validated against the hc kind registry + `[harness.*]` recipes;
-        /// `oc`/`gk` normalize to `opencode`/`grok`.
+        /// `oc` normalizes to `opencode`.
         #[arg(long, value_name = "KIND")]
         harness: Option<String>,
         /// bd-enov (F7/F8): wall-clock budget for the composed run in seconds.

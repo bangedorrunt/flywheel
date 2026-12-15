@@ -31,7 +31,7 @@ pub(crate) enum SlotCmd {
         /// slot name: cheap | standard | premium (never "default" — that is
         /// the compiled-in squad)
         name: String,
-        /// harness / program (opencode | pi | omp | grok | ...)
+        /// harness / program (opencode | pi | omp | ...)
         #[arg(long)]
         harness: Option<String>,
         /// concrete model id (provider/model or bare; NOT @alias)

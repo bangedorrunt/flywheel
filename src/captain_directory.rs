@@ -187,20 +187,6 @@ pub fn project_directory(sessions: Vec<Session>) -> (BTreeMap<(String, String), 
     (map, truncated)
 }
 
-/// ADR-0019 D6: capture the harness session id from the environment at
-/// register time. Today only grok exposes one (`GROK_SESSION_ID`). An
-/// absent or blank value is `None` — do not invent continuity.
-pub fn capture_harness_session(harness: &str) -> Option<String> {
-    let key = match harness {
-        "grok" => "GROK_SESSION_ID",
-        _ => return None,
-    };
-    std::env::var(key)
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-}
-
 /// D6 session key.
 pub fn session_key(
     location_hosted: bool,
@@ -693,25 +679,6 @@ mod tests {
         assert_eq!(map.len(), 100);
         let first = map.keys().next().expect("first");
         assert_eq!(first.0, "Pin000");
-    }
-
-    /// D6: grok session id is captured from GROK_SESSION_ID at register.
-    /// Mutant: returning Some for a non-grok harness invents continuity.
-    /// One test owns the env mutation so parallel cargo workers cannot race.
-    #[test]
-    fn capture_harness_session_reads_grok_env() {
-        let _env = crate::config::lock_env();
-        let prev = std::env::var("GROK_SESSION_ID").ok();
-        unsafe { std::env::set_var("GROK_SESSION_ID", "sess-abc") };
-        assert_eq!(capture_harness_session("grok").as_deref(), Some("sess-abc"));
-        assert_eq!(capture_harness_session("pi"), None);
-        assert_eq!(capture_harness_session("opencode"), None);
-        unsafe { std::env::set_var("GROK_SESSION_ID", "  ") };
-        assert_eq!(capture_harness_session("grok"), None);
-        match prev {
-            Some(v) => unsafe { std::env::set_var("GROK_SESSION_ID", v) },
-            None => unsafe { std::env::remove_var("GROK_SESSION_ID") },
-        }
     }
 
     #[test]

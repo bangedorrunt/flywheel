@@ -93,16 +93,6 @@ pub(crate) enum CaptainCmd {
         #[arg(long)]
         json: bool,
     },
-    /// one mikasa-side pull-fresh tick (ADR-0019 D2 amendment 2026-11-01):
-    /// read `toron mail inbox` as the hosted pin so the durable cursor
-    /// advances. Does not install or load any launchd unit.
-    #[command(name = "pull-fresh-tick")]
-    PullFreshTick {
-        project: String,
-        /// hosted captain pin whose inbox cursor must advance
-        #[arg(long = "as")]
-        as_agent: String,
-    },
 }
 
 pub(crate) fn cmd_captain(cfg: &Config, cmd: &CaptainCmd) -> Result<()> {
@@ -154,7 +144,6 @@ pub(crate) fn cmd_captain(cfg: &Config, cmd: &CaptainCmd) -> Result<()> {
             as_agent.as_deref(),
         ),
         CaptainCmd::Directory { project, json } => cmd_captain_directory(cfg, project, *json),
-        CaptainCmd::PullFreshTick { project, as_agent } => cmd_pull_fresh_tick(project, as_agent),
     }
 }
 
@@ -1155,24 +1144,6 @@ fn assemble_directory(
         })
         .collect();
     (sessions, truncated, address)
-}
-
-/// ADR-0019 D2 amendment: one mikasa-side pull-fresh tick.
-fn cmd_pull_fresh_tick(project: &str, pin: &str) -> Result<()> {
-    crate::check_project_spelling(project, "captain pull-fresh-tick")?;
-    if pin.trim().is_empty() {
-        anyhow::bail!("captain pull-fresh-tick: --as <pin> is required");
-    }
-    let code = crate::pull_fresh_poller::run_tick(project, pin, |bin, argv| {
-        let status = std::process::Command::new(bin).args(argv).status()?;
-        Ok(status.code().unwrap_or(1))
-    })
-    .map_err(|e| anyhow::anyhow!("captain pull-fresh-tick: failed to run toron: {e}"))?;
-    if code != 0 {
-        anyhow::bail!("captain pull-fresh-tick: toron exited {code}");
-    }
-    println!("pull-fresh-tick ok project={project} pin={pin}");
-    Ok(())
 }
 
 /// ADR-0019 D2/D4 read-only directory.

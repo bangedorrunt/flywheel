@@ -39,7 +39,7 @@ use crate::models;
 /// (`program` / `model`); the remaining fields are flywheel-catalog-only.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Profile {
-    /// The agent program / harness: `oc | pi | grok | hermes | prime-agent | ...`
+    /// The agent program / harness: `oc | pi | hermes | prime-agent | ...`
     /// Maps to `AgentProfile.program` on the bus.
     #[serde(default)]
     pub harness: String,

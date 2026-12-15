@@ -306,7 +306,7 @@ pub(crate) enum CoalitionCmd {
         /// the captain's pre-split, non-overlapping scope
         #[arg(long)]
         scope: String,
-        /// per-dispatch harness override (pi|omp|opencode|grok)
+        /// per-dispatch harness override (pi|omp|opencode)
         #[arg(long)]
         harness: Option<String>,
         /// toron project slug (default: toron)

@@ -143,7 +143,6 @@ impl SeatLaunch {
 /// `None` for harnesses without session ids. Same mint spawn uses.
 pub(crate) fn mint_session(harness: &str) -> Option<String> {
     crate::cmd::spawn::fresh_session_id(harness)
-        .or_else(|| crate::captain_directory::capture_harness_session(harness))
 }
 
 /// Inputs for [`setup_for_spawn_plan`]: the profile plan plus the seat

@@ -424,24 +424,9 @@ pub fn build_argv_roles_phase(
     Ok((argv, degraded))
 }
 
-/// Where the phase-registry args belong in an argv (bd-vbrj).
-///
-/// "Before the trailing prompt positional" is only a position when the LAST
-/// element IS the prompt. It is not, for grok: that arm returns early with the
-/// prompt embedded in `--single=<prompt>`, so the last element is
-/// `--output-format`'s VALUE. Splicing at `len - 1` there lands between the flag
-/// and its value, and grok reads the phase flag as the output format.
-///
-/// So the rule is conditional on the shape, not assumed: before the prompt when
-/// the prompt is the trailing positional, otherwise append — correct for grok,
-/// where flags may follow `--single=`. The `saturating_sub` this replaces made
-/// the wrong answer look safe; it clamped instead of revealing that the assumed
-/// shape was wrong.
-///
-/// Pure, so both shapes are testable without a grok arm in the phase registry.
-/// Today the bug is latent ONLY because `phase_launch_args` returns empty for
-/// grok — an invariant held by another table's contents rather than by this
-/// code.
+/// Where the phase-registry args belong in an argv (bd-vbrj): before the
+/// prompt when the prompt is the trailing positional, otherwise append, so a
+/// flag never lands between another flag and its value.
 fn phase_argv_insert_at(argv: &[String], prompt: &str) -> usize {
     match argv.last() {
         Some(last) if last == prompt => argv.len() - 1,

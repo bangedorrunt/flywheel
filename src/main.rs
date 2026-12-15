@@ -4,7 +4,7 @@
 // governed-by: ADR-0027
 //! flywheel — multi-agent swarm orchestrator on the hc backend.
 //!
-//! NTM-parity daily loop for opencode/pi/grok: spawn swarms, dispatch work,
+//! NTM-parity daily loop for opencode/pi: spawn swarms, dispatch work,
 //! monitor states, checkpoint progress. All tracker state lives in br/bv;
 //! all coordination lives in agent-mail; hc is the backend.
 //!
@@ -114,7 +114,6 @@ mod private_fs;
 mod profile;
 mod project_state;
 mod proof_train;
-mod pull_fresh_poller;
 mod recipient_guard;
 mod redact;
 mod request_receipts;
@@ -1244,7 +1243,7 @@ enum Commands {
         project: String,
         /// prompt text (or --stage for the daily-driver stages)
         msg: Option<String>,
-        /// target agents: comma-separated shorts (oc,pi,gk), full names, raw pane ids (w6:p2), raw agent kinds (grok), or "all"
+        /// target agents: comma-separated shorts (oc,pi), full names, raw pane ids (w6:p2), raw agent kinds (omp), or "all"
         /// (bare shorts reach the whole crew of a kind — oc hits oc,oc2,oc3;
         /// a full name like flywheel-flywheel-oc or a numbered short like oc2
         /// matches EXACTLY one agent)
@@ -2439,7 +2438,7 @@ enum Commands {
         /// model override (defaults to the profile's model)
         #[arg(long)]
         model: Option<String>,
-        /// per-step harness override (bd-42fs step 5): pi|omp|opencode|grok
+        /// per-step harness override (bd-42fs step 5): pi|omp|opencode
         /// — overrides the profile's harness for THIS step only
         #[arg(long)]
         harness: Option<String>,
@@ -7529,7 +7528,7 @@ mod spawn_boot_reliability_tests {
 /// TUI owns the foreground (works for any kind, non-agent panes too), not as
 /// a positional MESSAGES launch arg.
 ///
-/// Lifecycle-authority kinds — pi/omp/kimi/opencode/kilo/mastracode (+grok) —
+/// Lifecycle-authority kinds — pi/omp/kimi/opencode/kilo/mastracode —
 /// only accept a prompt once their TUI owns the foreground; hc 0.1.16 has no
 /// integration surface, so the foreground/readiness check plus this prime is
 /// what removes the detection-class race (bd-bug-omp-hc-wedge, H5
@@ -7716,15 +7715,7 @@ fn prime_line_via_send_text(c: &mut Client, pane_id: &str, line: &str) -> bool {
 /// from hook events, so a missing integration degrades lifecycle-state
 /// reporting. Warn-only by H3 decision; the env + prime machinery works
 /// regardless.
-const LIFECYCLE_AUTHORITY_KINDS: &[&str] = &[
-    "pi",
-    "omp",
-    "kimi",
-    "opencode",
-    "kilo",
-    "mastracode",
-    "grok",
-];
+const LIFECYCLE_AUTHORITY_KINDS: &[&str] = &["pi", "omp", "kimi", "opencode", "kilo", "mastracode"];
 
 /// H3 (bd-harness-integration-preflight): before a kind's first agent
 /// launches, make sure its hc integration exists and is current.

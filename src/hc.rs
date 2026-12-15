@@ -362,7 +362,6 @@ pub const INTEGRATION_KINDS: &[&str] = &[
     "cursor",
     "mastracode",
     "antigravity-cli",
-    "grok",
 ];
 
 /// Map a flywheel kind to its historical integration target name. `None`
@@ -888,7 +887,7 @@ pub fn worktree_list(_c: &Client, _workspace_id: Option<&str>) -> Result<Vec<Wor
 
 /// One foreground process in a pane (from `terminal.get` `foreground`).
 ///
-/// The agent process (opencode/pi/grok/omp) appears here with `pid ==
+/// The agent process (opencode/pi/omp) appears here with `pid ==
 /// foreground_process_group_id` while it runs; when the process dies the pane
 /// falls back to the shell prompt and the agent binary disappears from the
 /// list. This is the ground-truth liveness signal `flywheel recover` probes
@@ -968,7 +967,6 @@ pub fn kind_process_names(kind: &str) -> &'static [&'static str] {
     match kind {
         "opencode" => &["opencode"],
         "pi" => &["pi"],
-        "grok" => &["grok", "grok-build"],
         _ => &[],
     }
 }
@@ -1482,7 +1480,7 @@ mod process_liveness_tests {
     /// exact process shape (and its original comment) it was pinned on.
     #[test]
     fn pane_agent_alive_rows() {
-        let cases: [(&str, &str, PaneProcessInfo, Option<bool>); 9] = [
+        let cases: [(&str, &str, PaneProcessInfo, Option<bool>); 8] = [
             (
                 "live_opencode_classified_alive",
                 "opencode",
@@ -1528,12 +1526,6 @@ mod process_liveness_tests {
                 Some(false),
             ),
             (
-                "kind_alias_matches",
-                "grok",
-                info(Some(300), Some(50), vec![proc("grok-build", 300)]),
-                Some(true),
-            ),
-            (
                 "live_opencode_npm_exe_suffix_classified_alive",
                 "opencode",
                 info(
@@ -1564,10 +1556,8 @@ mod process_liveness_tests {
     }
 
     #[test]
-    fn kind_names_mapping_has_all_four() {
+    fn kind_names_mapping_names_each_binary() {
         assert!(kind_process_names("opencode").contains(&"opencode"));
-        assert!(kind_process_names("pi").contains(&"pi"));
-        assert!(kind_process_names("grok").contains(&"grok"));
         assert!(kind_process_names("pi").contains(&"pi"));
     }
 }

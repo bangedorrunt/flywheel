@@ -248,7 +248,7 @@ pub fn capable(kind: &str) -> bool {
 }
 
 /// The canonical row for a kind word. Aliases follow
-/// `pane_write::Harness::from_kind`: `oc`/`opencode`, `gk`/`grok`, `pi`,
+/// `pane_write::Harness::from_kind`: `oc`/`opencode`, `pi`,
 /// `omp`, `claude`/`claude-code`/`cc`, `codex`/`cx`, `fake`. A kind nobody
 /// mapped has no row.
 pub fn row(kind: &str) -> Option<HarnessCaps> {

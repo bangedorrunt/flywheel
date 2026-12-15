@@ -1970,93 +1970,6 @@ mod tests {
         );
     }
 
-    /// bd-ziy9: the dynamic-default rung, and the three properties that make it
-    /// safe rather than merely convenient.
-    ///
-    /// 1. It RESOLVES a bare-harness profile on an OPEN-tier harness that the
-    ///    declared rungs cannot serve. Before the rung, `scout` failed on 5 of 9.
-    /// 2. It REFUSES a CLOSED-tier harness, because a frontier CLI is documented
-    ///    as "Never asked for one". This is the half a naive fix would delete.
-    /// 3. It is DETERMINISTIC, because the spawn ledger records the resolved route
-    ///    and a route that moves between runs makes the ledger unreadable.
-    #[test]
-    #[ignore = "needs an open-tier harness that the cheap models cannot serve; fx was the only one and is switched off until further notice (2026-12-15)"]
-    fn the_dynamic_default_resolves_open_tier_refuses_closed_tier_and_is_deterministic() {
-        let _g = with_config_dir();
-        let reg = ModelRegistry::load_routing().expect("routing");
-
-        let open = reg
-            .resolve_profile_route_full("fx", "@cheap", &[])
-            .expect("an open-tier harness must resolve via the dynamic default");
-        assert_eq!(
-            open.2, "dynamic_default",
-            "the rung must NAME itself so the ledger records which hop fired: {open:?}"
-        );
-        assert!(
-            reg.caps_permit(&open.1, "fx"),
-            "the pick must be a model that can actually run here, not a hopeful one: {open:?}"
-        );
-
-        let refused = reg.resolve_profile_route_full("codex", "@cheap", &[]);
-        assert!(
-            refused.is_err(),
-            "a Closed-tier harness must never be given a foreign model, got {refused:?}"
-        );
-        let msg = format!("{:#}", refused.expect_err("must fail"));
-        assert!(
-            msg.contains("codex") && msg.contains("no routable model"),
-            "the refusal must name the harness and the reason: {msg}"
-        );
-
-        let a = reg
-            .resolve_profile_route_full("fx", "@cheap", &[])
-            .expect("route");
-        let b = reg
-            .resolve_profile_route_full("fx", "@cheap", &[])
-            .expect("route");
-        assert_eq!(a, b, "the dynamic default must be stable across calls");
-
-        for (harness, model) in [
-            ("fx", &open.1),
-            (
-                "fx",
-                &reg.resolve_profile_route_full("fx", "@cheap", &[])
-                    .expect("fx routes")
-                    .1,
-            ),
-        ] {
-            let flag = reg.resolve_strict(model, harness).unwrap_or_else(|e| {
-                panic!(
-                    "the dynamic pick {model:?} must survive strict resolution on {harness}: {e}"
-                )
-            });
-            assert!(
-                !flag.is_empty(),
-                "strict resolution of a real pick must yield a flag, not an empty string"
-            );
-        }
-        for h in ["opencode", "pi", "fx"] {
-            let plan = crate::profile_launch_plan(
-                h,
-                &crate::profile::Profile {
-                    harness: String::new(),
-                    model: "@cheap".into(),
-                    effort: "low".into(),
-                    provider: String::new(),
-                    model_fallback: Vec::new(),
-                    ..Default::default()
-                },
-                None,
-            )
-            .unwrap_or_else(|e| panic!("the scout profile must build a launch plan on {h}: {e}"));
-            assert!(
-                !plan.model.is_empty(),
-                "{h}: a plan with no model would launch model-less, which is not what the \
-                 dynamic default decided"
-            );
-        }
-    }
-
     /// bd-47fu: a profile with a CONCRETE model and no harness now lands on the
     /// default harness instead of bailing. This test used to assert the OPPOSITE —
     /// it pinned "no default harness, deliberately" — and the operator has now made
@@ -2152,37 +2065,6 @@ mod tests {
             "with the model fallback blocked and no harness swap, the implied slot is next: {step2}"
         );
         assert_eq!(h2, "pi", "no swap: the harness stays");
-    }
-
-    /// The rung must never COST the operator a choice by silently preferring a
-    /// family the tier never asked for. `@cheap`'s intent is the `opencode`
-    /// family, so when an `opencode/`-family model can run on the harness it must
-    /// win over the alphabetically-first portable id.
-    #[test]
-    #[ignore = "needs an open-tier harness that the cheap models cannot serve; fx was the only one and is switched off until further notice (2026-12-15)"]
-    fn the_dynamic_default_preserves_the_tiers_own_provider_family() {
-        let _g = with_config_dir();
-        let reg = ModelRegistry::load_routing().expect("routing");
-        let (_, model, step) = reg
-            .resolve_profile_route_full("fx", "@cheap", &[])
-            .expect("route");
-        assert_eq!(step, "dynamic_default");
-        let wanted = reg
-            .slots
-            .get("cheap")
-            .map(|s| reg.family_of(&s.model))
-            .expect("the cheap slot is compiled in");
-        let family_available = reg
-            .models
-            .keys()
-            .any(|id| reg.caps_permit(id, "fx") && reg.family_of(id) == wanted);
-        if family_available {
-            assert_eq!(
-                reg.family_of(&model),
-                wanted,
-                "a portable model of the tier's own family exists, so the pick must be it"
-            );
-        }
     }
 
     /// The `caps_permit` helper treats a MISSING registry entry as NOT routable,

@@ -38,7 +38,7 @@ pub(crate) enum ProfileCmd {
     Create {
         /// profile name
         name: String,
-        /// harness / program (pi | oc | grok | hermes | prime-agent | ...)
+        /// harness / program (pi | oc | hermes | prime-agent | ...)
         #[arg(long)]
         harness: Option<String>,
         /// model id (e.g. claude-sonnet-4)
