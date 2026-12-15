@@ -1137,38 +1137,20 @@ pub fn save_agent_names(dir: &std::path::Path, entries: &[SpawnEntry]) -> Result
     Ok(())
 }
 
-/// Publish the mirror's pinned identities into the shared `agent_bindings`
-/// table. The project-local JSON remains the crash-recovery mirror; toron-core
-/// reads the shared table, never flywheel's state home.
+/// Publish the seats' pinned identities to toron serve, which keeps the
+/// `agent_bindings` table toron reads to map panes to agents.
 ///
-/// Best-effort by contract: a missing/old store must not block a spawn. The
-/// caller reports the error and the JSON mirror still exists.
+/// Best-effort by contract: a refusal or a stopped serve must not block a
+/// spawn. The caller reports the error.
 pub fn publish_agent_bindings(project: &str, entries: &[SpawnEntry]) -> anyhow::Result<()> {
-    if tokio::runtime::Handle::try_current().is_ok() {
-        anyhow::bail!("agent-binding publish needs a synchronous command context");
-    }
-    let (_, db_path) = crate::mail::mailbox_roots();
-    let db = db_path
-        .to_str()
-        .ok_or_else(|| anyhow::anyhow!("shared index path is not UTF-8"))?
-        .to_string();
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?;
-    runtime.block_on(async move {
-        let pool = toron_core::index::schema::connect(&db).await?;
-        toron_core::index::schema::migrate(&pool).await?;
-        let now_us =
-            toron_core::index::writer::Clock::now_us(&toron_core::index::writer::SystemClock);
-        for entry in entries {
-            let Some(pin) = entry
+    let bindings: Vec<_> = entries
+        .iter()
+        .filter_map(|entry| {
+            let pin = entry
                 .mail_identity
                 .as_deref()
                 .map(str::trim)
-                .filter(|p| !p.is_empty())
-            else {
-                continue;
-            };
+                .filter(|p| !p.is_empty())?;
             let mut binding = toron_core::mailbox::agent_bindings::AgentBinding::pane(
                 project,
                 pin,
@@ -1188,10 +1170,18 @@ pub fn publish_agent_bindings(project: &str, entries: &[SpawnEntry]) -> anyhow::
             } else {
                 "pane".to_string()
             };
-            toron_core::mailbox::agent_bindings::upsert(&pool, project, &binding, now_us).await?;
-        }
-        Ok::<(), anyhow::Error>(())
-    })
+            Some(binding)
+        })
+        .collect();
+    if bindings.is_empty() {
+        return Ok(());
+    }
+    crate::toron_http::admin(&serde_json::json!({
+        "verb": "bind_agents",
+        "project": project,
+        "bindings": bindings,
+    }))
+    .map(|_| ())
 }
 
 /// Read the project-local pane→name mapping (missing/corrupt → empty).

@@ -25,9 +25,9 @@ use crate::backend::MultiplexerBackend;
 use crate::config::{self, Config};
 use crate::hc::{AgentStatus, Client};
 use crate::inbox_host::{Bind, Observation, Ports, Seen};
+use crate::toron_inbox::{InboxPort, RemoteInbox};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
-use toron_core::inbox::InboxStore;
 use toron_core::inbox_program::DeafCause;
 use toron_core::wake::{PaneState, Urgency};
 use toron_plane::backend::types::{TOKEN_NPUB, TOKEN_PIN};
@@ -39,11 +39,10 @@ pub struct FlywheelPorts {
     cfg: Config,
     project: String,
     workspace: String,
-    store: Option<InboxStore>,
+    store: Option<RemoteInbox>,
     npubs: BTreeMap<String, String>,
     plane_was_down: bool,
     facts_seen: BTreeSet<String>,
-    warned_store: bool,
     /// Unread urgency from the last `observe`, keyed by npub. `ring` reads it.
     urgencies: BTreeMap<String, Urgency>,
     /// The reader cursor read by the same `observe` that judged unread mail;
@@ -247,7 +246,6 @@ impl FlywheelPorts {
             npubs: BTreeMap::new(),
             plane_was_down: false,
             facts_seen: BTreeSet::new(),
-            warned_store: false,
             urgencies: BTreeMap::new(),
             cursors: BTreeMap::new(),
             baselines: BTreeMap::new(),
@@ -321,19 +319,12 @@ impl FlywheelPorts {
         }
     }
 
-    pub(crate) fn store(&mut self) -> Option<&InboxStore> {
-        if self.store.is_none() {
-            match crate::comms_send::store() {
-                Ok(s) => self.store = Some(s),
-                Err(e) => {
-                    if !self.warned_store {
-                        self.warned_store = true;
-                        eprintln!("flywheel inbox: no in-process comms store ({e:#}); not ringing");
-                    }
-                }
-            }
-        }
-        self.store.as_ref()
+    pub(crate) fn store(&mut self) -> Option<&RemoteInbox> {
+        let project = self.project.clone();
+        Some(
+            self.store
+                .get_or_insert_with(|| crate::comms_send::store(&project)),
+        )
     }
 
     pub(crate) fn npub_of(&mut self, pin: &str) -> Option<String> {
@@ -627,9 +618,9 @@ impl FlywheelPorts {
 /// there never sees an ack, so the host would ring an agent that had already
 /// read (found by the live fixture; pinned by
 /// `the_cursor_the_host_reads_is_the_one_toron_next_commits`).
-pub(crate) async fn head_and_cursor(store: &InboxStore, npub: &str) -> (u64, u64) {
+pub(crate) async fn head_and_cursor(store: &impl InboxPort, npub: &str) -> (u64, u64) {
     let head = store.head(npub).await.unwrap_or(0);
-    let cursor = store.cursor(npub, npub).await.unwrap_or(0);
+    let cursor = store.cursor(npub).await.unwrap_or(0);
     (head, cursor)
 }
 
@@ -649,7 +640,7 @@ pub(crate) fn effective_cursor(store_cursor: u64, head: u64, baseline: Option<u6
 /// counts. Nothing unread (`head <= cursor`) is no read. A failed read is
 /// normal: a missing read must not invent an urgent wake.
 pub(crate) async fn urgency_of_unread(
-    store: &InboxStore,
+    store: &impl InboxPort,
     npub: &str,
     head: u64,
     cursor: u64,

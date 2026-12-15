@@ -158,6 +158,7 @@ mod test_source;
 mod timer_watch;
 mod toron_argv;
 mod toron_http;
+mod toron_inbox;
 mod unanswered_triage;
 mod upstream_parity;
 mod verdict;
@@ -10725,13 +10726,7 @@ fn record_spawn_comms_facts(project: &str, pin: &str, npub: &str) {
     } else {
         toron_core::authority::Role::Crew
     };
-    let store = match comms_send::store() {
-        Ok(store) => store.with_operator(inbox_ports::system_producer(project)),
-        Err(e) => {
-            eprintln!("flywheel: comms spawn facts skipped for {pin}: {e:#}");
-            return;
-        }
-    };
+    let store = comms_send::store(project);
     match mail::block_on(spawn_facts::append_spawn_facts(
         &store, project, topology, npub, role,
     )) {

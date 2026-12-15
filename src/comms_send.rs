@@ -38,7 +38,6 @@ use anyhow::{Result, anyhow};
 use serde::Serialize;
 use serde_json::{Value, json};
 use toron_core::contracts::task_v1::TaskV1;
-use toron_core::inbox::InboxStore;
 #[cfg(any(test, feature = "backend-superlogical"))]
 use toron_plane::backend::AgentInfo;
 
@@ -214,22 +213,10 @@ pub fn ring_with_route(
     Ok(wm)
 }
 
-/// The comms inbox log in toron's index. toron serve owns the schema; this
-/// handle reads the log and appends to it (moving those appends behind toron
-/// serve is the wake work's next step).
-pub fn store() -> Result<InboxStore> {
-    #[cfg(test)]
-    let pool = crate::mail::mailbox()
-        .index_pool()
-        .cloned()
-        .ok_or_else(|| anyhow!("comms inbox needs the index pool"))?;
-    #[cfg(not(test))]
-    let pool = {
-        let (_, index) = crate::mail::mailbox_roots();
-        let index = index.display().to_string();
-        crate::mail::block_on(toron_core::index::schema::connect(&index))?
-    };
-    Ok(InboxStore::new(pool))
+/// `project`'s comms inbox, through toron serve: flywheel never opens
+/// toron's store.
+pub fn store(project: &str) -> crate::toron_inbox::RemoteInbox {
+    crate::toron_inbox::RemoteInbox::for_project(project)
 }
 
 /// The sender pin: `--as`, else `AGENT_NAME`. The same two rungs as the guard.
@@ -657,6 +644,7 @@ pub fn loop_send(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use toron_core::inbox::InboxStore;
 
     const A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     const B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
@@ -1009,6 +997,7 @@ mod tests {
 mod wake_only_tests {
     use super::*;
     use toron_core::comms_task::append_task;
+    use toron_core::inbox::InboxStore;
 
     const A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     const B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";

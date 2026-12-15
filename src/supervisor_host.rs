@@ -2319,9 +2319,7 @@ fn now_ms() -> u64 {
 /// the other side of that gate.
 fn claim_for_host(core: &mut Core, project: &str, lead_ctx: &str, me: &str) -> Result<HostClaim> {
     let forced = std::env::var("FLYWHEEL_SUPERVISOR_EPOCH").ok();
-    let opened = crate::comms_send::store()
-        .ok()
-        .map(|store| store.with_operator(crate::inbox_ports::system_producer(project)));
+    let opened = Some(crate::comms_send::store(project));
     claim_with(core, project, lead_ctx, me, forced.as_deref(), opened)
 }
 
@@ -2345,13 +2343,13 @@ pub(crate) struct HostClaim {
 ///
 /// `lead_ctx` is [`crate::lead_claim::lead_context`]: the root claims the
 /// project's lead, a nested lead claims `project/<sub>` and never the root's.
-pub(crate) fn claim_with(
+pub(crate) fn claim_with<S: crate::toron_inbox::InboxPort>(
     core: &mut Core,
     project: &str,
     lead_ctx: &str,
     me: &str,
     forced: Option<&str>,
-    opened: Option<toron_core::inbox::InboxStore>,
+    opened: Option<S>,
 ) -> Result<HostClaim> {
     let readable = match &opened {
         Some(store) => crate::mail::block_on(store.lead_of(lead_ctx)).is_ok(),
@@ -3963,7 +3961,15 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let me = "supervise-proj-4244";
         let mut c = Core::open(CtxPaths::new(d.path(), "proj"), me, Tier::Lead, None).unwrap();
-        let claim = claim_with(&mut c, "proj", "proj", me, None, None).unwrap();
+        let claim = claim_with(
+            &mut c,
+            "proj",
+            "proj",
+            me,
+            None,
+            None::<toron_core::inbox::InboxStore>,
+        )
+        .unwrap();
         assert_eq!(claim.lead, None);
         let e = claim.epoch;
         assert!(

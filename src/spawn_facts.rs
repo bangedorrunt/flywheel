@@ -12,7 +12,9 @@ use toron_core::contracts::context_v1::ContextV1;
 use toron_core::contracts::role_v1::RoleV1;
 use toron_core::delivery::Reject;
 use toron_core::envelope::{ContextId, MsgId};
-use toron_core::inbox::{InboxError, InboxStore};
+use toron_core::inbox::InboxError;
+
+use crate::toron_inbox::InboxPort;
 use toron_core::topology::Topology;
 
 /// Next role `gen`, or nothing when this spawn must not write a role fact.
@@ -47,7 +49,7 @@ pub fn plan_context_gen(existing: Option<u32>) -> Option<u32> {
 /// current. The store must be [`InboxStore::with_operator`] of
 /// [`crate::inbox_ports::system_producer`], and `from` is that producer.
 pub async fn append_spawn_facts(
-    store: &InboxStore,
+    store: &impl InboxPort,
     project: &str,
     topology: Topology,
     npub: &str,

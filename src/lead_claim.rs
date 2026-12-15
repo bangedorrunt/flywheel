@@ -12,7 +12,9 @@
 
 use toron_core::delivery::Reject;
 use toron_core::envelope::{Class, ContextId, ContractId, ENVELOPE_V, Envelope, MsgId, Recipient};
-use toron_core::inbox::{InboxError, InboxStore};
+use toron_core::inbox::InboxError;
+
+use crate::toron_inbox::InboxPort;
 
 use crate::supervisor_program::RejectCause;
 
@@ -183,7 +185,7 @@ fn lead_envelope(
 /// envelope epoch comes from `claim_epoch` and is not `sup_epoch`.
 #[cfg_attr(not(test), allow(dead_code))]
 pub async fn append_lead_at(
-    store: &InboxStore,
+    store: &impl InboxPort,
     project: &str,
     holder: &str,
     sup_epoch: u64,
@@ -195,7 +197,7 @@ pub async fn append_lead_at(
 /// signed by the project's system producer (the store's operator); the row
 /// it sets is `context`'s.
 pub async fn append_lead_in(
-    store: &InboxStore,
+    store: &impl InboxPort,
     project: &str,
     context: &str,
     holder: &str,
@@ -221,7 +223,7 @@ pub async fn append_lead_in(
 /// already stored one the fold missed. A lost race re-reads once.
 #[cfg_attr(not(test), allow(dead_code))]
 pub async fn sync_lead(
-    store: &InboxStore,
+    store: &impl InboxPort,
     project: &str,
     holder: &str,
     fold_accepted: u64,
@@ -231,7 +233,7 @@ pub async fn sync_lead(
 
 /// [`sync_lead`] for `context`'s row ([`lead_context`]).
 pub async fn sync_lead_in(
-    store: &InboxStore,
+    store: &impl InboxPort,
     project: &str,
     context: &str,
     holder: &str,

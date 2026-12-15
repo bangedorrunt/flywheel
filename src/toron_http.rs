@@ -75,7 +75,12 @@ pub fn inbox_head(project: &str, pin: &str) -> u64 {
 /// 5xx with a JSON body is an answer, not an error; only an unreachable or
 /// non-JSON daemon is.
 pub fn post_v1(path: &str, body: &Value) -> Result<(u16, Value)> {
-    let url = format!("{}{path}", base_url());
+    post_v1_at(&base_url(), path, body)
+}
+
+/// [`post_v1`] to the serve at `base`.
+pub fn post_v1_at(base: &str, path: &str, body: &Value) -> Result<(u16, Value)> {
+    let url = format!("{base}{path}");
     let mut req = ureq::post(&url).timeout(std::time::Duration::from_secs(30));
     if let Some(token) = seat_token()? {
         req = req.set("Authorization", &format!("Bearer {token}"));
