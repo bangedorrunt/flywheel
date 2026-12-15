@@ -785,7 +785,6 @@ impl RtHost {
     /// project's agent-names file. A bridge-only seat still gets its stamp.
     pub(crate) fn events_door_pins_for(
         registry: &[state::SpawnEntry],
-        named: &[state::SpawnEntry],
         bridged_pins: &[String],
         program_for_pin: impl Fn(&str) -> Option<String>,
     ) -> std::collections::BTreeSet<String> {
@@ -793,7 +792,6 @@ impl RtHost {
         for pin in bridged_pins {
             let harness = registry
                 .iter()
-                .chain(named.iter())
                 .find(|entry| entry.mail_identity.as_deref() == Some(pin.as_str()))
                 .and_then(|entry| entry.harness.clone())
                 .or_else(|| program_for_pin(pin));
@@ -822,7 +820,6 @@ impl RtHost {
             .cloned()
             .collect();
         let registry = state::load_spawn_registry(&self.project);
-        let named = state::load_agent_names(&crate::project_dir(&self.cfg, &self.project));
         let bridged: Vec<String> = self
             .live_pins()
             .unwrap_or_default()
@@ -841,7 +838,7 @@ impl RtHost {
                 .map(str::to_string)
         };
         out.extend(
-            Self::events_door_pins_for(&registry, &named, &bridged, program)
+            Self::events_door_pins_for(&registry, &bridged, program)
                 .into_iter()
                 .filter(|pin| candidates.contains(pin)),
         );
@@ -8424,19 +8421,17 @@ mod events_pump_arming_tests {
     #[test]
     fn events_door_pins_come_from_the_toron_agent_profile() {
         let registry: Vec<crate::state::SpawnEntry> = Vec::new();
-        let named: Vec<crate::state::SpawnEntry> = Vec::new();
         let bridged = vec![
             "IndigoBluff".to_string(),
             "ChartreuseBass".to_string(),
             "CreamDune".to_string(),
         ];
-        let pins =
-            super::RtHost::events_door_pins_for(&registry, &named, &bridged, |pin| match pin {
-                "IndigoBluff" => Some("opencode".into()),
-                "ChartreuseBass" => Some("pi".into()),
-                "CreamDune" => Some("antigravity".into()),
-                _ => None,
-            });
+        let pins = super::RtHost::events_door_pins_for(&registry, &bridged, |pin| match pin {
+            "IndigoBluff" => Some("opencode".into()),
+            "ChartreuseBass" => Some("pi".into()),
+            "CreamDune" => Some("antigravity".into()),
+            _ => None,
+        });
         assert_eq!(pins.len(), 3, "live pins known only via whois: {pins:?}");
         for pin in &bridged {
             assert!(pins.contains(pin), "{pin} missing from {pins:?}");
@@ -8467,8 +8462,7 @@ mod events_pump_arming_tests {
 
     #[test]
     fn events_door_pins_cover_a_bridge_only_seat_not_a_codex_seat() {
-        let registry: Vec<crate::state::SpawnEntry> = Vec::new();
-        let named = vec![
+        let registry = vec![
             crate::state::SpawnEntry::profiled(
                 "p1",
                 "name-a",
@@ -8485,7 +8479,7 @@ mod events_pump_arming_tests {
             ),
         ];
         let bridged = vec!["TanDune".to_string(), "GrayBluff".to_string()];
-        let pins = super::RtHost::events_door_pins_for(&registry, &named, &bridged, |_| None);
+        let pins = super::RtHost::events_door_pins_for(&registry, &bridged, |_| None);
         assert!(
             pins.contains("TanDune"),
             "bridge-only events seat: {pins:?}"

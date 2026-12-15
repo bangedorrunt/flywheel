@@ -649,9 +649,8 @@ pub(crate) fn retire_with(
         crate::doorbell::retire_project_dispatchers(&crate::config::state_dir(), project)?;
     }
     crate::state::forget_resumable(project, pins)?;
-    // bd-89q4r: load_spawn_registry falls back to the project-local mirror
-    // when the state registry is empty. Leaving the row there resurrects the
-    // retired seat as idle and makes the next spawn need --retire-orphans.
+    // The project-local agent-names.json copy (read by beads) drops the
+    // retired seats too, so no reader sees them as idle.
     let project_dir = crate::project_dir(cfg, project);
     let mut mirror = crate::state::load_agent_names(&project_dir);
     mirror.retain(|e| {

@@ -129,7 +129,7 @@ Runtime adapters are the effect boundary. Resolve host identity, paths, configur
 
 - Durable engine: in-house (local sqlite store, no server; toron ADR-0043, indexed at [toron decisions](../../toron/docs/decisions/README.md))
 - Toron daemon (optional): `toron daemon` / `com.toron.serve`, `127.0.0.1:18080`. Passphrase file, never plist.
-- State: `~/.local/state/flywheel/` — event logs, `loops.json` schema v2 (`src/state.rs`)
+- State: `~/.local/state/flywheel/` — event logs, per-project `loops/<project>.json` (`src/state.rs`)
 - Config: `~/.config/flywheel/config.toml` — models registry `models.toml` uses composite `provider/model` keys (e.g. `[models."opencode-go/deepseek-v4.1-flash"]`); `Profile.provider` pins the composite; bare `--model`/`--provider` on spawn is lenient fallback, profile routing is strict.
 
 Copy `.env.example` → `.env`. Never commit tokens.

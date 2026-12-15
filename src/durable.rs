@@ -9271,8 +9271,7 @@ pub async fn run_durable_loop(_cfg: &Config, mut params: LoopParams) -> anyhow::
 
     {
         let base = params.project.rsplit('/').next().unwrap_or(&params.project);
-        let (_schema, loops) =
-            crate::state::load_loops_registry().unwrap_or((0, Default::default()));
+        let loops = crate::state::load_loops_registry().unwrap_or_default();
         let ids: Vec<&str> = loops.values().map(|al| al.id.as_str()).collect();
         let _candidates = stale_loop_reject_ids(&ids, base, Some(&id));
         let pids = crate::state::load_loop_pids();
@@ -9442,7 +9441,7 @@ pub async fn loop_doctor(_cfg: &Config, fix: bool) -> anyhow::Result<serde_json:
     };
 
     let pids = crate::state::load_loop_pids();
-    let (_schema, loops) = crate::state::load_loops_registry()?;
+    let loops = crate::state::load_loops_registry()?;
 
     let mut stale_ids: Vec<String> = Vec::new();
     let mut registry: Vec<serde_json::Value> = Vec::new();

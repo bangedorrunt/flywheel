@@ -4,40 +4,14 @@
 //! Local durable state: append-only JSONL event log + checkpoint snapshots.
 //! Location: ~/.local/state/flywheel/<project>.jsonl and checkpoints/<project>/<ts>-<slug>.json
 //!
-//! # `loops.json` schema (bd-loop-state-schema-v3 — MailHealth)
+//! # Active loops
 //!
-//! Registry of active durable loop runs at `~/.local/state/flywheel/loops.json`.
-//!
-//! **v1 (legacy):** flat object `{ "<project>": { id, params, created }, ... }`.
-//! No `schema` field. New control fields are absent.
-//!
-//! **v2:** same flat project map **plus** a top-level `"schema": 2`
-//! and optional per-loop control fields for crash-resume:
-//! - `event_cursor: { max_seq, pane_ids }` — high-watermark for event subscribe
-//!   (`bd-event-subscribe-reactor`); `null`/absent = start fresh.
-//! - `escalation: { "<agent>": { first_blocked_ts, ping_count, last_tail } }` —
-//!   tier continuity for blocked agents (`bd-blocked-escalation-protocol`).
-//!   `first_blocked_ts` is the injected host time i64-µs (deterministic; never
-//!   wall-clock `SystemTime`).
-//! - `respawn: { "<agent>": { diagnose_count, respawn_count } }` — bounded
-//!   self-heal budget (`bd-event-self-heal-unknown`).
-//!
-//! **v3 (current, ADR-0026 Spec 4):** v2 plus `mail_health: { consecutive_failures, last_ok_ts }`
-//! and `mail_degraded: bool` for bounded mail-health escalation. `mail_health`
-//! counts renew/lease/mail leaf failures; `mail_degraded` is true when
-//! `consecutive_failures >= N` (default 3, 0 disables). Additive, same
-//! back-compat as v2.
-//!
-//! **Back-compat (both directions):**
-//! - v2/v3 binary reading v1 file: missing `schema` → treat as v1; new fields
-//!   default via `#[serde(default)]` (`event_cursor=None`, empty maps, `mail_health` default, `mail_degraded` false). On
-//!   first write, migrate in place: set `schema: 3`, log to stderr, preserve
-//!   all v1 base fields (additive — no data loss).
-//! - v1 binary reading v2/v3 file: serde ignores unknown fields (no
-//!   `deny_unknown_fields`); base `id`/`params`/`created` still load.
-//!
-//! State file = resumable control state only. Telemetry (counts, latencies)
-//! goes to the JSONL event log (`log_event`), not here.
+//! Each project's active durable loop lives in its own sidecar,
+//! `~/.local/state/flywheel/loops/<project>.json` (one `ActiveLoop`):
+//! `id`, `params`, `created`, plus the crash-resume control fields
+//! (`event_cursor`, `escalation`, `respawn`, `mail_health`, `mail_degraded`,
+//! ...). Control state only; telemetry goes to the JSONL event log
+//! (`log_event`).
 
 use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
@@ -50,12 +24,6 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::state_dir;
 use crate::hc::AgentStatus;
-
-/// Current `loops.json` schema version (bd-loop-state-schema-v3 — MailHealth).
-pub const LOOPS_SCHEMA_VERSION: u32 = 3;
-
-/// Reserved top-level key in `loops.json` (not a project path).
-const LOOPS_SCHEMA_KEY: &str = "schema";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -246,10 +214,6 @@ impl ActiveLoop {
             wake: doorbell_core::wake_core::WakeModel::default(),
         }
     }
-}
-
-pub fn loops_file() -> PathBuf {
-    state_dir().join("loops.json")
 }
 
 /// Directory of per-project active-loop sidecars (l4s.1): each project's
@@ -1038,79 +1002,6 @@ pub fn remove_expected_reply(project: &str, agent: &str, thread: &str) -> Result
     save_expected_replies(project, &entries)
 }
 
-/// Fold the pre-canonical alias file (bd-registry-key-split-b65y) into the
-/// canonical entry set. The old code keyed verbatim names ("toron.json")
-/// while other callers wrote the path slug ("toron-<hash>.json"); this
-/// merges any surviving verbatim rows (pane_id-keyed, canonical wins) and
-/// REMOVES the alias so both spellings can never diverge again. Rows are
-/// never dropped while a pane binding is only known to one side — losing a
-/// pinned mail identity is the exact failure this bead exists to kill.
-fn fold_alias_file(canonical_key: &str, alias_key: &str, merged: &mut Vec<SpawnEntry>) -> bool {
-    if alias_key == canonical_key {
-        return false;
-    }
-    let alias_path = agents_dir().join(format!("{}.json", alias_key));
-    let Ok(raw) = std::fs::read_to_string(&alias_path) else {
-        return false;
-    };
-    let rows: Vec<SpawnEntry> = parse_spawn_registry_lenient(&alias_path, &raw);
-    if rows.is_empty() {
-        let _ = std::fs::remove_file(&alias_path);
-        return true;
-    }
-    let mut seen: std::collections::HashSet<String> =
-        merged.iter().map(|e| e.pane_id.clone()).collect();
-    for row in rows {
-        if seen.insert(row.pane_id.clone()) {
-            merged.push(row);
-        }
-    }
-    let _ = crate::project_state::write_atomic(
-        &agents_dir().join(format!("{canonical_key}.json")),
-        serde_json::to_string_pretty(&merged)
-            .unwrap_or_else(|_| "[]".into())
-            .as_bytes(),
-    );
-    let _ = std::fs::remove_file(&alias_path);
-    true
-}
-
-fn fold_legacy_alias(
-    project: &str,
-    canonical_key: &str,
-    current: Vec<SpawnEntry>,
-) -> Vec<SpawnEntry> {
-    // bd-hc-registry-recover-ywypf: ONE key per project. Writers once
-    // resolved bare names to absolute dirs before keying, leaving a scoped
-    // `<base>-<hash>.json` orphan beside the plain `<project>.json`.
-    // Fold every known alias spelling into canonical (pane_id-keyed,
-    // canonical wins on conflict) and remove the alias so two live
-    // spellings can never diverge again.
-    let mut merged = current;
-    let legacy_key = state_key(project);
-    fold_alias_file(canonical_key, &legacy_key, &mut merged);
-    // Scoped alias from the absolute dir spelling (the old writer's key).
-    let scoped_abs = project_dir_hint(project).to_string_lossy().into_owned();
-    let scoped_key = state_key(&scoped_abs);
-    if scoped_key != legacy_key {
-        fold_alias_file(canonical_key, &scoped_key, &mut merged);
-    }
-    // Dedupe by pane: one row per pane, last wins is handled by callers;
-    // here collapse exact duplicates so a double-written pane never
-    // yields two rows for one pane after a fold.
-    let mut last_pane: std::collections::BTreeMap<String, usize> =
-        std::collections::BTreeMap::new();
-    for (i, e) in merged.iter().enumerate() {
-        last_pane.insert(e.pane_id.clone(), i);
-    }
-    merged
-        .into_iter()
-        .enumerate()
-        .filter(|(i, e)| last_pane.get(&e.pane_id) == Some(i))
-        .map(|(_, e)| e)
-        .collect()
-}
-
 /// Atomically persist the project's pane→name registry.
 /// bd-mail-crew-fanout-xq6b: expand the spawn registry into mail
 /// recipients — one addressed copy per live crew pin. Registry
@@ -1131,14 +1022,12 @@ pub fn crew_recipients(entries: &[SpawnEntry], sender: Option<&str>) -> Vec<Stri
 
 pub fn save_spawn_registry(project: &str, entries: &[SpawnEntry]) -> Result<()> {
     let path = spawn_registry_file(project);
-    let key = spawn_registry_key(project);
-    let merged = fold_legacy_alias(project, &key, entries.to_vec());
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let body = serde_json::to_string_pretty(&merged)?;
+    let body = serde_json::to_string_pretty(entries)?;
     crate::project_state::write_atomic(&path, body.as_bytes())?;
-    if !merged.is_empty() {
+    if !entries.is_empty() {
         crate::doorbell::clear_project_retired(&crate::config::state_dir(), project)?;
     }
     Ok(())
@@ -1181,21 +1070,6 @@ impl std::fmt::Display for SpawnRegistryError {
 
 impl std::error::Error for SpawnRegistryError {}
 
-/// Lenient registry parse: corrupt JSON warns loud (naming the file) and
-/// degrades to empty instead of pretending the fleet is empty.
-fn parse_spawn_registry_lenient(path: &Path, raw: &str) -> Vec<SpawnEntry> {
-    match serde_json::from_str(raw) {
-        Ok(entries) => entries,
-        Err(e) => {
-            eprintln!(
-                "flywheel: WARNING spawn registry corrupt ({}): {e}; treating as empty for this read",
-                path.display()
-            );
-            vec![]
-        }
-    }
-}
-
 /// Strict spawn-registry read: a missing file is an empty fleet; a present
 /// but corrupt file is a loud `SpawnRegistryError` naming the path.
 pub fn load_spawn_registry_strict(project: &str) -> Result<Vec<SpawnEntry>, SpawnRegistryError> {
@@ -1210,25 +1084,10 @@ pub fn load_spawn_registry_strict(project: &str) -> Result<Vec<SpawnEntry>, Spaw
     })
 }
 
-/// Mutation-load completion (bd-registry-strict-mutating-e5ko3): fold the
-/// legacy alias + mirror exactly like the lenient path, so mutating doors
-/// see identical content — except corruption already refused at the strict
-/// load each door performs first. One helper shared by every mutating door;
-/// read-only doors keep `load_spawn_registry` (warn-and-degrade).
-pub fn merge_registry_for_mutation(project: &str, current: Vec<SpawnEntry>) -> Vec<SpawnEntry> {
-    let merged = fold_legacy_alias(project, &spawn_registry_key(project), current);
-    if !merged.is_empty() {
-        let merged = hydrate_profiles_from_agent_names(merged, &project_dir_hint(project));
-        return dedupe_spawn_entries(merged);
-    }
-    load_agent_names(&project_dir_hint(project))
-}
-
 /// Read the project's pane→name registry. A corrupt file warns loud
 /// (naming the file) and degrades to empty for this read-only command —
 /// it never silently reports an empty fleet. Callers that must fail loud
-/// use `load_spawn_registry_strict`. Any pre-split alias file is folded
-/// in first, so name-form and path-form callers always see the same entries.
+/// use `load_spawn_registry_strict`.
 pub fn load_spawn_registry(project: &str) -> Vec<SpawnEntry> {
     let current = match load_spawn_registry_strict(project) {
         Ok(entries) => entries,
@@ -1237,103 +1096,32 @@ pub fn load_spawn_registry(project: &str) -> Vec<SpawnEntry> {
             vec![]
         }
     };
-    let merged = fold_legacy_alias(project, &spawn_registry_key(project), current);
-    if !merged.is_empty() {
-        let merged = hydrate_profiles_from_agent_names(merged, &project_dir_hint(project));
-        return dedupe_spawn_entries(merged);
-    }
-    load_agent_names(&project_dir_hint(project))
+    dedupe_spawn_entries(current)
 }
 
-/// bd-registry-profile-heal: the state registry is the addressable view (name
-/// = pin), while the project-local mirror carries the spawn-time profile
-/// columns. A bind that ran with the pin used to shadow the profiled row; fill
-/// a missing profile from the mirror by pane id so a send can still condition
-/// the prompt. Local names are deliberately not copied — the state row keeps
-/// the pin the caller resolves.
-fn hydrate_profiles_from_agent_names(
-    mut entries: Vec<SpawnEntry>,
-    dir: &std::path::Path,
-) -> Vec<SpawnEntry> {
-    let local = load_agent_names(dir);
-    if local.is_empty() {
-        return entries;
-    }
-    for e in &mut entries {
-        if e.profile.is_some() {
-            continue;
-        }
-        let Some(l) = local
-            .iter()
-            .find(|l| l.pane_id == e.pane_id && l.profile.is_some())
-        else {
-            continue;
-        };
-        e.profile = l.profile.clone();
-        if e.harness.is_none() {
-            e.harness = l.harness.clone();
-        }
-        if e.model_pin.is_none() {
-            e.model_pin = l.model_pin.clone();
-        }
-    }
-    entries
-}
-
-/// bd-722a: ONE row per pane (and per mail identity).
+/// bd-722a: ONE row per pane, the LAST one written.
 ///
 /// The registry is append-per-registration: `record_spawn_entry` replaces a
-/// row with the SAME NAME, but a pane that was re-registered under a new name
-/// left its old row behind (measured: 75 rows, 12 pane_ids carrying more than
-/// one, one file with 7 rows for a single pane). Every consumer then resolved
-/// a pane with a FIRST-match find, so it read whichever row was written FIRST
-/// — the stale binding. The LAST row for a pane is its current one, so the
-/// dedupe happens HERE, at the one load every consumer goes through.
-fn dedupe_spawn_entries(entries: Vec<SpawnEntry>) -> Vec<SpawnEntry> {
+/// row with the SAME NAME, but a pane re-registered under a new name leaves
+/// its old row behind. The last row for a pane is its current binding, so
+/// every load collapses to it.
+pub fn dedupe_spawn_entries(entries: Vec<SpawnEntry>) -> Vec<SpawnEntry> {
     let mut last_pane: BTreeMap<String, usize> = BTreeMap::new();
-    let mut last_identity: BTreeMap<String, usize> = BTreeMap::new();
     for (i, e) in entries.iter().enumerate() {
         last_pane.insert(e.pane_id.clone(), i);
-        if let Some(id) = e.mail_identity.as_ref().filter(|s| !s.trim().is_empty()) {
-            last_identity.insert(id.clone(), i);
-        }
     }
     entries
         .into_iter()
         .enumerate()
-        .filter(|(i, e)| {
-            let pane_current = last_pane.get(&e.pane_id) == Some(i);
-            let identity_current = match e.mail_identity.as_ref().filter(|s| !s.trim().is_empty()) {
-                Some(id) => last_identity.get(id) == Some(i),
-                None => true,
-            };
-            // A row can be current for its pane OR its identity and still be
-            // the only proof of a live binding (the append-per-registration
-            // registry interleaves panes and identities). Requiring BOTH
-            // silently erased I1 when rows looked like (P1,I1), (P2,I1),
-            // (P2,I2) — keep every row that is current for either key.
-            pane_current || identity_current
-        })
+        .filter(|(i, e)| last_pane.get(&e.pane_id) == Some(i))
         .map(|(_, e)| e)
         .collect()
 }
 
-/// Best-effort project dir for a project argument (bare name or absolute
-/// path) — where `.flywheel/agent-names.json` lives. Mirrors the relative/
-/// absolute resolution in [`spawn_registry_key_with`].
-fn project_dir_hint(project: &str) -> PathBuf {
-    let p = PathBuf::from(project);
-    if p.is_absolute() {
-        p
-    } else {
-        effective_registry_root().join(project)
-    }
-}
-
 /// Project-local pane→name bindings (bd-eign.3 A): mirrors the spawn
 /// registry but lives INSIDE the project (`.flywheel/agent-names.json`),
-/// so a lost state dir cannot lose the binding. `cmd_recover` falls back
-/// to this file when the registry is empty.
+/// so a lost state dir cannot lose the binding. Written for beads, which
+/// reads it; flywheel itself reads only the spawn registry.
 pub fn agent_names_file(dir: &std::path::Path) -> PathBuf {
     crate::project_state::agent_names_json(dir)
 }
@@ -1695,93 +1483,15 @@ pub fn read_loop_journal(project: &str) -> Vec<serde_json::Value> {
         .collect()
 }
 
-/// One-time migration of the legacy SHARED `loops.json` into per-project
-/// sidecars (l4s.1): each entry becomes `loops/<project>.json` (atomic
-/// temp+rename), then the legacy file is renamed to
-/// `loops.json.migrated-<ts>` so a broken split is recoverable.
-///
-/// Concurrent-safe without coordination: while the legacy file exists, any
-/// number of migrators may re-split (sidecar writes are atomic and
-/// content-identical), and the legacy rename tolerates the loser's ENOENT.
-fn ensure_loops_migrated() -> Result<()> {
-    let legacy = loops_file();
-    if !legacy.exists() {
-        return Ok(());
-    }
-    let raw = std::fs::read_to_string(&legacy)?;
-    let (prior_schema, map) = parse_loops_registry(&raw);
-    let parses_as_object = serde_json::from_str::<serde_json::Value>(&raw)
-        .map(|v| v.is_object())
-        .unwrap_or(false);
-    if map.is_empty() && parses_as_object {
-        match std::fs::remove_file(&legacy) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e.into()),
-        }
-        return Ok(());
-    }
-    if prior_schema < LOOPS_SCHEMA_VERSION {
-        eprintln!(
-            "flywheel: migrating loops.json v{prior_schema} → v{LOOPS_SCHEMA_VERSION} (split into per-project sidecars)"
-        );
-    }
-    let dir = loops_dir();
-    std::fs::create_dir_all(&dir)?;
-    for (project, al) in &map {
-        let path = sidecar_file(project);
-        let body = serde_json::to_string_pretty(al)?;
-        crate::project_state::write_atomic(&path, body.as_bytes())?;
-    }
-    let ts = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let renamed = legacy.with_file_name(format!("loops.json.migrated-{ts}"));
-    match std::fs::rename(&legacy, &renamed) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e.into()),
-    }
-    if let Ok(rd) = std::fs::read_dir(legacy.parent().expect("legacy path has a parent dir")) {
-        let mut markers: Vec<PathBuf> = rd
-            .filter_map(std::result::Result::ok)
-            .map(|e| e.path())
-            .filter(|p| {
-                p.file_name()
-                    .map(|n| n.to_string_lossy().starts_with("loops.json.migrated-"))
-                    .unwrap_or(false)
-            })
-            .collect();
-        markers.sort_by_key(|p| {
-            p.file_name()
-                .map(|n| {
-                    n.to_string_lossy()
-                        .trim_start_matches("loops.json.migrated-")
-                        .parse::<u64>()
-                        .unwrap_or(0)
-                })
-                .unwrap_or(0)
-        });
-        for old in markers.iter().take(markers.len().saturating_sub(1)) {
-            let _ = std::fs::remove_file(old);
-        }
-    }
-    Ok(())
-}
-
-/// Read ALL active loops as (schema_version, project → ActiveLoop).
-///
-/// Migrates a legacy shared `loops.json` on first access, then scans the
-/// per-project sidecars (l4s.1). Missing dir → empty map, schema v2.
+/// Read ALL active loops (project → ActiveLoop) from the per-project
+/// sidecars. Missing dir → empty map.
 /// Sidecars that fail to deserialize are skipped (logged to stderr).
 /// Production caller since bd-eign.4 (`flywheel loop doctor` registry check).
-pub fn load_loops_registry() -> Result<(u32, BTreeMap<String, ActiveLoop>)> {
-    ensure_loops_migrated()?;
+pub fn load_loops_registry() -> Result<BTreeMap<String, ActiveLoop>> {
     let dir = loops_dir();
     let mut loops = BTreeMap::new();
     if !dir.exists() {
-        return Ok((LOOPS_SCHEMA_VERSION, loops));
+        return Ok(loops);
     }
     for entry in std::fs::read_dir(&dir)? {
         let entry = entry?;
@@ -1802,70 +1512,11 @@ pub fn load_loops_registry() -> Result<(u32, BTreeMap<String, ActiveLoop>)> {
             }
         }
     }
-    Ok((LOOPS_SCHEMA_VERSION, loops))
+    Ok(loops)
 }
 
-/// Pure parse of a `loops.json` body (unit-testable; no I/O).
-///
-/// Returns `(schema_version, loops)`. v1 files (no `schema` key) yield
-/// `schema_version = 1` and defaulted control fields on each `ActiveLoop`.
-pub fn parse_loops_registry(raw: &str) -> (u32, BTreeMap<String, ActiveLoop>) {
-    let map: serde_json::Value = match serde_json::from_str(raw) {
-        Ok(v) => v,
-        Err(_) => return (LOOPS_SCHEMA_VERSION, BTreeMap::new()),
-    };
-    let Some(obj) = map.as_object() else {
-        return (LOOPS_SCHEMA_VERSION, BTreeMap::new());
-    };
-
-    let schema = obj
-        .get(LOOPS_SCHEMA_KEY)
-        .and_then(serde_json::Value::as_u64)
-        .map(|n| n as u32)
-        .unwrap_or(1);
-
-    let mut loops = BTreeMap::new();
-    for (k, v) in obj {
-        if k == LOOPS_SCHEMA_KEY {
-            continue;
-        }
-        match serde_json::from_value::<ActiveLoop>(v.clone()) {
-            Ok(al) => {
-                loops.insert(k.clone(), al);
-            }
-            Err(err) => {
-                eprintln!("flywheel: skipping malformed loops.json entry {k}: {err}");
-            }
-        }
-    }
-    (schema, loops)
-}
-
-/// Serialize the registry as schema v2 JSON (pretty). Pure — no I/O.
-/// Test-only since the sidecar migration (l4s.1).
-#[cfg(test)]
-pub fn serialize_loops_registry(loops: &BTreeMap<String, ActiveLoop>) -> Result<String> {
-    let mut map = serde_json::Map::new();
-    map.insert(
-        LOOPS_SCHEMA_KEY.to_string(),
-        serde_json::Value::Number(LOOPS_SCHEMA_VERSION.into()),
-    );
-    for (project, al) in loops {
-        map.insert(project.clone(), serde_json::to_value(al)?);
-    }
-    Ok(serde_json::to_string_pretty(&serde_json::Value::Object(
-        map,
-    ))?)
-}
-
-/// Bulk-write the registry as per-project sidecars (l4s.1). Kept for callers
-/// that think in whole-registry terms (status views, tests, cleanup): every
-/// entry is written to its own sidecar atomically, and sidecars for projects
-/// absent from the map are removed. Removed (l4s.1+[lints]): zero callers in
-/// the post-sidecar tree; per-project writers use `save_active_loop` and the
-/// registry views use `load_active_loop`/`load_loops_registry`.
+/// One project's active loop, or `None` when it has no sidecar.
 pub fn load_active_loop(project: &str) -> Result<Option<ActiveLoop>> {
-    ensure_loops_migrated()?;
     let path = sidecar_file(project);
     if !path.exists() {
         return Ok(None);
@@ -1878,7 +1529,6 @@ pub fn load_active_loop(project: &str) -> Result<Option<ActiveLoop>> {
 /// different projects are disjoint by construction — no shared read-modify-
 /// write, no lost updates. Atomic temp+rename (same pattern as before).
 pub fn save_active_loop(project: &str, al: &ActiveLoop) -> Result<()> {
-    ensure_loops_migrated()?;
     let dir = loops_dir();
     std::fs::create_dir_all(&dir)?;
     let path = sidecar_file(project);
@@ -3050,67 +2700,12 @@ fn slugify(s: &str) -> String {
 }
 
 #[cfg(test)]
-mod loops_schema_v2_tests {
+mod active_loop_tests {
     use super::*;
     use serde_json::json;
 
-    /// Minimal v1 fixture: flat project map, no `schema` key, no control fields.
-    fn v1_fixture() -> String {
-        json!({
-            "/tmp/proj-a": {
-                "id": "swarm-loop:/tmp/proj-a:1",
-                "params": {"project": "/tmp/proj-a", "queue": []},
-                "created": "2026-08-04T00:00:00Z"
-            },
-            "/tmp/proj-b": {
-                "id": "swarm-loop:/tmp/proj-b:2",
-                "params": {"project": "/tmp/proj-b"},
-                "created": "2026-08-04T01:00:00Z"
-            }
-        })
-        .to_string()
-    }
-
     #[test]
-    fn parse_v1_defaults_new_fields_and_schema_1() {
-        let (schema, map) = parse_loops_registry(&v1_fixture());
-        assert_eq!(schema, 1);
-        assert_eq!(map.len(), 2);
-
-        let a = map.get("/tmp/proj-a").expect("proj-a");
-        assert_eq!(a.id, "swarm-loop:/tmp/proj-a:1");
-        assert_eq!(a.created, "2026-08-04T00:00:00Z");
-        assert!(a.event_cursor.is_none());
-        assert!(a.escalation.is_empty());
-        assert!(a.respawn.is_empty());
-        assert_eq!(a.params["project"], "/tmp/proj-a");
-    }
-
-    #[test]
-    fn v1_read_v2_write_roundtrip_preserves_base_fields() {
-        let (schema, map) = parse_loops_registry(&v1_fixture());
-        assert_eq!(schema, 1);
-
-        let body = serialize_loops_registry(&map).unwrap();
-        let written: serde_json::Value = serde_json::from_str(&body).unwrap();
-        assert_eq!(written["schema"], LOOPS_SCHEMA_VERSION);
-
-        let (schema2, map2) = parse_loops_registry(&body);
-        assert_eq!(schema2, LOOPS_SCHEMA_VERSION);
-        assert_eq!(map2.len(), 2);
-
-        let a1 = map.get("/tmp/proj-a").unwrap();
-        let a2 = map2.get("/tmp/proj-a").unwrap();
-        assert_eq!(a1.id, a2.id);
-        assert_eq!(a1.params, a2.params);
-        assert_eq!(a1.created, a2.created);
-        assert!(a2.event_cursor.is_none());
-        assert!(a2.escalation.is_empty());
-        assert!(a2.respawn.is_empty());
-    }
-
-    #[test]
-    fn v2_control_fields_roundtrip() {
+    fn control_fields_roundtrip() {
         let mut escalation = BTreeMap::new();
         escalation.insert(
             "AgentOne".into(),
@@ -3153,13 +2748,9 @@ mod loops_schema_v2_tests {
             agent_slots: Default::default(),
             wake: Default::default(),
         };
-        let mut map = BTreeMap::new();
-        map.insert("/tmp/p".into(), al.clone());
-
-        let body = serialize_loops_registry(&map).unwrap();
-        let (schema, map2) = parse_loops_registry(&body);
-        assert_eq!(schema, 3);
-        let got = map2.get("/tmp/p").unwrap();
+        let body = serde_json::to_string(&al).unwrap();
+        let got: ActiveLoop = serde_json::from_str(&body).unwrap();
+        let got = &got;
         assert_eq!(got, &al);
         assert_eq!(got.event_cursor.as_ref().unwrap().max_seq, 42);
         assert_eq!(
@@ -3167,46 +2758,6 @@ mod loops_schema_v2_tests {
             1_700_000_000_000_000
         );
         assert_eq!(got.respawn["AgentOne"].respawn_count, 2);
-    }
-
-    #[test]
-    fn forward_tolerance_v1_shaped_struct_ignores_v2_fields() {
-        #[derive(Debug, Deserialize)]
-        struct ActiveLoopV1 {
-            id: String,
-            params: serde_json::Value,
-            created: String,
-        }
-        let v2_entry = json!({
-            "id": "swarm-loop:/tmp/p:1",
-            "params": {"project": "/tmp/p"},
-            "created": "2026-08-05T00:00:00Z",
-            "event_cursor": {"max_seq": 7, "pane_ids": ["%1"]},
-            "escalation": {"A": {"first_blocked_ts": 1, "ping_count": 0, "last_tail": ""}},
-            "respawn": {"A": {"diagnose_count": 0, "respawn_count": 1}}
-        });
-        let v1: ActiveLoopV1 = serde_json::from_value(v2_entry).unwrap();
-        assert_eq!(v1.id, "swarm-loop:/tmp/p:1");
-        assert_eq!(v1.created, "2026-08-05T00:00:00Z");
-        assert_eq!(v1.params["project"], "/tmp/p");
-    }
-
-    #[test]
-    fn schema_key_is_not_a_project_entry() {
-        let raw = json!({
-            "schema": 2,
-            "/tmp/real": {
-                "id": "id-1",
-                "params": {},
-                "created": "t"
-            }
-        })
-        .to_string();
-        let (schema, map) = parse_loops_registry(&raw);
-        assert_eq!(schema, 2);
-        assert_eq!(map.len(), 1);
-        assert!(map.contains_key("/tmp/real"));
-        assert!(!map.contains_key("schema"));
     }
 
     #[test]
@@ -3251,39 +2802,18 @@ mod loops_schema_v2_tests {
     }
 
     #[test]
-    fn mail_health_v3_roundtrip_and_v2_backcompat() {
+    fn mail_health_roundtrip() {
         let mut al = ActiveLoop::new("swarm-loop:/tmp/p", json!({}), "now");
         al.mail_health = MailHealth {
             consecutive_failures: 2,
             last_ok_ts: 999,
         };
         al.mail_degraded = true;
-        let mut map = BTreeMap::new();
-        map.insert("/tmp/p".into(), al.clone());
-        let body = serialize_loops_registry(&map).unwrap();
-        let (schema, map2) = parse_loops_registry(&body);
-        assert_eq!(schema, 3);
-        let got = map2.get("/tmp/p").unwrap();
+        let body = serde_json::to_string(&al).unwrap();
+        let got: ActiveLoop = serde_json::from_str(&body).unwrap();
         assert_eq!(got.mail_health.consecutive_failures, 2);
         assert_eq!(got.mail_health.last_ok_ts, 999);
         assert!(got.mail_degraded);
-        let v2_body = json!({
-            "schema": 2,
-            "/tmp/q": {
-                "id": "swarm-loop:/tmp/q",
-                "params": {},
-                "created": "now",
-                "event_cursor": null,
-                "escalation": {},
-                "respawn": {}
-            }
-        })
-        .to_string();
-        let (schema2, map3) = parse_loops_registry(&v2_body);
-        assert_eq!(schema2, 2);
-        let got2 = map3.get("/tmp/q").unwrap();
-        assert_eq!(got2.mail_health.consecutive_failures, 0);
-        assert!(!got2.mail_degraded);
     }
 
     #[test]
@@ -3320,13 +2850,6 @@ mod loops_schema_v2_tests {
         );
         unsafe { std::env::remove_var("HOME") };
         let _ = std::fs::remove_dir_all(&home);
-    }
-
-    #[test]
-    fn corrupt_loops_json_yields_empty_registry() {
-        let (schema, map) = parse_loops_registry("{not json!!");
-        assert_eq!(schema, LOOPS_SCHEMA_VERSION);
-        assert!(map.is_empty());
     }
 }
 
@@ -4073,179 +3596,6 @@ mod loops_sidecar_tests {
         al
     }
 
-    fn loops_dir_markers() -> Vec<String> {
-        std::fs::read_dir(loops_file().parent().unwrap())
-            .map(|rd| {
-                rd.filter_map(std::result::Result::ok)
-                    .map(|e| e.file_name().to_string_lossy().into_owned())
-                    .filter(|n| n.starts_with("loops.json.migrated-"))
-                    .collect()
-            })
-            .unwrap_or_default()
-    }
-
-    /// l4s.1 AC2: a legacy shared v2 `loops.json` migrates to per-project
-    /// sidecars on first read; the legacy file is renamed away (recoverable)
-    /// and the registry view carries the same data after migration.
-    #[test]
-    fn legacy_registry_migrates_to_sidecars() {
-        let _g = loops_test_guard();
-        let p1 = test_project("mig-a");
-        let p2 = test_project("mig-b");
-        let legacy = loops_file();
-        let pre_legacy = std::fs::read_to_string(&legacy).ok();
-        let pre_markers = loops_dir_markers();
-        let mut map = BTreeMap::new();
-        map.insert(p1.clone(), make_loop(&p1, 1));
-        map.insert(p2.clone(), make_loop(&p2, 2));
-        let body = serialize_loops_registry(&map).unwrap();
-        std::fs::create_dir_all(legacy.parent().unwrap()).unwrap();
-        std::fs::write(&legacy, body).unwrap();
-        let (_schema, loaded) = load_loops_registry().unwrap();
-        assert_eq!(
-            loaded
-                .get(&p1)
-                .unwrap()
-                .escalation
-                .get("agent-x")
-                .unwrap()
-                .ping_count,
-            1,
-            "p1 survives migration"
-        );
-        assert_eq!(
-            loaded
-                .get(&p2)
-                .unwrap()
-                .escalation
-                .get("agent-x")
-                .unwrap()
-                .ping_count,
-            2,
-            "p2 survives migration"
-        );
-        assert!(!legacy.exists(), "legacy shared file renamed away");
-        assert!(sidecar_file(&p1).exists(), "p1 sidecar written");
-        assert!(sidecar_file(&p2).exists(), "p2 sidecar written");
-        let new_marker = loops_dir_markers()
-            .into_iter()
-            .any(|n| !pre_markers.contains(&n));
-        assert!(new_marker, "loops.json.migrated-<ts> marker created");
-        for p in [&p1, &p2] {
-            let _ = std::fs::remove_file(sidecar_file(p));
-            let _ = std::fs::remove_file(sidecar_file(p).with_extension("json.tmp"));
-        }
-        for n in loops_dir_markers() {
-            if !pre_markers.contains(&n) {
-                let _ = std::fs::remove_file(loops_file().parent().unwrap().join(&n));
-            }
-        }
-        match pre_legacy {
-            Some(bytes) => std::fs::write(&legacy, bytes).unwrap(),
-            None => {
-                let _ = std::fs::remove_file(&legacy);
-            }
-        }
-    }
-
-    /// bd-fw-loop-status-stale-hjn: an EMPTY legacy loops.json (valid object,
-    /// zero entries) is deleted, not renamed — repeat migrations must not
-    /// litter loops.json.migrated-* files.
-    #[test]
-    fn empty_legacy_registry_is_deleted_not_renamed() {
-        let _g = loops_test_guard();
-        let legacy = loops_file();
-        let pre_legacy = std::fs::read_to_string(&legacy).ok();
-        let pre_markers = loops_dir_markers();
-        std::fs::create_dir_all(legacy.parent().unwrap()).unwrap();
-        std::fs::write(&legacy, "{\"schema\":2}").unwrap();
-        let (_schema, loaded) = load_loops_registry().unwrap();
-        assert!(loaded.is_empty());
-        assert!(!legacy.exists(), "empty legacy deleted, not renamed");
-        assert_eq!(
-            loops_dir_markers(),
-            pre_markers,
-            "no new .migrated-* marker for empty content"
-        );
-        std::fs::write(&legacy, "{not json").unwrap();
-        let (_schema, loaded) = load_loops_registry().unwrap();
-        assert!(loaded.is_empty());
-        assert!(
-            !legacy.exists(),
-            "corrupt legacy still renamed away (recoverable backup)"
-        );
-        let new_marker = loops_dir_markers()
-            .into_iter()
-            .any(|n| !pre_markers.contains(&n));
-        assert!(new_marker, "corrupt legacy keeps a .migrated-* marker");
-        for n in loops_dir_markers() {
-            if !pre_markers.contains(&n) {
-                let _ = std::fs::remove_file(loops_file().parent().unwrap().join(&n));
-            }
-        }
-        match pre_legacy {
-            Some(bytes) => std::fs::write(&legacy, bytes).unwrap(),
-            None => {
-                let _ = std::fs::remove_file(&legacy);
-            }
-        }
-    }
-
-    /// bd-fw-loop-status-stale-hjn: after a real migration only the NEWEST
-    /// .migrated-* backup survives — old litter is swept.
-    #[test]
-    fn migration_sweeps_old_backup_litter() {
-        let _g = loops_test_guard();
-        let p1 = test_project("sweep-a");
-        let legacy = loops_file();
-        let pre_legacy = std::fs::read_to_string(&legacy).ok();
-        let pre_markers = loops_dir_markers();
-        std::fs::create_dir_all(legacy.parent().unwrap()).unwrap();
-        for ts in [1000u64, 2000, 3000] {
-            std::fs::write(
-                legacy.with_file_name(format!("loops.json.migrated-{ts}")),
-                "old",
-            )
-            .unwrap();
-        }
-        let mut map = BTreeMap::new();
-        map.insert(p1.clone(), make_loop(&p1, 3));
-        std::fs::write(&legacy, serialize_loops_registry(&map).unwrap()).unwrap();
-        let (_schema, loaded) = load_loops_registry().unwrap();
-        assert_eq!(loaded.len(), 1, "content migrated");
-        let markers = loops_dir_markers();
-        assert_eq!(
-            markers.len(),
-            pre_markers.len() + 1,
-            "litter swept: {markers:?}"
-        );
-        let new_markers: Vec<String> = markers
-            .iter()
-            .filter(|n| !pre_markers.contains(n))
-            .cloned()
-            .collect();
-        assert_eq!(new_markers.len(), 1, "one new marker kept");
-        assert!(
-            !new_markers[0].contains("migrated-1000")
-                && !new_markers[0].contains("migrated-2000")
-                && !new_markers[0].contains("migrated-3000"),
-            "seeded old litter gone: {new_markers:?}"
-        );
-        let _ = std::fs::remove_file(sidecar_file(&p1));
-        let _ = std::fs::remove_file(sidecar_file(&p1).with_extension("json.tmp"));
-        for n in loops_dir_markers() {
-            if !pre_markers.contains(&n) {
-                let _ = std::fs::remove_file(loops_file().parent().unwrap().join(&n));
-            }
-        }
-        match pre_legacy {
-            Some(bytes) => std::fs::write(&legacy, bytes).unwrap(),
-            None => {
-                let _ = std::fs::remove_file(&legacy);
-            }
-        }
-    }
-
     /// l4s.1: save/load per project — writers are disjoint, readers see only
     /// their own project.
     #[test]
@@ -4423,7 +3773,7 @@ mod loops_sidecar_tests {
         save_spawn_registry(&p, &entries).unwrap();
         let current = load_spawn_registry_strict(&p).expect("healthy strict load");
         assert_eq!(
-            merge_registry_for_mutation(&p, current),
+            dedupe_spawn_entries(current),
             load_spawn_registry(&p),
             "mutating doors must see identical content to read-only doors"
         );
@@ -4431,9 +3781,7 @@ mod loops_sidecar_tests {
         let _ = std::fs::remove_file(&path);
     }
 
-    /// bd-hc-registry-recover-ywypf: ONE key per project — duplicate pane
-    /// rows collapse to one, and a scoped `<base>-<hash>` orphan folds into
-    /// canonical on load (single live file after).
+    /// bd-hc-registry-recover-ywypf: duplicate pane rows collapse to one.
     #[test]
     fn registry_single_key_duplicate_collapse() {
         let _g = loops_test_guard();
@@ -4450,25 +3798,6 @@ mod loops_sidecar_tests {
             "two rows for one pane must collapse to one, got {loaded:?}"
         );
         assert_eq!(loaded[0].pane_id, "wX:p1");
-        // Scoped orphan (old absolute-path writer key) folds into canonical.
-        let scoped_abs = project_dir_hint(&p).to_string_lossy().into_owned();
-        let scoped_key = state_key(&scoped_abs);
-        let canonical_key = spawn_registry_key(&p);
-        if scoped_key != canonical_key {
-            let scoped_path = agents_dir().join(format!("{scoped_key}.json"));
-            std::fs::create_dir_all(agents_dir()).unwrap();
-            let orphan = vec![SpawnEntry::legacy("wX:p9", "flywheel-reg-single-pi")];
-            std::fs::write(&scoped_path, serde_json::to_string(&orphan).unwrap()).unwrap();
-            let folded = load_spawn_registry(&p);
-            assert!(
-                folded.iter().any(|e| e.pane_id == "wX:p9"),
-                "scoped orphan must fold into canonical, got {folded:?}"
-            );
-            assert!(
-                !scoped_path.exists(),
-                "fold must remove the alias — two live spellings is the defect"
-            );
-        }
         let _ = std::fs::remove_file(spawn_registry_file(&p));
     }
 
@@ -4550,32 +3879,6 @@ mod loops_sidecar_tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    #[test]
-    fn legacy_verbatim_file_folds_into_canonical_on_load() {
-        let _g = loops_test_guard();
-        let root = std::env::temp_dir().join(format!("fw-regkey-fold-{}", std::process::id()));
-        let abs = root.join("regsplit-fold");
-        std::fs::create_dir_all(&abs).unwrap();
-        let _override = set_registry_root_override(root.clone());
-
-        let pinned = vec![SpawnEntry::legacy("wF:p9", "flywheel-toron-oc3")];
-        std::fs::create_dir_all(agents_dir()).unwrap();
-        let legacy_path = agents_dir().join(format!("{}.json", state_key("regsplit-fold")));
-        std::fs::write(&legacy_path, serde_json::to_string(&pinned).unwrap()).unwrap();
-
-        let loaded = load_spawn_registry("regsplit-fold");
-        assert_eq!(
-            loaded, pinned,
-            "no silent empty while a pinned entry exists under the other form"
-        );
-        assert!(
-            !legacy_path.exists(),
-            "fold must migrate the alias away — two live spellings is the defect"
-        );
-        assert_eq!(load_spawn_registry(&abs.to_string_lossy()), pinned);
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
     /// bd-eign.3 A: the project-local agent-names mirror round-trips and
     /// lives at `.flywheel/agent-names.json` inside the PROJECT dir (not the
     /// state dir) — a state-dir wipe must not lose the binding.
@@ -4598,75 +3901,6 @@ mod loops_sidecar_tests {
         let _ = std::fs::remove_file(dir.join(".flywheel").join("agent-names.json.tmp"));
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&empty_dir);
-    }
-
-    /// bd-enov (F12): an EMPTY state-dir registry falls back to the
-    /// project-local mirror, so `--to <pin>` still resolves the panes that
-    /// POST with those pins. A non-empty state registry still wins outright
-    /// (the mirror never resurrects stale rows over live ones).
-    #[test]
-    fn load_spawn_registry_falls_back_to_project_mirror_when_empty() {
-        let _g = crate::config::test_state_home();
-        let root = std::env::temp_dir().join(format!("fw-f12-mirror-{}", std::process::id()));
-        let proj = root.join("proj");
-        std::fs::create_dir_all(&proj).unwrap();
-        let key = proj.to_string_lossy().into_owned();
-
-        let mirror = vec![
-            SpawnEntry::with_mail_identity("w13:p5", "crew-x-coder", "SwiftBadger"),
-            SpawnEntry::with_mail_identity("w13:p8", "crew-x-reviewer", "BrightCoast"),
-        ];
-        save_agent_names(&proj, &mirror).unwrap();
-        assert_eq!(
-            load_spawn_registry(&key),
-            mirror,
-            "empty state registry must fall back to the project-local mirror"
-        );
-
-        let live = vec![SpawnEntry::with_mail_identity(
-            "w14:p1",
-            "flywheel-proj-coder",
-            "WindyGlen",
-        )];
-        save_spawn_registry(&key, &live).unwrap();
-        assert_eq!(load_spawn_registry(&key), live);
-
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    /// bd-registry-profile-heal: a state row that lost its profile (the bind
-    /// wrote the pin as the name) still conditions, because the project-local
-    /// mirror carries the spawn-time profile for the same pane.
-    #[test]
-    fn load_spawn_registry_heals_a_profile_from_the_project_mirror() {
-        let _g = loops_test_guard();
-        let root = std::env::temp_dir().join(format!("fw-reg-heal-{}", std::process::id()));
-        let abs = root.join("reg-heal");
-        std::fs::create_dir_all(&abs).unwrap();
-        let _override = set_registry_root_override(root.clone());
-        let key = abs.to_string_lossy().into_owned();
-
-        let state_row = SpawnEntry::with_mail_identity("w2C:p1", "TopazKnoll", "TopazKnoll");
-        save_spawn_registry(&key, std::slice::from_ref(&state_row)).unwrap();
-        let mirror = SpawnEntry::profiled(
-            "w2C:p1",
-            "flywheel-heal-pi-coder",
-            "pi-coder",
-            "pi",
-            Some("TopazKnoll".into()),
-        );
-        save_agent_names(&abs, std::slice::from_ref(&mirror)).unwrap();
-
-        let loaded = load_spawn_registry(&key);
-        assert_eq!(loaded.len(), 1);
-        assert_eq!(loaded[0].name, "TopazKnoll", "the pin stays addressable");
-        assert_eq!(
-            loaded[0].profile.as_deref(),
-            Some("pi-coder"),
-            "profile filled from the project mirror"
-        );
-        assert_eq!(loaded[0].harness.as_deref(), Some("pi"));
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// bd-ghcj.1: a PROFILE column on registry entries survives a round-trip,
@@ -4951,7 +4185,7 @@ mod loops_sidecar_tests {
         for h in handles {
             h.join().unwrap();
         }
-        let (_schema, loaded) = load_loops_registry().unwrap();
+        let loaded = load_loops_registry().unwrap();
         for (i, p) in projects.iter().enumerate() {
             let al = loaded
                 .get(p)
@@ -5025,100 +4259,6 @@ mod loops_sidecar_tests {
         xproj_seen_unmark(&project, "never-marked").unwrap();
         let _ = std::fs::remove_file(&path);
         xproj_seen_unmark(&project, "msg-a").unwrap();
-    }
-
-    /// A read failure on the registry aborts the save with an error and the
-    /// on-disk state is untouched (crash > corrupt). Simulated by making the
-    /// legacy path a DIRECTORY (read_to_string → EISDIR).
-    #[test]
-    fn unreadable_registry_aborts_save_without_clobber() {
-        let _g = loops_test_guard();
-        let p = test_project("unreadable");
-        let legacy = loops_file();
-        let pre_legacy = std::fs::read_to_string(&legacy).ok();
-        let _ = std::fs::remove_file(&legacy);
-        std::fs::create_dir_all(&legacy).unwrap();
-        let err = save_active_loop(&p, &make_loop(&p, 3)).unwrap_err();
-        assert!(
-            err.to_string().contains("Is a directory")
-                || err.to_string().contains("EISDIR")
-                || err.to_string().contains("not a regular file")
-                || !err.to_string().is_empty(),
-            "save aborts: {err:#}"
-        );
-        assert!(legacy.is_dir(), "unreadable path left untouched");
-        std::fs::remove_dir_all(&legacy).unwrap();
-        if let Some(bytes) = pre_legacy {
-            std::fs::write(&legacy, bytes).unwrap();
-        }
-        let _ = remove_active_loop(&p);
-    }
-
-    /// A missing registry saves normally — no error, no migration log (the
-    /// audit eprintln only fires on GENUINE v1 content, l4s.2).
-    #[test]
-    fn missing_registry_saves_normally() {
-        let _g = loops_test_guard();
-        let p = test_project("missing");
-        let legacy = loops_file();
-        let pre_legacy = std::fs::read_to_string(&legacy).ok();
-        let _ = std::fs::remove_file(&legacy);
-        save_active_loop(&p, &make_loop(&p, 5)).unwrap();
-        assert_eq!(
-            load_active_loop(&p)
-                .unwrap()
-                .unwrap()
-                .escalation
-                .get("agent-x")
-                .unwrap()
-                .ping_count,
-            5
-        );
-        if let Some(bytes) = pre_legacy {
-            let _ = std::fs::remove_file(&legacy);
-            std::fs::write(&legacy, bytes).unwrap();
-        }
-        let _ = remove_active_loop(&p);
-    }
-
-    /// Genuine v1 content still migrates (schema downgrade path preserved:
-    /// audit message + split into sidecars).
-    #[test]
-    fn genuine_v1_content_migrates_with_audit() {
-        let _g = loops_test_guard();
-        let p = test_project("v1");
-        let legacy = loops_file();
-        std::fs::create_dir_all(legacy.parent().unwrap()).unwrap();
-        let pre_legacy = std::fs::read_to_string(&legacy).ok();
-        let pre_markers = loops_dir_markers();
-        let fixture = json!({
-            p.clone(): {
-                "id": format!("swarm-loop:{p}:1"),
-                "params": {"project": p},
-                "created": "2026-08-04T00:00:00Z"
-            }
-        })
-        .to_string();
-        std::fs::write(&legacy, fixture).unwrap();
-        let (_schema, loaded) = load_loops_registry().unwrap();
-        assert_eq!(loaded.get(&p).unwrap().id, format!("swarm-loop:{p}:1"));
-        assert!(sidecar_file(&p).exists());
-        let new_marker = loops_dir_markers()
-            .into_iter()
-            .any(|n| !pre_markers.contains(&n));
-        assert!(new_marker, "legacy renamed after v1 migration");
-        let _ = std::fs::remove_file(sidecar_file(&p));
-        for n in loops_dir_markers() {
-            if !pre_markers.contains(&n) {
-                let _ = std::fs::remove_file(loops_file().parent().unwrap().join(&n));
-            }
-        }
-        match pre_legacy {
-            Some(bytes) => std::fs::write(&legacy, bytes).unwrap(),
-            None => {
-                let _ = std::fs::remove_file(&legacy);
-            }
-        }
     }
 
     /// Attempts persist per project beside the resume window: record/upsert

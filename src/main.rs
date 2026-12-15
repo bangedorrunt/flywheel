@@ -10696,7 +10696,7 @@ pub(crate) fn bind_pane_mail_identity(
             return;
         }
     };
-    let mut entries = state::merge_registry_for_mutation(project, current);
+    let mut entries = state::dedupe_spawn_entries(current);
     // Match the pane first, then the caller's name, then the pin. A spawn
     // writes the profiled row under the composed pane name; a later bind that
     // arrives with the PIN only used to miss it and push a legacy row, and
@@ -13275,7 +13275,7 @@ fn cmd_binding_rebind(
     note: Option<&str>,
 ) -> Result<()> {
     let current = state::load_spawn_registry_strict(project).map_err(|e| anyhow!("{e}"))?;
-    let mut entries = state::merge_registry_for_mutation(project, current);
+    let mut entries = state::dedupe_spawn_entries(current);
     let idx = entries
         .iter()
         .position(|e| e.mail_identity.as_deref() == Some(pin) || e.name == pin)
@@ -13873,10 +13873,7 @@ fn cmd_recover(cfg: &Config, project: &str, include_captain: bool) -> Result<()>
     let backend = backend::multiplexer_backend(cfg)?;
     let mut entries = state::load_spawn_registry_strict(project)
         .map_err(|e| anyhow!("{e}"))
-        .map(|current| state::merge_registry_for_mutation(project, current))?;
-    if entries.is_empty() {
-        entries = state::load_agent_names(&project_dir(cfg, project));
-    }
+        .map(state::dedupe_spawn_entries)?;
     if entries.is_empty() {
         eprintln!(
             "flywheel: no spawn registry for {project} — re-run `flywheel spawn {project}` to record pane→name bindings"
@@ -13963,7 +13960,7 @@ fn rebind_from_registry(
     ws_id: &str,
 ) -> Result<bool> {
     let current = state::load_spawn_registry_strict(project).map_err(|e| anyhow!("{e}"))?;
-    let entries = state::merge_registry_for_mutation(project, current);
+    let entries = state::dedupe_spawn_entries(current);
     let Some(entry) = registry_entry_for_token(&entries, project, name) else {
         return Ok(false);
     };
@@ -15185,7 +15182,7 @@ fn cmd_kill(
         policy = config::OnCaptainDeath::Stop;
     }
     let entries = state::load_spawn_registry_strict(project).map_err(|e| anyhow!("{e}"))?;
-    let registry = state::merge_registry_for_mutation(project, entries);
+    let registry = state::dedupe_spawn_entries(entries);
     let captain_pin = state::load_captain_alias(project)
         .or_else(|| cfg.agent_mail.as_ref().and_then(|m| m.name.clone()))
         .unwrap_or_else(|| "captain".to_string());
@@ -16952,27 +16949,21 @@ mod wake_identity_tests {
     #[test]
     fn wake_identity_prefers_pin_else_canonical_name() {
         let reg = vec![entry("flywheel-toron-oc", Some("DustySparrow"))];
-        let names = vec![entry("flywheel-toron-oc", Some("DustySparrow"))];
         assert_eq!(
-            wake_identity_pin(&reg, &names, "flywheel-toron-oc"),
+            wake_identity_pin(&reg, "flywheel-toron-oc"),
             "DustySparrow",
-            "legacy registry pin still wins"
+            "registry pin wins"
         );
         assert_eq!(
-            wake_identity_pin(&[], &names, "flywheel-toron-oc"),
-            "DustySparrow",
-            "agent-names mirror pin wins when the registry is empty"
-        );
-        assert_eq!(
-            wake_identity_pin(&[], &[], "flywheel-toron-oc4"),
+            wake_identity_pin(&[], "flywheel-toron-oc4"),
             "flywheel-toron-oc4",
             "unregistered name resolves to itself — the wake registers it"
         );
         let unpinned = vec![entry("flywheel-toron-oc", None)];
         assert_eq!(
-            wake_identity_pin(&unpinned, &[], "flywheel-toron-oc"),
+            wake_identity_pin(&unpinned, "flywheel-toron-oc"),
             "flywheel-toron-oc",
-            "legacy entry without a pin falls back to the canonical name"
+            "an entry without a pin falls back to the canonical name"
         );
     }
 
@@ -17314,11 +17305,7 @@ mod wake_identity_tests {
         let names = state::load_agent_names(std::path::Path::new(project));
         assert_eq!(names[0].mail_identity.as_deref(), Some("DustySparrow"));
         assert_eq!(
-            wake_identity_pin(
-                &state::load_spawn_registry(project),
-                &names,
-                "flywheel-toron-oc"
-            ),
+            wake_identity_pin(&state::load_spawn_registry(project), "flywheel-toron-oc"),
             "DustySparrow",
             "wake reads the pin through the binding"
         );
@@ -21755,7 +21742,7 @@ pub(crate) fn record_spawn_entry(cfg: &Config, project: &str, entry: state::Spaw
             return;
         }
     };
-    let mut registry = state::merge_registry_for_mutation(&key, current);
+    let mut registry = state::dedupe_spawn_entries(current);
     registry.retain(|e| e.name != entry.name);
     registry.push(entry);
     if let Err(e) = state::save_spawn_registry(&key, &registry) {

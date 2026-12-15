@@ -1278,8 +1278,7 @@ pub(crate) fn mail_project<'a>(
 pub(crate) fn digest_for(mail: &mail::Mail, key: &str, name: &str) -> Result<Value> {
     let identity = {
         let reg = state::load_spawn_registry(key);
-        let names = state::load_agent_names(std::path::Path::new(key));
-        wake_identity_pin(&reg, &names, name)
+        wake_identity_pin(&reg, name)
     };
     let v = mail.inbox_filtered(
         key,
@@ -1424,12 +1423,8 @@ pub(crate) fn mail_key_present(
 /// is about to be registered), or the "fetch as X" instruction 404s
 /// (debrief D1/D2 — "fetch as flywheel-toron-oc4" for a never-registered
 /// name).
-pub(crate) fn wake_identity_pin(
-    reg: &[state::SpawnEntry],
-    names: &[state::SpawnEntry],
-    name: &str,
-) -> String {
-    for e in reg.iter().chain(names.iter()) {
+pub(crate) fn wake_identity_pin(reg: &[state::SpawnEntry], name: &str) -> String {
+    for e in reg {
         if e.name == name {
             if let Some(mid) = e.mail_identity.as_deref().filter(|m| !m.is_empty()) {
                 return mid.to_string();

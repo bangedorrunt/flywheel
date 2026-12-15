@@ -1008,8 +1008,7 @@ pub(crate) fn cmd_internal_read(cfg: &Config, project: &str, name: &str) -> Resu
     let dir = project_dir(cfg, project);
     let pin_identity = {
         let reg = state::load_spawn_registry(project);
-        let names = state::load_agent_names(&dir);
-        wake_identity_pin(&reg, &names, name)
+        wake_identity_pin(&reg, name)
     };
     let state: Option<agentstate::AgentStateFile> =
         agentstate::read_state_for_agent(&dir, name, Some(&pin_identity));
@@ -2408,8 +2407,7 @@ pub(crate) fn cmd_internal_mail_digest(cfg: &Config, project: &str, agent: &str)
     let key_name = agent.trim().to_string();
     let identity = {
         let reg = state::load_spawn_registry(project);
-        let names = state::load_agent_names(&project_dir(cfg, project));
-        wake_identity_pin(&reg, &names, &key_name)
+        wake_identity_pin(&reg, &key_name)
     };
     let zero = json!({
         "agent": key_name, "mail_identity": identity, "unread": 0, "urgent": 0,

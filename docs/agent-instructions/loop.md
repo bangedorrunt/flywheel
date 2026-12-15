@@ -37,7 +37,7 @@ a crew. A reviewer may be summoned explicitly, and that is swarm mode.
 `--force` takes over a live or corrupted invocation (it rejects the prior
 and starts fresh).
 
-State: `~/.local/state/flywheel/loops.json` (schema 2) + `last_sent/<project>.json`.
+State: `~/.local/state/flywheel/loops/<project>.json` (one active loop per project) + `last_sent/<project>.json`.
 
 ## Cadence
 

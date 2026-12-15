@@ -1502,7 +1502,7 @@ impl Ports for LivePorts {
                 return out;
             }
         };
-        for e in crate::state::merge_registry_for_mutation(&self.project, current) {
+        for e in crate::state::dedupe_spawn_entries(current) {
             let Some(pin) = e.mail_identity.clone() else {
                 continue;
             };
