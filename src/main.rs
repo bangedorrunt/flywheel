@@ -129,6 +129,7 @@ mod run_log;
 mod run_state_recorder;
 mod seat_binder;
 mod seat_reconcile;
+mod seat_record;
 mod seat_resume;
 mod seat_setup;
 mod self_watch;
@@ -820,6 +821,19 @@ enum SeatCmd {
         #[arg(long, conflicts_with = "pin")]
         all: bool,
         /// Project for --all (default: FLYWHEEL_PROJECT, else this directory's)
+        #[arg(long)]
+        project: Option<String>,
+    },
+    /// List seat records (architecture step 1): live seats first
+    List {
+        #[arg(long)]
+        project: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show one seat record by seat id (`seat_…`) or pin
+    Show {
+        key: String,
         #[arg(long)]
         project: Option<String>,
     },
@@ -3558,6 +3572,8 @@ fn main() {
             ProofCmd::Status { json } => proof_train::cmd_status(*json),
         },
         Some(Commands::Seat { cmd }) => match cmd {
+            SeatCmd::List { project, json } => crate::seat_record::cmd_list(project.as_deref(), *json),
+            SeatCmd::Show { key, project } => crate::seat_record::cmd_show(key, project.as_deref()),
             SeatCmd::Adopt { pin, pane, session } => crate::cmd::swarm::seat_adopt(
                 std::env::var("FLYWHEEL_PROJECT")
                     .unwrap_or_else(|_| crate::cron::detect_project(&cfg, None).unwrap_or_default())
@@ -11043,20 +11059,38 @@ mod recover_session_loss_tests {
         agents: Mutex<Vec<AgentInfo>>,
         started: Mutex<Vec<(String, String, Vec<String>)>>,
         ran: Mutex<Vec<(String, String)>>,
+        /// The toron plane over rex: the backend is named "toron" and its
+        /// panes are rex blocks.
+        toron_over_rex: bool,
+    }
+
+    impl LostFleet {
+        fn mk_pane(&self, n: u32) -> PaneInfo {
+            let mut p = pane(WS, n);
+            if self.toron_over_rex {
+                p.pane_id = format!("block:{n:04}");
+            }
+            p
+        }
     }
 
     const WS: &str = "w-recreated";
 
     impl MultiplexerBackend for LostFleet {
         fn name(&self) -> &'static str {
-            "lost-fleet"
+            if self.toron_over_rex {
+                "toron"
+            } else {
+                "lost-fleet"
+            }
         }
         fn workspace_list(&self) -> Result<Vec<WorkspaceInfo>, BackendError> {
             Ok(Vec::new())
         }
         fn workspace_create(&self, label: Option<&str>) -> Result<WorkspaceInfo, BackendError> {
             self.created.lock().unwrap().push(label.map(str::to_string));
-            self.panes.lock().unwrap().push(pane(WS, 1));
+            let first = self.mk_pane(1);
+            self.panes.lock().unwrap().push(first);
             Ok(WorkspaceInfo {
                 workspace_id: WS.into(),
                 number: 1,
@@ -11079,7 +11113,7 @@ mod recover_session_loss_tests {
             _cwd: Option<&str>,
         ) -> Result<PaneInfo, BackendError> {
             let mut panes = self.panes.lock().unwrap();
-            let p = pane(WS, panes.len() as u32 + 1);
+            let p = self.mk_pane(panes.len() as u32 + 1);
             panes.push(p.clone());
             Ok(p)
         }
@@ -11248,6 +11282,48 @@ mod recover_session_loss_tests {
             argv.windows(2)
                 .any(|w| w[0] == "--session" && w[1] == "ses-add-1"),
             "the recorded session reopens: {argv:?}"
+        );
+    }
+
+    /// Under the toron plane the backend is named "toron" and the panes are
+    /// rex blocks. Recover used to pick the typed fallback by backend name
+    /// and relaunched the seat with no AGENT_NAME or toron address; it now
+    /// runs the full env launch command in the block.
+    #[test]
+    fn recover_on_the_toron_plane_relaunches_a_rex_block_with_the_seat_env() {
+        let _g = lock_env();
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        std::fs::create_dir_all(dir.path().join("demo")).expect("project dir");
+        let cfg = Config {
+            workspace_root: Some(dir.path().to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+        state::save_captain_alias("demo", "SlateHarbor").expect("captain alias");
+        let mut seat =
+            state::SpawnEntry::with_mail_identity("block:dead", "flywheel-demo-pi", "FrostyCreek");
+        seat.harness = Some("pi".to_string());
+        state::save_spawn_registry("demo", &[seat]).expect("registry");
+        let fleet = LostFleet {
+            toron_over_rex: true,
+            ..Default::default()
+        };
+        let (ws_id, panes) = recover_workspace(&fleet, "demo").expect("recreate");
+        let panes = panes.expect("root pane");
+        let entries = state::load_spawn_registry("demo");
+        let rep = recover_seats(&fleet, &cfg, "demo", &ws_id, Some(&panes), &entries, false)
+            .expect("seats");
+        assert_eq!(rep.recovered.len(), 1, "the gone seat respawns");
+        assert!(
+            fleet.started.lock().unwrap().is_empty(),
+            "no typed launch without env"
+        );
+        let ran = fleet.ran.lock().unwrap();
+        assert_eq!(ran.len(), 1, "one env launch: {ran:?}");
+        assert!(ran[0].0.starts_with("block:"), "{ran:?}");
+        assert!(
+            ran[0].1.contains("AGENT_NAME=FrostyCreek"),
+            "the seat keeps its identity: {}",
+            ran[0].1
         );
     }
 }
@@ -13721,7 +13797,15 @@ fn recover_seats(
                     }
                 };
                 let launch = crate::seat_setup::SeatLaunch::resume(&setup);
-                if backend.name() == "rex" || backend.name() == "superlogical" {
+                // A rex block has no split env, so the seat's env rides the
+                // launch command. Decide by the pane, not the backend name:
+                // under the toron plane the backend is named "toron" while
+                // the panes are rex blocks, and the typed fallback below
+                // relaunched the seat with no AGENT_NAME or toron address.
+                if crate::inbox_ports::is_rex_block(&target)
+                    || backend.name() == "rex"
+                    || backend.name() == "superlogical"
+                {
                     let cli = crate::events_tokens::ToronTokenCli {
                         bin: std::env::var("TORON_BIN").unwrap_or_else(|_| "toron".to_string()),
                     };
@@ -13830,6 +13914,7 @@ fn cmd_recover(cfg: &Config, project: &str, include_captain: bool) -> Result<()>
         if let Err(e) = state::publish_agent_bindings(project, &entries) {
             eprintln!("flywheel: recover shared agent bindings failed: {e:#}");
         }
+        crate::seat_record::note_registered(project, &entries);
     }
     print_json(&json!({
         "project": project,

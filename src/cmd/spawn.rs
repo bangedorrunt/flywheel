@@ -560,6 +560,7 @@ pub(crate) fn cmd_add_rex(
     if let Err(e) = state::publish_agent_bindings(project, &registry) {
         eprintln!("flywheel: cannot publish shared agent bindings: {e:#}");
     }
+    crate::seat_record::note_registered(project, &registry);
     if !join_channels.is_empty() {
         let pins: Vec<String> = registry
             .iter()
@@ -954,6 +955,7 @@ pub(crate) fn cmd_add(cfg: &Config, project: &str, opts: AddOpts) -> Result<()> 
     if let Err(e) = state::publish_agent_bindings(project, &registry) {
         eprintln!("flywheel: cannot publish shared agent bindings: {e:#}");
     }
+    crate::seat_record::note_registered(project, &registry);
     if !join_channels.is_empty() {
         let pins: Vec<String> = registry
             .iter()
@@ -2213,6 +2215,9 @@ pub(crate) fn prepare_seat_events<C: crate::events_tokens::TokenCli>(
     now_us: i64,
     pane_env: &mut BTreeMap<String, String>,
 ) {
+    // Architecture step 1: every launch (spawn, respawn, resume) passes here,
+    // so this is where the seat record is kept and the pane learns its id.
+    crate::seat_record::stamp_launch_env(&spec.state_dir, &spec.project, &spec.pin, None, pane_env);
     // bd-0jaqn addendum: pre-747e91ff refused to build seat paths with no
     // HOME (the edge snapshot would hold relative data-home and plugin
     // paths). Keep that fail-closed edge in the effectful interpreter —
@@ -3476,6 +3481,7 @@ projects available: {}",
     if let Err(e) = state::publish_agent_bindings(project, &registry) {
         eprintln!("flywheel: cannot publish shared agent bindings: {e:#}");
     }
+    crate::seat_record::note_registered(project, &registry);
     doorbell::register_workspace_subscriptions(
         &config::state_dir(),
         project,
@@ -4448,6 +4454,7 @@ pub(crate) fn cmd_spawn_rex(
     if let Err(e) = state::publish_agent_bindings(project, &registry) {
         eprintln!("flywheel: cannot publish shared agent bindings: {e:#}");
     }
+    crate::seat_record::note_registered(project, &registry);
     doorbell::register_workspace_subscriptions(
         &config::state_dir(),
         project,
@@ -11664,6 +11671,8 @@ mod prepare_seat_events_tests {
             10_000_000,
             &mut env,
         );
+        // The seat id is the seat record's line, not the events door's.
+        env.remove(crate::seat_record::SEAT_ENV);
         assert_eq!(env, BTreeMap::from([("KEEP".to_string(), "1".to_string())]));
         assert!(
             !state
@@ -11709,6 +11718,7 @@ mod prepare_seat_events_tests {
             10_000_000,
             &mut agy_env,
         );
+        agy_env.remove(crate::seat_record::SEAT_ENV);
         assert_eq!(
             agy_env,
             BTreeMap::from([("KEEP".to_string(), "1".to_string())]),
@@ -11743,6 +11753,8 @@ mod prepare_seat_events_tests {
         let mut corrupt_env = BTreeMap::new();
         let corrupt_setup = test_setup(&state, "pi", "demo", "PiCorrupt", None);
         prepare_from_setup(&cli, &corrupt_setup, &mut corrupt_env);
+        // The seat id is the seat record's line, not the events door's.
+        corrupt_env.remove(crate::seat_record::SEAT_ENV);
         assert!(
             corrupt_env.is_empty(),
             "a corrupt settings file fails open with no events env: {corrupt_env:?}"

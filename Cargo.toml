@@ -55,6 +55,9 @@ toron-plane = { path = "../toron/crates/toron-plane" }
 # cargo edge the tier diagram always implied but no Cargo.toml wired.
 toron-workflow = { path = "../toron/crates/toron-workflow" }
 async-trait = "0.1"
+# Flywheel's own store (architecture step 1: the seat record). Same features
+# as toron-core's sqlx so the build adds no new crates.
+sqlx = { version = "0.8", features = ["sqlite", "runtime-tokio"] }
 cron = "0.17.0"
 chrono = { version = "0.4.45", features = ["serde"] }
 # ADR-0007 D4: catalog ratatui hub + TTY multi-select.

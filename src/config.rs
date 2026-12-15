@@ -777,7 +777,15 @@ impl Config {
         let legacy = self.agent_mail.as_ref();
         let legacy_url = sec.and_then(|c| c.url.clone()).filter(|s| !s.is_empty());
         let stack_url = toron_core::config::stack::current().toron_url.clone();
-        if let (Some(legacy), Some(stack)) = (&legacy_url, &stack_url) {
+        // Both clients accept a URL with or without `/mcp`, so the two
+        // spellings of one address are not a disagreement worth a warning.
+        let same_address = |a: &str, b: &str| {
+            let norm = |u: &str| u.trim_end_matches('/').trim_end_matches("/mcp").to_string();
+            norm(a) == norm(b)
+        };
+        if let (Some(legacy), Some(stack)) = (&legacy_url, &stack_url)
+            && !same_address(legacy, stack)
+        {
             toron_core::config::stack::report_shadowed(
                 "flywheel [mail.toron] url",
                 "toron_url",

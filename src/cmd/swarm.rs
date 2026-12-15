@@ -708,6 +708,11 @@ pub(crate) fn cmd_retire(
         &mut ports,
         &mut release,
     )?;
+    if let Err(e) =
+        crate::seat_record::mark_retired(&crate::config::state_dir(), project, &out.pins)
+    {
+        eprintln!("flywheel: warn: seat record not marked retired: {e:#}");
+    }
     if json {
         print_json(&json!({
             "project": project,
