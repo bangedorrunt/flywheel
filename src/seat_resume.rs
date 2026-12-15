@@ -1003,8 +1003,8 @@ mod tests {
         assert_eq!(deprecation_notice("claude"), None);
         assert!(resume_args("gemini", Some("x")).is_err());
         assert_eq!(
-            crate::harness_registry::retired_harness("gemini"),
-            Some("agy")
+            crate::harness_registry::retired("gemini"),
+            Some(crate::harness_registry::Retired::ReplacedBy("agy"))
         );
     }
 

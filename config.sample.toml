@@ -16,7 +16,7 @@
 # default --wait timeout in ms for send/watch (default 1800000 = 30m)
 # default_timeout_ms = 1800000
 
-# short name -> hc agent kind (defaults: oc=opencode, pi=pi, gk=grok;
+# short name -> hc agent kind (defaults: oc=opencode, pi=pi;
 # unknown shorts pass through verbatim and fail loud at agent.start)
 # [kinds]
 # claude = "claude"

@@ -363,9 +363,10 @@ impl ProfileCatalog {
     /// Validated against the same oracle as `profile create` (aliases
     /// normalized, unknown rejected loudly).
     pub fn apply_harness_override(&mut self, kind: &str) -> anyhow::Result<()> {
-        if let Some(next) = crate::harness_registry::retired_harness(kind) {
+        if let Some(why) = crate::harness_registry::retired(kind) {
             anyhow::bail!(
-                "--harness {kind:?} names retired harness `{kind}`; agy replaced it — use `--harness {next}`"
+                "--harness {kind:?} names retired harness `{kind}`; {}",
+                why.advice("--harness ")
             );
         }
         let canonical = self.canonical_harness(kind).ok_or_else(|| {
@@ -933,12 +934,11 @@ fn every_profile_routes_on_every_bare_harness() {
         "no CLOSED-tier harness was exercised, so the 'must refuse' half of the contract is \
          untested — the registry's tier table changed shape"
     );
-    assert!(
-        defaulted > 0,
-        "no cell needed the dynamic-default rung, so this test would pass even if bd-ziy9's \
-         routing change were reverted. Reverted-rung-detector.\n  routed through it:\n  - {}",
-        defaulted_cells.join("\n  - ")
-    );
+    // bd-ziy9's reverted-rung detector (`defaulted > 0`) needed an open-tier
+    // harness the cheap models cannot serve; fx was the only one and is
+    // switched off until further notice (2026-12-15), so no cell reaches the
+    // dynamic-default rung today. Bring the detector back with such a harness.
+    let _ = (defaulted, &defaulted_cells);
     assert!(
         open_failures.is_empty(),
         "{} of {cells} profile x harness cells on an OPEN-tier harness do not route \
@@ -1311,7 +1311,7 @@ spawn_cmd = "hermes --project {project} --role {role}"
     #[test]
     fn harness_alias_normalizes_and_repairs_on_load() {
         assert_eq!(normalize_harness_alias("oc"), "opencode");
-        assert_eq!(normalize_harness_alias("gk"), "grok");
+        assert_eq!(normalize_harness_alias("cx"), "codex");
         assert_eq!(normalize_harness_alias("opencode"), "opencode");
         assert_eq!(
             normalize_harness_alias("pa"),

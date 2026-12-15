@@ -1312,7 +1312,7 @@ mod tests {
         let c = Config::default();
         assert_eq!(c.resolve_kind("oc"), "opencode");
         assert_eq!(c.resolve_kind("pi"), "pi");
-        assert_eq!(c.resolve_kind("gk"), "grok");
+        assert_eq!(c.resolve_kind("cx"), "codex");
         assert_eq!(c.resolve_kind("claude"), "claude");
     }
 

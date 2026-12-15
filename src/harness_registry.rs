@@ -53,7 +53,7 @@ impl HarnessTier {
 /// Slot names, spelled as the config uses them.
 pub const SLOT_CHEAP: &str = "cheap";
 pub const SLOT_STANDARD: &str = "standard";
-pub const SLOT_PREMIUM: &str = "premium";
+// "premium" had one row, grok, switched off 2026-12-15 (models::SLOT_PREMIUM stays).
 
 /// Fallback API wake door for a harness (used when primary MCP Events
 /// is absent or unacknowledged).
@@ -92,7 +92,7 @@ pub enum EventsPlugin {
 pub enum EventsClient {
     /// No MCP Events door; doorbell only.
     None,
-    /// Daemon-side `events_source` pump (`grok`, `codex`).
+    /// Daemon-side `events_source` pump (`codex`).
     DaemonPump,
     /// Pinned MCP Events plugin installed into the seat.
     Plugin(EventsPlugin),
@@ -259,24 +259,6 @@ pub const REGISTRY: &[HarnessSpec] = &[
         events_client: EventsClient::Plugin(EventsPlugin::PiExtension),
     },
     HarnessSpec {
-        canonical: "grok",
-        session: SessionResume::Unsupported,
-        deprecated_for: None,
-        aliases: &["gk"],
-        tier: HarnessTier::Closed,
-        implied_slot: Some(SLOT_PREMIUM),
-        coupled: true,
-        model_flag: Some("-m"),
-        pane_model_by_env: false,
-        effort_flag: Some("--reasoning-effort"),
-        read_only: (&["--permission-mode", "plan"], None),
-        hc_target: Some("grok"),
-        phase_plan: (&["--permission-mode", "plan"], false),
-        phase_implement: (&[], false),
-        api: ApiDoor::None,
-        events_client: EventsClient::DaemonPump,
-    },
-    HarnessSpec {
         canonical: "codex",
         session: SessionResume::Unsupported,
         deprecated_for: None,
@@ -318,24 +300,6 @@ pub const REGISTRY: &[HarnessSpec] = &[
         }),
     },
     HarnessSpec {
-        canonical: "fx",
-        session: SessionResume::Unsupported,
-        deprecated_for: None,
-        aliases: &[],
-        tier: HarnessTier::Open,
-        implied_slot: None,
-        coupled: false,
-        model_flag: None,
-        pane_model_by_env: false,
-        effort_flag: None,
-        read_only: (&[], Some("no read-only flag")),
-        hc_target: None,
-        phase_plan: (&[], true),
-        phase_implement: (&[], false),
-        api: ApiDoor::None,
-        events_client: EventsClient::None,
-    },
-    HarnessSpec {
         canonical: "antigravity",
         session: SessionResume::RecordedId {
             resume: "--conversation",
@@ -360,24 +324,52 @@ pub const REGISTRY: &[HarnessSpec] = &[
     },
 ];
 
-/// Retired harnesses and their successors (bd-xswbw). The operator retired
-/// gemini; agy is its successor. `--kind` naming one fails fast pointing at
-/// the successor — the binary itself is untouched.
-pub fn retired_harness(name: &str) -> Option<&'static str> {
+/// Why a harness is retired (bd-xswbw).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Retired {
+    /// Another harness took its place.
+    ReplacedBy(&'static str),
+    /// Switched off until the operator brings it back; no successor.
+    Paused,
+}
+
+impl Retired {
+    /// The second half of a refusal: what the operator does instead.
+    /// `door` is how the successor is spelled at this door (`--kind `,
+    /// `--harness `, `harness `).
+    pub fn advice(self, door: &str) -> String {
+        match self {
+            Self::ReplacedBy(next) => {
+                format!("{next} replaced it — use `{door}{next}` instead")
+            }
+            Self::Paused => "it is switched off until further notice".to_string(),
+        }
+    }
+}
+
+/// Retired harnesses (bd-xswbw). The operator retired gemini; agy is its
+/// successor. The operator switched grok and fx off until further notice
+/// (2026-12-15): their rows are gone and naming one fails fast. The binaries
+/// themselves are untouched.
+pub fn retired(name: &str) -> Option<Retired> {
     match name.trim() {
-        "gemini" | "gm" => Some("agy"),
+        "gemini" | "gm" => Some(Retired::ReplacedBy("agy")),
+        "grok" | "gk" | "fx" => Some(Retired::Paused),
         _ => None,
     }
 }
 
-/// Refuse a retired harness with its successor. `where_` names the door
-/// (`--kind`, a profile name) so the operator knows what to change.
+/// Refuse a retired harness. `where_` names the door (`--kind`, a profile
+/// name) so the operator knows what to change.
 pub fn refuse_retired_harness(where_: &str, name: &str) -> anyhow::Result<()> {
-    if let Some(next) = retired_harness(name) {
-        anyhow::bail!(
-            "{where_}: harness `{name}` is retired; agy replaced it — use `--kind {next}` \
-             (or a profile with harness `{next}`) instead"
-        );
+    if let Some(why) = retired(name) {
+        let advice = match why {
+            Retired::ReplacedBy(next) => format!(
+                "{next} replaced it — use `--kind {next}` (or a profile with harness `{next}`) instead"
+            ),
+            Retired::Paused => why.advice(""),
+        };
+        anyhow::bail!("{where_}: harness `{name}` is retired; {advice}");
     }
     Ok(())
 }
@@ -605,38 +597,6 @@ mod tests {
         }
     }
 
-    /// bd-drlm: grok is the one entry where the two facts PULL AGAINST EACH
-    /// OTHER, and this fence pins both rather than resolving it by fiat.
-    ///
-    /// `implied_slot` is a NAMING fact: which slot a harness belongs to, kept
-    /// for config compatibility. `tier` is a POLICY fact: whether the
-    /// orchestrator may substitute a model for it. They are orthogonal, and
-    /// conflating them was the first version of this fence's mistake — it
-    /// asserted "a closed harness never carries a slot", which forced a
-    /// decision about ADR-0007 that is not mine to make mid-session.
-    ///
-    /// So grok stays Closed (the operator's rule: a frontier CLI is never
-    /// asked for a model) AND keeps the premium slot (ADR-0007, plus
-    /// `implied_slot_for_harness("grok")`'s existing assertion). Both are
-    /// recorded; the tension is on the bead, NOT silently resolved here.
-    /// Whoever settles it must decide which of the two the slot lookup is
-    /// allowed to drive, and the answer must not be "whichever ran first".
-    #[test]
-    fn grok_is_closed_and_still_implies_premium_and_that_tension_is_named() {
-        let g = spec("grok").expect("grok is registered");
-        assert_eq!(g.tier, HarnessTier::Closed, "a frontier CLI is never asked");
-        assert_eq!(
-            g.implied_slot,
-            Some(SLOT_PREMIUM),
-            "ADR-0007 keeps the slot"
-        );
-        assert_eq!(
-            spec("gk").expect("gk alias").implied_slot,
-            Some(SLOT_PREMIUM),
-            "the alias resolves to the same slot, or the collapse changed behaviour"
-        );
-    }
-
     /// The tier is the field the orchestrator branches on, so it must be total
     /// over the registry and must answer the model question on its own.
     #[test]
@@ -712,10 +672,13 @@ mod tests {
     /// rule (canonical passthrough) is untouched.
     #[test]
     fn retired_harness_names_the_successor() {
-        assert_eq!(retired_harness("gemini"), Some("agy"));
-        assert_eq!(retired_harness("gm"), Some("agy"));
-        assert_eq!(retired_harness("opencode"), None);
-        assert_eq!(retired_harness("widget"), None);
+        assert_eq!(retired("gemini"), Some(Retired::ReplacedBy("agy")));
+        assert_eq!(retired("gm"), Some(Retired::ReplacedBy("agy")));
+        assert_eq!(retired("grok"), Some(Retired::Paused));
+        assert_eq!(retired("gk"), Some(Retired::Paused));
+        assert_eq!(retired("fx"), Some(Retired::Paused));
+        assert_eq!(retired("opencode"), None);
+        assert_eq!(retired("widget"), None);
         assert!(spec("gemini").is_none(), "no row, no route");
         assert!(spec("gm").is_none(), "no row, no route");
     }
@@ -811,17 +774,9 @@ mod tests {
     #[test]
     fn the_registry_holds_exactly_the_named_harnesses() {
         let got: BTreeSet<&str> = REGISTRY.iter().map(|s| s.canonical).collect();
-        let want: BTreeSet<&str> = [
-            "opencode",
-            "pi",
-            "grok",
-            "codex",
-            "claude",
-            "fx",
-            "antigravity",
-        ]
-        .into_iter()
-        .collect();
+        let want: BTreeSet<&str> = ["opencode", "pi", "codex", "claude", "antigravity"]
+            .into_iter()
+            .collect();
         assert_eq!(got, want);
     }
 
@@ -837,7 +792,7 @@ mod tests {
             .collect();
         assert_eq!(
             coupled,
-            vec!["grok", "codex", "claude"],
+            vec!["codex", "claude"],
             "the coupled set is exactly the model-opaque CLIs"
         );
         for spec in REGISTRY {
@@ -848,7 +803,7 @@ mod tests {
                 spec.canonical
             );
         }
-        assert!(is_coupled("gk"), "an alias answers for its row");
+        assert!(is_coupled("cc"), "an alias answers for its row");
         assert!(!is_coupled("pi"));
         assert!(
             !is_coupled("some-config-harness"),
@@ -936,10 +891,6 @@ mod tests {
             crate::hc::integration_target("antigravity-cli"),
             Some("antigravity_cli")
         );
-        assert!(
-            REGISTRY.iter().any(|s| s.hc_target.is_none()),
-            "not every harness is an hc pane"
-        );
     }
 
     /// bd-6setu.1, second relationship: `profile::compiled_in_harnesses` is
@@ -967,10 +918,8 @@ mod tests {
             // (canonical, has_events_door, is_events_only, is_events_door_pin, is_pi_style, has_plugin_dir)
             ("opencode", true, false, true, false, false),
             ("pi", true, false, true, true, false),
-            ("grok", true, true, false, false, false),
             ("codex", true, true, false, false, false),
             ("claude", true, false, true, false, true),
-            ("fx", false, false, false, false, false),
             ("antigravity", true, false, true, false, false),
         ];
         for (name, door, only, pin, pi_style, plugin_dir) in expected_events {

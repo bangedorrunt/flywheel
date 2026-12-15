@@ -348,10 +348,11 @@ pub(crate) fn cmd_profile(cfg: &Config, cmd: &ProfileCmd) -> Result<()> {
                 );
             }
             if !merged.harness.is_empty() {
-                if let Some(next) = crate::harness_registry::retired_harness(&merged.harness) {
+                if let Some(why) = crate::harness_registry::retired(&merged.harness) {
                     bail!(
-                        "profile {name}: harness {:?} is retired; agy replaced it — use harness `{next}` instead",
-                        merged.harness
+                        "profile {name}: harness {:?} is retired; {}",
+                        merged.harness,
+                        why.advice("harness ")
                     );
                 }
                 match cat.canonical_harness(&merged.harness) {

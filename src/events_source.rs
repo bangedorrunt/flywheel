@@ -390,14 +390,14 @@ mod tests {
     #[test]
     fn flag_off_spawns_no_pump() {
         let seats = vec![
-            ("grok".to_string(), Some("GrokPin".to_string()), true),
+            ("codex".to_string(), Some("CodexPin".to_string()), true),
             ("opencode".to_string(), Some("OcPin".to_string()), true),
         ];
         assert!(
             seats_to_pump(false, &seats).is_empty(),
             "flag off spawns nothing"
         );
-        assert_eq!(seats_to_pump(true, &seats), vec!["GrokPin".to_string()]);
+        assert_eq!(seats_to_pump(true, &seats), vec!["CodexPin".to_string()]);
     }
 
     #[test]
@@ -421,17 +421,21 @@ mod tests {
     #[test]
     fn antigravity_is_dropped_from_daemon_pump() {
         let seats = vec![
-            ("grok".to_string(), Some("GrokPin".to_string()), true),
+            ("codex".to_string(), Some("CodexPin".to_string()), true),
             ("antigravity".to_string(), Some("AgPin".to_string()), true),
             ("agy".to_string(), Some("AgAliasPin".to_string()), true),
         ];
-        assert_eq!(seats_to_pump(true, &seats), vec!["GrokPin".to_string()]);
+        assert_eq!(seats_to_pump(true, &seats), vec!["CodexPin".to_string()]);
     }
 
     #[test]
     fn only_the_named_no_door_harnesses_get_an_events_pump() {
-        for kind in ["grok", "codex", "gk", "cx"] {
+        for kind in ["codex", "cx"] {
             assert!(events_only_harness(kind), "{kind} has no inbound door");
+        }
+        // Switched off until further notice, so no pump row (2026-12-15).
+        for kind in ["grok", "gk"] {
+            assert!(!events_only_harness(kind), "{kind} is switched off");
         }
         // Retired harness, not a pump row anymore (bd-xswbw).
         assert!(

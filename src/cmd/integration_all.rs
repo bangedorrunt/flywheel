@@ -118,10 +118,11 @@ pub(crate) const TARGETS: &[Target] = &[
     },
 ];
 
-/// Registry harnesses the installer does not wire.
+/// Harnesses the installer does not wire. grok is switched off until further
+/// notice (2026-12-15); it stays listed so `status` says so plainly.
 pub(crate) const PARKED: &[&str] = &["grok"];
 #[cfg(test)]
-pub(crate) const NO_INTEGRATION: &[&str] = &["fx"];
+pub(crate) const NO_INTEGRATION: &[&str] = &[];
 
 #[derive(Debug)]
 pub(crate) struct Env {
@@ -1020,7 +1021,7 @@ mod tests {
         for t in TARGETS {
             let in_registry = harness_registry::spec(t.name).is_some();
             assert!(
-                in_registry || matches!(t.name, "omp" | "pa"),
+                in_registry || matches!(t.name, "omp" | "pa") || PARKED.contains(&t.name),
                 "{} is neither registry nor prompt-only",
                 t.name
             );

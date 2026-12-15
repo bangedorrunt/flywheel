@@ -1532,8 +1532,8 @@ pub(crate) fn cmd_internal_run_headless(
     let harness = harness_override
         .filter(|h| !h.is_empty())
         .unwrap_or(inherited.0.as_str());
-    if !matches!(harness, "pi" | "omp" | "opencode" | "grok") {
-        bail!("unsupported harness for headless run: {harness} (pi | omp | opencode | grok)");
+    if !matches!(harness, "pi" | "omp" | "opencode") {
+        bail!("unsupported harness for headless run: {harness} (pi | omp | opencode)");
     }
     let model_id = match model_override {
         Some(over) => over.to_string(),
@@ -5243,8 +5243,7 @@ mod headless_retry_tests {
     }
 
     /// bd-42fs: the oracle's fallback chain resolves — glm-5.2 (zai) with a
-    /// 429 retries on grok-4.5 (the registry fallback), injected for the
-    /// grok harness (bare id).
+    /// 429 retries on the registry fallback, injected as the full key.
     #[test]
     fn oracle_fallback_resolves_via_registry() {
         let _g = crate::config::lock_env();
@@ -5255,14 +5254,14 @@ mod headless_retry_tests {
                 cost_in_per_mtok: 0.0,
                 cost_out_per_mtok: 0.0,
                 caps: vec![],
-                fallback: Some("grok/grok-4.5".into()),
+                fallback: Some("opencode-go/luna-4.5".into()),
                 effort: Some("max".into()),
                 tier: None,
                 ..Default::default()
             },
         );
         reg.models.insert(
-            "grok/grok-4.5".into(),
+            "opencode-go/luna-4.5".into(),
             models::ModelEntry {
                 cost_in_per_mtok: 0.0,
                 cost_out_per_mtok: 0.0,
@@ -5277,18 +5276,18 @@ mod headless_retry_tests {
             .get("glm-5.2")
             .and_then(|e| e.fallback.clone())
             .expect("fallback declared");
-        assert_eq!(fb, "grok/grok-4.5");
+        assert_eq!(fb, "opencode-go/luna-4.5");
         assert_eq!(
-            reg.resolve(&fb, "grok"),
-            "grok-4.5",
-            "grok takes the bare model id"
+            reg.resolve(&fb, "pi"),
+            "opencode-go/luna-4.5",
+            "pi takes the full key"
         );
         assert_eq!(
             reg.resolve(&fb, "omp"),
-            "grok/grok-4.5",
+            "opencode-go/luna-4.5",
             "omp prefixes the provider"
         );
-        let no_fb = reg.get("grok-4.5").and_then(|e| e.fallback.clone());
+        let no_fb = reg.get("luna-4.5").and_then(|e| e.fallback.clone());
         assert!(no_fb.is_none());
     }
 }

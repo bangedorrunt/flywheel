@@ -112,86 +112,6 @@ pub(crate) fn refuse_untrusted_claude_seats(dir: &Path, items: &[crate::SpawnIte
     Ok(())
 }
 
-/// Grok stops at an interactive browser sign-in screen when it has no auth;
-/// the seat then sits rex-Blocked until the add wait burns out. Refuse the
-/// add up front with the fix instead.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum GrokAuthRefusal {
-    NotSignedIn { detail: String },
-    ProbeFailed { detail: String },
-}
-
-impl std::fmt::Display for GrokAuthRefusal {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::NotSignedIn { .. } => write!(
-                f,
-                "grok add refused: the grok CLI is not signed in, so the seat would sit \
-                 Blocked on a browser sign-in screen; run `grok login` (headless: \
-                 `grok login --device-code`) or set XAI_API_KEY, then add again"
-            ),
-            Self::ProbeFailed { detail } => write!(
-                f,
-                "grok add refused: could not probe grok auth ({detail}); sign in with \
-                 `grok login` or set XAI_API_KEY, then add again"
-            ),
-        }
-    }
-}
-
-impl std::error::Error for GrokAuthRefusal {}
-
-/// Pure: does this `grok models` output prove a signed-in grok? The CLI
-/// prints a `not authenticated` notice and still exits 0, so the text —
-/// not the status — is the signal.
-fn grok_models_output_is_authed(output: &str) -> bool {
-    !output.to_lowercase().contains("not authenticated")
-}
-
-/// Probe grok auth without spending a model call. `XAI_API_KEY` is grok's
-/// documented headless auth; when set, the CLI needs no login screen.
-pub(crate) fn check_grok_auth(grok_bin: &str) -> std::result::Result<(), GrokAuthRefusal> {
-    if std::env::var("XAI_API_KEY")
-        .ok()
-        .is_some_and(|v| !v.trim().is_empty())
-    {
-        return Ok(());
-    }
-    let out = doorbell_rt::file_host::run_cli(grok_bin, &["models"], 30).ok_or_else(|| {
-        GrokAuthRefusal::ProbeFailed {
-            detail: format!("{grok_bin} models did not answer within 30s"),
-        }
-    })?;
-    let text = format!(
-        "{}{}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
-    if grok_models_output_is_authed(&text) {
-        return Ok(());
-    }
-    let detail = text
-        .lines()
-        .map(str::trim)
-        .find(|l| !l.is_empty())
-        .unwrap_or("no output")
-        .to_string();
-    Err(GrokAuthRefusal::NotSignedIn { detail })
-}
-
-/// Pure: is a grok seat anywhere in this add plan (`--gk N` or a kind that
-/// resolves to grok)?
-fn plan_includes_grok(
-    counts: &crate::AgentCounts,
-    kinds: &[(String, u32)],
-    resolve: impl Fn(&str) -> String,
-) -> bool {
-    counts.gk.is_some_and(|n| n > 0)
-        || kinds
-            .iter()
-            .any(|(short, n)| *n > 0 && resolve(short) == "grok")
-}
-
 /// Refuse a retired harness anywhere a plan names one (bd-xswbw): `--kind
 /// gemini` (or `gm`, or a custom kinds mapping that resolves to it) fails
 /// here instead of launching the retired binary.
@@ -204,72 +124,6 @@ pub(crate) fn refuse_retired_plan(
         crate::harness_registry::refuse_retired_harness("--kind", &resolve(short))?;
     }
     Ok(())
-}
-
-#[cfg(test)]
-mod grok_auth_tests {
-    use super::GrokAuthRefusal;
-    use super::{check_grok_auth, grok_models_output_is_authed, plan_includes_grok};
-
-    fn counts(gk: Option<u32>) -> crate::AgentCounts {
-        crate::AgentCounts {
-            oc: None,
-            pi: None,
-            gk,
-        }
-    }
-
-    #[test]
-    fn models_notice_means_no_auth() {
-        assert!(!grok_models_output_is_authed(
-            "You are not authenticated.\n\nAvailable models:\n  * grok-4.6 (default)\n"
-        ));
-        assert!(grok_models_output_is_authed(
-            "Available models:\n  * grok-4.6 (default)\n"
-        ));
-    }
-
-    #[test]
-    fn refusal_names_the_fix() {
-        let msg = GrokAuthRefusal::NotSignedIn { detail: "x".into() }.to_string();
-        assert!(msg.contains("grok login"), "names the fix: {msg}");
-    }
-
-    #[test]
-    fn unauthenticated_grok_bin_is_refused() {
-        let dir = std::env::temp_dir().join(format!("grok-auth-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("scratch");
-        let stub = dir.join("grok");
-        std::fs::write(&stub, "#!/bin/sh\necho 'You are not authenticated.'\n").expect("stub");
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).expect("chmod");
-        }
-        let err = check_grok_auth(&stub.to_string_lossy()).expect_err("stub is not signed in");
-        assert_eq!(
-            err,
-            GrokAuthRefusal::NotSignedIn {
-                detail: "You are not authenticated.".into()
-            }
-        );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn plan_scan_finds_grok_seats() {
-        let id = |s: &str| s.to_string();
-        assert!(plan_includes_grok(&counts(Some(1)), &[], id));
-        assert!(!plan_includes_grok(&counts(None), &[], id));
-        assert!(plan_includes_grok(&counts(None), &[("grok".into(), 1)], id));
-        assert!(plan_includes_grok(
-            &counts(None),
-            &[("gk".into(), 2)],
-            |s| { if s == "gk" { "grok".into() } else { s.into() } }
-        ));
-        assert!(!plan_includes_grok(&counts(None), &[("oc".into(), 1)], id));
-    }
 }
 
 #[cfg(test)]
@@ -286,8 +140,21 @@ mod retired_harness_tests {
         let err = refuse_retired_plan(&[("gm".into(), 1)], id).expect_err("gm is retired");
         assert!(format!("{err:#}").contains("agy"));
         assert!(refuse_retired_plan(&[("oc".into(), 1)], id).is_ok());
-        assert!(refuse_retired_plan(&[("grok".into(), 1)], id).is_ok());
         assert!(refuse_retired_plan(&[], id).is_ok());
+    }
+
+    /// grok and fx are switched off until further notice (2026-12-15):
+    /// naming one refuses, with no successor to point at.
+    #[test]
+    fn switched_off_kinds_refuse_without_a_successor() {
+        let id = |s: &str| s.to_string();
+        for kind in ["grok", "gk", "fx"] {
+            let err = refuse_retired_plan(&[(kind.into(), 1)], id).expect_err("switched off");
+            let msg = format!("{err:#}");
+            assert!(msg.contains(kind), "names the harness: {msg}");
+            assert!(msg.contains("until further notice"), "says why: {msg}");
+            assert!(!msg.contains("agy"), "no successor: {msg}");
+        }
     }
 
     #[test]
@@ -804,10 +671,9 @@ pub(crate) fn cmd_add(cfg: &Config, project: &str, opts: AddOpts) -> Result<()> 
     let _ = &assign;
     // A mutating door must not pave over a corrupt fleet: refuse first.
     state::load_spawn_registry_strict(project).map_err(|e| anyhow!("{e}"))?;
-    // Grok with no auth sits Blocked on a browser sign-in screen until the
-    // add wait burns out (bd-i4p0s). Refuse fast with the fix instead.
-    if plan_includes_grok(counts, kinds, |s| cfg.resolve_kind(s)) {
-        check_grok_auth("grok").map_err(|e| anyhow!("{e}"))?;
+    // grok is switched off until further notice; `--gk N` refuses here.
+    if counts.gk.is_some_and(|n| n > 0) {
+        crate::harness_registry::refuse_retired_harness("--gk", "grok")?;
     }
     // Retired harnesses never reach a pane (bd-xswbw).
     refuse_retired_plan(kinds, |s| cfg.resolve_kind(s))?;
@@ -5101,7 +4967,6 @@ mod spawn_profile_plan_tests {
             "pi",
             "agy",
             "antigravity",
-            "grok",
             "codex",
             "claude",
         ] {
@@ -5110,9 +4975,9 @@ mod spawn_profile_plan_tests {
                 "{kind} has an events door"
             );
         }
-        // `fx` is a registered doorbell-only harness; the other three are
-        // unknown names and must not be guessed into a door.
-        for kind in ["fx", "codex-unknown", "", "Muse"] {
+        // grok and fx are switched off (2026-12-15); the rest are unknown
+        // names and must not be guessed into a door.
+        for kind in ["grok", "fx", "codex-unknown", "", "Muse"] {
             assert!(
                 !crate::harness_registry::has_events_door(kind),
                 "{kind} keeps the doorbell fallback"
@@ -5197,12 +5062,12 @@ mod spawn_profile_plan_tests {
             !crate::events_tokens::token_path(&state, "demo", "FxSeat").is_file(),
             "a registered no-door harness keeps no token file"
         );
-        // The pump covers the no-door seat once its token exists. grok stays
+        // The pump covers the no-door seat once its token exists. codex is
         // the daemon-pump witness (agy rides its own plugin, not the pump).
-        let seats = vec![("grok".to_string(), Some("GrokSeat".to_string()), true)];
+        let seats = vec![("codex".to_string(), Some("CodexSeat".to_string()), true)];
         assert_eq!(
             crate::events_source::seats_to_pump(enabled, &seats),
-            vec!["GrokSeat".to_string()],
+            vec!["CodexSeat".to_string()],
             "the pump covers the no-door seat once its token exists (pi/opencode ride their own config)"
         );
     }
@@ -5687,10 +5552,6 @@ mod spawn_profile_plan_tests {
                 .expect("pi argv"),
             vec!["--model", "opencode-go/muse-spark-1.3-contributor"]
         );
-        assert_eq!(
-            interactive_pane_args("grok", "grok-4.5", None).expect("grok argv"),
-            vec!["-m", "grok-4.5"]
-        );
         let err = interactive_pane_args("opencode", "opencode/big-pickle", None)
             .expect_err("an env pin cannot ride argv into an existing pane");
         let msg = format!("{err:#}");
@@ -5701,7 +5562,7 @@ mod spawn_profile_plan_tests {
     }
 
     /// ADR-0007 D1 (implicit): a bare kind/count spawn with NO --model rides
-    /// the harness's implied slot (opencode→cheap, pi→standard, grok→premium).
+    /// the harness's implied slot (opencode→cheap, pi→standard).
     #[test]
     fn bare_spawn_without_model_uses_implied_slot() {
         let _g = lock_env();
@@ -5723,48 +5584,11 @@ mod spawn_profile_plan_tests {
             "bd-iu00a: pi spawn without --model injects no model: {args:?}"
         );
         assert_eq!(env_pin, None, "pi rides argv");
-        let err = bare_model_launch("grok", &model_ask(""), "", None).expect_err("closed premium");
-        assert!(
-            err.to_string().contains("grok"),
-            "the refusal names the harness that cannot be routed: {err}"
-        );
         assert_eq!(
             bare_model_launch("kind-without-slot", &model_ask(""), "", None)
                 .expect("unknown kind has no implied slot"),
             (vec![], None)
         );
-    }
-
-    /// bd-ovew: bare grok spawn must never imply the premium zai id — the
-    /// grok harness runs only its own models. Zero-config (nothing
-    /// grok-family registered) fails loud naming --model; a registered
-    /// grok id routes in bare flag form.
-    #[test]
-    fn bare_grok_spawn_never_implies_foreign_model() {
-        let _g = lock_env();
-        let dir = tempfile::TempDir::new().expect("temp dir");
-        let cfg_home = dir.path().join("config");
-        std::fs::create_dir_all(cfg_home.join("flywheel")).expect("config dir");
-        unsafe { std::env::set_var("XDG_CONFIG_HOME", &cfg_home) };
-        let err = bare_model_launch("grok", &model_ask(""), "", None)
-            .expect_err("bare grok without a registered grok model must fail loud");
-        let msg = format!("{err:#}");
-        assert!(
-            msg.contains("--model") && !msg.contains("glm"),
-            "loud error names --model, leaks no zai id: {msg}"
-        );
-        std::fs::write(
-            cfg_home.join("flywheel/models.toml"),
-            "[models.\"grok/grok-4.5\"]\n",
-        )
-        .expect("models.toml");
-        let (args, pin) = bare_model_launch("grok", &model_ask(""), "", None).expect("grok routed");
-        assert_eq!(
-            args,
-            vec!["-m", "grok-4.5"],
-            "registered grok id routes, no premium leak: {args:?}"
-        );
-        assert_eq!(pin, None, "grok rides argv");
     }
 
     /// bd-ll3k: the reconfirm table resolves profile and kind lanes
@@ -10086,7 +9910,7 @@ mod plan_patch_spawn_tests {
             vec![
                 ("pi".to_string(), 1),
                 ("opencode".to_string(), 1),
-                ("grok".to_string(), 1),
+                ("agy".to_string(), 1),
             ],
             None,
         );
@@ -10095,12 +9919,12 @@ mod plan_patch_spawn_tests {
             .iter()
             .find(|i| i.short == "opencode")
             .expect("opencode item");
-        let gk_item = items.iter().find(|i| i.short == "grok").expect("grok item");
+        let gk_item = items.iter().find(|i| i.short == "agy").expect("agy item");
         let patches = vec![
             crate::swarm_plan::parse_patch("pi.model=b/m").expect("parses"),
             crate::swarm_plan::parse_patch("opencode.model=a/m").expect("parses"),
-            crate::swarm_plan::parse_patch("grok.model=gm9zprobe").expect("parses"),
-            crate::swarm_plan::parse_patch("grok.mode=read-only").expect("parses"),
+            crate::swarm_plan::parse_patch("agy.model=gm9zprobe").expect("parses"),
+            crate::swarm_plan::parse_patch("agy.mode=read-only").expect("parses"),
             crate::swarm_plan::parse_patch("pi.mode=turbo").expect("parses"),
         ];
         let overrides = super::patch_role_overrides(&patches);
@@ -10118,9 +9942,9 @@ mod plan_patch_spawn_tests {
             },
         )
         .expect("plan builds");
-        // grok uses a bare id: no provider to strip on either registry, so the
+        // agy uses a bare id: no provider to strip on either registry, so the
         // plan and the launch agree byte-for-byte.
-        for (role, value) in [("pi", "b/m"), ("opencode", "a/m"), ("grok", "gm9zprobe")] {
+        for (role, value) in [("pi", "b/m"), ("opencode", "a/m"), ("agy", "gm9zprobe")] {
             let seat = plan.seats.iter().find(|s| s.role == role).expect("seat");
             let m = seat.model.as_ref().expect("model field");
             assert_eq!(m.value, value, "patched value in plan");
@@ -10131,18 +9955,18 @@ mod plan_patch_spawn_tests {
                 m.status
             );
         }
-        // grok mode: read-only is honored and rides argv.
+        // agy mode: read-only is honored and rides argv.
         let gk = plan
             .seats
             .iter()
-            .find(|s| s.role == "grok")
-            .expect("grok seat");
-        let gk_mode = gk.mode.as_ref().expect("grok mode field");
+            .find(|s| s.role == "agy")
+            .expect("agy seat");
+        let gk_mode = gk.mode.as_ref().expect("agy mode field");
         assert_eq!(gk_mode.value, "read-only");
         assert_eq!(gk_mode.from, crate::swarm_plan::Provenance::User);
         assert!(
             matches!(gk_mode.status, crate::swarm_plan::FieldStatus::Honored),
-            "grok read-only mode honored, got {:?}",
+            "agy read-only mode honored, got {:?}",
             gk_mode.status
         );
         // pi mode: an undeployable mode is not honored and rides nothing.
@@ -10192,29 +10016,29 @@ mod plan_patch_spawn_tests {
             Some("a/m"),
             "patched model reaches opencode env pin"
         );
-        // grok: the patched model rides argv and the read-only mode flag joins it.
+        // agy: the patched model rides argv and the read-only mode flag joins it.
         let ask_gk = super::prefer_bare_inputs(&prefs, gk_item, "probe", "", "");
         let (model_gk, provider_gk, effort_gk) =
-            super::patched_bare_launch(&overrides, "grok", ask_gk);
+            super::patched_bare_launch(&overrides, "agy", ask_gk);
         assert_eq!(model_gk.as_ask(), "gm9zprobe");
         let (mut gk_args, gk_pin) =
-            crate::bare_model_launch("grok", &model_gk, &provider_gk, effort_gk.as_deref())
-                .expect("grok launches");
+            crate::bare_model_launch("agy", &model_gk, &provider_gk, effort_gk.as_deref())
+                .expect("agy launches");
         assert!(
             gk_args.iter().any(|a| a == "gm9zprobe"),
-            "patched model reaches grok argv: {gk_args:?}"
+            "patched model reaches agy argv: {gk_args:?}"
         );
-        assert_eq!(gk_pin, None, "grok rides argv, no env pin");
-        let gk_mode_argv = super::patched_mode_argv(&overrides, "grok", "grok");
+        assert_eq!(gk_pin, None, "agy rides argv, no env pin");
+        let gk_mode_argv = super::patched_mode_argv(&overrides, "agy", "agy");
         assert_eq!(
             gk_mode_argv,
-            vec!["--permission-mode".to_string(), "plan".to_string()],
-            "grok read-only mode argv"
+            vec!["--mode".to_string(), "plan".to_string()],
+            "agy read-only mode argv"
         );
         gk_args.extend(gk_mode_argv);
         assert!(
-            gk_args.iter().any(|a| a == "--permission-mode"),
-            "patched mode reaches grok argv: {gk_args:?}"
+            gk_args.iter().any(|a| a == "--mode"),
+            "patched mode reaches agy argv: {gk_args:?}"
         );
     }
 }
@@ -10224,16 +10048,8 @@ mod resolver_property_tests {
     use crate::swarm_plan::{FieldStatus, Provenance};
     use std::collections::BTreeMap;
 
-    const HARNESSES: [&str; 8] = [
-        "opencode",
-        "pi",
-        "grok",
-        "codex",
-        "claude",
-        "fx",
-        "antigravity",
-        "agy",
-    ];
+    // grok and fx are switched off until further notice (2026-12-15).
+    const HARNESSES: [&str; 6] = ["opencode", "pi", "codex", "claude", "antigravity", "agy"];
 
     fn herm_registry(with_slot: bool) -> crate::models::ModelRegistry {
         let mut models = BTreeMap::new();
@@ -10415,8 +10231,8 @@ mod resolver_property_tests {
             }
         }
         assert_eq!(
-            crate::headless::mode_launch_args("grok", "read-only").0,
-            vec!["--permission-mode".to_string(), "plan".to_string()]
+            crate::headless::mode_launch_args("agy", "read-only").0,
+            vec!["--mode".to_string(), "plan".to_string()]
         );
         assert_eq!(
             crate::headless::mode_launch_args("pi", "read-only").0,
@@ -11048,11 +10864,11 @@ mod acceptance1_harness_pair {
     }
 
     /// ADR-0022 acceptance 1 (bd-6setu.10): one explicit-model ask is honored on
-    /// agy, whose launch argv carries it, and BLOCKED on fx, which has no model
-    /// flag at all. The plan says which is which; the argv is read from the
-    /// launcher, not from the status.
+    /// agy, whose launch argv carries it; the argv is read from the launcher,
+    /// not from the status. The blocked half used fx, the only harness with no
+    /// model flag; fx is switched off until further notice (2026-12-15).
     #[test]
-    fn acceptance1_agy_honored_fx_blocked() {
+    fn acceptance1_agy_honored() {
         let cfg = crate::config::Config::default();
         let catalog = crate::profile::ProfileCatalog::default();
         let prefs = crate::preferences::PreferenceSet::new();
@@ -11089,30 +10905,6 @@ mod acceptance1_harness_pair {
                 .any(|w| w[0] == "--model" && w[1] == "agy/some-model"),
             "the interactive launch carries --model agy/some-model: {args:?}"
         );
-
-        let items = spawn_items_from_plan(vec![("fx".to_string(), 1)], None);
-        let plan = build_dry_run_plan(
-            &cfg,
-            &catalog,
-            &reg,
-            &prefs,
-            "test",
-            PlanAsk {
-                items: &items,
-                bare_model: "agy/some-model",
-                bare_provider: "",
-                overrides: &BTreeMap::new(),
-            },
-        )
-        .expect("fx plan builds");
-        let field = plan.seats[0].model.as_ref().expect("model field");
-        match &field.status {
-            crate::swarm_plan::FieldStatus::Blocked { remedy } => assert!(
-                remedy.contains("fx"),
-                "the remedy names the harness: {remedy}"
-            ),
-            other => panic!("fx takes no model flag, so the ask is blocked: {other:?}"),
-        }
     }
 }
 

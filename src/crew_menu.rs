@@ -103,7 +103,9 @@ pub fn harness_menu(catalog: &ProfileCatalog, crew: u32) -> HarnessMenu {
     let mut by_harness: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for (name, profile) in &catalog.profiles {
         let raw = profile.harness.as_str();
-        if raw.is_empty() {
+        // A retired harness (grok and fx, switched off 2026-12-15) is never
+        // offered, even when an old profile still names it.
+        if raw.is_empty() || harness_registry::retired(raw).is_some() {
             continue;
         }
         by_harness
@@ -262,15 +264,15 @@ mod tests {
     /// label can never drift from the gate in `models.rs`.
     #[test]
     fn a_closed_option_never_claims_a_model_and_never_shows_a_slot() {
-        let m = harness_menu(&catalog(&[("oracle", "grok"), ("coder", "opencode")]), 3);
-        let grok = m
+        let m = harness_menu(&catalog(&[("oracle", "claude"), ("coder", "opencode")]), 3);
+        let closed = m
             .options
             .iter()
-            .find(|o| o.harness == "grok")
-            .expect("grok");
-        assert!(!grok.asks_for_a_model, "grok is closed");
+            .find(|o| o.harness == "claude")
+            .expect("claude");
+        assert!(!closed.asks_for_a_model, "claude is closed");
         assert_eq!(
-            grok.implied_slot, None,
+            closed.implied_slot, None,
             "the tier gate withholds the slot's MODEL; showing it here would advertise a \
              model a frontier CLI is never handed"
         );
@@ -287,12 +289,17 @@ mod tests {
     #[test]
     fn every_configured_harness_appears() {
         let m = harness_menu(
-            &catalog(&[("a", "oc"), ("b", "gk"), ("c", "pi"), ("d", "claude")]),
+            &catalog(&[("a", "oc"), ("b", "cx"), ("c", "pi"), ("d", "claude")]),
             2,
         );
-        for h in ["opencode", "grok", "pi", "claude"] {
+        for h in ["opencode", "codex", "pi", "claude"] {
             assert!(m.offers(h), "{h} is configured and must be offered");
         }
+        // Switched off until further notice: an old profile naming one is
+        // not offered.
+        let m = harness_menu(&catalog(&[("a", "oc"), ("b", "gk"), ("c", "fx")]), 2);
+        assert!(m.offers("opencode"));
+        assert!(!m.offers("grok") && !m.offers("gk") && !m.offers("fx"));
     }
 
     /// An alias must be normalized: `oc` and `opencode` are ONE option, not two.
@@ -344,7 +351,12 @@ mod tests {
     /// catalog must always produce the same order.
     #[test]
     fn the_ranking_is_stable_across_repeated_builds() {
-        let c = catalog(&[("a", "opencode"), ("b", "pi"), ("c", "fx"), ("d", "grok")]);
+        let c = catalog(&[
+            ("a", "opencode"),
+            ("b", "pi"),
+            ("c", "codex"),
+            ("d", "claude"),
+        ]);
         let first: Vec<String> = harness_menu(&c, 4)
             .ranked()
             .iter()
@@ -386,7 +398,7 @@ mod tests {
     /// The diversity rule must not invent an option or duplicate one.
     #[test]
     fn diversity_never_duplicates_or_invents_an_option() {
-        let c = catalog(&[("a", "opencode"), ("b", "pi"), ("c", "grok")]);
+        let c = catalog(&[("a", "opencode"), ("b", "pi"), ("c", "claude")]);
         for crew in 1..=9 {
             let m = harness_menu(&c, crew);
             let mut seen = BTreeSet::new();

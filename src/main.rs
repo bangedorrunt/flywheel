@@ -1590,16 +1590,16 @@ enum Commands {
         follow: bool,
     },
     /// Auto-wire the toron MCP server into the agent MCP configs
-    /// (opencode ~/.config/opencode/opencode.json, pi ~/.pi/agent/mcp.json,
-    /// grok ~/.grok/config.toml). Idempotent — re-running only updates the
+    /// (opencode ~/.config/opencode/opencode.json, pi ~/.pi/agent/mcp.json).
+    /// Idempotent — re-running only updates the
     /// toron entry, never clobbers other servers.
     #[command(name = "setup-mcp")]
     SetupMcp {
         /// toron MCP server URL (default http://127.0.0.1:18080/mcp)
         #[arg(long)]
         url: Option<String>,
-        /// which agents to wire: opencode,pi,grok (comma-sep; default all)
-        #[arg(long, default_value = "opencode,pi,grok")]
+        /// which agents to wire: opencode,pi,claude (comma-sep; default opencode,pi)
+        #[arg(long, default_value = "opencode,pi")]
         agents: String,
         /// also boot a toron serve --mcp-http <port> daemon (needs the toron
         /// binary on PATH and TORON_OPERATOR_KEY / TORON_KEY_PASSPHRASE set)
@@ -1719,14 +1719,14 @@ enum Commands {
     /// Generate orchestration slash commands for an agent kind.
     /// Writes {open,swarm,loop,peer-aware}-mode.md into the tool's prompts dir
     /// and removes leftover /beads-* and /workflow-* files (catalog + br own
-    /// those verbs). Kinds: opencode|pi|grok|omp|pa (shorts oc|pi|gk accepted);
+    /// those verbs). Kinds: opencode|pi|omp|pa (shorts oc|pi accepted);
     /// omit to list kinds. Re-run after a flywheel rebuild to refresh.
     Integration {
         /// bd-mdpfr operator-run hook installer subcommand; omit for the
         /// legacy slash-command generator.
         #[command(subcommand)]
         cmd: Option<crate::cmd::integration::IntegrationCmd>,
-        /// agent kind: opencode|pi|grok|omp|pa (shorts oc|pi|gk accepted);
+        /// agent kind: opencode|pi|omp|pa (shorts oc|pi accepted);
         /// omit to list kinds
         kind: Option<String>,
         /// write the orchestration slash files into this directory instead of
@@ -1868,7 +1868,7 @@ enum Commands {
         /// number of debate rounds (default 3)
         #[arg(long, default_value_t = 3)]
         rounds: u32,
-        /// agent names or shorts for A, B, judge (default: spawn oc/oc/gk)
+        /// agent names or shorts for A, B, judge (default: spawn oc/pi/oc2)
         #[arg(long)]
         agent_a: Option<String>,
         #[arg(long)]
@@ -1886,7 +1886,7 @@ enum Commands {
         /// max planner↔reviewer change rounds before escalate (default 2)
         #[arg(long, default_value_t = 2)]
         max_change_rounds: u32,
-        /// hc agent names (defaults: planner=oc, reviewer=pi, implementer=gk)
+        /// hc agent names (defaults: planner=oc, reviewer=pi, implementer=oc2)
         #[arg(long)]
         planner: Option<String>,
         #[arg(long)]
@@ -5195,14 +5195,6 @@ fn bare_model_launch(
         }
         match registry.coupled_default_model(harness) {
             Some(id) => id,
-            None if harness == "grok" => {
-                anyhow::bail!(
-                    "bare grok spawn has no grok-family model registered — add \
-                     [models.\"grok/<id>\"] to ~/.config/flywheel/models.toml \
-                     or pass --model grok/<id> (the grok harness runs only its \
-                     own models; premium zai ids are not routed there)"
-                )
-            }
             None => {
                 match models::implied_slot_name_for_harness(harness)
                     .and_then(|n| registry.effective_slot_model(n))
@@ -19671,7 +19663,7 @@ pub(crate) fn prompt_install_status_in(
 /// Idempotent upsert per agent kind:
 /// - opencode  ~/.config/opencode/opencode.json   `mcp.toron`   (JSON, remote)
 /// - pi        ~/.pi/agent/mcp.json               `mcpServers.toron` (JSON)
-/// - grok      ~/.grok/config.toml                `[mcp_servers.toron]` (TOML)
+/// - claude    ~/.claude.json                     the stdio events bridge
 ///
 /// Never clobbers other MCP servers; only the `toron` key is added/updated.
 /// `dry_run` prints the target change without touching any file.
@@ -19700,7 +19692,6 @@ fn toron_setup_mcp(
         for kind in agents.split(',').map(str::trim).filter(|s| !s.is_empty()) {
             let kind = match kind {
                 "oc" => "opencode",
-                "gk" => "grok",
                 other => other,
             };
             match kind {
@@ -19712,19 +19703,18 @@ fn toron_setup_mcp(
                     let p = home.join(".pi/agent/mcp.json");
                     changed.push(upsert_pi_toron(&p, url, dry_run)?);
                 }
-                "grok" => {
-                    let p = home.join(".grok/config.toml");
-                    changed.push(upsert_grok_toron(&p, url, dry_run)?);
-                }
                 "claude" => {
                     // bd-si4b5 Phase B: the Claude channel server is the stdio
                     // events bridge, not the toron remote MCP endpoint.
                     let p = home.join(".claude.json");
                     changed.push(upsert_claude_channel(&p, dry_run)?);
                 }
+                other if crate::harness_registry::retired(other).is_some() => {
+                    crate::harness_registry::refuse_retired_harness("setup-mcp --agents", other)?;
+                }
                 other => {
                     eprintln!(
-                        "flywheel: unknown agent kind '{other}' — use opencode,pi,grok (shorts oc,pi,gk)"
+                        "flywheel: unknown agent kind '{other}' — use opencode,pi,claude (short oc)"
                     );
                 }
             }
@@ -19927,52 +19917,6 @@ fn upsert_pi_toron(path: &std::path::Path, url: &str, dry: bool) -> Result<Strin
     }
     std::fs::write(path, serde_json::to_string_pretty(&v)? + "\n")?;
     Ok(format!("pi {action}"))
-}
-
-/// grok: `[mcp_servers.toron]` section in TOML. Line-based idempotent upsert
-/// (no toml dependency): if an `[mcp_servers.toron]` header exists, rewrite the
-/// following url/enabled lines; else append a new block.
-fn upsert_grok_toron(path: &std::path::Path, url: &str, dry: bool) -> Result<String> {
-    let text = std::fs::read_to_string(path).unwrap_or_default();
-    let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
-    let mut idx: Option<usize> = None;
-    for (i, l) in lines.iter().enumerate() {
-        if l.trim() == "[mcp_servers.toron]" {
-            idx = Some(i);
-            break;
-        }
-    }
-    if let Some(i) = idx {
-        let mut j = i + 1;
-        let mut found_url = false;
-        while j < lines.len() && !lines[j].trim_start().starts_with('[') {
-            let t = lines[j].trim();
-            if t.starts_with("url =") {
-                lines[j] = format!("url = \"{url}\"");
-                found_url = true;
-            }
-            j += 1;
-        }
-        if !found_url {
-            lines.insert(i + 1, format!("url = \"{url}\""));
-        }
-        let act = if found_url { "updated" } else { "added url" };
-        if dry {
-            return Ok(format!("grok {act} ({})", pretty_path(path)));
-        }
-        std::fs::write(path, lines.join("\n") + "\n")?;
-        Ok(format!("grok {act}"))
-    } else {
-        if dry {
-            return Ok(format!("grok added ({})", pretty_path(path)));
-        }
-        lines.push(String::from("[mcp_servers.toron]"));
-        lines.push(format!("url = \"{url}\""));
-        lines.push(String::from("enabled = true"));
-        lines.push(String::new());
-        std::fs::write(path, lines.join("\n") + "\n")?;
-        Ok("grok added".to_string())
-    }
 }
 
 fn load_json_or_default(path: &std::path::Path) -> Result<serde_json::Value> {
@@ -20194,14 +20138,14 @@ mod setup_mcp_tests {
         std::fs::remove_file(&path).ok();
     }
 
-    /// `flywheel setup-mcp --dry-run` wires nothing: all three agent upserts
+    /// `flywheel setup-mcp --dry-run` wires nothing: the agent upserts
     /// run in observation mode, no boot, no flywheel config write.
     #[test]
     fn setup_mcp_dry_run_reports_without_writing() {
         let _guard = crate::config::lock_env();
         toron_setup_mcp(
             Some("http://127.0.0.1:18080/mcp"),
-            "opencode,pi,grok",
+            "opencode,pi",
             0,
             true,
             false,

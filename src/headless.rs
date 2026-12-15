@@ -11,7 +11,6 @@
 //! - `pi`:      `pi -p --mode json [--model X] PROMPT` → NDJSON stream
 //! - `omp`:     `omp -p --mode=json [--model=X] PROMPT` → NDJSON stream
 //! - `opencode`: `opencode run --format json [--model X] PROMPT` → NDJSON stream
-//! - `grok`:    `grok -p --output-format streaming-messages-json [-m X] PROMPT`
 //!
 //! governed-by: ADR-0010 (Spec A, Spec E)
 
@@ -179,26 +178,8 @@ pub fn build_argv_roles(
                 }
             }
         }
-        "grok" => {
-            let single = format!("--single={prompt}");
-            argv.extend(
-                [
-                    "grok",
-                    &single,
-                    "--output-format",
-                    "streaming-messages-json",
-                ]
-                .map(String::from),
-            );
-            if let Some(m) = model {
-                // bd-6setu.17: same as pi — the plan reports the effort honored,
-                // so the leaf carries it.
-                argv.extend(model_args("grok", m, effort));
-            }
-            return Ok(argv);
-        }
         other => {
-            bail!("unsupported harness for headless run: {other} (pi | omp | opencode | grok)")
+            bail!("unsupported harness for headless run: {other} (pi | omp | opencode)")
         }
     }
     argv.push(prompt.to_string());
@@ -672,20 +653,6 @@ mod tests {
                 .map(String::from)
                 .to_vec(),
             ),
-            (
-                "grok-streaming-messages-json",
-                build_argv_roles("grok", Some("grok-4"), None, "", "", "", "hi").unwrap(),
-                [
-                    "grok",
-                    "--single=hi",
-                    "--output-format",
-                    "streaming-messages-json",
-                    "-m",
-                    "grok-4",
-                ]
-                .map(String::from)
-                .to_vec(),
-            ),
         ];
         for (name, got, want) in rows {
             assert_eq!(got, want, "row {name}");
@@ -696,18 +663,16 @@ mod tests {
     fn unknown_harness_is_an_error() {
         let err = build_argv_roles("hermes", None, None, "", "", "", "hi").unwrap_err();
         assert!(err.to_string().contains("hermes"), "{err}");
+        // grok is switched off until further notice (2026-12-15).
+        let err = build_argv_roles("grok", None, None, "", "", "", "hi").unwrap_err();
+        assert!(err.to_string().contains("grok"), "{err}");
     }
 
     /// ADR-0022 phase 2a (bd-adapters-model-effort-ptgf7): the adapter rows.
-    /// grok delivers effort via `--reasoning-effort` (verified `grok --help`);
     /// agy takes `--model` + `--effort` (verified `agy --help`:
-    /// low|medium|high|xhigh|max). fx/claude/codex stay flag-less by policy.
+    /// low|medium|high|xhigh|max). claude/codex stay flag-less by policy.
     #[test]
     fn phase2a_adapter_rows_deliver_model_and_effort() {
-        assert_eq!(
-            model_args("grok", "grok-4", Some("high")),
-            vec!["-m", "grok-4", "--reasoning-effort", "high"]
-        );
         assert_eq!(
             model_args("agy", "agy/some-model", Some("high")),
             vec!["--model", "agy/some-model", "--effort", "high"]
@@ -719,32 +684,20 @@ mod tests {
                 "alias {alias} rides the agy row"
             );
         }
-        assert!(
-            model_args("fx", "x", None).is_empty(),
-            "fx has no model flag"
-        );
-        assert!(
-            model_args("fx", "x", Some("high")).is_empty(),
-            "fx has no effort flag either"
-        );
         assert!(model_args("claude", "x", None).is_empty());
         assert!(model_args("codex", "x", None).is_empty());
-        for h in ["opencode", "fx", "claude", "codex"] {
+        for h in ["opencode", "claude", "codex"] {
             assert!(effort_degraded(h), "{h} has no effort flag");
         }
-        for h in ["pi", "grok", "agy", "antigravity", "ag"] {
+        for h in ["pi", "agy", "antigravity", "ag"] {
             assert!(!effort_degraded(h), "{h} delivers effort natively");
         }
     }
 
-    /// ADR-0022 phase 2b (bd-7rg0f): grok and agy grow plan mechanics.
-    /// grok `--permission-mode plan` (verified `grok --help`); agy `--mode
+    /// ADR-0022 phase 2b (bd-7rg0f): agy grows plan mechanics: `--mode
     /// plan` (verified `agy --help`), aliases resolving through the registry.
     #[test]
-    fn phase_registry_plan_mechanics_grok_agy() {
-        let (args, degraded) = phase_launch_args("grok", "plan");
-        assert_eq!(args, vec!["--permission-mode", "plan"]);
-        assert!(!degraded, "grok plan is wired, not degraded");
+    fn phase_registry_plan_mechanics_agy() {
         for h in ["agy", "antigravity", "ag", "antigravity-cli"] {
             let (args, degraded) = phase_launch_args(h, "plan");
             assert_eq!(args, vec!["--mode", "plan"], "{h} rides the agy row");
@@ -759,7 +712,6 @@ mod tests {
     #[test]
     fn mode_launch_args_read_only_rows() {
         for (harness, want) in [
-            ("grok", vec!["--permission-mode", "plan"]),
             ("agy", vec!["--mode", "plan"]),
             ("opencode", vec!["--agent", "plan"]),
             ("pi", vec!["--tools", "read,grep,find,ls"]),
@@ -772,7 +724,7 @@ mod tests {
             );
             assert_eq!(delivery, ModeDelivery::Honored, "{harness}");
         }
-        for harness in ["fx", "claude", "codex"] {
+        for harness in ["claude", "codex"] {
             let (args, delivery) = mode_launch_args(harness, "read-only");
             assert!(args.is_empty(), "{harness}: no read-only flag");
             assert!(
@@ -814,7 +766,10 @@ mod tests {
             model_args("opencode", "claude-sonnet-4", None),
             vec!["--model", "claude-sonnet-4"]
         );
-        assert_eq!(model_args("grok", "grok-4", None), vec!["-m", "grok-4"]);
+        assert!(
+            model_args("grok", "grok-4", None).is_empty(),
+            "grok is switched off"
+        );
         assert_eq!(
             model_args("pi", "zai/glm-5.3", Some("max")),
             vec!["--model", "zai/glm-5.3", "--thinking", "max"]
@@ -832,7 +787,6 @@ mod tests {
                 "medium"
             ]
         );
-        assert_eq!(model_args("grok", "gpt-5.5", None), vec!["-m", "gpt-5.5"]);
         assert_eq!(
             model_args("pi", "glm-5.2", None),
             vec!["--model", "glm-5.2"]
@@ -1096,30 +1050,12 @@ mod tests {
         assert!(!argv.iter().any(|a| a.contains("plan")));
     }
 
-    /// bd-vbrj: THE shape. grok does NOT end its argv with the prompt — the
-    /// prompt rides `--single=<prompt>`, so the trailing element is
-    /// `--output-format`'s value. Every other arm pushes the prompt last.
-    ///
-    /// This is the fact the phase splice got wrong, and it is asserted about
-    /// the REAL builder rather than a hand-written argv, so it fails if grok's
-    /// arm is ever changed to append a positional.
+    /// bd-vbrj: every headless arm pushes the prompt last (grok, the one
+    /// arm that embedded it in `--single=`, is switched off). The phase
+    /// splice relies on that shape; this asserts it about the REAL builder.
     #[test]
-    fn grok_argv_does_not_end_with_the_prompt() {
+    fn every_headless_argv_ends_with_the_prompt() {
         let prompt = "do the thing";
-        let argv = build_argv_roles("grok", None, None, "", "", "", prompt).expect("argv");
-        assert_ne!(
-            argv.last().map(String::as_str),
-            Some(prompt),
-            "grok embeds the prompt in --single=, so the trailing element is \
-             --output-format's value. If this arm ever appends a positional \
-             prompt, the phase splice below changes shape and this test says so: \
-             {argv:?}"
-        );
-        assert_eq!(
-            argv.last().map(String::as_str),
-            Some("streaming-messages-json")
-        );
-
         for harness in ["pi", "opencode"] {
             let argv = build_argv_roles(harness, None, None, "", "", "", prompt).expect("argv");
             assert_eq!(
@@ -1214,8 +1150,8 @@ mod tests {
     /// native mechanic returns empty args + degraded=true — the caller
     /// warns, tags the run log `phase_degraded`, and the dispatch proceeds
     /// in prompt mode. Never a silent no-op, never a panic. Phase 2b wired
-    /// mechanics for grok plan, so grok left this list (its row moved to
-    /// phase_registry_plan_mechanics_grok_agy).
+    /// mechanics for grok plan, so grok left this list (grok is switched
+    /// off since 2026-12-15).
     #[test]
     fn phase_registry_degrades_loudly_without_mechanic() {
         for harness in ["pi", "fx", "hermes-unknown"] {
@@ -1242,7 +1178,7 @@ mod tests {
     /// (`build (primary)` in `opencode agent list`) and gets wired.
     #[test]
     fn implement_phase_is_baseline_not_degraded_on_every_harness() {
-        for harness in ["pi", "grok", "fx", "hermes-unknown"] {
+        for harness in ["pi", "claude", "hermes-unknown"] {
             let (args, degraded) = phase_launch_args(harness, "implement");
             assert!(
                 args.is_empty(),
@@ -1582,7 +1518,7 @@ mod bd_crlx_interactive_model_tests {
     fn other_harnesses_keep_argv_model_pins() {
         for (harness, model) in [
             ("pi", "opencode-go/muse-spark-1.3-contributor"),
-            ("grok", "grok-4"),
+            ("agy", "agy/some-model"),
             ("claude", "anthropic/opus-5"),
             ("codex", "openai/gpt-5.2"),
         ] {
@@ -1606,7 +1542,7 @@ mod bd_crlx_interactive_model_tests {
     fn argv_pinned_harnesses_still_emit_a_pin() {
         for (harness, model) in [
             ("pi", "opencode-go/muse-spark-1.3-contributor"),
-            ("grok", "grok-4"),
+            ("agy", "agy/some-model"),
         ] {
             let plan = interactive_model_plan(harness, model, None);
             assert_eq!(

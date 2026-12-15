@@ -57,7 +57,7 @@ Commands:
   work               Work-graph surfaces (bv/br pass-through)
   assign             Assign beads to agents via mail (toron default)
   mail               toron mail coordination surfaces
-  setup-mcp          Auto-wire the toron MCP server into the agent MCP configs (opencode ~/.config/opencode/opencode.json, pi ~/.pi/agent/mcp.json, grok ~/.grok/config.toml). Idempotent — re-running only updates the toron entry, never clobbers other servers
+  setup-mcp          Auto-wire the toron MCP server into the agent MCP configs (opencode ~/.config/opencode/opencode.json, pi ~/.pi/agent/mcp.json). Idempotent — re-running only updates the toron entry, never clobbers other servers
   collab             ask a peer a question over mail and wait for the in-thread reply (the real-time collab primitive: send urgent + block for the answer)
   xproj              cross-project fan-out (contact + product; ADR-0001 §9.5)
   worktree           git worktree swarms
@@ -75,7 +75,7 @@ Commands:
   policy             Destructive-command policy management
   prefer             Standing preferences (ADR-0022 D6): set, list, and forget role.field values. Project scope via --project, else always
   deps               Environment + toolchain health check
-  integration        Generate orchestration slash commands for an agent kind. Writes {open,swarm,loop,peer-aware}-mode.md into the tool's prompts dir and removes leftover /beads-* and /workflow-* files (catalog + br own those verbs). Kinds: opencode|pi|grok|omp|pa (shorts oc|pi|gk accepted); omit to list kinds. Re-run after a flywheel rebuild to refresh
+  integration        Generate orchestration slash commands for an agent kind. Writes {open,swarm,loop,peer-aware}-mode.md into the tool's prompts dir and removes leftover /beads-* and /workflow-* files (catalog + br own those verbs). Kinds: opencode|pi|omp|pa (shorts oc|pi accepted); omit to list kinds. Re-run after a flywheel rebuild to refresh
   config             XDG user config (~/.config/flywheel). `config seed` fills missing workflows, stages, and judgment packs from compiled-in defaults and never overwrites. `config path` prints the directory
   backend            Backend discovery + selection (ADR-0002 pluggable backends)
   profile            Agent profiles (ADR-0005 Spec 1/1b) — catalog + spawn

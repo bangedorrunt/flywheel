@@ -804,7 +804,6 @@ mod tests {
         assert_eq!(wake_route("oc", false), wake_route("opencode", false));
         for (alias, canonical) in [
             ("oc", "opencode"),
-            ("gk", "grok"),
             ("cc", "claude"),
             ("claude-code", "claude"),
             ("cx", "codex"),

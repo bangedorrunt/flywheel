@@ -666,26 +666,26 @@ mod tests {
     }
 
     #[test]
-    fn grok_effort_is_honored_from_profile_and_user() {
-        // Phase 2a: grok delivers effort via --reasoning-effort, so a
+    fn agy_effort_is_honored_from_profile_and_user() {
+        // Phase 2a: agy delivers effort via --effort, so a
         // requested effort is honored whatever the provenance.
-        let launch = launch_for("grok", "grok/grok-4.5", Some("high"));
+        let launch = launch_for("agy", "agy/some-model", Some("high"));
         assert!(
             launch.args().iter().any(|a| a == "high"),
-            "grok emits the effort flag now: {:?}",
+            "agy emits the effort flag now: {:?}",
             launch.args()
         );
         for (from, label) in [(Provenance::Profile, "profile"), (Provenance::User, "user")] {
             let (_, effort) = seat_status(
-                "grok",
-                Some(("grok/grok-4.5".to_string(), Provenance::HarnessDefault)),
+                "agy",
+                Some(("agy/some-model".to_string(), Provenance::HarnessDefault)),
                 Some(("high".to_string(), from)),
                 &launch,
             );
             assert_eq!(
                 effort.expect("effort present").status,
                 FieldStatus::Honored,
-                "{label} effort on grok is honored now"
+                "{label} effort on agy is honored now"
             );
         }
     }
@@ -799,8 +799,8 @@ mod tests {
     }
 
     #[test]
-    fn phase_field_user_plan_on_grok_is_honored() {
-        let f = phase_field("grok", Some(("plan".to_string(), Provenance::User)))
+    fn phase_field_user_plan_on_agy_is_honored() {
+        let f = phase_field("agy", Some(("plan".to_string(), Provenance::User)))
             .expect("field present");
         assert_eq!(f.status, FieldStatus::Honored);
     }

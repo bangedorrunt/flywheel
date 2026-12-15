@@ -380,7 +380,7 @@ pub(crate) fn cmd_plan_review(
     };
     let planner = resolve_agent_default(project, planner.unwrap_or("oc"));
     let reviewer = resolve_agent_default(project, reviewer.unwrap_or("pi"));
-    let implementer = resolve_agent_default(project, implementer.unwrap_or("gk"));
+    let implementer = resolve_agent_default(project, implementer.unwrap_or("oc2"));
     if planner == reviewer || planner == implementer || reviewer == implementer {
         bail!("plan-review needs three distinct agents (planner/reviewer/implementer)");
     }
@@ -553,7 +553,7 @@ pub(crate) fn cmd_plan_review(
 /// the swarm's first agents. Returns the (a, b, j) hc agent names.
 /// Resolve the A/B/judge agents for a debate: explicit names, or default to
 /// the swarm's first agents. Returns the (a, b, j) hc agent names.
-/// review-fix F7: bare shorts (`oc`/`pi`/`gk`) expand to the spawned
+/// review-fix F7: bare shorts (`oc`/`pi`/`oc2`) expand to the spawned
 /// `flywheel-<base>-<short>` names; explicit full names pass through.
 fn resolve_debate_agents<'a>(
     project: &str,
@@ -563,7 +563,7 @@ fn resolve_debate_agents<'a>(
 ) -> Result<(String, String, String)> {
     let a = resolve_agent_default(project, agent_a.unwrap_or("oc"));
     let b = resolve_agent_default(project, agent_b.unwrap_or("pi"));
-    let j = resolve_agent_default(project, judge.unwrap_or("gk"));
+    let j = resolve_agent_default(project, judge.unwrap_or("oc2"));
     if a == b {
         bail!("debate needs two distinct agents (A and B are both '{a}')");
     }
@@ -616,7 +616,7 @@ mod debate_tests {
     #[test]
     fn debate_resolves_default_agents() {
         let (_a, _b, j) = resolve_debate_agents("hachiko", None, None, None).unwrap();
-        assert_eq!(j, "flywheel-hachiko-gk");
+        assert_eq!(j, "flywheel-hachiko-oc2");
     }
 
     #[test]
@@ -628,9 +628,9 @@ mod debate_tests {
     #[test]
     fn debate_accepts_explicit_agents() {
         let (a, b, j) =
-            resolve_debate_agents("hachiko", Some("pi"), Some("gk"), Some("oc")).unwrap();
+            resolve_debate_agents("hachiko", Some("pi"), Some("oc2"), Some("oc")).unwrap();
         assert_eq!(a, "flywheel-hachiko-pi");
-        assert_eq!(b, "flywheel-hachiko-gk");
+        assert_eq!(b, "flywheel-hachiko-oc2");
         assert_eq!(j, "flywheel-hachiko-oc");
     }
 }

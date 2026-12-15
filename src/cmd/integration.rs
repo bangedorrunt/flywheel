@@ -121,10 +121,6 @@ pub fn with_codex_hooks_flag(text: &str) -> String {
     out
 }
 
-fn grok_hooks(p: &IntegrationPaths) -> PathBuf {
-    p.home.join(".grok/hooks/flywheel.json")
-}
-
 fn agy_hooks(p: &IntegrationPaths) -> PathBuf {
     p.home.join(".gemini/config/hooks.json")
 }
@@ -152,7 +148,6 @@ fn target(kind: &str, p: &IntegrationPaths) -> Option<PathBuf> {
         // `--plugin-dir` by stack.sh + spawn, not by editing ~/.claude.
         "claude" => None,
         "codex" => Some(codex_hooks(p)),
-        "grok" => Some(grok_hooks(p)),
         "antigravity" => Some(agy_hooks(p)),
         _ => None,
     }
@@ -200,7 +195,6 @@ fn events_for(kind: &str) -> &'static [&'static str] {
         // PreInvocation hook report, not from the spawner's environment.
         "antigravity" => &["PreInvocation", "Stop", "PostToolUse"],
         "codex" => CODEX_EVENTS,
-        "grok" => &["Stop", "PostToolUse", "SessionEnd"],
         _ => CLAUDE_EVENTS,
     }
 }
@@ -287,7 +281,7 @@ pub fn cmd_integration(cfg: &Config, cmd: IntegrationCmd) -> Result<()> {
         _ => {}
     }
     let harnesses: Vec<String> = if cmd.args().harness.is_empty() {
-        vec!["claude".into(), "codex".into(), "grok".into(), "agy".into()]
+        vec!["claude".into(), "codex".into(), "agy".into()]
     } else {
         cmd.args().harness.clone()
     };
@@ -333,9 +327,10 @@ fn apply_integration(
             continue;
         }
         // A retired harness fails fast pointing at its successor (bd-xswbw).
-        if let Some(next) = crate::harness_registry::retired_harness(kind) {
+        if let Some(why) = crate::harness_registry::retired(kind) {
             anyhow::bail!(
-                "unsupported harness: {kind} is retired; agy replaced it — use `--harness {next}` instead"
+                "unsupported harness: {kind} is retired; {}",
+                why.advice("--harness ")
             );
         }
         let Some(path) = target(kind, paths) else {
@@ -420,10 +415,10 @@ mod tests {
     #[test]
     fn install_writes_under_temp_home_and_is_idempotent() {
         let (home, paths) = temp_paths("install");
-        for dir in [".codex", ".grok/hooks", ".gemini/config"] {
+        for dir in [".codex", ".gemini/config"] {
             std::fs::create_dir_all(home.join(dir)).unwrap();
         }
-        let harnesses = vec!["codex".into(), "grok".into(), "agy".into()];
+        let harnesses = vec!["codex".into(), "agy".into()];
         let install = IntegrationCmd::Install {
             args: IntegrationArgs {
                 harness: vec![],
@@ -435,7 +430,6 @@ mod tests {
         };
         apply_integration(&install, &harnesses, &paths).unwrap();
         assert!(home.join(".codex/hooks.json").is_file());
-        assert!(home.join(".grok/hooks/flywheel.json").is_file());
         assert!(home.join(".gemini/config/hooks.json").is_file());
         assert_eq!(
             std::fs::read_to_string(codex_config(&paths)).unwrap(),
@@ -537,7 +531,6 @@ mod tests {
         let (home, paths) = temp_paths("prompts");
         for dir in [
             ".codex",
-            ".grok/hooks",
             ".gemini/config",
             ".config/opencode",
             ".pi/agent",
@@ -545,7 +538,7 @@ mod tests {
         ] {
             std::fs::create_dir_all(home.join(dir)).unwrap();
         }
-        let harnesses = vec!["codex".into(), "grok".into(), "agy".into()];
+        let harnesses = vec!["codex".into(), "agy".into()];
         let install = IntegrationCmd::Install {
             args: IntegrationArgs {
                 harness: vec![],
