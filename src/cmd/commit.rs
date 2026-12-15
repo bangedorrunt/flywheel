@@ -1463,6 +1463,9 @@ mod tests {
     /// no-epoch call.
     #[test]
     fn the_commit_guard_presents_the_acquired_lease_epoch() {
+        // The epoch file lives under the state dir; hold it so a parallel
+        // test cannot move the state home between write and read.
+        let _home = crate::config::test_state_home();
         let sandbox = flywheel_test_sandbox::TestSandbox::new();
         let (ctx, log) = fake_toron(&sandbox, "soft");
         let dir = scratch_repo("reserve-epoch");

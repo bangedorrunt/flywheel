@@ -15648,7 +15648,7 @@ fn cmd_mcp_events(
     // degrades to the no-op port with a loud stderr note — never a silent lie.
     let url = config::toron_url().unwrap_or_else(|| "http://127.0.0.1:18080".to_string());
     // bd-5vi2x: the bridge reads the token FILE, never a plaintext env value.
-    let token_file = std::env::var("FLYWHEEL_TORON_TOKEN_FILE")
+    let token_file = std::env::var("TORON_TOKEN_FILE")
         .ok()
         .filter(|t| !t.is_empty());
     let state_path = config::state_dir().join(format!(
@@ -15679,9 +15679,7 @@ fn cmd_mcp_events(
             }
         }
         None => {
-            eprintln!(
-                "flywheel mcp-events: FLYWHEEL_TORON_TOKEN_FILE unset; no events will arrive"
-            );
+            eprintln!("flywheel mcp-events: TORON_TOKEN_FILE unset; no events will arrive");
             Box::new(events_bridge::NoopTransport)
         }
     };
@@ -19825,7 +19823,7 @@ pub(crate) fn claude_channel_server(
     // bd-5vi2x: the config carries only the PATH to the 0600 token file, never
     // the secret and never a plaintext env value.
     if let Some(path) = token_path {
-        server["env"] = serde_json::json!({ "FLYWHEEL_TORON_TOKEN_FILE": path });
+        server["env"] = serde_json::json!({ "TORON_TOKEN_FILE": path });
     }
     server
 }
@@ -20061,10 +20059,7 @@ mod setup_mcp_tests {
         assert_eq!(server["args"][4], "toron");
         assert_eq!(server["args"][5], "--pin");
         assert_eq!(server["args"][6], "AmberProbe");
-        assert_eq!(
-            server["env"]["FLYWHEEL_TORON_TOKEN_FILE"],
-            "/state/amber.token"
-        );
+        assert_eq!(server["env"]["TORON_TOKEN_FILE"], "/state/amber.token");
         assert!(
             !server.to_string().contains("Bearer"),
             "no plaintext token in the config: {server}"

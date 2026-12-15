@@ -3,7 +3,7 @@
 //! ONE module shared by the Claude channel bridge (bd-si4b5) and the doorbell
 //! subscriber (bd-l5vb2). The operator-authorized side mints a pin token,
 //! writes the plaintext to a 0600 file, and journals ONLY hashes — never the
-//! secret. Consumers read the file by path (`FLYWHEEL_TORON_TOKEN_FILE`) and
+//! secret. Consumers read the file by path (`TORON_TOKEN_FILE`) and
 //! re-read it on 401 so a rotation takes effect without a restart.
 //!
 //! Every decision is a pure function; the CLI and the clock are ports. Tests
@@ -352,7 +352,7 @@ pub fn any_token_file(state_dir: &Path) -> bool {
 }
 
 /// Where the per-seat token lives. Under the seat's state dir, never in the
-/// MCP config (which carries only this path via FLYWHEEL_TORON_TOKEN_FILE).
+/// MCP config (which carries only this path via TORON_TOKEN_FILE).
 pub fn token_path(state_dir: &Path, project: &str, pin: &str) -> PathBuf {
     state_dir
         .join("events-tokens")

@@ -663,7 +663,7 @@ impl Mail {
             .and_then(|c| c.url.clone())
             .filter(|u| !u.trim().is_empty())
             .unwrap_or_else(toron_address);
-        let client = McpClient::new(&url, cfg.and_then(|c| c.token.clone()), ServerKind::Toron)
+        let client = McpClient::new(&url, crate::toron_http::seat_token()?, ServerKind::Toron)
             .map_err(|e| anyhow::anyhow!("toron serve {url}: {e:#}"))?;
         Ok(Some(Self {
             name,
@@ -2132,7 +2132,6 @@ mod tests {
         assert_eq!(mail.client.endpoint(), toron_address());
         let empty = MailConfig {
             url: Some(String::new()),
-            token: None,
             name: Some("orchestrator".into()),
         };
         let mail = Mail::from_config(Some(&empty)).expect("ok").expect("Some");
@@ -2140,7 +2139,6 @@ mod tests {
         assert_eq!(mail.client.endpoint(), toron_address());
         let set = MailConfig {
             url: Some("http://127.0.0.1:19001/mcp".into()),
-            token: Some("secret".into()),
             name: None,
         };
         let mail = Mail::from_config(Some(&set)).expect("ok").expect("Some");
@@ -2592,7 +2590,6 @@ mod tests {
     fn remote_id_verbs_pass_hex_id_through() {
         let cfg = MailConfig {
             url: Some("http://127.0.0.1:1".into()),
-            token: None,
             name: Some("smoke".into()),
         };
         let mail = Mail::from_config(Some(&cfg)).expect("ok").expect("Some");
@@ -2632,7 +2629,6 @@ mod tests {
         };
         let cfg = MailConfig {
             url: Some(url),
-            token: None,
             name: Some("smoke-test".into()),
         };
         let mail = Mail::from_config(Some(&cfg)).expect("ok").expect("Some");

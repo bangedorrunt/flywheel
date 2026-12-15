@@ -39,10 +39,11 @@ pub fn select_agent_identity(
 /// Fleet-wide mutations (installing a binary, bouncing the live daemons) are
 /// captain-only: a crew pin that changes the code under every other pane is how
 /// a fleet ran mixed binaries (bd-0uzrq.6). `--operator` is the explicit escape,
-/// and an unset identity is the operator's own shell — but ONLY outside a
-/// flywheel pane: every spawned pane is stamped with `FLYWHEEL_PANE`, so a crew
-/// that unsets `AGENT_NAME` cannot inherit the operator's permission
-/// (bd-0uzrq.24).
+/// and a shell outside every flywheel pane is the operator's own.
+///
+/// Inside a pane the caller is the seat its record names (architecture step
+/// 3), never `AGENT_NAME`: a crew that sets or unsets that variable cannot
+/// become the captain or the operator (bd-0uzrq.24).
 pub fn guard_fleet_mutation(
     cfg: &crate::config::Config,
     project: Option<&str>,
@@ -52,19 +53,27 @@ pub fn guard_fleet_mutation(
     if operator {
         return Ok(());
     }
-    let Some(who) = select_agent_identity(None, &|k| std::env::var(k).ok()) else {
-        let in_pane = std::env::var("FLYWHEEL_PANE").is_ok_and(|v| !v.is_empty());
-        if !in_pane {
-            return Ok(());
-        }
+    let set = |k: &str| std::env::var(k).ok().filter(|v| !v.trim().is_empty());
+    let seat = set(crate::seat_record::SEAT_ENV);
+    if seat.is_none() && set("FLYWHEEL_PANE").is_none() {
+        return Ok(());
+    }
+    let Some(seat) = seat else {
         anyhow::bail!(
-            "{what} is captain-only: this crew pane carries no pin (AGENT_NAME unset); set the pin or an operator passes --operator"
+            "{what} is captain-only: this pane carries no seat; an operator passes --operator"
         );
     };
+    let Some(record) = crate::seat_record::find(&crate::config::state_dir(), &seat, None)? else {
+        anyhow::bail!(
+            "{what} is captain-only: seat {seat} is not in the seat record; an operator passes --operator"
+        );
+    };
+    let who = record.pin;
     let key = project.map(str::to_string).or_else(|| {
         std::env::current_dir()
             .ok()
             .and_then(|dir| crate::cron::detect_project_in(cfg, &dir, None))
+            .or(Some(record.project))
     });
     let captain = key.as_deref().and_then(|p| crate::state::captain_pin(p, p));
     match captain {
@@ -390,11 +399,30 @@ mod tests {
             "the conversion must be a real calendar conversion of the injected instant"
         );
     }
-    /// bd-0uzrq.6: a crew pin may not replace the fleet's binary or bounce its
-    /// daemons; the captain, `--operator`, and an unset identity may.
+    /// A pane's seat as the seat record knows it, stamped on this process.
+    fn enter_seat(project: &str, pin: &str) {
+        let id = crate::seat_record::ensure(&crate::config::state_dir(), project, pin, None)
+            .expect("seat record");
+        unsafe {
+            std::env::set_var("FLYWHEEL_PANE", "1");
+            std::env::set_var(crate::seat_record::SEAT_ENV, id);
+        }
+    }
+
+    fn leave_pane() {
+        unsafe {
+            std::env::remove_var("FLYWHEEL_PANE");
+            std::env::remove_var(crate::seat_record::SEAT_ENV);
+            std::env::remove_var("AGENT_NAME");
+        }
+    }
+
+    /// bd-0uzrq.6: a crew seat may not replace the fleet's binary or bounce
+    /// its daemons; the captain's seat, `--operator`, and the operator's own
+    /// shell may. The seat record decides who the pane is, not AGENT_NAME.
     #[test]
-    fn a_crew_pin_may_not_install_or_bounce_the_fleet() {
-        let _g = crate::config::lock_env();
+    fn a_crew_seat_may_not_install_or_bounce_the_fleet() {
+        let _g = crate::config::test_state_home();
         let cfg = crate::config::Config::default();
         let project = format!("fleet-guard-{}", std::process::id());
         let mailbox = crate::mail::comms_mailbox().expect("mailbox");
@@ -402,26 +430,24 @@ mod tests {
         rt.block_on(mailbox.set_captain_alias(&project, "CaptainPin"))
             .expect("bind the captain");
 
-        unsafe { std::env::set_var("AGENT_NAME", "CrewPin") };
-        let err = super::guard_fleet_mutation(&cfg, Some(&project), false, "stack install")
-            .expect_err("a crew pin is refused");
-        assert!(
-            format!("{err}").contains("captain-only"),
-            "the refusal names the rule: {err}"
-        );
-
+        enter_seat(&project, "CrewPin");
         unsafe { std::env::set_var("AGENT_NAME", "CaptainPin") };
-        super::guard_fleet_mutation(&cfg, Some(&project), false, "stack install")
-            .expect("the captain may install");
-
-        unsafe { std::env::set_var("AGENT_NAME", "CrewPin") };
+        let err = super::guard_fleet_mutation(&cfg, Some(&project), false, "stack install")
+            .expect_err("a crew seat is refused, whatever AGENT_NAME says");
+        assert!(
+            format!("{err}").contains("CrewPin is a crew pin"),
+            "the refusal names the seat's own pin: {err}"
+        );
         super::guard_fleet_mutation(&cfg, Some(&project), true, "stack install")
             .expect("--operator may install");
 
-        // No captain bound for the project: nobody can vouch for the pin, so
-        // the fleet guard still refuses (the `None` arm).
-        unsafe { std::env::set_var("AGENT_NAME", "CrewPin") };
+        enter_seat(&project, "CaptainPin");
+        super::guard_fleet_mutation(&cfg, Some(&project), false, "stack install")
+            .expect("the captain's seat may install");
+
+        // No captain bound for the project: nobody can vouch for the seat.
         let unowned = format!("fleet-guard-unowned-{}", std::process::id());
+        enter_seat(&unowned, "CrewPin");
         let err = super::guard_fleet_mutation(&cfg, Some(&unowned), false, "doorbell stop")
             .expect_err("no captain means no crew permission");
         assert!(
@@ -429,68 +455,41 @@ mod tests {
             "the refusal names the missing captain: {err}"
         );
 
-        unsafe { std::env::remove_var("AGENT_NAME") };
+        leave_pane();
+        unsafe { std::env::set_var("AGENT_NAME", "CrewPin") };
         super::guard_fleet_mutation(&cfg, Some(&project), false, "stack install")
-            .expect("an operator shell has no crew pin");
+            .expect("outside every pane is the operator's shell");
+        leave_pane();
     }
 
-    /// A leaked pane must not turn an operator shell into a crew pane. The
-    /// whole test holds the crate-wide env lock: mutating env before taking
-    /// it raced a sibling in a clean full-suite run.
+    /// bd-0uzrq.24: a pane with no seat, or a seat the record does not know,
+    /// does not inherit the operator's permission; `--operator` stays the one
+    /// deliberate escape.
     #[test]
-    fn fleet_guard_env_leak_is_scrubbed_by_the_sandbox() {
-        let cfg = crate::config::Config::default();
-        let project = format!("fleet-guard-leak-{}", std::process::id());
-        let _g = crate::config::lock_env();
-        assert!(
-            std::env::var_os("FLYWHEEL_PANE").is_none(),
-            "the sandbox scrubs a leaked pane"
-        );
-        assert!(
-            std::env::var_os("AGENT_NAME").is_none(),
-            "the sandbox scrubs a leaked pin"
-        );
-
-        unsafe {
-            std::env::set_var("FLYWHEEL_PANE", "1");
-        }
-        let leaked = super::guard_fleet_mutation(&cfg, Some(&project), false, "stack install")
-            .expect_err("a leaked pane makes the unpinned shell look like a crew pane");
-        assert!(
-            format!("{leaked}").contains("no pin"),
-            "interference must be real: {leaked}"
-        );
-
-        unsafe { std::env::remove_var("FLYWHEEL_PANE") };
-        super::guard_fleet_mutation(&cfg, Some(&project), false, "stack install")
-            .expect("outside a pane an unpinned identity is the operator shell");
-    }
-
-    /// bd-0uzrq.24: an unset AGENT_NAME is the operator's shell only OUTSIDE a
-    /// flywheel pane. A crew pane that unsets its pin must not inherit that
-    /// permission, and `--operator` stays the one deliberate escape.
-    #[test]
-    fn an_unpinned_crew_pane_may_not_mutate_the_fleet() {
-        let _g = crate::config::lock_env();
+    fn a_pane_without_a_known_seat_may_not_mutate_the_fleet() {
+        let _g = crate::config::test_state_home();
         let cfg = crate::config::Config::default();
         let project = format!("fleet-guard-pane-{}", std::process::id());
-        unsafe {
-            std::env::remove_var("AGENT_NAME");
-            std::env::set_var("FLYWHEEL_PANE", "1");
-        }
-        let err = super::guard_fleet_mutation(&cfg, Some(&project), false, "stack install")
-            .expect_err("a crew pane with no pin is refused");
         assert!(
-            format!("{err}").contains("no pin"),
-            "the refusal names the missing pin: {err}"
+            std::env::var_os("FLYWHEEL_PANE").is_none()
+                && std::env::var_os(crate::seat_record::SEAT_ENV).is_none(),
+            "the sandbox scrubs a leaked pane"
         );
+        unsafe { std::env::set_var("FLYWHEEL_PANE", "1") };
+        let err = super::guard_fleet_mutation(&cfg, Some(&project), false, "stack install")
+            .expect_err("a pane with no seat is refused");
+        assert!(format!("{err}").contains("carries no seat"), "{err}");
+
+        unsafe { std::env::set_var(crate::seat_record::SEAT_ENV, "seat_unknown") };
+        let err = super::guard_fleet_mutation(&cfg, Some(&project), false, "stack install")
+            .expect_err("an unknown seat is refused");
+        assert!(format!("{err}").contains("not in the seat record"), "{err}");
 
         super::guard_fleet_mutation(&cfg, Some(&project), true, "stack install")
             .expect("--operator is the explicit escape, pane or not");
-
-        unsafe { std::env::remove_var("FLYWHEEL_PANE") };
+        leave_pane();
         super::guard_fleet_mutation(&cfg, Some(&project), false, "stack install")
-            .expect("outside a pane an unset identity is the operator shell");
+            .expect("outside a pane is the operator's shell");
     }
     #[test]
     fn fixed_clock_now_micros_is_derived_from_the_injected_instant() {

@@ -25,10 +25,9 @@
 # stack.toml (`toron stack init --plane`); env override FLYWHEEL_BACKEND.
 
 # toron mail. The daemon's address is `toron_url` in stack.toml
-# (`toron stack init`; env TORON_MCP_URL); none = embedded in-process.
-# Env overrides: FLYWHEEL_TORON_TOKEN / FLYWHEEL_MAIL_NAME.
-# [mail.toron]
-# token = ""
+# (`toron stack init`; env TORON_MCP_URL). A seat's pane carries its own
+# credential in TORON_TOKEN_FILE; the operator's shell needs none.
+# Env override: FLYWHEEL_MAIL_NAME.
 # [agent_mail]
 # name = "DustySparrow"   # the identity flywheel acts as on mail
 

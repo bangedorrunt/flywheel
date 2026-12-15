@@ -767,7 +767,6 @@ mod tests {
     fn toron_name_is_toron() {
         let mail = Mail::from_config(Some(&crate::config::MailConfig {
             url: Some("http://127.0.0.1:18080".into()),
-            token: None,
             name: Some("test-orchestrator".into()),
         }))
         .expect("from_config yields Some(Mail)")

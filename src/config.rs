@@ -136,6 +136,8 @@ pub struct TestStateHome {
     prev_path: Option<std::ffi::OsString>,
     prev_agent: Option<std::ffi::OsString>,
     prev_pane: Option<std::ffi::OsString>,
+    prev_seat: Option<std::ffi::OsString>,
+    prev_token_file: Option<std::ffi::OsString>,
 }
 
 #[cfg(test)]
@@ -152,6 +154,11 @@ impl Drop for TestStateHome {
         restore_env("PATH", self.prev_path.take());
         restore_env("AGENT_NAME", self.prev_agent.take());
         restore_env("FLYWHEEL_PANE", self.prev_pane.take());
+        restore_env(crate::seat_record::SEAT_ENV, self.prev_seat.take());
+        restore_env(
+            crate::toron_http::TOKEN_FILE_ENV,
+            self.prev_token_file.take(),
+        );
         let _ = std::fs::remove_dir_all(&self.dir);
     }
 }
@@ -194,6 +201,8 @@ pub fn test_state_home() -> TestStateHome {
     let prev_path = std::env::var_os("PATH");
     let prev_agent = std::env::var_os("AGENT_NAME");
     let prev_pane = std::env::var_os("FLYWHEEL_PANE");
+    let prev_seat = std::env::var_os(crate::seat_record::SEAT_ENV);
+    let prev_token_file = std::env::var_os(crate::toron_http::TOKEN_FILE_ENV);
     // A leaked store root from a sibling must not redirect this test.
     // NOTE: the in-process mailbox is a process-global OnceLock; a per-guard
     // root would delete its store between tests. Tests that need isolation
@@ -206,6 +215,9 @@ pub fn test_state_home() -> TestStateHome {
         // that leaked either must not turn an operator shell into a crew pane.
         std::env::remove_var("AGENT_NAME");
         std::env::remove_var("FLYWHEEL_PANE");
+        std::env::remove_var(crate::seat_record::SEAT_ENV);
+        // A seat's credential would make this test act as that seat.
+        std::env::remove_var(crate::toron_http::TOKEN_FILE_ENV);
         std::env::set_var("XDG_STATE_HOME", &dir);
     }
     TestStateHome {
@@ -219,20 +231,20 @@ pub fn test_state_home() -> TestStateHome {
         prev_path,
         prev_agent,
         prev_pane,
+        prev_seat,
+        prev_token_file,
     }
 }
 
 pub const DEFAULT_TIMEOUT_MS: u64 = 1_800_000;
 
 /// The effective toron mail config (`Config::toron_mail_config`): the
-/// daemon address from the stack, the bearer token from `[mail.toron]`, the
-/// identity from `[agent_mail]`. No address → embedded in-process toron.
+/// daemon address from the stack and the identity from `[agent_mail]`. The
+/// bearer is the seat's own token file (`TORON_TOKEN_FILE`), never config.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct MailConfig {
     /// toron daemon URL (`TORON_MCP_URL`, else `stack.toml` `toron_url`)
     pub url: Option<String>,
-    /// bearer token for the daemon's MCP endpoint
-    pub token: Option<String>,
     /// agent identity (adjective+noun) used when registering/messaging
     pub name: Option<String>,
 }
@@ -243,15 +255,6 @@ pub struct MailConfig {
 pub struct AgentMailSection {
     /// agent identity (adjective+noun) used when registering/messaging
     pub name: Option<String>,
-}
-
-/// `[mail.toron]` section: the bearer token for the toron daemon. The
-/// daemon's address lives in `stack.toml` (`toron_url`), not here.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct MailServerConfig {
-    /// bearer token for the daemon's MCP endpoint
-    pub token: Option<String>,
 }
 
 /// `[doorbell]` section (ADR-0012 D2): the plane-D daemon host.
@@ -326,14 +329,6 @@ fn default_service_rate() -> u32 {
 fn default_true() -> bool {
     true
 }
-/// `[mail]` section: `[mail.toron]` holds the daemon's bearer token.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct MailSections {
-    /// `[mail.toron]` — the toron daemon's bearer token.
-    pub toron: Option<MailServerConfig>,
-}
-
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
@@ -348,8 +343,6 @@ pub struct Config {
     pub default_timeout_ms: Option<u64>,
     /// `[agent_mail]`: the identity flywheel acts as on mail
     pub agent_mail: Option<AgentMailSection>,
-    /// `[mail.toron]`: the toron daemon's bearer token
-    pub mail: Option<MailSections>,
     /// The toron daemon address, resolved at load from `TORON_MCP_URL`, else
     /// `stack.toml` `toron_url`. Never read from config.toml. `None` → the
     /// mailbox embeds in-process.
@@ -667,15 +660,7 @@ impl Config {
             })?);
         }
         cfg.toron_url = toron_url();
-        let (toron_token, mail_name) = Self::mail_env_overrides();
-        if let Some(v) = toron_token {
-            cfg.mail
-                .get_or_insert_with(Default::default)
-                .toron
-                .get_or_insert_with(Default::default)
-                .token = Some(v);
-        }
-        if let Some(v) = mail_name {
+        if let Some(v) = Self::mail_name_override() {
             let mut mail_cfg = cfg.agent_mail.clone().unwrap_or_default();
             mail_cfg.name = Some(v);
             cfg.agent_mail = Some(mail_cfg);
@@ -720,32 +705,19 @@ impl Config {
         Ok(())
     }
 
-    /// Mail env overrides: `FLYWHEEL_TORON_TOKEN` feeds `[mail.toron]
-    /// token`; `FLYWHEEL_MAIL_NAME` feeds the `[agent_mail]` identity. Empty
-    /// values count as unset.
-    pub fn mail_env_overrides() -> (Option<String>, Option<String>) {
-        (
-            std::env::var("FLYWHEEL_TORON_TOKEN")
-                .ok()
-                .filter(|s| !s.is_empty()),
-            std::env::var("FLYWHEEL_MAIL_NAME")
-                .ok()
-                .filter(|s| !s.is_empty()),
-        )
+    /// `FLYWHEEL_MAIL_NAME` feeds the `[agent_mail]` identity; empty counts
+    /// as unset.
+    pub fn mail_name_override() -> Option<String> {
+        std::env::var("FLYWHEEL_MAIL_NAME")
+            .ok()
+            .filter(|s| !s.is_empty())
     }
 
     /// Effective toron facade config: the daemon address resolved at load
-    /// (`toron_url`), the token from `[mail.toron]`, the identity from
-    /// `[agent_mail]`. No address → embedded in-process toron.
+    /// (`toron_url`) and the identity from `[agent_mail]`.
     pub fn toron_mail_config(&self) -> MailConfig {
         MailConfig {
             url: self.toron_url.clone(),
-            token: self
-                .mail
-                .as_ref()
-                .and_then(|m| m.toron.as_ref())
-                .and_then(|c| c.token.clone())
-                .filter(|s| !s.is_empty()),
             name: self.agent_mail.as_ref().and_then(|c| c.name.clone()),
         }
     }
@@ -1535,6 +1507,8 @@ daily = [
                 prev_path: std::env::var_os("PATH"),
                 prev_agent: std::env::var_os("AGENT_NAME"),
                 prev_pane: std::env::var_os("FLYWHEEL_PANE"),
+                prev_seat: std::env::var_os(crate::seat_record::SEAT_ENV),
+                prev_token_file: std::env::var_os(crate::toron_http::TOKEN_FILE_ENV),
             };
             assert_eq!(
                 std::env::var_os("XDG_STATE_HOME").as_deref(),
@@ -1761,30 +1735,29 @@ daily = [
         let _ = std::fs::remove_dir_all(&home);
     }
 
-    /// The toron address is the stack's, never config.toml's: a stale
-    /// `[mail.toron] url` or `[agent_mail] url` is refused at parse, and the
-    /// effective config carries the address resolved at load.
+    /// The toron address is the stack's, never config.toml's, and the
+    /// bearer is never config's: a stale `[mail.toron]` or `[agent_mail] url`
+    /// is refused at parse, and the effective config carries the address
+    /// resolved at load.
     #[test]
-    fn toron_mail_config_takes_the_stack_address_and_the_section_token() {
+    fn toron_mail_config_takes_the_stack_address() {
         for stale in [
             "[mail.toron]\nurl = \"http://127.0.0.1:18080\"\n",
+            "[mail.toron]\ntoken = \"t\"\n",
             "[agent_mail]\nurl = \"http://127.0.0.1:18080\"\n",
             "[agent_mail]\ntoken = \"shared\"\n",
         ] {
             let err = toml::from_str::<Config>(stale).unwrap_err().to_string();
             assert!(
-                err.contains("unknown field"),
+                err.contains("unknown field") || err.contains("unknown variant"),
                 "{stale:?} must be refused: {err}"
             );
         }
-        let mut cfg: Config =
-            toml::from_str("[agent_mail]\nname = \"Orchid\"\n[mail.toron]\ntoken = \"t\"\n")
-                .unwrap();
+        let mut cfg: Config = toml::from_str("[agent_mail]\nname = \"Orchid\"\n").unwrap();
         assert_eq!(cfg.toron_mail_config().url, None, "no address -> embedded");
         cfg.toron_url = Some("http://127.0.0.1:18080/mcp".into());
         let toron = cfg.toron_mail_config();
         assert_eq!(toron.url.as_deref(), Some("http://127.0.0.1:18080/mcp"));
-        assert_eq!(toron.token.as_deref(), Some("t"));
         assert_eq!(toron.name.as_deref(), Some("Orchid"));
     }
 

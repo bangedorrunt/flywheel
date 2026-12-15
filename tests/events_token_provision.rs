@@ -104,7 +104,7 @@ exit 2
     let server = &config["mcpServers"]["flywheel-events"];
     assert_eq!(server["command"], "flywheel");
     assert_eq!(
-        server["env"]["FLYWHEEL_TORON_TOKEN_FILE"],
+        server["env"]["TORON_TOKEN_FILE"],
         token_file.display().to_string()
     );
     assert!(

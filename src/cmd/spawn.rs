@@ -1982,8 +1982,9 @@ pub(crate) fn plan_seat_events(spec: &SeatEventsSpec) -> Vec<SeatEventsEffect> {
     let seat_config_path = seat_root.join("mcp-events.json");
 
     let mut effects = match spec.client {
-        EventsClient::None => Vec::new(),
-        EventsClient::DaemonPump => vec![SeatEventsEffect::EnsureToken { token_path }],
+        EventsClient::None | EventsClient::DaemonPump => vec![SeatEventsEffect::EnsureToken {
+            token_path: token_path.clone(),
+        }],
         EventsClient::Plugin(plugin) => {
             let mut effects = vec![
                 SeatEventsEffect::EnsureToken {
@@ -2113,6 +2114,12 @@ pub(crate) fn plan_seat_events(spec: &SeatEventsSpec) -> Vec<SeatEventsEffect> {
             effects
         }
     };
+    // Architecture step 3: every seat carries its own credential, so toron
+    // serve lets it act only as itself.
+    effects.push(SeatEventsEffect::SetEnv {
+        key: crate::toron_http::TOKEN_FILE_ENV,
+        value: token_path.display().to_string(),
+    });
     // brief AmberGorge-1796307940412012: every seat with an events door
     // carries its pin, so MCP Events channel hints name the exact --as.
     if !matches!(spec.client, EventsClient::None) {
@@ -11201,9 +11208,19 @@ mod prepare_seat_events_tests {
                 "a seated door names its pin: {fx:?}"
             );
         }
-        assert!(
-            plan_seat_events(&test_spec(&state, "SeatOne", EventsClient::None)).is_empty(),
-            "no door means no env"
+        let token_path = crate::events_tokens::token_path(&state, "proj", "SeatOne");
+        assert_eq!(
+            plan_seat_events(&test_spec(&state, "SeatOne", EventsClient::None)),
+            vec![
+                SeatEventsEffect::EnsureToken {
+                    token_path: token_path.clone()
+                },
+                SeatEventsEffect::SetEnv {
+                    key: crate::toron_http::TOKEN_FILE_ENV,
+                    value: token_path.display().to_string(),
+                },
+            ],
+            "a seat with no door still carries its own credential and no pin hint"
         );
     }
 
@@ -11317,7 +11334,7 @@ mod prepare_seat_events_tests {
             "SeatOne",
             EventsClient::Plugin(EventsPlugin::OpencodeInline),
         ));
-        assert_eq!(oc.len(), 4);
+        assert_eq!(oc.len(), 5);
         assert_eq!(
             oc[0],
             SeatEventsEffect::EnsureToken {
@@ -11335,6 +11352,14 @@ mod prepare_seat_events_tests {
         };
         assert_eq!(
             oc[3],
+            SeatEventsEffect::SetEnv {
+                key: crate::toron_http::TOKEN_FILE_ENV,
+                value: expected_token.display().to_string(),
+            },
+            "the seat carries its own credential: {oc:?}"
+        );
+        assert_eq!(
+            oc[4],
             SeatEventsEffect::SetEnv {
                 key: "FLYWHEEL_MCP_PIN",
                 value: "SeatOne".to_string(),
@@ -11516,12 +11541,16 @@ mod prepare_seat_events_tests {
             "pi strict schema forbids sessionDelivery"
         );
 
-        // DaemonPump and doorbell-only None are the only non-plugin rows.
+        // DaemonPump is the only non-plugin door.
         assert_eq!(
             plan_seat_events(&test_spec(&state, "SeatOne", EventsClient::DaemonPump)),
             vec![
                 SeatEventsEffect::EnsureToken {
-                    token_path: expected_token
+                    token_path: expected_token.clone()
+                },
+                SeatEventsEffect::SetEnv {
+                    key: crate::toron_http::TOKEN_FILE_ENV,
+                    value: expected_token.display().to_string(),
                 },
                 SeatEventsEffect::SetEnv {
                     key: "FLYWHEEL_MCP_PIN",
@@ -11529,7 +11558,6 @@ mod prepare_seat_events_tests {
                 },
             ]
         );
-        assert!(plan_seat_events(&test_spec(&state, "SeatOne", EventsClient::None)).is_empty());
     }
 
     #[test]

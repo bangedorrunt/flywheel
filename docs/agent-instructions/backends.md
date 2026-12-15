@@ -32,7 +32,7 @@ A wake's delivery route is decided once in `harness_caps::wake_route_for` — an
 | `FLYWHEEL_BACKEND` / `stack.toml` `plane` | hc | rex | superlogical | auto | auto |
 | `FLYWHEEL_MAIL` | toron | toron |
 | `TORON_MCP_URL` / `stack.toml` `toron_url` | daemon URL | unset = in-process embed |
-| `FLYWHEEL_TORON_TOKEN` / `[mail.toron] token` | bearer token | none |
+| `TORON_TOKEN_FILE` | the seat's own token file, set at launch; toron serve lets the caller act only as that seat | none (the operator's shell) |
 | `FLYWHEEL_MAIL_NAME` / `[agent_mail] name` | identity | `flywheel` |
 
 `stack.toml` (`toron stack init`, `toron stack show`) is the one place the address and plane live; config.toml refuses `[backend]` and `url` keys.

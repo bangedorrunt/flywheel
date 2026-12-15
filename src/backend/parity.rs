@@ -312,7 +312,6 @@ mod tests {
             ParityKind::Toron => {
                 let mail = crate::mail::Mail::from_config(Some(&crate::config::MailConfig {
                     url: Some(kind.base_url().to_string()),
-                    token: None,
                     name: Some("CoralFinch".to_string()),
                 }))
                 .expect("from_config ok")

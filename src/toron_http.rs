@@ -7,6 +7,29 @@
 use anyhow::{Result, anyhow};
 use serde_json::Value;
 
+/// The seat credential this process carries, if any: the token in the file
+/// `TORON_TOKEN_FILE` names (architecture step 3). Seat launch sets it in the
+/// pane; toron serve then lets the caller act only as that seat. The
+/// operator's own shell has none. A named file that cannot be read is an
+/// error, so a seat never falls back to acting as the operator.
+pub fn seat_token() -> Result<Option<String>> {
+    let Some(path) = std::env::var_os(TOKEN_FILE_ENV).filter(|p| !p.is_empty()) else {
+        return Ok(None);
+    };
+    let path = std::path::PathBuf::from(path);
+    let raw = std::fs::read_to_string(&path)
+        .map_err(|e| anyhow!("{TOKEN_FILE_ENV} {} cannot be read: {e}", path.display()))?;
+    let token = raw.trim();
+    if token.is_empty() {
+        return Err(anyhow!("{TOKEN_FILE_ENV} {} is empty", path.display()));
+    }
+    Ok(Some(token.to_string()))
+}
+
+/// The env var naming a seat's token file, shared with the toron CLI and the
+/// events adapters.
+pub const TOKEN_FILE_ENV: &str = "TORON_TOKEN_FILE";
+
 /// toron serve's address with any `/mcp` suffix cut.
 pub fn base_url() -> String {
     let raw = crate::mail::toron_address();
@@ -53,10 +76,11 @@ pub fn inbox_head(project: &str, pin: &str) -> u64 {
 /// non-JSON daemon is.
 pub fn post_v1(path: &str, body: &Value) -> Result<(u16, Value)> {
     let url = format!("{}{path}", base_url());
-    let resp = match ureq::post(&url)
-        .timeout(std::time::Duration::from_secs(30))
-        .send_json(body)
-    {
+    let mut req = ureq::post(&url).timeout(std::time::Duration::from_secs(30));
+    if let Some(token) = seat_token()? {
+        req = req.set("Authorization", &format!("Bearer {token}"));
+    }
+    let resp = match req.send_json(body) {
         Ok(r) => r,
         Err(ureq::Error::Status(_, r)) => r,
         Err(e) => return Err(anyhow!("toron serve at {url} did not answer: {e}")),
@@ -66,4 +90,29 @@ pub fn post_v1(path: &str, body: &Value) -> Result<(u16, Value)> {
         .into_json()
         .map_err(|e| anyhow!("toron serve at {url} sent no JSON ({status}): {e}"))?;
     Ok((status, v))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A seat carries its credential by file; the operator's shell carries
+    /// none; a named file that is missing or empty is an error, never a
+    /// silent fall back to acting as the operator.
+    #[test]
+    fn seat_token_reads_the_named_file_or_refuses() {
+        let _g = crate::config::lock_env();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = dir.path().join("seat.token");
+        unsafe { std::env::remove_var(TOKEN_FILE_ENV) };
+        assert_eq!(seat_token().expect("no file named"), None);
+
+        unsafe { std::env::set_var(TOKEN_FILE_ENV, &file) };
+        assert!(format!("{}", seat_token().unwrap_err()).contains("cannot be read"));
+        std::fs::write(&file, "  \n").expect("write");
+        assert!(format!("{}", seat_token().unwrap_err()).contains("is empty"));
+        std::fs::write(&file, "tok-123\n").expect("write");
+        assert_eq!(seat_token().expect("read").as_deref(), Some("tok-123"));
+        unsafe { std::env::remove_var(TOKEN_FILE_ENV) };
+    }
 }
