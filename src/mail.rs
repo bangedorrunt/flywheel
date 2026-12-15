@@ -38,31 +38,15 @@ use serde_json::{Value, json};
 use sha1::{Digest, Sha1};
 use tokio::runtime::Runtime;
 
-use toron_core::json::ToJson;
-use toron_core::mailbox::{
-    ContactPolicy, FetchInbox, ListAgentsOptions, RequestContact, RespondContact, SearchMessages,
-    SendMessage, overlaps,
-};
-use toron_core::nostr::identity::AgentProfile;
-
 use crate::config::MailConfig;
 use crate::mcp_http::{McpClient, ServerKind};
 
-/// Shared tokio runtime: ONE per process (c3b.1 / se2.1 Phase A), built by
-/// `init_mailbox` — never a fresh `Runtime::new` per op. Construction failure
+/// Shared tokio runtime: ONE per process (c3b.1 / se2.1 Phase A), built on
+/// first use — never a fresh `Runtime::new` per op. Construction failure
 /// propagates as an error at `Mail::from_config`, never a panic mid-op. The
 /// cell holds the runtime, not a `Result`: bd-tg4n, a memoised failure would
 /// outlive its own cause and take mail down for the rest of the process.
 static RUNTIME: OnceLock<Runtime> = OnceLock::new();
-
-/// The single shared in-process mailbox every `Mail` instance operates on
-/// (ADR-0003 Decision 3A). Mirrors the in-process demo mailbox (InProcessBus +
-/// SQLite index) but WITH an operator key, so write paths (`ensure_project`,
-/// send, register) work — the demo mailbox is operator-less and would reject
-/// every `ensure_project` on first use. Root dirs follow the durable D3
-/// resolution (bd-t9ey): `$XDG_DATA_HOME/toron` / `~/.local/share/toron` by
-/// default, `TORON_DATA_DIR` / `TORON_MCP_DATA_DIR` override.
-static MAILBOX: OnceLock<toron_core::mailbox::Mailbox> = OnceLock::new();
 
 pub(crate) fn runtime() -> Result<&'static Runtime> {
     init_once(&RUNTIME, &INIT_GATE, || {
@@ -71,8 +55,7 @@ pub(crate) fn runtime() -> Result<&'static Runtime> {
     .map_err(|e| anyhow!("{e}"))
 }
 
-/// Serialises the two one-time builds. The fast path never takes it; only the
-/// cold build does, and there are exactly two of those per process.
+/// Serialises the one-time builds. The fast path never takes it.
 static INIT_GATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// Memoise a successful build; never memoise a failure.
@@ -123,98 +106,78 @@ fn init_once<T: Send + Sync + 'static>(
         .ok_or_else(|| "init_once: value lost to a concurrent build".to_string())
 }
 
-/// Build the shared runtime + mailbox eagerly, propagating failures as errors
-/// (c3b.1: no panic on runtime/threadpool construction failure). Called from
-/// `Mail::from_config`; every in-process op then reads the pre-built statics.
-fn init_mailbox() -> Result<()> {
-    let _rt = runtime()?;
-    match init_once(&MAILBOX, &INIT_GATE, build_mailbox_once) {
-        Ok(_) => Ok(()),
-        Err(e) => bail!("flywheel mail: in-process mailbox: {e}"),
+/// toron serve is the only writer of its store, so flywheel tests talk to a
+/// real serve: one per test process, on a pinned temp root, with the serve's
+/// own mailbox for fixtures. `(address, mailbox)`.
+#[cfg(test)]
+static TEST_SERVE: OnceLock<(String, toron_core::mailbox::Mailbox)> = OnceLock::new();
+
+#[cfg(test)]
+fn test_serve() -> &'static (String, toron_core::mailbox::Mailbox) {
+    static SERVE_GATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let built = init_once(&TEST_SERVE, &SERVE_GATE, || {
+        pin_test_mail_root_once();
+        let data_dir = mailbox_roots().0;
+        let key_path = data_dir.join("operator").join("operator.ncryptsec");
+        if !key_path.exists() {
+            toron_core::keys::write_encrypted_key(
+                &key_path,
+                &toron_core::keys::generate(),
+                "flywheel-test",
+                toron_core::keys::TEST_LOG_N,
+            )
+            .map_err(|e| format!("test operator key: {e}"))?;
+        }
+        let rt = runtime().map_err(|e| format!("{e:#}"))?;
+        let start = move || {
+            rt.block_on(toron_mcp::server::spawn_isolated_serve(
+                data_dir,
+                key_path,
+                "flywheel-test",
+            ))
+            .map_err(|e| format!("test toron serve: {e:#}"))
+        };
+        if tokio::runtime::Handle::try_current().is_ok() {
+            return std::thread::spawn(start)
+                .join()
+                .map_err(|_| "test toron serve thread panicked".to_string())?;
+        }
+        start()
+    });
+    match built {
+        Ok(serve) => serve,
+        Err(e) => panic!("{e}"),
     }
 }
 
-/// Build the shared mailbox once, from ANY thread.
-///
-/// `RUNTIME.block_on` panics when the caller is already driving async tasks,
-/// and two real callers are: the approval-drainer thread (which calls
-/// `Mail::from_config` from inside its own `rt.block_on`) and the cron daemon.
-/// Both used to die at exactly this line with "Cannot start a runtime from
-/// within a runtime", leaving its thread dead — for the drainer that means
-/// parked approvals were never resolved. Isolation is therefore chosen at the
-/// call, never assumed: inside a runtime the build runs on a dedicated thread.
-///
-/// The build is still driven by the SHARED runtime, never a throwaway one:
-/// `InProcessBus::open` spawns the bus prune tick (bd-741i) on it, and dropping
-/// that runtime would cancel the tick.
-fn build_mailbox_once() -> Result<toron_core::mailbox::Mailbox, String> {
-    let Ok(rt) = runtime() else {
-        return Err("failed to initialize tokio runtime".to_string());
-    };
-    if tokio::runtime::Handle::try_current().is_ok() {
-        return std::thread::spawn(move || rt.block_on(build_mailbox()))
-            .join()
-            .map_err(|_| "mailbox init thread panicked".to_string())?
-            .map_err(|e| format!("{e:#}"));
-    }
-    rt.block_on(build_mailbox()).map_err(|e| format!("{e:#}"))
-}
-
-/// ADR-0037: pins are ONE namespace across projects. True when `pin` is
-/// bound in a project other than `project` in the in-process store (a
-/// remote mailbox has no such read; callers skip this check there).
-pub fn pin_bound_elsewhere(project: &str, pin: &str) -> bool {
-    if init_mailbox().is_err() {
-        return false;
-    }
-    block_on(mailbox().pin_bindings_elsewhere(project, pin))
-        .map(|b| !b.is_empty())
-        .unwrap_or(false)
-}
-
-/// The shared in-process mailbox. Only reachable after a successful
-/// `init_mailbox` (via `Mail::from_config`) — an unreachable panic here means
-/// a call path skipped construction, which is a programming error.
-///
-/// bd-tg4n: there is no `Some(Err(..))` arm any more, and that is the point of
-/// the change. The cell used to hold `Result<Mailbox, String>`, so a failed
-/// build was readable here FOREVER — an error that outlived its own cause. A
-/// failure now never reaches the cell; it surfaces once, at `Mail::from_config`,
-/// and the next call retries.
+/// The test serve's own mailbox, for fixtures and store probes.
+#[cfg(test)]
 pub fn mailbox() -> &'static toron_core::mailbox::Mailbox {
-    match MAILBOX.get() {
-        Some(mb) => mb,
-        None => unreachable!("mailbox() before Mail::from_config"),
-    }
+    &test_serve().1
 }
 
-/// The in-process mailbox for the comms inbox (ADR-0041): the shared durable
-/// root's index, whatever mail transport the config selects. Builds it once.
+/// The test serve's mailbox, as the old comms door returned it.
+#[cfg(test)]
 pub fn comms_mailbox() -> Result<&'static toron_core::mailbox::Mailbox> {
-    #[cfg(test)]
-    pin_test_mail_root_once();
-    init_mailbox()?;
     Ok(mailbox())
 }
 
-/// Non-panicking mailbox access for background ticks (GS-006 Ack-SLA).
-pub fn try_mailbox() -> Option<&'static toron_core::mailbox::Mailbox> {
-    MAILBOX.get()
-}
-
-/// The data dir the process-global mailbox was actually BUILT on, or `None` if
-/// it has not been built yet (bd-tg4n).
-///
-/// This is [`BUILT_ROOTS`], NOT a fresh [`mailbox_roots`] call. Those differ
-/// exactly when it matters: `BUILT_ROOTS` is memoised when the singleton is
-/// first constructed, so by the time a later test asks, `TORON_DATA_DIR` may
-/// point somewhere else entirely. A first attempt at the cleanup helper
-/// compared against the live env and made the flake WORSE (5-in-10 red against
-/// a 2-in-8 baseline) for precisely that reason — it deleted the singleton's
-/// own directory while believing it was someone else's.
+/// The data dir the test serve was built on, once it is up (bd-tg4n).
 #[cfg(test)]
 pub fn built_mail_root() -> Option<&'static std::path::Path> {
-    BUILT_ROOTS.get().map(|(dir, _)| dir.as_path())
+    TEST_SERVE.get().map(|(_, mb)| mb.data_dir().as_path())
+}
+
+/// toron serve's address: `TORON_MCP_URL` or the stack's `toron_url`, else
+/// the test serve in tests and toron's default address otherwise.
+pub(crate) fn toron_address() -> String {
+    if let Some(url) = crate::config::toron_url() {
+        return url;
+    }
+    #[cfg(test)]
+    return test_serve().0.clone();
+    #[cfg(not(test))]
+    "http://127.0.0.1:18080/mcp".to_string()
 }
 
 /// bd-tg4n: remove a test's temp dir, UNLESS it is the directory the
@@ -303,25 +266,14 @@ pub fn mailbox_roots() -> (PathBuf, PathBuf) {
     (mailbox_data_dir(&root), db_at(&root))
 }
 
-/// Root dirs of the LIVE in-process mailbox: recorded once by
-/// `build_mailbox`, never re-resolved.
-///
-/// `mailbox_roots()` reads process env on EVERY call, so a reader that probes
-/// the store by re-resolving can disagree with a mailbox built earlier — env
-/// is process-global and several tests flip `TORON_DATA_DIR` /
-/// `TORON_MCP_DATA_DIR` / `XDG_DATA_HOME` under the env lock. That is how the
-/// product-digest identity fold reported "no key for `{name}` in any member —
-/// refusing to mint" for a pin it had just registered: the key sat in the
-/// pinned root while the probe resolved a flipped one. Readers that must
-/// agree with the live store take these dirs; readers that must mirror an
-/// EXTERNAL writer's own env resolution (presence, toron parity) keep
-/// `mailbox_roots()`. Falls back to a fresh resolution while no mailbox
-/// exists (nothing to agree with yet).
-static BUILT_ROOTS: OnceLock<(PathBuf, PathBuf)> = OnceLock::new();
-
-/// The live mailbox's own root dirs (see [`BUILT_ROOTS`]).
+/// The store's own root dirs: the test serve's in tests, else the resolved
+/// durable root.
 pub(crate) fn built_mailbox_roots() -> (PathBuf, PathBuf) {
-    BUILT_ROOTS.get().cloned().unwrap_or_else(mailbox_roots)
+    #[cfg(test)]
+    if let Some(root) = built_mail_root() {
+        return (root.to_path_buf(), root.join("index.sqlite"));
+    }
+    mailbox_roots()
 }
 
 /// bd-hdec: the Mailbox data dir is the DURABLE ROOT'S `projects/` segment
@@ -396,6 +348,9 @@ fn pin_test_mail_root_set() {
 /// bootstrap` — instead of minting a second key (which W2 refuses). Held
 /// under one lock so two tests never race the check-then-mint.
 #[cfg(test)]
+use toron_core::{json::ToJson as _, nostr::identity::AgentProfile};
+
+#[cfg(test)]
 pub(crate) static FIXTURE_PIN_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 #[cfg(test)]
@@ -423,8 +378,6 @@ pub(crate) fn fixture_register(
     project: &str,
     profile: &AgentProfile,
 ) -> Result<toron_core::mailbox::RegisteredAgent> {
-    pin_test_mail_root_once();
-    init_mailbox()?;
     block_on(fixture_register_async(mailbox(), project, profile))
 }
 
@@ -522,50 +475,12 @@ mod bd_vhia_migrate_hint_tests {
     }
 }
 
-async fn build_mailbox() -> anyhow::Result<toron_core::mailbox::Mailbox> {
-    let (data_dir, db) = BUILT_ROOTS.get_or_init(mailbox_roots).clone();
-    std::fs::create_dir_all(&data_dir)
-        .with_context(|| format!("create mail data dir {}", data_dir.display()))?;
-    let legacy = db.with_file_name("flywheel-mail.sqlite");
-    if legacy.exists()
-        && !std::env::var("FLYWHEEL_VERBOSE")
-            .unwrap_or_default()
-            .is_empty()
-    {
-        eprintln!(
-            "flywheel mail: note — the legacy private store {} is superseded by the shared \
-             toron index {} (bd-enov). It is left untouched for recovery; nothing reads it.",
-            legacy.display(),
-            db.display()
-        );
-    }
-    let db_path = db.to_string_lossy().into_owned();
-    let pool = toron_core::index::schema::connect(&db_path).await?;
-    toron_core::index::schema::migrate(&pool)
-        .await
-        .with_context(|| migrate_skew_hint("mail", &db_path))?;
-    let bus = toron_core::bus::InProcessBus::open(
-        pool.clone(),
-        toron_core::bus::in_process::InProcessBusConfig::default(),
-    )
-    .await?;
-    let operator = toron_core::keys::generate();
-    let mut mailbox =
-        toron_core::mailbox::Mailbox::new(std::sync::Arc::new(bus), data_dir, Some(operator))
-            .with_index_pool(pool);
-    if let Ok(live) = toron_plane::LivePanePlane::connect_default() {
-        mailbox = mailbox.with_plane(std::sync::Arc::new(live));
-    }
-    Ok(mailbox)
-}
-
 /// Run one async mailbox operation on the shared tokio runtime (flywheel
 /// main.rs dispatch is sync; each op is a short-lived, sequential block_on).
-/// The runtime is pre-built by `Mail::from_config` — the expect below is
-/// unreachable post-init (c3b.1: no `Runtime::new` per op).
+/// c3b.1: no `Runtime::new` per op.
 pub fn block_on<F: std::future::Future>(f: F) -> F::Output {
     runtime()
-        .expect("runtime initialized by Mail::from_config before any op")
+        .expect("the shared tokio runtime builds")
         .block_on(f)
 }
 
@@ -692,15 +607,6 @@ pub struct MailSearchFilter {
     pub include_body_md: bool,
 }
 
-/// Which backend a `Mail` routes through.
-#[derive(Debug, Clone)]
-enum BackendKind {
-    /// Integrated toron mailbox in this process (the default, bd-o8j.2).
-    InProcess,
-    /// Standalone `toron serve --mcp-http` daemon over Streamable HTTP.
-    Remote(McpClient),
-}
-
 /// Agent-mail facade. Every public method maps 1:1 onto either a
 /// `toron_core::mailbox::Mailbox` call (in-process) or a toron MCP `tools/call`
 /// against a remote daemon (see the deleted `src/mail.rs` for the surface this
@@ -715,8 +621,8 @@ enum BackendKind {
 pub struct Mail {
     /// The agent identity this facade sends AS / reads the inbox for.
     pub name: String,
-    /// Active backend (in-process default; remote when `url` is set).
-    backend: BackendKind,
+    /// The toron serve this facade talks to (the only writer of its store).
+    client: McpClient,
     clock: Arc<dyn Clock>,
 }
 
@@ -724,7 +630,7 @@ impl std::fmt::Debug for Mail {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Mail")
             .field("name", &self.name)
-            .field("backend", &self.backend)
+            .field("endpoint", &self.client.endpoint())
             .finish_non_exhaustive()
     }
 }
@@ -744,67 +650,40 @@ impl Mail {
         self
     }
 
-    /// Construct the mail facade from `Config::toron_mail_config()` —
-    /// identity `name` from `[agent_mail]`, daemon `url` from the stack.
-    /// Picks the backend: `cfg.url` Some → remote-daemon
-    /// (bd-o8j.3); None/unset → integrated in-process mailbox (default). The
-    /// config section stays OPTIONAL — no config means the integrated mailbox
-    /// with identity `flywheel`.
+    /// Construct the mail facade from `Config::toron_mail_config()`:
+    /// identity `name` from `[agent_mail]`, the toron serve address from the
+    /// stack (`toron_url`, `TORON_MCP_URL`), else toron's default address.
+    /// toron serve is the only writer of its store, so there is no
+    /// in-process mailbox.
     pub fn from_config(cfg: Option<&MailConfig>) -> Result<Option<Self>> {
-        match cfg.and_then(|c| c.url.as_deref()) {
-            Some(url) if !url.is_empty() => Self::remote(cfg),
-            _ => {
-                #[cfg(test)]
-                pin_test_mail_root_once();
-                init_mailbox()?;
-                Ok(Some(Self {
-                    name: cfg
-                        .and_then(|c| c.name.clone())
-                        .unwrap_or_else(|| "flywheel".to_string()),
-                    backend: BackendKind::InProcess,
-                    clock: Arc::new(SystemClock),
-                }))
-            }
-        }
-    }
-
-    /// Construct a REMOTE-daemon-backed facade: `cfg.url` must be Some
-    /// (`http://host:port` of a `toron serve --mcp-http` daemon). `Ok(None)`
-    /// when no url is set — callers treat that as mail-not-configured.
-    pub fn remote(cfg: Option<&MailConfig>) -> Result<Option<Self>> {
         let name = cfg
             .and_then(|c| c.name.clone())
             .unwrap_or_else(|| "flywheel".to_string());
-        let Some(url) = cfg.and_then(|c| c.url.clone()) else {
-            return Ok(None);
-        };
+        let url = cfg
+            .and_then(|c| c.url.clone())
+            .filter(|u| !u.trim().is_empty())
+            .unwrap_or_else(toron_address);
         let client = McpClient::new(&url, cfg.and_then(|c| c.token.clone()), ServerKind::Toron)
-            .map_err(|e| anyhow::anyhow!("agent-mail remote daemon {url}: {e:#}"))?;
+            .map_err(|e| anyhow::anyhow!("toron serve {url}: {e:#}"))?;
         Ok(Some(Self {
             name,
-            backend: BackendKind::Remote(client),
+            client,
             clock: Arc::new(SystemClock),
         }))
     }
 
-    /// Route a tool call through the remote daemon (in-process backend errors).
+    /// Call one toron MCP tool.
     fn call_remote(&self, tool: &str, args: Value) -> Result<Value> {
-        match &self.backend {
-            BackendKind::Remote(client) => {
-                client.call_tool(tool, args).map_err(anyhow::Error::from)
-            }
-            BackendKind::InProcess => bail!("{tool} requires the remote-daemon backend"),
-        }
+        self.client
+            .call_tool(tool, args)
+            .map_err(anyhow::Error::from)
     }
 
     /// `health_check` (in-process) / `health_check` (remote).
     pub fn health(&self) -> Result<Value> {
-        match &self.backend {
-            BackendKind::InProcess => {
-                let report = block_on(mailbox().health_check());
-                Ok(report.to_json())
-            }
-            BackendKind::Remote(client) => {
+        {
+            let client = &self.client;
+            {
                 let store = toron_store_check(client.endpoint())?;
                 let mut v =
                     self.call_remote("health_check", crate::backend::wire::health_check_args())?;
@@ -819,16 +698,10 @@ impl Mail {
 
     /// `ensure_project`.
     pub fn ensure_project(&self, project_key: &str) -> Result<Value> {
-        match &self.backend {
-            BackendKind::InProcess => {
-                let state = block_on(mailbox().ensure_project(project_key))?;
-                Ok(state.to_json())
-            }
-            BackendKind::Remote(_) => self.call_remote(
-                "ensure_project",
-                crate::backend::wire::ensure_project_args(project_key),
-            ),
-        }
+        self.call_remote(
+            "ensure_project",
+            crate::backend::wire::ensure_project_args(project_key),
+        )
     }
 
     #[cfg_attr(not(test), allow(dead_code))]
@@ -837,20 +710,13 @@ impl Mail {
     /// registered identity). In-process writes the mode row; the remote
     /// daemon carries it via `ensure_project`'s identity_mode arg.
     pub fn set_identity_mode(&self, project_key: &str, mode: &str) -> Result<Value> {
-        match &self.backend {
-            BackendKind::InProcess => {
-                let canonical = block_on(mailbox().canonical_project(project_key));
-                block_on(mailbox().set_identity_mode(&canonical, mode));
-                Ok(json!({ "project": canonical, "identity_mode": mode }))
-            }
-            BackendKind::Remote(_) => {
-                let mut v = self.call_remote(
-                    "ensure_project",
-                    crate::backend::wire::ensure_project_with_mode_args(project_key, mode),
-                )?;
-                v["identity_mode"] = json!(mode);
-                Ok(v)
-            }
+        {
+            let mut v = self.call_remote(
+                "ensure_project",
+                crate::backend::wire::ensure_project_with_mode_args(project_key, mode),
+            )?;
+            v["identity_mode"] = json!(mode);
+            Ok(v)
         }
     }
 
@@ -858,36 +724,22 @@ impl Mail {
     /// filters to agents active within that window (surface parity — the
     /// daemon supports it on the wire; in-process passes it to the mailbox).
     pub fn list_agents(&self, project_key: &str, active_within_days: Option<u64>) -> Result<Value> {
-        match &self.backend {
-            BackendKind::InProcess => {
-                let agents = block_on(
-                    mailbox().list_agents(project_key, ListAgentsOptions { active_within_days }),
-                )?;
-                Ok(Value::Array(agents.iter().map(ToJson::to_json).collect()))
-            }
-            BackendKind::Remote(_) => {
-                let v = self.call_remote(
-                    "list_agents",
-                    crate::backend::wire::list_agents_args(project_key, active_within_days),
-                )?;
-                remotes_to_agents(v)
-            }
+        {
+            let v = self.call_remote(
+                "list_agents",
+                crate::backend::wire::list_agents_args(project_key, active_within_days),
+            )?;
+            remotes_to_agents(v)
         }
     }
 
     /// `whois` (project + agent name → profile). Surface parity — the mailbox
     /// owns name resolution (G2); the daemon tool of the same name.
     pub fn whois(&self, project_key: &str, agent_name: &str) -> Result<Value> {
-        match &self.backend {
-            BackendKind::InProcess => {
-                let who = block_on(mailbox().whois(project_key, agent_name))?;
-                Ok(who.to_json())
-            }
-            BackendKind::Remote(_) => self.call_remote(
-                "whois",
-                crate::backend::wire::whois_args(project_key, agent_name),
-            ),
-        }
+        self.call_remote(
+            "whois",
+            crate::backend::wire::whois_args(project_key, agent_name),
+        )
     }
 
     /// bd-pin-public-plane-s-easy.2: record a legacy-name fold (slug → pin)
@@ -902,276 +754,61 @@ impl Mail {
         alias: &str,
         canonical: &str,
     ) -> Result<()> {
-        match &self.backend {
-            BackendKind::InProcess => {
-                let canonical_project = block_on(mailbox().canonical_project(project_key));
-                block_on(mailbox().fold_agent_name_alias(&canonical_project, alias, canonical));
-                Ok(())
-            }
-            BackendKind::Remote(_) => {
-                self.call_remote(
-                    "register_agent",
-                    json!({
-                        "project_key": project_key,
-                        "name": canonical,
-                        "alias": alias,
-                    }),
-                )?;
-                Ok(())
-            }
+        {
+            self.call_remote(
+                "register_agent",
+                json!({
+                    "project_key": project_key,
+                    "name": canonical,
+                    "alias": alias,
+                }),
+            )?;
+            Ok(())
         }
     }
 
     /// GS-030/GS-033 B8: bind a crew role to its spawn pin (alias table +
-    /// signed 30013 `role=` charter). In-process writes through
-    /// `Mailbox::set_role_pin` (the same function as `toron role pin`).
-    /// Remote has no role-pin MCP op (ADR-0027 CLI-only surface) and
-    /// **fails loud** naming the CLI — no silent skip (NEW-L7).
+    /// signed 30013 `role=` charter), written by toron serve.
     pub fn pin_role_alias(&self, project_key: &str, role: &str, pin: &str) -> Result<String> {
-        match &self.backend {
-            BackendKind::InProcess => {
-                let name = block_on(mailbox().set_role_pin(project_key, role, pin))?;
-                Ok(name)
-            }
-            BackendKind::Remote(_) => anyhow::bail!(
-                "role bind failed (remote mailbox): run `toron role pin {role} {pin} --project {project_key}` (no remote role-pin MCP op per ADR-0027; refusing a silent skip)"
-            ),
-        }
+        let v = crate::toron_http::admin(&json!({
+            "verb": "role_pin", "project": project_key, "role": role, "pin": pin,
+        }))?;
+        Ok(v["name"].as_str().unwrap_or(pin).to_string())
     }
 
     /// Undo [`Self::pin_role_alias`] (GS-033 compensate path when
-    /// `emit_role_bound` fails after the mail pin landed). In-process
-    /// clears via `Mailbox::clear_role_pin`; remote has no role-unpin MCP
-    /// op and fails loud naming the CLI.
+    /// `emit_role_bound` fails after the mail pin landed).
     pub fn clear_role_alias(&self, project_key: &str, role: &str) -> Result<Option<String>> {
-        match &self.backend {
-            BackendKind::InProcess => {
-                let prior = block_on(mailbox().clear_role_pin(project_key, role))?;
-                Ok(prior)
-            }
-            BackendKind::Remote(_) => anyhow::bail!(
-                "role unpin failed (remote mailbox): run `toron role unpin {role} --project {project_key}` (no remote role-unpin MCP op per ADR-0027; refusing a silent skip)"
-            ),
-        }
+        let v = crate::toron_http::admin(&json!({
+            "verb": "role_unpin", "project": project_key, "role": role,
+        }))?;
+        Ok(v["prior"].as_str().map(str::to_string))
     }
 
-    /// Canonical presence state word (mirrors toron CLI `state_str`).
-    fn presence_state_str(state: &toron_core::nostr::presence::PresenceState) -> &'static str {
-        use toron_core::nostr::presence::PresenceState;
-        match state {
-            PresenceState::Idle => "idle",
-            PresenceState::Working => "working",
-            PresenceState::Blocked => "blocked",
-            PresenceState::Done => "done",
-            PresenceState::Unknown => "unknown",
-        }
-    }
-
-    /// Mirror of toron CLI `resolve_agent` (plane.rs): whois the pin, then
-    /// load its local ncryptsec. Same hardcoded dev passphrase as the CLI —
-    /// identical keys or identical failure.
-    fn resolve_agent_keys(
-        mailbox: &toron_core::mailbox::Mailbox,
-        project: &str,
-        name: &str,
-    ) -> Result<toron_core::nostr::Keys> {
-        let whois = block_on(mailbox.whois(project, name))
-            .map_err(|_| anyhow!("unknown agent name: {name} for project {project}"))?;
-        let canonical = block_on(mailbox.canonical_project(project));
-        let path = toron_core::mailbox::aliases::project_root(mailbox.data_dir(), &canonical)
-            .join("agents")
-            .join(&whois.name)
-            .join("key.ncryptsec");
-        toron_core::keys::load_encrypted_key(&path, "toron-dev").map_err(|e| {
-            anyhow!(
-                "agent {} has no usable local key at {} ({e})",
-                whois.name,
-                path.display()
-            )
-        })
-    }
-
-    /// `presence publish` (mirrors `toron presence publish --as/--state/--project`):
-    /// sign a kind-20001 heartbeat, publish it on the bus, and append the
-    /// projection row. Remote has no presence MCP op → fail loud naming the CLI.
+    /// `presence publish`: toron serve signs `pin`'s kind-20001 heartbeat
+    /// with its registered key, publishes it and appends the projection row.
     pub fn presence_publish(&self, project_key: &str, pin: &str, state: &str) -> Result<()> {
-        match &self.backend {
-            BackendKind::InProcess => {
-                use toron_core::nostr::presence::{
-                    PresencePayload, PresenceState, build_presence_event,
-                };
-                let mb = mailbox();
-                let keys = Self::resolve_agent_keys(mb, project_key, pin)?;
-                let state = match state {
-                    "idle" => PresenceState::Idle,
-                    "working" => PresenceState::Working,
-                    "blocked" => PresenceState::Blocked,
-                    "done" => PresenceState::Done,
-                    other => anyhow::bail!(
-                        "unknown presence state {other:?} (want idle|working|blocked|done)"
-                    ),
-                };
-                let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
-                let ts = now.map(|d| d.as_secs()).unwrap_or(0);
-                let payload = PresencePayload {
-                    state,
-                    status: None,
-                    ts,
-                };
-                let ev =
-                    build_presence_event(&keys, &payload, toron_core::nostr::Timestamp::from(ts))?;
-                block_on(mb.bus().publish(ev))?;
-                let whois = block_on(mb.whois(project_key, pin))?;
-                let line = serde_json::json!({
-                    "name": whois.name,
-                    "npub": keys.public_key().to_hex(),
-                    "state": Self::presence_state_str(&payload.state),
-                    "status": payload.status,
-                    "ts": payload.ts,
-                    "project": project_key,
-                });
-                let path = toron_core::config::mailbox_root(mb.data_dir()).join("presence.jsonl");
-                toron_core::jsonl::append_row(&path, &line)?;
-                Ok(())
-            }
-            BackendKind::Remote(_) => anyhow::bail!(
-                "presence publish failed (remote mailbox): run `toron presence publish --as {pin} --state {state} --project {project_key}` (no remote presence MCP op; refusing a silent skip)"
-            ),
-        }
+        crate::toron_http::admin(&json!({
+            "verb": "presence_publish", "project": project_key, "pin": pin, "state": state,
+        }))
+        .map(|_| ())
     }
 
-    /// `presence list` (mirrors `toron presence list --project --json`): last
-    /// heartbeat per npub inside the TTL, newest wins. Remote has no presence
-    /// MCP op → fail loud naming the CLI.
+    /// `presence list`: last heartbeat per npub inside the TTL, newest wins.
     pub fn presence_list(&self, project_key: &str) -> Result<Vec<Value>> {
-        match &self.backend {
-            BackendKind::InProcess => {
-                // Mirror of toron CLI `read_presence` (60s default TTL, overridable).
-                let ttl: u64 = std::env::var("TORON_PRESENCE_TTL_SECS")
-                    .ok()
-                    .and_then(|s| s.parse().ok())
-                    .unwrap_or(60);
-                let now_secs = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_secs())
-                    .unwrap_or(0);
-                let path =
-                    toron_core::config::mailbox_root(mailbox().data_dir()).join("presence.jsonl");
-                let Ok(body) = std::fs::read_to_string(&path) else {
-                    return Ok(vec![]);
-                };
-                let mut by_npub: std::collections::HashMap<String, Value> =
-                    std::collections::HashMap::new();
-                for line in body.lines() {
-                    let Ok(v) = serde_json::from_str::<Value>(line) else {
-                        continue;
-                    };
-                    if v.get("project").and_then(|p| p.as_str()) != Some(project_key) {
-                        continue;
-                    }
-                    let npub = v.get("npub").and_then(|n| n.as_str()).unwrap_or("");
-                    if npub.is_empty() {
-                        continue;
-                    }
-                    let ts = v.get("ts").and_then(serde_json::Value::as_u64).unwrap_or(0);
-                    if now_secs.saturating_sub(ts) > ttl {
-                        continue;
-                    }
-                    let newer = by_npub
-                        .get(npub)
-                        .and_then(|old| old.get("ts").and_then(serde_json::Value::as_u64))
-                        .map(|old_ts| ts >= old_ts)
-                        .unwrap_or(true);
-                    if newer {
-                        by_npub.insert(npub.to_string(), v);
-                    }
-                }
-                Ok(by_npub.into_values().collect())
-            }
-            BackendKind::Remote(_) => anyhow::bail!(
-                "presence list failed (remote mailbox): run `toron presence list --project {project_key} --json` (no remote presence MCP op; refusing a silent skip)"
-            ),
-        }
+        let v = crate::toron_http::admin(&json!({
+            "verb": "presence_list", "project": project_key,
+        }))?;
+        Ok(v["rows"].as_array().cloned().unwrap_or_default())
     }
 
-    /// Count OPEN kind-43001 jobs assigned to `assignee` (mirrors
-    /// `toron job list --state open --assignee`). No toron-core equivalent
-    /// exists, so the filter folds job events in-process via
-    /// `toron_workflow::jobs::job_state` (request → terminal-or-claim
-    /// decides; no arrival tracking needed to recognise Open). Remote has no
-    /// job MCP op → fail loud naming the CLI.
+    /// Count OPEN kind-43001 jobs assigned to `assignee` (the fold
+    /// `toron job list --state open --assignee` reads).
     pub fn open_jobs_for(&self, project_key: &str, assignee: &str) -> Result<usize> {
-        match &self.backend {
-            BackendKind::InProcess => {
-                block_on(Self::count_open_jobs(mailbox(), project_key, assignee))
-            }
-            BackendKind::Remote(_) => anyhow::bail!(
-                "job list failed (remote mailbox): run `toron job list --state open --assignee {assignee} --project {project_key}` (no remote job MCP op; refusing a silent 0)"
-            ),
-        }
-    }
-
-    async fn count_open_jobs(
-        mailbox: &toron_core::mailbox::Mailbox,
-        project: &str,
-        assignee: &str,
-    ) -> anyhow::Result<usize> {
-        use toron_core::nostr::kinds::{
-            JOB_ACCEPTED, JOB_CANCEL, JOB_ERROR, JOB_PROGRESS, JOB_REQUEST, JOB_RESULT, toron_kind,
-        };
-        use toron_workflow::jobs::{JobRequest, job_state};
-        let filter = toron_core::nostr::Filter::new().kinds([
-            toron_kind(JOB_REQUEST),
-            toron_kind(JOB_ACCEPTED),
-            toron_kind(JOB_PROGRESS),
-            toron_kind(JOB_RESULT),
-            toron_kind(JOB_CANCEL),
-            toron_kind(JOB_ERROR),
-        ]);
-        let events = toron_core::mailbox::collect_replay(mailbox.bus().as_ref(), filter).await?;
-        let in_project = |ev: &toron_core::nostr::Event| {
-            ev.tags
-                .iter()
-                .find_map(|t| {
-                    if t.kind() == "t" {
-                        let c = t.content()?;
-                        if c.starts_with("toron:") {
-                            return None;
-                        }
-                        Some(c)
-                    } else {
-                        None
-                    }
-                })
-                .is_none_or(|slug| slug == project)
-        };
-        let mut open = 0;
-        for ev in events.iter().filter(|ev| ev.kind.as_u16() == JOB_REQUEST) {
-            if !in_project(ev) {
-                continue;
-            }
-            let has: Option<String> = ev
-                .tags
-                .iter()
-                .find(|t| t.kind() == "assignee")
-                .and_then(|t| t.content())
-                .map(str::to_string)
-                .or_else(|| {
-                    serde_json::from_str::<JobRequest>(&ev.content)
-                        .ok()
-                        .and_then(|r| r.assignee)
-                });
-            if has.as_deref() != Some(assignee) {
-                continue;
-            }
-            if matches!(
-                job_state(ev.id, &events),
-                toron_workflow::jobs::JobState::Open
-            ) {
-                open += 1;
-            }
-        }
-        Ok(open)
+        let v = crate::toron_http::admin(&json!({
+            "verb": "open_jobs", "project": project_key, "assignee": assignee,
+        }))?;
+        Ok(v["count"].as_u64().unwrap_or(0) as usize)
     }
 
     /// `register_agent` (upsert on the agent's key).
@@ -1183,26 +820,16 @@ impl Mail {
         model: &str,
         task_description: &str,
     ) -> Result<Value> {
-        match &self.backend {
-            BackendKind::InProcess => {
-                let mut profile = AgentProfile::new(name);
-                profile.program = Some(program.to_string());
-                profile.model = Some(model.to_string());
-                profile.task_description = Some(task_description.to_string());
-                let agent = block_on(mailbox().register_agent(project_key, &profile))?;
-                Ok(agent.to_json())
-            }
-            BackendKind::Remote(_) => self.call_remote(
-                "register_agent",
-                crate::backend::wire::register_agent_args(
-                    project_key,
-                    name,
-                    program,
-                    model,
-                    task_description,
-                ),
+        self.call_remote(
+            "register_agent",
+            crate::backend::wire::register_agent_args(
+                project_key,
+                name,
+                program,
+                model,
+                task_description,
             ),
-        }
+        )
     }
 
     /// `fetch_inbox` (simple filter set).
@@ -1213,36 +840,16 @@ impl Mail {
         urgent_only: bool,
         limit: u32,
     ) -> Result<Value> {
-        match &self.backend {
-            BackendKind::InProcess => {
-                let msgs = block_on(mailbox().fetch_inbox(&FetchInbox {
-                    project_slug: project_key.to_string(),
-                    agent_name: agent_name.to_string(),
-                    unread_only: false,
-                    limit: Some(limit as usize),
-                    include_bodies: true,
-                    urgent_only,
-                    since_ts: None,
-                    thread_id: None,
-                    ack_overdue_only: false,
-                }))?;
-                Ok(Value::Array(msgs.iter().map(ToJson::to_json).collect()))
-            }
-            BackendKind::Remote(_) => self.call_remote(
-                "fetch_inbox",
-                crate::backend::wire::inbox_args(
-                    project_key,
-                    agent_name,
-                    urgent_only,
-                    false,
-                    false,
-                    true,
-                    limit,
-                    None,
-                    None,
-                ),
-            ),
-        }
+        self.inbox_filtered(
+            project_key,
+            agent_name,
+            &MailInboxFilter {
+                urgent_only,
+                include_bodies: true,
+                limit,
+                ..Default::default()
+            },
+        )
     }
 
     /// `fetch_inbox` with the full filter bag (c3b.3). Applies every filter
@@ -1268,86 +875,61 @@ impl Mail {
                 .map(parse_since_ts_us)
                 .transpose()?
         };
-        match &self.backend {
-            BackendKind::InProcess => {
-                let msgs = block_on(mailbox().fetch_inbox(&FetchInbox {
-                    project_slug: project_key.to_string(),
-                    agent_name: agent_name.to_string(),
-                    unread_only: filter.unread_only,
-                    limit: Some(filter.limit as usize),
-                    include_bodies: filter.include_bodies,
-                    urgent_only: filter.urgent_only,
-                    since_ts: filter.since_ts.clone(),
-                    thread_id: filter.thread_id.clone(),
-                    ack_overdue_only: false,
-                }))?;
-                let rows = msgs
-                    .iter()
-                    .filter(|m| !filter.urgent_only || is_urgent(&m.importance))
-                    .map(ToJson::to_json)
-                    .filter(|row| {
-                        !filter.ack_overdue_only
-                            || inbox_row_ack_overdue(row, now_us, ACK_SLA_DEFAULT_SECS)
-                    })
-                    .collect();
-                Ok(Value::Array(rows))
-            }
-            BackendKind::Remote(_) => {
-                let v = self.call_remote(
-                    "fetch_inbox",
-                    crate::backend::wire::inbox_args(
-                        project_key,
-                        agent_name,
-                        filter.urgent_only,
-                        filter.unread_only,
-                        filter.ack_overdue_only,
-                        filter.include_bodies,
-                        filter.limit,
-                        filter.since_ts.as_deref(),
-                        filter.thread_id.as_deref(),
-                    ),
-                )?;
-                let rows_src: Vec<Value> = match &v {
-                    Value::Array(a) => a.clone(),
-                    v => v
-                        .get("messages")
-                        .and_then(Value::as_array)
-                        .cloned()
-                        .unwrap_or_default(),
-                };
-                let rows = rows_src
-                    .into_iter()
-                    .filter(|row| {
-                        !filter.urgent_only
-                            || row
-                                .get("importance")
-                                .and_then(Value::as_str)
-                                .map(is_urgent)
-                                .unwrap_or(false)
-                    })
-                    .filter(|row| match since_us {
-                        Some(s) => row
-                            .get("created_ts_us")
-                            .and_then(Value::as_i64)
-                            .map(|ts| ts > s)
-                            .unwrap_or(true),
-                        None => true,
-                    })
-                    .filter(|row| match &filter.thread_id {
-                        Some(t) => row
-                            .get("thread_id")
+        {
+            let v = self.call_remote(
+                "fetch_inbox",
+                crate::backend::wire::inbox_args(
+                    project_key,
+                    agent_name,
+                    filter.urgent_only,
+                    filter.unread_only,
+                    filter.ack_overdue_only,
+                    filter.include_bodies,
+                    filter.limit,
+                    filter.since_ts.as_deref(),
+                    filter.thread_id.as_deref(),
+                ),
+            )?;
+            let rows_src: Vec<Value> = match &v {
+                Value::Array(a) => a.clone(),
+                v => v
+                    .get("messages")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default(),
+            };
+            let rows = rows_src
+                .into_iter()
+                .filter(|row| {
+                    !filter.urgent_only
+                        || row
+                            .get("importance")
                             .and_then(Value::as_str)
-                            .map(|row_t| row_t == t)
-                            .unwrap_or(false),
-                        None => true,
-                    })
-                    .filter(|row| {
-                        !filter.ack_overdue_only
-                            || inbox_row_ack_overdue(row, now_us, ACK_SLA_DEFAULT_SECS)
-                    })
-                    .collect();
-                Ok(Value::Array(rows))
-            }
+                            .map(is_urgent)
+                            .unwrap_or(false)
+                })
+                .filter(|row| match since_us {
+                    Some(s) => row
+                        .get("created_ts_us")
+                        .and_then(Value::as_i64)
+                        .map(|ts| ts > s)
+                        .unwrap_or(true),
+                    None => true,
+                })
+                .filter(|row| match &filter.thread_id {
+                    Some(t) => row
+                        .get("thread_id")
+                        .and_then(Value::as_str)
+                        .map(|row_t| row_t == t)
+                        .unwrap_or(false),
+                    None => true,
+                })
+                .filter(|row| {
+                    !filter.ack_overdue_only
+                        || inbox_row_ack_overdue(row, now_us, ACK_SLA_DEFAULT_SECS)
+                })
+                .collect();
+            Ok(Value::Array(rows))
         }
     }
 
@@ -1358,31 +940,18 @@ impl Mail {
         agent_name: &str,
         message_id: &str,
     ) -> Result<Value> {
-        match &self.backend {
-            BackendKind::InProcess => {
-                let r = block_on(mailbox().mark_message_read(project_key, agent_name, message_id))?;
-                Ok(r.to_json())
-            }
-            BackendKind::Remote(_) => self.call_remote(
-                "mark_message_read",
-                crate::backend::wire::mark_read_args(project_key, agent_name, json!(message_id)),
-            ),
-        }
+        self.call_remote(
+            "mark_message_read",
+            crate::backend::wire::mark_read_args(project_key, agent_name, json!(message_id)),
+        )
     }
 
     /// `acknowledge_message`.
     pub fn ack(&self, project_key: &str, agent_name: &str, message_id: &str) -> Result<Value> {
-        match &self.backend {
-            BackendKind::InProcess => {
-                let r =
-                    block_on(mailbox().acknowledge_message(project_key, agent_name, message_id))?;
-                Ok(r.to_json())
-            }
-            BackendKind::Remote(_) => self.call_remote(
-                "acknowledge_message",
-                crate::backend::wire::ack_args(project_key, agent_name, json!(message_id)),
-            ),
-        }
+        self.call_remote(
+            "acknowledge_message",
+            crate::backend::wire::ack_args(project_key, agent_name, json!(message_id)),
+        )
     }
 
     /// Messages this agent owes an ack for, past the SLA — the read the
@@ -1409,40 +978,38 @@ impl Mail {
     ) -> Result<Value> {
         let sla_secs = filter.sla_secs.unwrap_or(ACK_SLA_DEFAULT_SECS);
         let now_us = self.clock.now_micros();
-        let rows: Vec<Value> = match &self.backend {
-            BackendKind::InProcess => {
-                let canonical = block_on(mailbox().canonical_project(project_key));
-                if block_on(mailbox().agent_pubkey_hex(&canonical, agent_name)).is_none() {
-                    return Err(anyhow!(
-                        "toron ack_overdue: agent {agent_name} is not registered in {canonical} — \
-                         there is no ack state to read (register the agent first; an empty set from \
-                         an unknown identity is not 'nothing overdue')"
-                    ));
-                }
-                let msgs = block_on(mailbox().fetch_inbox(&FetchInbox {
-                    project_slug: project_key.to_string(),
-                    agent_name: agent_name.to_string(),
-                    unread_only: true,
-                    limit: None,
-                    include_bodies: false,
-                    urgent_only: true,
-                    since_ts: None,
-                    thread_id: filter.thread_id.clone(),
-                    ack_overdue_only: false,
-                }))?;
-                msgs.iter()
-                    .map(ToJson::to_json)
-                    .filter(|row| inbox_row_ack_overdue(row, now_us, sla_secs))
-                    .collect()
-            }
-            BackendKind::Remote(_) => {
-                return Err(anyhow!(
-                    "toron ack_overdue: no remote projection (the daemon exposes no ack-overdue \
-                     tool; toron://views/ack-overdue is a sender-side view of the unread write \
-                     path) — read the shared index in-process, or add the tool to toron"
-                ));
-            }
-        };
+        if self
+            .whois(project_key, agent_name)
+            .ok()
+            .and_then(|w| w["name"].as_str().map(str::to_string))
+            .is_none()
+        {
+            return Err(anyhow!(
+                "toron ack_overdue: agent {agent_name} is not registered in {project_key} — \
+                 there is no ack state to read (register the agent first; an empty set from \
+                 an unknown identity is not 'nothing overdue')"
+            ));
+        }
+        let inbox = self.inbox_filtered(
+            project_key,
+            agent_name,
+            &MailInboxFilter {
+                urgent_only: true,
+                unread_only: true,
+                limit: 10_000,
+                thread_id: filter.thread_id.clone(),
+                ..Default::default()
+            },
+        )?;
+        let rows: Vec<Value> = inbox
+            .get("messages")
+            .and_then(Value::as_array)
+            .or_else(|| inbox.as_array())
+            .into_iter()
+            .flatten()
+            .filter(|row| inbox_row_ack_overdue(row, now_us, sla_secs))
+            .cloned()
+            .collect();
         let with_age: Vec<Value> = rows
             .into_iter()
             .map(|mut row| {
@@ -1508,113 +1075,40 @@ impl Mail {
     ) -> Result<Value> {
         let targets = self.expand_broadcast(project_key, to)?;
         guard_targets(&targets, |name| self.whois(project_key, name).ok())?;
-        if corr.is_some() && matches!(self.backend, BackendKind::Remote(_)) {
-            bail!(
-                "mail resend requires the in-process toron mailbox (no toron_url) — \
-                 the remote wire surface cannot carry a corr tag"
-            );
+        if let Some(w) = wake.filter(|w| !w.is_empty()) {
+            let w = w.trim().to_ascii_lowercase();
+            if w != "standing" && w != "tasked" {
+                bail!(
+                    "mail --wake must be standing|tasked (got {w:?}) — refuse inventing a free-string wake (GS-039 P0-1)"
+                );
+            }
         }
-        if bead.is_some_and(|b| !b.trim().is_empty())
-            && matches!(self.backend, BackendKind::Remote(_))
         {
-            bail!(
-                "mail --resolve-bead requires the in-process toron mailbox (no toron_url) — \
-                 the remote wire surface cannot carry a bead tag; use `toron mail send --resolve-bead` directly"
+            let mut args = crate::backend::wire::send_args(
+                project_key,
+                &self.name,
+                &targets,
+                subject,
+                body,
+                importance,
+                ack,
+                thread_id,
             );
-        }
-        let extra_tags = match wake {
-            Some(w) if !w.is_empty() => {
-                let w = w.trim().to_ascii_lowercase();
-                if w != "standing" && w != "tasked" {
-                    bail!(
-                        "mail --wake must be standing|tasked (got {w:?}) — refuse inventing a free-string wake (GS-039 P0-1)"
-                    );
-                }
-                vec![
-                    toron_core::nostr::Tag::parse(["wake", w.as_str()])
-                        .map_err(|e| anyhow!("wake tag: {e}"))?,
-                ]
+            if let Some(w) = wake.filter(|s| !s.is_empty()) {
+                args["wake"] = serde_json::json!(w.trim().to_ascii_lowercase());
             }
-            _ => Vec::new(),
-        };
-        let mut extra_tags = match corr {
-            Some(c) if !c.trim().is_empty() => {
-                let mut v = extra_tags;
-                v.push(
-                    toron_core::nostr::Tag::parse(["corr", c.trim()])
-                        .map_err(|e| anyhow!("corr tag: {e}"))?,
-                );
-                v
+            if let Some(c) = corr.map(str::trim).filter(|c| !c.is_empty()) {
+                args["corr"] = serde_json::json!(c);
             }
-            _ => extra_tags,
-        };
-        if let Some(b) = bead.filter(|s| !s.trim().is_empty()) {
-            extra_tags.push(
-                toron_core::nostr::Tag::parse(["bead", b.trim()])
-                    .map_err(|e| anyhow!("bead tag: {e}"))?,
-            );
-        }
-        match &self.backend {
-            BackendKind::InProcess => {
-                let msg = SendMessage {
-                    project_slug: project_key.to_string(),
-                    sender_name: self.name.clone(),
-                    to: targets.clone(),
-                    subject: subject.to_string(),
-                    body_md: body.to_string(),
-                    importance: Some(importance.to_string()),
-                    ack_required: ack,
-                    thread_id: thread_id.map(String::from),
-                    extra_tags: extra_tags.clone(),
-                    ..Default::default()
-                };
-                match block_on(mailbox().send_message(&msg)) {
-                    Ok(result) => {
-                        let mut v = result.to_json();
-                        if let Some(w) = wake.filter(|s| !s.is_empty())
-                            && let Some(obj) = v.as_object_mut()
-                        {
-                            obj.insert("wake".into(), serde_json::json!(w));
-                        }
-                        Ok(v)
-                    }
-                    Err(e) if daemon_outage(&e) => self.queue_outage_send(
-                        project_key,
-                        &targets,
-                        subject,
-                        body,
-                        thread_id,
-                        wake,
-                    ),
-                    Err(e) => Err(e),
-                }
+            if let Some(b) = bead.map(str::trim).filter(|b| !b.is_empty()) {
+                args["bead"] = serde_json::json!(b);
             }
-            BackendKind::Remote(_) => {
-                let mut args = crate::backend::wire::send_args(
-                    project_key,
-                    &self.name,
-                    &targets,
-                    subject,
-                    body,
-                    importance,
-                    ack,
-                    thread_id,
-                );
-                if let Some(w) = wake.filter(|s| !s.is_empty()) {
-                    args["wake"] = serde_json::json!(w);
+            match self.call_remote("send_message", args) {
+                Ok(v) => Ok(v),
+                Err(e) if daemon_outage(&e) => {
+                    self.queue_outage_send(project_key, &targets, subject, body, thread_id, wake)
                 }
-                match self.call_remote("send_message", args) {
-                    Ok(v) => Ok(v),
-                    Err(e) if daemon_outage(&e) => self.queue_outage_send(
-                        project_key,
-                        &targets,
-                        subject,
-                        body,
-                        thread_id,
-                        wake,
-                    ),
-                    Err(e) => Err(e),
-                }
+                Err(e) => Err(e),
             }
         }
     }
@@ -1700,32 +1194,18 @@ impl Mail {
             _ => reply_sender(parent.as_ref()),
         };
         let thread = reply_thread(parent.as_ref(), message_id);
-        match &self.backend {
-            BackendKind::InProcess => {
-                let result = block_on(mailbox().reply_message(&SendMessage {
-                    project_slug: project_key.to_string(),
-                    sender_name: self.name.clone(),
-                    to: to.clone().unwrap_or_default(),
-                    subject: String::new(),
-                    body_md: body.to_string(),
-                    thread_id: Some(thread.clone()),
-                    ..Default::default()
-                }))?;
-                Ok(result.to_json())
-            }
-            BackendKind::Remote(_) => self.call_remote(
-                "reply_message",
-                crate::backend::wire::reply_args(
-                    project_key,
-                    &self.name,
-                    &to.unwrap_or_default(),
-                    &reply_subject(parent.as_ref()),
-                    body,
-                    "thread_id",
-                    json!(thread),
-                ),
+        self.call_remote(
+            "reply_message",
+            crate::backend::wire::reply_args(
+                project_key,
+                &self.name,
+                &to.unwrap_or_default(),
+                &reply_subject(parent.as_ref()),
+                body,
+                "thread_id",
+                json!(thread),
             ),
-        }
+        )
     }
 
     /// The parent row of a reply, looked up once in the project inbox (the
@@ -1758,26 +1238,10 @@ impl Mail {
         thread_id: &str,
         include_examples: bool,
     ) -> Result<Value> {
-        match &self.backend {
-            BackendKind::InProcess => {
-                let s = block_on(mailbox().summarize_thread(
-                    project_key,
-                    thread_id,
-                    include_examples,
-                    false,
-                    None,
-                ))?;
-                Ok(s.to_json())
-            }
-            BackendKind::Remote(_) => self.call_remote(
-                "summarize_thread",
-                crate::backend::wire::summarize_thread_args(
-                    project_key,
-                    thread_id,
-                    include_examples,
-                ),
-            ),
-        }
+        self.call_remote(
+            "summarize_thread",
+            crate::backend::wire::summarize_thread_args(project_key, thread_id, include_examples),
+        )
     }
 
     /// `summarize_thread_product` — summarize a thread across a product's
@@ -1788,21 +1252,10 @@ impl Mail {
         thread_id: &str,
         llm_mode: bool,
     ) -> Result<Value> {
-        match &self.backend {
-            BackendKind::InProcess => {
-                let s =
-                    block_on(mailbox().summarize_thread_product(product_key, thread_id, llm_mode))?;
-                Ok(s.to_json())
-            }
-            BackendKind::Remote(_) => self.call_remote(
-                "summarize_thread_product",
-                crate::backend::wire::summarize_thread_product_args(
-                    product_key,
-                    thread_id,
-                    llm_mode,
-                ),
-            ),
-        }
+        self.call_remote(
+            "summarize_thread_product",
+            crate::backend::wire::summarize_thread_product_args(product_key, thread_id, llm_mode),
+        )
     }
 
     /// `search_messages`. The JSON envelope is `{"result": [...]}` so
@@ -1814,42 +1267,26 @@ impl Mail {
         limit: u32,
         filter: &MailSearchFilter,
     ) -> Result<Value> {
-        match &self.backend {
-            BackendKind::InProcess => {
-                let msgs = block_on(mailbox().search_messages(&SearchMessages {
-                    project_key: project_key.to_string(),
-                    query: query.to_string(),
-                    limit: Some(limit as usize),
-                    ranking: filter.ranking.clone(),
-                    sender_name: filter.sender.clone(),
-                    importance: filter.importance.clone(),
-                    thread_id: filter.thread_id.clone(),
-                    include_body_md: filter.include_body_md,
-                    ..Default::default()
-                }))?;
-                Ok(json!({ "result": msgs.iter().map(ToJson::to_json).collect::<Vec<Value>>() }))
-            }
-            BackendKind::Remote(_) => {
-                let res = self.call_remote(
-                    "search_messages",
-                    crate::backend::wire::search_args(
-                        project_key,
-                        query,
-                        limit,
-                        filter.include_body_md,
-                        filter.sender.as_deref(),
-                        filter.importance.as_deref(),
-                        filter.thread_id.as_deref(),
-                        filter.date_start.as_deref(),
-                        filter.date_end.as_deref(),
-                        filter.ranking.as_deref(),
-                    ),
-                )?;
-                Ok(match &res {
-                    Value::Object(m) if m.contains_key("result") => res,
-                    _ => json!({ "result": res }),
-                })
-            }
+        {
+            let res = self.call_remote(
+                "search_messages",
+                crate::backend::wire::search_args(
+                    project_key,
+                    query,
+                    limit,
+                    filter.include_body_md,
+                    filter.sender.as_deref(),
+                    filter.importance.as_deref(),
+                    filter.thread_id.as_deref(),
+                    filter.date_start.as_deref(),
+                    filter.date_end.as_deref(),
+                    filter.ranking.as_deref(),
+                ),
+            )?;
+            Ok(match &res {
+                Value::Object(m) if m.contains_key("result") => res,
+                _ => json!({ "result": res }),
+            })
         }
     }
 
@@ -1863,30 +1300,17 @@ impl Mail {
         exclusive: bool,
         reason: &str,
     ) -> Result<Value> {
-        match &self.backend {
-            BackendKind::InProcess => {
-                let r = block_on(mailbox().file_reservation_paths(
-                    project_key,
-                    agent_name,
-                    paths,
-                    Some(ttl_seconds),
-                    exclusive,
-                    Some(reason),
-                ))?;
-                Ok(r.to_json())
-            }
-            BackendKind::Remote(_) => self.call_remote(
-                "file_reservation_paths",
-                crate::backend::wire::reserve_args(
-                    project_key,
-                    agent_name,
-                    paths,
-                    ttl_seconds,
-                    exclusive,
-                    reason,
-                ),
+        self.call_remote(
+            "file_reservation_paths",
+            crate::backend::wire::reserve_args(
+                project_key,
+                agent_name,
+                paths,
+                ttl_seconds,
+                exclusive,
+                reason,
             ),
-        }
+        )
     }
 
     /// `release_file_reservations` (agent-scoped; `paths` empty = all own).
@@ -1896,17 +1320,10 @@ impl Mail {
         agent_name: &str,
         paths: &[String],
     ) -> Result<Value> {
-        match &self.backend {
-            BackendKind::InProcess => {
-                let r =
-                    block_on(mailbox().release_file_reservations(project_key, agent_name, paths))?;
-                Ok(r.to_json())
-            }
-            BackendKind::Remote(_) => self.call_remote(
-                "release_file_reservations",
-                crate::backend::wire::release_args(project_key, agent_name),
-            ),
-        }
+        self.call_remote(
+            "release_file_reservations",
+            crate::backend::wire::release_args(project_key, agent_name, paths),
+        )
     }
 
     /// `release_by_reason` (bd-h3oj): operator-signed revocation of every
@@ -1919,26 +1336,15 @@ impl Mail {
         bead_id: &str,
         notify_previous: bool,
     ) -> Result<Value> {
-        match &self.backend {
-            BackendKind::InProcess => {
-                let r = block_on(mailbox().release_by_reason(
-                    project_key,
-                    requestor_name,
-                    bead_id,
-                    notify_previous,
-                ))?;
-                Ok(r.to_json())
-            }
-            BackendKind::Remote(_) => self.call_remote(
-                "release_file_reservations_by_reason",
-                crate::backend::wire::release_by_reason_args(
-                    project_key,
-                    requestor_name,
-                    bead_id,
-                    notify_previous,
-                ),
+        self.call_remote(
+            "release_file_reservations_by_reason",
+            crate::backend::wire::release_by_reason_args(
+                project_key,
+                requestor_name,
+                bead_id,
+                notify_previous,
             ),
-        }
+        )
     }
 
     /// `release_by_holder` (bd-rilvn): operator-signed release of every live
@@ -1951,20 +1357,13 @@ impl Mail {
         holder: &str,
         notify_previous: bool,
     ) -> Result<Value> {
-        match &self.backend {
-            BackendKind::InProcess => {
-                let r = block_on(mailbox().release_by_holder(
-                    project_key,
-                    requestor_name,
-                    holder,
-                    notify_previous,
-                ))?;
-                Ok(r.to_json())
-            }
-            BackendKind::Remote(_) => anyhow::bail!(
-                "release-by-holder failed (remote mailbox): run `toron reserve release-by-holder --holder {holder} --project {project_key} --as {requestor_name}` (no remote MCP op; refusing a silent skip)"
-            ),
-        }
+        crate::toron_http::admin(&json!({
+            "verb": "release_by_holder",
+            "project": project_key,
+            "requestor": requestor_name,
+            "holder": holder,
+            "notify_previous": notify_previous,
+        }))
     }
 
     /// `check_file_reservation_conflicts` (agent-scoped).
@@ -1974,20 +1373,10 @@ impl Mail {
         agent_name: &str,
         paths: &[String],
     ) -> Result<Value> {
-        match &self.backend {
-            BackendKind::InProcess => {
-                let r = block_on(mailbox().check_file_reservation_conflicts(
-                    project_key,
-                    agent_name,
-                    paths,
-                ))?;
-                Ok(r.to_json())
-            }
-            BackendKind::Remote(_) => self.call_remote(
-                "check_file_reservation_conflicts",
-                crate::backend::wire::conflicts_args(project_key, agent_name, paths),
-            ),
-        }
+        self.call_remote(
+            "check_file_reservation_conflicts",
+            crate::backend::wire::conflicts_args(project_key, agent_name, paths),
+        )
     }
 
     /// `active_reservations` (bd-dsu1 operator lock board): every active
@@ -2002,41 +1391,16 @@ impl Mail {
         holder: Option<&str>,
         path: Option<&str>,
     ) -> Result<Value> {
-        match &self.backend {
-            BackendKind::InProcess => {
-                let rows = block_on(mailbox().active_reservations(project_key))?;
-                let reservations: Vec<Value> = rows
-                    .into_iter()
-                    .filter(|r| holder.is_none_or(|h| r.agent_name == h))
-                    .filter(|r| path.is_none_or(|p| overlaps(&r.path_pattern, p)))
-                    .map(|r| {
-                        json!({
-                            "id": r.id,
-                            "path": r.path_pattern,
-                            "holder": r.agent_name,
-                            "exclusive": r.exclusive,
-                            "reason": r.reason,
-                            "expires_ts_us": r.expires_ts_us,
-                        })
-                    })
-                    .collect();
-                Ok(json!({
-                    "project": project_key,
-                    "count": reservations.len(),
-                    "reservations": reservations,
-                }))
-            }
-            BackendKind::Remote(_) => {
-                let v = self.call_remote(
-                    "list_file_reservations",
-                    serde_json::json!({
-                        "project_key": project_key,
-                        "holder": holder,
-                        "path": path,
-                    }),
-                )?;
-                Ok(remotes_to_board(project_key, v))
-            }
+        {
+            let v = self.call_remote(
+                "list_file_reservations",
+                serde_json::json!({
+                    "project_key": project_key,
+                    "holder": holder,
+                    "path": path,
+                }),
+            )?;
+            Ok(remotes_to_board(project_key, v))
         }
     }
 
@@ -2052,59 +1416,34 @@ impl Mail {
         paths: Option<&[String]>,
         _ids: Option<&[u64]>,
     ) -> Result<Value> {
-        match &self.backend {
-            BackendKind::InProcess => {
-                let r = block_on(mailbox().renew_file_reservations(
-                    project_key,
-                    agent_name,
-                    paths.unwrap_or(&[]),
-                    extend_seconds,
-                ))?;
-                Ok(json!({
-                    "renewed": r.renewed,
-                    "file_reservations": r.reservations.iter().map(|res| json!({
-                        "id": res.id,
-                        "path_pattern": res.path_pattern,
-                        "reason": res.reason,
-                        "old_expires_ts": "",
-                        "new_expires_ts": res.expires_ts_us.map(|u| u.to_string()).unwrap_or_default(),
-                    })).collect::<Vec<Value>>(),
-                }))
-            }
-            BackendKind::Remote(_) => {
-                let res = self.call_remote(
-                    "renew_file_reservations",
-                    crate::backend::wire::renew_args(
-                        project_key,
-                        agent_name,
-                        extend_seconds,
-                        paths,
-                    ),
-                )?;
-                let mut out = json!({ "renewed": res.get("renewed").cloned().unwrap_or(json!(0)) });
-                let fr = res
-                    .get("reservations")
-                    .and_then(Value::as_array)
-                    .map(|arr| {
-                        arr.iter()
-                            .map(|r| {
-                                json!({
-                                    "id": r.get("id").cloned().unwrap_or(json!(0)),
-                                    "path_pattern": r.get("path_pattern").cloned().unwrap_or(json!("")),
-                                    "reason": r.get("reason").cloned().unwrap_or(json!("")),
-                                    "old_expires_ts": "",
-                                    "new_expires_ts": r.get("expires_ts_us")
-                                        .and_then(Value::as_u64)
-                                        .map(|u| u.to_string())
-                                        .unwrap_or_default(),
-                                })
+        {
+            let res = self.call_remote(
+                "renew_file_reservations",
+                crate::backend::wire::renew_args(project_key, agent_name, extend_seconds, paths),
+            )?;
+            let mut out = json!({ "renewed": res.get("renewed").cloned().unwrap_or(json!(0)) });
+            let fr = res
+                .get("reservations")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .map(|r| {
+                            json!({
+                                "id": r.get("id").cloned().unwrap_or(json!(0)),
+                                "path_pattern": r.get("path_pattern").cloned().unwrap_or(json!("")),
+                                "reason": r.get("reason").cloned().unwrap_or(json!("")),
+                                "old_expires_ts": "",
+                                "new_expires_ts": r.get("expires_ts_us")
+                                    .and_then(Value::as_u64)
+                                    .map(|u| u.to_string())
+                                    .unwrap_or_default(),
                             })
-                            .collect::<Vec<Value>>()
-                    })
-                    .unwrap_or_default();
-                out["file_reservations"] = json!(fr);
-                Ok(out)
-            }
+                        })
+                        .collect::<Vec<Value>>()
+                })
+                .unwrap_or_default();
+            out["file_reservations"] = json!(fr);
+            Ok(out)
         }
     }
 
@@ -2122,30 +1461,17 @@ impl Mail {
         note: Option<&str>,
         notify_previous: bool,
     ) -> Result<Value> {
-        match &self.backend {
-            BackendKind::InProcess => {
-                block_on(mailbox().force_release_file_reservation(
-                    project_key,
-                    agent_name,
-                    path,
-                    holder,
-                    note,
-                    notify_previous,
-                ))?;
-                Ok(json!({ "ok": true }))
-            }
-            BackendKind::Remote(_) => self.call_remote(
-                "force_release_file_reservation",
-                crate::backend::wire::force_release_args(
-                    project_key,
-                    agent_name,
-                    path,
-                    holder,
-                    note,
-                    notify_previous,
-                ),
+        self.call_remote(
+            "force_release_file_reservation",
+            crate::backend::wire::force_release_args(
+                project_key,
+                agent_name,
+                path,
+                holder,
+                note,
+                notify_previous,
             ),
-        }
+        )
     }
 
     /// `cleanup_pane_identities` — prune identities whose panes are absent
@@ -2160,34 +1486,10 @@ impl Mail {
     /// hc — the cleanup is hc-specific; that is a config fact, not a
     /// failure).
     pub fn cleanup_pane_identities(&self, _project_key: &str) -> Result<Value> {
-        match &self.backend {
-            BackendKind::InProcess => {
-                if !multiplexer_is_hc() {
-                    return Ok(json!({
-                        "note": "active multiplexer is not hc; pane identity cleanup not applicable",
-                    }));
-                }
-                // hc-specific cleanup must ride the hc plane it checked above:
-                // connect_default() re-resolves via TORON_BACKEND and can land
-                // on rex (which succeeds without touching the dead socket),
-                // silently cleaning the wrong plane. Explicit hc connect keeps
-                // the hc-down outage loud (c3b.7). HC_SOCKET_PATH honored.
-                match toron_plane::backend::hc::HcBackend::connect(None) {
-                    Ok(hc) => {
-                        let plane = toron_plane::LivePanePlane::wrap(Box::new(hc));
-                        let pruned = mailbox().cleanup_pane_identities(&plane)?;
-                        Ok(json!({ "pruned": pruned }))
-                    }
-                    Err(e) => Err(anyhow!(
-                        "hc unreachable; pane identity cleanup skipped: {e}"
-                    )),
-                }
-            }
-            BackendKind::Remote(_) => self.call_remote(
-                "cleanup_pane_identities",
-                crate::backend::wire::cleanup_pane_identities_args(_project_key),
-            ),
-        }
+        self.call_remote(
+            "cleanup_pane_identities",
+            crate::backend::wire::cleanup_pane_identities_args(_project_key),
+        )
     }
 
     /// `request_contact`.
@@ -2200,28 +1502,16 @@ impl Mail {
         reason: &str,
         _ttl_seconds: Option<u64>,
     ) -> Result<Value> {
-        match &self.backend {
-            BackendKind::InProcess => {
-                let link = block_on(mailbox().request_contact(&RequestContact {
-                    project_slug: project_key.to_string(),
-                    from_agent: from_agent.to_string(),
-                    to_agent: to_agent.to_string(),
-                    to_project: to_project.map(String::from),
-                    reason: Some(reason.to_string()),
-                }))?;
-                Ok(link.to_json())
-            }
-            BackendKind::Remote(_) => self.call_remote(
-                "request_contact",
-                crate::backend::wire::request_contact_args(
-                    project_key,
-                    from_agent,
-                    to_agent,
-                    to_project,
-                    reason,
-                ),
+        self.call_remote(
+            "request_contact",
+            crate::backend::wire::request_contact_args(
+                project_key,
+                from_agent,
+                to_agent,
+                to_project,
+                reason,
             ),
-        }
+        )
     }
 
     /// `respond_contact`.
@@ -2232,41 +1522,18 @@ impl Mail {
         from_agent: &str,
         accept: bool,
     ) -> Result<Value> {
-        match &self.backend {
-            BackendKind::InProcess => {
-                let link = block_on(mailbox().respond_contact(&RespondContact {
-                    project_slug: project_key.to_string(),
-                    to_agent: to_agent.to_string(),
-                    from_agent: from_agent.to_string(),
-                    accept,
-                    from_project: None,
-                }))?;
-                Ok(link.to_json())
-            }
-            BackendKind::Remote(_) => self.call_remote(
-                "respond_contact",
-                crate::backend::wire::respond_contact_args(
-                    project_key,
-                    to_agent,
-                    from_agent,
-                    accept,
-                ),
-            ),
-        }
+        self.call_remote(
+            "respond_contact",
+            crate::backend::wire::respond_contact_args(project_key, to_agent, from_agent, accept),
+        )
     }
 
     /// `list_contacts`.
     pub fn list_contacts(&self, project_key: &str, agent_name: &str) -> Result<Value> {
-        match &self.backend {
-            BackendKind::InProcess => {
-                let links = block_on(mailbox().list_contacts(project_key, agent_name))?;
-                Ok(Value::Array(links.iter().map(ToJson::to_json).collect()))
-            }
-            BackendKind::Remote(_) => self.call_remote(
-                "list_contacts",
-                crate::backend::wire::list_contacts_args(project_key, agent_name),
-            ),
-        }
+        self.call_remote(
+            "list_contacts",
+            crate::backend::wire::list_contacts_args(project_key, agent_name),
+        )
     }
 
     /// `set_contact_policy`.
@@ -2276,110 +1543,60 @@ impl Mail {
         agent_name: &str,
         policy: &str,
     ) -> Result<Value> {
-        match &self.backend {
-            BackendKind::InProcess => {
-                let id = block_on(mailbox().set_contact_policy(
-                    project_key,
-                    agent_name,
-                    ContactPolicy::parse(policy)?,
-                ))?;
-                Ok(json!({ "policy": policy, "event_id": id }))
-            }
-            BackendKind::Remote(_) => {
-                let res = self.call_remote(
-                    "set_contact_policy",
-                    crate::backend::wire::set_contact_policy_args(project_key, agent_name, policy),
-                )?;
-                Ok(json!({ "policy": policy, "event_id": res }))
-            }
+        {
+            let res = self.call_remote(
+                "set_contact_policy",
+                crate::backend::wire::set_contact_policy_args(project_key, agent_name, policy),
+            )?;
+            Ok(json!({ "policy": policy, "event_id": res }))
         }
     }
 
     /// `ensure_product` (idempotent product manifest; `name` defaults to the
     /// key when the caller has no separate display name).
     pub fn ensure_product(&self, product_key: &str, name: Option<&str>) -> Result<Value> {
-        match &self.backend {
-            BackendKind::InProcess => {
-                let info =
-                    block_on(mailbox().ensure_product(product_key, name.unwrap_or(product_key)))?;
-                Ok(info.to_json())
-            }
-            BackendKind::Remote(_) => self.call_remote(
-                "ensure_product",
-                crate::backend::wire::ensure_product_args(product_key),
-            ),
-        }
+        self.call_remote(
+            "ensure_product",
+            crate::backend::wire::ensure_product_args(product_key, name),
+        )
     }
 
     /// `products_link`.
     pub fn products_link(&self, product_key: &str, project_key: &str) -> Result<Value> {
-        match &self.backend {
-            BackendKind::InProcess => {
-                let info = block_on(mailbox().products_link(product_key, project_key))?;
-                Ok(info.to_json())
-            }
-            BackendKind::Remote(_) => self.call_remote(
-                "products_link",
-                crate::backend::wire::products_link_args(product_key, project_key),
-            ),
-        }
+        self.call_remote(
+            "products_link",
+            crate::backend::wire::products_link_args(product_key, project_key),
+        )
     }
 
     /// `search_messages_product`.
     pub fn search_product(&self, product_key: &str, query: &str, limit: u32) -> Result<Value> {
-        match &self.backend {
-            BackendKind::InProcess => {
-                let res = block_on(mailbox().search_messages_product(
-                    product_key,
-                    query,
-                    Some(limit as usize),
-                    true,
-                ))?;
-                Ok(json!({ "result": res.iter().map(|(p, m)| {
-                    let mut v = m.to_json();
-                    v["project"] = json!(p);
-                    v
-                }).collect::<Vec<Value>>() }))
-            }
-            BackendKind::Remote(_) => {
-                let res = self.call_remote(
-                    "search_messages_product",
-                    crate::backend::wire::search_product_args(product_key, query, limit),
-                )?;
-                Ok(json!({ "result": res }))
-            }
+        {
+            let res = self.call_remote(
+                "search_messages_product",
+                crate::backend::wire::search_product_args(product_key, query, limit),
+            )?;
+            Ok(json!({ "result": res }))
         }
     }
 
     /// `fetch_inbox_product`.
     pub fn inbox_product(&self, product_key: &str, agent_name: &str, limit: u32) -> Result<Value> {
-        match &self.backend {
-            BackendKind::InProcess => {
-                let res = block_on(mailbox().fetch_inbox_product(product_key, agent_name))?;
-                Ok(
-                    json!({ "messages": res.iter().take(limit as usize).map(|(p, m)| {
-                    let mut v = m.to_json();
-                    v["project"] = json!(p);
-                    v
-                }).collect::<Vec<Value>>() }),
-                )
-            }
-            BackendKind::Remote(_) => {
-                let res = self.call_remote(
-                    "fetch_inbox_product",
-                    crate::backend::wire::inbox_product_args(product_key, agent_name, limit),
-                )?;
-                let msgs = res
-                    .as_array()
-                    .map(|arr| {
-                        arr.iter()
-                            .take(limit as usize)
-                            .cloned()
-                            .collect::<Vec<Value>>()
-                    })
-                    .unwrap_or_default();
-                Ok(json!({ "messages": msgs }))
-            }
+        {
+            let res = self.call_remote(
+                "fetch_inbox_product",
+                crate::backend::wire::inbox_product_args(product_key, agent_name, limit),
+            )?;
+            let msgs = res
+                .as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .take(limit as usize)
+                        .cloned()
+                        .collect::<Vec<Value>>()
+                })
+                .unwrap_or_default();
+            Ok(json!({ "messages": msgs }))
         }
     }
 
@@ -2392,28 +1609,16 @@ impl Mail {
         exclusive: bool,
         ttl_seconds: u64,
     ) -> Result<Value> {
-        match &self.backend {
-            BackendKind::InProcess => {
-                let r = block_on(mailbox().acquire_build_slot(
-                    project_key,
-                    agent_name,
-                    slot,
-                    Some(ttl_seconds),
-                    exclusive,
-                ))?;
-                Ok(r.to_json())
-            }
-            BackendKind::Remote(_) => self.call_remote(
-                "acquire_build_slot",
-                crate::backend::wire::slot_acquire_args(
-                    project_key,
-                    agent_name,
-                    slot,
-                    exclusive,
-                    ttl_seconds,
-                ),
+        self.call_remote(
+            "acquire_build_slot",
+            crate::backend::wire::slot_acquire_args(
+                project_key,
+                agent_name,
+                slot,
+                exclusive,
+                ttl_seconds,
             ),
-        }
+        )
     }
 
     /// `renew_build_slot` (ADR-0003 V6: the `MailBackend::slot_renew` surface
@@ -2425,55 +1630,35 @@ impl Mail {
         slot: &str,
         extend_seconds: u64,
     ) -> Result<Value> {
-        match &self.backend {
-            BackendKind::InProcess => {
-                let r = block_on(mailbox().renew_build_slot(
+        {
+            let res = self.call_remote(
+                "renew_build_slot",
+                crate::backend::wire::slot_renew_args(
                     project_key,
                     agent_name,
                     slot,
                     extend_seconds,
-                ))?;
-                Ok(match r {
-                    Some(b) => b.to_json(),
-                    None => json!({ "slot": slot, "renewed": false }),
-                })
-            }
-            BackendKind::Remote(_) => {
-                let res = self.call_remote(
-                    "renew_build_slot",
-                    crate::backend::wire::slot_renew_args(
-                        project_key,
-                        agent_name,
-                        slot,
-                        extend_seconds,
-                    ),
-                )?;
-                if res.is_null() {
-                    Ok(json!({ "slot": slot, "renewed": false }))
-                } else {
-                    Ok(res)
-                }
+                ),
+            )?;
+            if res.is_null() {
+                Ok(json!({ "slot": slot, "renewed": false }))
+            } else {
+                Ok(res)
             }
         }
     }
 
     /// `release_build_slot`.
     pub fn release_slot(&self, project_key: &str, agent_name: &str, slot: &str) -> Result<Value> {
-        match &self.backend {
-            BackendKind::InProcess => {
-                block_on(mailbox().release_build_slot(project_key, agent_name, slot))?;
-                Ok(json!({ "slot": slot, "released": true }))
-            }
-            BackendKind::Remote(_) => {
-                let res = self.call_remote(
-                    "release_build_slot",
-                    crate::backend::wire::slot_release_args(project_key, agent_name, slot),
-                )?;
-                Ok(json!({
-                    "slot": slot,
-                    "released": res.get("released").cloned().unwrap_or(json!(true)),
-                }))
-            }
+        {
+            let res = self.call_remote(
+                "release_build_slot",
+                crate::backend::wire::slot_release_args(project_key, agent_name, slot),
+            )?;
+            Ok(json!({
+                "slot": slot,
+                "released": res.get("released").cloned().unwrap_or(json!(true)),
+            }))
         }
     }
 
@@ -2937,51 +2122,29 @@ mod tests {
         assert_eq!(*asked.borrow(), vec!["Nobody".to_string()]);
     }
 
-    #[test]
-    fn from_config_none_defaults_to_in_process_flywheel() {
-        let mail = Mail::from_config(None)
-            .expect("from_config ok")
-            .expect("Some");
-        assert_eq!(mail.name, "flywheel");
-        assert!(matches!(&mail.backend, BackendKind::InProcess));
-    }
-
-    /// One row per config: an absent url and an empty url both mean the
-    /// embedded in-process backend (never a remote dial), and a configured
+    /// The facade always speaks to toron serve: a configured url wins, an
+    /// absent or empty one falls back to toron's address, and a configured
     /// name is carried onto the facade.
     #[test]
-    fn from_config_without_or_empty_url_is_in_process() {
-        let rows = [
-            ("url-none", None, Some("orchestrator")),
-            ("url-empty", Some(String::new()), None),
-        ];
-        for (name, url, expect_name) in rows {
-            let cfg = MailConfig {
-                url,
-                token: None,
-                name: expect_name.map(str::to_string),
-            };
-            let mail = Mail::from_config(Some(&cfg)).expect("ok").expect("Some");
-            assert!(
-                matches!(&mail.backend, BackendKind::InProcess),
-                "row {name}: in-process"
-            );
-            if let Some(n) = expect_name {
-                assert_eq!(mail.name, n, "row {name}: name carried");
-            }
-        }
-    }
-
-    #[test]
-    fn from_config_with_url_picks_remote() {
-        let cfg = MailConfig {
-            url: Some("http://127.0.0.1:19001".into()),
-            token: Some("secret".into()),
+    fn from_config_dials_the_configured_or_default_serve() {
+        let mail = Mail::from_config(None).expect("ok").expect("Some");
+        assert_eq!(mail.name, "flywheel");
+        assert_eq!(mail.client.endpoint(), toron_address());
+        let empty = MailConfig {
+            url: Some(String::new()),
+            token: None,
             name: Some("orchestrator".into()),
         };
-        let mail = Mail::from_config(Some(&cfg)).expect("ok").expect("Some");
+        let mail = Mail::from_config(Some(&empty)).expect("ok").expect("Some");
         assert_eq!(mail.name, "orchestrator");
-        assert!(matches!(&mail.backend, BackendKind::Remote(_)));
+        assert_eq!(mail.client.endpoint(), toron_address());
+        let set = MailConfig {
+            url: Some("http://127.0.0.1:19001/mcp".into()),
+            token: Some("secret".into()),
+            name: None,
+        };
+        let mail = Mail::from_config(Some(&set)).expect("ok").expect("Some");
+        assert_eq!(mail.client.endpoint(), "http://127.0.0.1:19001/mcp");
     }
 
     #[test]
@@ -3014,52 +2177,6 @@ mod tests {
         assert!(is_loopback_url("http://localhost:18080"));
         assert!(is_loopback_url("http://[::1]:18080"));
         assert!(!is_loopback_url("http://mac.tail.ts.net:18080"));
-    }
-
-    #[test]
-    fn remote_without_url_returns_none() {
-        assert!(Mail::remote(None).expect("ok").is_none());
-        let cfg = MailConfig {
-            url: None,
-            token: None,
-            name: None,
-        };
-        assert!(Mail::remote(Some(&cfg)).expect("ok").is_none());
-    }
-
-    #[test]
-    fn remote_with_url_constructs_facade() {
-        let cfg = MailConfig {
-            url: Some("http://127.0.0.1:19001".into()),
-            token: None,
-            name: Some("smoke".into()),
-        };
-        let mail = Mail::remote(Some(&cfg)).expect("ok").expect("Some");
-        assert_eq!(mail.name, "smoke");
-        assert!(matches!(&mail.backend, BackendKind::Remote(_)));
-    }
-
-    #[test]
-    fn call_remote_on_in_process_backend_errors() {
-        let mail = Mail::from_config(None).expect("ok").expect("Some");
-        assert!(mail.call_remote("health_check", json!({})).is_err());
-    }
-
-    /// se2.1 Phase A (c3b.1): all ops share ONE tokio runtime per process —
-    /// `from_config` builds it eagerly, and ops run on it (no `Runtime::new`
-    /// per op).
-    #[test]
-    fn block_on_uses_shared_runtime() {
-        let _mail = Mail::from_config(None).expect("ok").expect("Some");
-        assert!(
-            RUNTIME.get().is_some(),
-            "from_config initialized the runtime"
-        );
-        assert!(block_on(mailbox().ensure_project("se2.1-runtime-test")).is_ok());
-        assert!(
-            block_on(mailbox().ensure_project("se2.1-runtime-test-2")).is_ok(),
-            "second op reuses the same runtime"
-        );
     }
 
     /// se2.1 Phase B (bd-t9ey): the default root is DURABLE and XDG-based —
@@ -4130,47 +3247,6 @@ mod tests {
             0,
             "equal-ts row excluded exactly once"
         );
-    }
-
-    /// c3b.7: hc IS the active multiplexer (explicit `FLYWHEEL_BACKEND=hc`;
-    /// the default `auto` is rex-primary since bd-rex-default-plane-xn1t) but
-    /// the daemon is unreachable → the cleanup must return Err naming the
-    /// outage, never an Ok note that reads like success.
-    #[test]
-    fn cleanup_pane_identities_plane_down_is_err() {
-        let _g = crate::config::lock_env();
-        unsafe { std::env::set_var("FLYWHEEL_BACKEND", "hc") };
-        unsafe { std::env::set_var("HC_SOCKET_PATH", "/tmp/flywheel-c3b7-dead.sock") };
-        let mail = Mail::from_config(None).expect("ok").expect("Some");
-        let err = mail
-            .cleanup_pane_identities("c3b7-hc-down")
-            .expect_err("hc down must be an error, not Ok(note)");
-        let msg = err.to_string();
-        assert!(
-            msg.contains("hc unreachable"),
-            "names the outage + skip: {msg}"
-        );
-        unsafe { std::env::remove_var("HC_SOCKET_PATH") };
-        unsafe { std::env::remove_var("FLYWHEEL_BACKEND") };
-    }
-
-    /// c3b.7: the active multiplexer is NOT hc (superlogical) → the cleanup is
-    /// genuinely not applicable → Ok with the not-wired note (a config fact,
-    /// not a failure).
-    #[test]
-    fn cleanup_pane_identities_non_plane_mux_is_ok_note() {
-        let _g = crate::config::lock_env();
-        unsafe { std::env::set_var("FLYWHEEL_BACKEND", "superlogical") };
-        let mail = Mail::from_config(None).expect("ok").expect("Some");
-        let v = mail
-            .cleanup_pane_identities("c3b7-not-hc")
-            .expect("non-hc mux is not a failure");
-        let note = v.get("note").and_then(Value::as_str).unwrap_or_default();
-        assert!(
-            note.contains("not hc"),
-            "note explains the config fact: {note}"
-        );
-        unsafe { std::env::remove_var("FLYWHEEL_BACKEND") };
     }
 
     /// bd-k6cw: tokens-first contract — the stamped pin wins over a stale

@@ -629,13 +629,6 @@ impl InboxHost {
         let _ = self.tx.try_send(Input::Hint(npub.to_string()));
     }
 
-    /// The channel the bus watch uses to send [`Input::Hint`] accelerators.
-    /// A hint never carries truth — it only wakes the loop early so the next
-    /// tick's `observe` re-reads every recipient sooner.
-    pub fn hint_sender(&self) -> mpsc::SyncSender<Input> {
-        self.tx.clone()
-    }
-
     /// Stop and join the thread.
     pub fn stop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
@@ -1318,9 +1311,7 @@ mod tests {
                 clock_scale: 1,
             },
         );
-        host.hint_sender()
-            .try_send(Input::Hint(R.into()))
-            .expect("hint channel open");
+        host.hint(R);
         let deadline = Instant::now() + Duration::from_secs(10);
         while f.0.lock().unwrap().rings.is_empty() && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(10));

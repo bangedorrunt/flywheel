@@ -185,8 +185,9 @@ pub fn reserve_args(
 }
 
 /// `release_file_reservations`.
-pub fn release_args(project_key: &str, agent_name: &str) -> Value {
-    json!({ "project_key": project_key, "agent_name": agent_name })
+pub fn release_args(project_key: &str, agent_name: &str, paths: &[String]) -> Value {
+    let paths = (!paths.is_empty()).then_some(paths);
+    json!({ "project_key": project_key, "agent_name": agent_name, "paths": paths })
 }
 
 /// `release_file_reservations_by_reason` (bd-h3oj — additive daemon tool):
@@ -414,8 +415,8 @@ pub fn set_contact_policy_args(project_key: &str, agent_name: &str, policy: &str
 }
 
 /// `ensure_product`.
-pub fn ensure_product_args(product_key: &str) -> Value {
-    json!({ "product_key": product_key })
+pub fn ensure_product_args(product_key: &str, name: Option<&str>) -> Value {
+    json!({ "product_key": product_key, "name": name })
 }
 
 /// `products_link`.

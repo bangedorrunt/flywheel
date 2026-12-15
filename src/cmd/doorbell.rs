@@ -3041,39 +3041,24 @@ pub(crate) fn doorbell_note_observed_wake(workspace: &str, pin: &str) -> Result<
 }
 
 fn upsert_workspace_receipt(corr: &str, receipt: &workspace::Receipt) {
-    let state = match receipt.state.as_str() {
-        "owed" => toron_core::mailbox::receipts::ReceiptState::Owed,
-        "acked" => toron_core::mailbox::receipts::ReceiptState::Acked,
-        "resulted" => toron_core::mailbox::receipts::ReceiptState::Resulted,
-        "degraded" => toron_core::mailbox::receipts::ReceiptState::Degraded,
-        _ => return,
-    };
-    let wake = match receipt.wake.as_str() {
-        "standing" => Some(toron_core::mailbox::send_tags::Wake::Standing),
-        "tasked" => Some(toron_core::mailbox::send_tags::Wake::Tasked),
-        _ => None,
-    };
-    let r = toron_core::mailbox::receipts::Receipt {
-        corr: corr.to_string(),
-        state,
-        wake,
-        due_at: receipt.due_at.map(|v| v as i64),
-        result_path: receipt.result_path.clone(),
-        updated_at: chrono::Utc::now().timestamp_millis(),
-    };
-    // The embedded host's `tick` runs on its Tokio runtime; the receipt
-    // write synchronously block_on's the shared mail runtime, so it must be
-    // moved off that thread or the host panics at startup.
-    let _ = crate::backend::run_mail_off_runtime_sync(|| {
-        crate::mail::block_on(async {
-            if let Some(mb) = crate::mail::try_mailbox()
-                && let Ok(store) = mb.receipt_store()
-            {
-                let _ = store.upsert(&r).await;
-            }
-            Ok::<(), anyhow::Error>(())
-        })
+    if !matches!(
+        receipt.state.as_str(),
+        "owed" | "acked" | "resulted" | "degraded"
+    ) {
+        return;
+    }
+    let wake = matches!(receipt.wake.as_str(), "standing" | "tasked").then_some(&receipt.wake);
+    let verb = serde_json::json!({
+        "verb": "receipt_upsert",
+        "corr": corr,
+        "state": receipt.state,
+        "wake": wake,
+        "due_at": receipt.due_at,
+        "result_path": receipt.result_path,
     });
+    // The embedded host's `tick` runs on its Tokio runtime, so the blocking
+    // call goes off that thread.
+    let _ = crate::backend::run_mail_off_runtime_sync(|| crate::toron_http::admin(&verb));
 }
 
 /// Pins the journal effect marks dropped for one entry (`executed.effect`).
@@ -3278,24 +3263,14 @@ fn drain_pending_wait_corrs(workspace_model: &mut workspace::WorkspaceModel) {
 }
 
 fn try_tick_receipt(workspace_model: &mut workspace::WorkspaceModel, corr: &str) -> bool {
-    let Some(mb) = crate::mail::try_mailbox() else {
+    let got = crate::backend::run_mail_off_runtime_sync(|| {
+        crate::toron_http::admin(&serde_json::json!({"verb": "receipt", "corr": corr}))
+    });
+    let Ok(r) = got else {
         return false;
     };
-    let Ok(store) = mb.receipt_store() else {
+    let Some(rec) = workspace_receipt(&r) else {
         return false;
-    };
-    let got = crate::backend::run_mail_off_runtime_sync(|| crate::mail::block_on(store.get(corr)));
-    let Ok(Some(r)) = got else {
-        return false;
-    };
-    let rec = workspace::Receipt {
-        state: r.state.as_str().to_string(),
-        wake: r
-            .wake
-            .map(|w| w.as_str().to_string())
-            .unwrap_or_else(|| "tasked".into()),
-        due_at: r.due_at.map(|v| v as u64),
-        result_path: r.result_path.clone(),
     };
     let msg = workspace::Msg::Receipt {
         corr: corr.to_string(),
@@ -3610,32 +3585,23 @@ fn publish_human_question(
     if kind != 14 || corr.is_empty() {
         return;
     }
-    let Some(mb) = crate::mail::try_mailbox() else {
-        return;
-    };
-    let mut extra_tags = Vec::new();
-    for pair in [("audience", "human"), ("corr", corr)] {
-        match toron_core::nostr::Tag::parse([pair.0, pair.1]) {
-            Ok(t) => extra_tags.push(t),
-            Err(_) => return,
-        }
-    }
+    let mut tags = vec![
+        vec!["audience".to_string(), "human".to_string()],
+        vec!["corr".to_string(), corr.to_string()],
+    ];
     if let Some(rp) = result_path.filter(|s| !s.is_empty()) {
-        match toron_core::nostr::Tag::parse(["result_path", rp]) {
-            Ok(t) => extra_tags.push(t),
-            Err(_) => return,
-        }
+        tags.push(vec!["result_path".to_string(), rp.to_string()]);
     }
-    let args = toron_core::mailbox::messaging::SendMessage {
-        project_slug: project.to_string(),
-        sender_name: "captain".into(),
-        to: vec!["captain".into()],
-        subject: "[human] question".into(),
-        body_md: content.to_string(),
-        extra_tags,
-        ..Default::default()
-    };
-    if let Err(e) = crate::mail::block_on(mb.send_message(&args)) {
+    let verb = serde_json::json!({
+        "verb": "send",
+        "project": project,
+        "sender": "captain",
+        "to": ["captain"],
+        "subject": "[human] question",
+        "body": content,
+        "tags": tags,
+    });
+    if let Err(e) = crate::toron_http::admin(&verb) {
         eprintln!("flywheel: [Publish kind=14] send failed: {e:#}");
     }
 }
@@ -3658,24 +3624,24 @@ fn seed_why_presence(
 pub(crate) fn rebuild_assignment_from_receipts(
     workspace_model: &mut crate::workspace::WorkspaceModel,
 ) {
-    if let Some(mb) = crate::mail::try_mailbox()
-        && let Ok(store) = mb.receipt_store()
-        && let Ok(receipts) = crate::mail::block_on(store.list(None))
-    {
-        for r in receipts {
-            let w = r
-                .wake
-                .map(|w| w.as_str().to_string())
-                .unwrap_or_else(|| "tasked".to_string());
-            let rec = crate::workspace::Receipt {
-                state: r.state.as_str().to_string(),
-                wake: w,
-                due_at: r.due_at.map(|v| v as u64),
-                result_path: r.result_path.clone(),
-            };
-            workspace_model.assignment.insert(r.corr.clone(), rec);
+    let Ok(all) = crate::toron_http::admin(&serde_json::json!({"verb": "receipts"})) else {
+        return;
+    };
+    for r in all["receipts"].as_array().into_iter().flatten() {
+        if let (Some(corr), Some(rec)) = (r["corr"].as_str(), workspace_receipt(r)) {
+            workspace_model.assignment.insert(corr.to_string(), rec);
         }
     }
+}
+
+/// A receipt row from toron serve as the workspace model holds it.
+fn workspace_receipt(r: &serde_json::Value) -> Option<crate::workspace::Receipt> {
+    Some(crate::workspace::Receipt {
+        state: r["state"].as_str()?.to_string(),
+        wake: r["wake"].as_str().unwrap_or("tasked").to_string(),
+        due_at: r["due_at"].as_i64().map(|v| v as u64),
+        result_path: r["result_path"].as_str().map(str::to_string),
+    })
 }
 #[cfg(test)]
 mod journal_effect_tests {

@@ -1211,26 +1211,28 @@ pub fn captain_alias_file(project: &str) -> PathBuf {
         .join(format!("{}.json", state_key(project)))
 }
 
-/// The captain pin, from toron's alias fold.
-pub fn load_captain_alias(project: &str) -> Option<String> {
+/// The captain alias toron serve holds for `project_key`.
+fn toron_captain_alias(project_key: &str) -> Option<String> {
     crate::backend::run_mail_off_runtime_sync(|| {
-        let mailbox = crate::mail::comms_mailbox().ok()?;
-        let rt = crate::mail::runtime().ok()?;
-        rt.block_on(mailbox.captain_alias(project)).ok().flatten()
+        crate::toron_http::admin(&serde_json::json!(
+            {"verb": "captain_alias", "project": project_key}
+        ))
+        .ok()?["captain"]
+            .as_str()
+            .map(str::to_string)
     })
 }
 
+/// The captain pin, from toron's alias fold.
+pub fn load_captain_alias(project: &str) -> Option<String> {
+    toron_captain_alias(project)
+}
+
 /// The captain/operator pin for `project_key` (a path or slug), from toron's
-/// fold. `Mailbox::captain_alias` canonicalizes the key, so a row written by
+/// fold. toron canonicalizes the key, so a row written by
 /// `toron contact captain --project <slug>` is found from a path lookup too.
 pub fn captain_pin(_project: &str, project_key: &str) -> Option<String> {
-    crate::backend::run_mail_off_runtime_sync(|| {
-        let mailbox = crate::mail::comms_mailbox().ok()?;
-        let rt = crate::mail::runtime().ok()?;
-        rt.block_on(mailbox.captain_alias(project_key))
-            .ok()
-            .flatten()
-    })
+    toron_captain_alias(project_key)
 }
 
 /// Explicit-clear tombstone: a brand-new project has no alias and was never
@@ -1244,20 +1246,21 @@ fn captain_alias_cleared_marker(project: &str) -> PathBuf {
 /// The toron write behind the alias port: the fold is the only store, so a
 /// failure has nowhere else to land.
 fn toron_write_captain_alias(project: &str, pin: &str) -> anyhow::Result<()> {
-    crate::backend::run_mail_off_runtime_sync(|| -> anyhow::Result<()> {
-        let mailbox = crate::mail::comms_mailbox()?;
-        let rt = crate::mail::runtime()?;
-        rt.block_on(mailbox.set_captain_alias(project, pin))
+    crate::backend::run_mail_off_runtime_sync(|| {
+        crate::toron_http::admin(&serde_json::json!(
+            {"verb": "captain_alias", "project": project, "pin": pin}
+        ))
+        .map(|_| ())
     })
 }
 
 /// The toron clear behind the alias port.
 fn toron_clear_captain_alias(project: &str) -> anyhow::Result<()> {
-    crate::backend::run_mail_off_runtime_sync(|| -> anyhow::Result<()> {
-        let mailbox = crate::mail::comms_mailbox()?;
-        let rt = crate::mail::runtime()?;
-        rt.block_on(mailbox.clear_captain_alias(project))?;
-        Ok(())
+    crate::backend::run_mail_off_runtime_sync(|| {
+        crate::toron_http::admin(&serde_json::json!(
+            {"verb": "captain_alias", "project": project, "clear": true}
+        ))
+        .map(|_| ())
     })
 }
 

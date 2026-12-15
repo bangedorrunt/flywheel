@@ -1212,18 +1212,7 @@ fn sent_mail_ref(sent: &SentMail) -> crate::doorbell::DeferredMailRef {
 }
 
 fn recipient_wm(project: &str, pin: &str) -> u64 {
-    let Ok(mb) = crate::mail::comms_mailbox() else {
-        return 0;
-    };
-    let Ok(store) = crate::comms_send::store() else {
-        return 0;
-    };
-    crate::mail::block_on(async {
-        let Ok(npub) = mb.comms_npub(project, pin).await else {
-            return 0;
-        };
-        store.head(&npub).await.unwrap_or(0)
-    })
+    crate::toron_http::inbox_head(project, pin)
 }
 
 /// The line this wake puts on the pane (urgent or normal form). It names the

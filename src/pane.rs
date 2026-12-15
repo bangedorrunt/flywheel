@@ -7785,8 +7785,6 @@ mod approval_drainer_off_runtime_tests {
     use toron_workflow::engine::RunInput;
 
     const PROJECT: &str = "comms-p0-erbo-fixture";
-    const APPROVER: &str = "ErboApprover";
-    const DRAINER: &str = "ErboDrainer";
     const SCAN_APPROVER: &str = "ErboScanApprover";
     const SCAN_DRAINER: &str = "ErboScanDrainer";
 
@@ -7803,8 +7801,8 @@ steps:
         .expect("parse approval workflow")
     }
 
-    /// The in-process facade (no `toron_url`) with both fixture pins
-    /// registered. Built OUTSIDE any runtime, as a CLI caller would.
+    /// The mail facade with both fixture pins registered. Built OUTSIDE any
+    /// runtime, as a CLI caller would.
     fn in_process_mail(project: &str, pins: [&str; 2]) -> crate::mail::Mail {
         let mail = crate::mail::Mail::from_config(None)
             .expect("mail config")
@@ -7834,26 +7832,6 @@ steps:
         assert!(format!("{:?}", d.outcome).to_lowercase().contains("approv"));
         assert!(approval_decision_in_inbox(&rows, "p-2").is_none());
         assert!(approval_decision_in_inbox(&[], "p-1").is_none());
-    }
-
-    /// Canary with the drainer's REAL read: an in-process `Mail::inbox` called
-    /// inline on a current-thread runtime (the drainer's shape) panics. This
-    /// is the pre-fix drainer; if tokio ever permits the nesting this goes red
-    /// and the bridge can be revisited.
-    #[test]
-    fn inline_in_process_inbox_panics_inside_the_drainer_runtime() {
-        let mail = in_process_mail(PROJECT, [APPROVER, DRAINER]);
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .expect("drainer-shaped runtime");
-        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            rt.block_on(async { mail.inbox(PROJECT, DRAINER, false, 25) })
-        }));
-        assert!(
-            res.is_err(),
-            "inline inbox inside the drainer runtime was expected to panic"
-        );
     }
 
     /// The drainer resolves a parked approval from a captain decision mail on

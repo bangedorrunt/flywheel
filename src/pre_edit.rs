@@ -409,10 +409,8 @@ mod tests {
         let _override = crate::state::set_registry_root_override(root.clone());
         let prev_home = std::env::var_os("HOME");
         unsafe { std::env::set_var("HOME", root.join("home")) };
+        let prev_data = std::env::var_os("XDG_DATA_HOME");
         unsafe { std::env::set_var("XDG_DATA_HOME", root.join("data")) };
-        unsafe {
-            std::env::set_var("TORON_MCP_URL", "http://127.0.0.1:18080/mcp");
-        }
 
         let mut row = crate::state::SpawnEntry::profiled(
             "block:old-b",
@@ -439,6 +437,10 @@ mod tests {
         match prev_home {
             Some(v) => unsafe { std::env::set_var("HOME", v) },
             None => unsafe { std::env::remove_var("HOME") },
+        }
+        match prev_data {
+            Some(v) => unsafe { std::env::set_var("XDG_DATA_HOME", v) },
+            None => unsafe { std::env::remove_var("XDG_DATA_HOME") },
         }
         let _ = std::fs::remove_dir_all(&root);
     }

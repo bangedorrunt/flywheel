@@ -2337,28 +2337,23 @@ impl RtHost {
         let Some(captain) = self.captain_pin() else {
             return;
         };
-        let Some(mb) = crate::mail::try_mailbox() else {
-            return;
-        };
-        let args = toron_core::mailbox::messaging::SendMessage {
-            project_slug: self.project.clone(),
-            sender_name: captain.clone(),
-            to: vec![captain],
-            subject: format!("[escalate] deferred wake for {pin}"),
-            body_md: format!(
+        let verb = serde_json::json!({
+            "verb": "send",
+            "project": self.project,
+            "sender": captain,
+            "to": [captain],
+            "subject": format!("[escalate] deferred wake for {pin}"),
+            "body": format!(
                 "deferred wake for {pin} in {} has no live pane after {age_us}us; event {id}",
                 self.project
             ),
-            importance: Some("urgent".into()),
-            ..Default::default()
-        };
-        // This model runs on the dispatcher's async brain task: a raw
-        // block_on nests inside that runtime and panics ("cannot start a
-        // runtime from within a runtime"), crash-looping the dispatcher
-        // until the owner parks it. Off the runtime like scan_ack_sla.
-        if let Err(e) = crate::backend::run_mail_off_runtime_sync(|| {
-            crate::mail::block_on(mb.send_message(&args))
-        }) {
+            "importance": "urgent",
+        });
+        // This model runs on the dispatcher's async brain task, so the
+        // blocking call goes off the runtime like scan_ack_sla.
+        if let Err(e) =
+            crate::backend::run_mail_off_runtime_sync(|| crate::toron_http::admin(&verb))
+        {
             eprintln!("flywheel: deferred escalation mail failed: {e:#}");
         }
     }
@@ -3025,12 +3020,17 @@ impl Host for RtHost {
         Vec::new()
     }
     fn scan_ack_sla(&mut self) -> Vec<String> {
-        let Some(mb) = crate::mail::try_mailbox() else {
-            return Vec::new();
-        };
-        match crate::backend::run_mail_off_runtime_sync(|| {
-            crate::mail::block_on(mb.check_ack_sla_expired(&self.project, None))
-        }) {
+        let verb = serde_json::json!({"verb": "ack_sla", "project": self.project});
+        match crate::backend::run_mail_off_runtime_sync(|| crate::toron_http::admin(&verb)).map(
+            |v| {
+                v["expired"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|e| e.as_str().map(str::to_string))
+                    .collect::<Vec<String>>()
+            },
+        ) {
             Ok(emitted) if emitted.is_empty() => Vec::new(),
             Ok(emitted) => {
                 doorbell::audit_append(
@@ -3986,37 +3986,7 @@ async fn run_embedded_async(
     // the events path inert even after the token mint was fixed.
     spawn_events_pumps(&cfg, project, &tx);
     let watch_slot = host.wake_task.clone();
-    let bus_fw = wake_forwarder(
-        &host.watch_sender(),
-        workspace,
-        host.wake_counters.clone(),
-        host.wake_resume.clone(),
-    );
-    let bus_armed = if arm_in_process_bus(&doorbell_rt::wake_sock::wake_sock_path()) {
-        let (cfg_b, project_b, workspace_b, tx_b) = (
-            cfg.clone(),
-            project.to_string(),
-            workspace.to_string(),
-            tx.clone(),
-        );
-        let bus_bell = std::sync::Arc::clone(&died_bell);
-        let inbox_hint = _inbox_guard.as_ref().map(|h| h.hint_sender());
-        crate::backend::run_mail_off_runtime(move || {
-            Ok(spawn_bus_watch(
-                &cfg_b,
-                &project_b,
-                &workspace_b,
-                tx_b,
-                bus_fw,
-                bus_bell,
-                inbox_hint,
-            ))
-        })
-        .await?
-    } else {
-        false
-    };
-    if !bus_armed {
+    {
         let tx_w = tx.clone();
         let project = project.to_string();
         let beat_workspace = workspace.to_string();
@@ -4262,93 +4232,6 @@ pub fn host_exit_code(result: &anyhow::Result<()>) -> i32 {
         Ok(()) => EXIT_RETIRED,
         Err(err) => err.downcast_ref::<HostExit>().map_or(1, |exit| exit.code()),
     }
-}
-
-/// The in-process bus only fans out events published by THIS process. A toron
-/// daemon publishes mail in its own process and streams it through the wake
-/// socket, so arming the bus while that socket exists would shadow the only
-/// live source with a subscription that never sees a mail event.
-fn arm_in_process_bus(wake_socket: &std::path::Path) -> bool {
-    !wake_socket.exists()
-}
-
-/// In-process bus watch (zero fork): kinds mirror the CLI fallback filter.
-fn spawn_bus_watch(
-    cfg: &Config,
-    project: &str,
-    workspace: &str,
-    tx: mpsc::Sender<BrainMsg>,
-    fw: doorbell_rt::wake_brain::WatchForwarder,
-    died_bell: std::sync::Arc<doorbell_rt::DiedBell>,
-    inbox_hint: Option<std::sync::mpsc::SyncSender<crate::inbox_host::Input>>,
-) -> bool {
-    (|| -> Option<()> {
-        let _mail = crate::mail::Mail::from_config(Some(&cfg.toron_mail_config()))
-            .ok()
-            .flatten()?;
-        let mb = crate::mail::try_mailbox()?;
-        let bus = crate::mail::block_on(async {
-            Ok::<std::sync::Arc<dyn toron_core::bus::Bus>, anyhow::Error>(mb.bus().clone())
-        })
-        .ok()?;
-        let filter = {
-            use toron_core::bus::Filter;
-            use toron_core::nostr::kinds::toron_kind;
-            Filter::new()
-                .kinds([
-                    toron_kind(9),
-                    toron_kind(14),
-                    toron_kind(20001),
-                    toron_kind(30013),
-                    toron_kind(43001),
-                    toron_kind(30031),
-                    toron_kind(39002),
-                ])
-                .hashtag(project)
-        };
-        let mut sub = crate::mail::block_on(bus.subscribe_trusted(filter)).ok()?;
-        let mut stamps =
-            doorbell_rt::watchbeat::spawn_stamp_threads(config::state_dir(), workspace.to_string());
-        std::thread::spawn(move || {
-            loop {
-                let ev_opt = crate::mail::block_on(sub.next());
-                match ev_opt {
-                    Some(toron_core::bus::SubscriptionEvent::Event(e)) => {
-                        if let Some(h) = &inbox_hint {
-                            let _ = h.try_send(crate::inbox_host::Input::Hint(String::new()));
-                        }
-                        let tags: Vec<Vec<String>> =
-                            e.tags.iter().map(|t| t.clone().to_vec()).collect();
-                        let v = serde_json::json!({
-                            "kind": e.kind.as_u16(),
-                            "id": e.id.to_hex(),
-                            "pubkey": e.pubkey.to_hex(),
-                            "content": e.content,
-                            "tags": tags,
-                            "created_at": e.created_at.as_secs(),
-                        });
-                        if let Ok(line) = serde_json::to_string(&v) {
-                            if fw.forward(line).reached_brain() {
-                                stamps.on_event();
-                            } else {
-                                stamps.stop();
-                                doorbell_rt::msg::deliver_died(&tx, Some(&died_bell));
-                                break;
-                            }
-                        }
-                    }
-                    Some(toron_core::bus::SubscriptionEvent::Eose) => continue,
-                    Some(toron_core::bus::SubscriptionEvent::Closed(_)) | None => {
-                        stamps.stop();
-                        doorbell_rt::msg::deliver_died(&tx, Some(&died_bell));
-                        break;
-                    }
-                }
-            }
-        });
-        Some(())
-    })()
-    .is_some()
 }
 
 #[cfg(test)]
@@ -6826,21 +6709,6 @@ mod off_runtime_tests {
         assert_eq!(into.resolve("ab12").as_deref(), Some("RegistryPin"));
         assert_eq!(into.resolve("cd34").as_deref(), Some("AttachedPin"));
         assert!(into.resolve("AttachedPin").is_some());
-    }
-
-    /// bd-0uzrq.18: the daemon's wake socket is the live door when it exists.
-    /// The in-process bus is only the no-daemon fallback, so a mail published
-    /// in the daemon process is not shadowed by a subscription that never
-    /// sees it.
-    #[test]
-    fn in_process_bus_is_only_armed_without_a_wake_socket() {
-        let dir = std::env::temp_dir().join(format!("offrt-wake-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let socket = dir.join("wake.sock");
-        assert!(arm_in_process_bus(&socket));
-        std::fs::write(&socket, b"").unwrap();
-        assert!(!arm_in_process_bus(&socket));
-        let _ = std::fs::remove_file(&socket);
     }
 
     /// bd-0uzrq.18: the constructor must put the npub-rich index where the

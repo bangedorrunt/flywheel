@@ -1538,8 +1538,9 @@ async fn drive_cron_body(
     let launcher = spawn_ctx.as_ref().map(|(cfg, project)| {
         cron_spawn_launcher(cfg.clone(), project.clone(), body.display.clone())
     });
-    let job_watcher = crate::mail::try_mailbox()
-        .map(|mb| toron_workflow::engine::durable::bus_job_watcher(mb.bus().clone()));
+    // Job results are published inside toron serve; a cron body that awaits
+    // one fails closed until it can watch them there.
+    let job_watcher = None;
     let witness = Some(match crate::stages::StageLibrary::load() {
         Ok(lib) => lib.witness_checker(),
         Err(e) => crate::stages::StageLibrary::witness_checker_unavailable(format!("{e:#}")),

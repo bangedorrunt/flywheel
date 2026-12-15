@@ -20,7 +20,7 @@ use std::future::Future;
 use std::sync::Arc;
 
 use anyhow::Result;
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use anyhow::bail;
 use toron_core::index::workflow_effects::{EffectState, NewRun, RunStatus, WorkflowEffectStore};
@@ -130,6 +130,7 @@ where
 /// it cannot deadlock no matter how deep the nesting goes — nothing it waits
 /// on holds a journal worker. Do not use it for journal writes: those need
 /// the pool's FIFO ordering, which this lane deliberately does not provide.
+#[cfg(test)]
 fn submit_provider_wait<F, T>(fut: F) -> Result<T>
 where
     F: Future<Output = Result<T>> + Send + 'static,
@@ -575,75 +576,61 @@ pub fn run_journal(store: WorkflowEffectStore) -> RunJournal {
     })
 }
 
-/// The production mail plane for the fenced path, or `None` when this install's
-/// mail plane cannot carry one.
-///
-/// GS-048 residual honesty: expand journal coverage **only** when a real
-/// provider exists (job / in-process mailbox / engine-observed verify).
-/// Remote mail stays UNJOURNALED — never invent-green a settled row for a
-/// wire that cannot carry `corr == effect_key`. Sinks with no provider fail
-/// closed in the runner (bd-v9em) instead of running unjournaled.
-///
-/// A remote `toron_url` is refused deliberately: the daemon's wire
-/// surface cannot carry the `corr` tag the journal needs (Spec 5.4, and
-/// `mail` refuses that same send), and the journal's index is the LOCAL
-/// one — sending here would land a message the daemon's mailbox never reads.
-/// Mailbox leaves with no plane fail closed in the runner (bd-v9em) instead.
+/// The production mail plane for the fenced path: sends and the actor roster
+/// go through toron serve, which carries the `corr` tag the journal needs.
+/// `None` when no mail facade can be built.
 fn mail_plane(cfg: &crate::config::Config) -> Option<MailPlane> {
-    let url = cfg.toron_mail_config().url.clone().unwrap_or_default();
-    if !url.trim().is_empty() {
-        eprintln!(
-            "flywheel: mail plane is remote ({url}) — workflow mailbox leaves stay UNJOURNALED \
-             (a fenced send needs the in-process toron mailbox to carry `corr`)"
-        );
-        return None;
-    }
-    let _ = crate::mail::Mail::from_config(None);
-    let mailbox = crate::mail::try_mailbox()?.clone();
-    let send: MailSender = {
-        let mailbox = mailbox.clone();
-        Arc::new(move |message: SendMessage| {
-            let mailbox = mailbox.clone();
-            submit_provider_wait(
-                async move { mailbox.send_message(&message).await.map(|r| r.count) },
-            )
-        })
-    };
-    let actor: MailActor = {
-        let mailbox = mailbox.clone();
-        Arc::new(move |project: &str| {
-            let mailbox = mailbox.clone();
-            let project = project.to_string();
-            submit_provider_wait(async move {
-                let roster: Vec<String> = mailbox
-                    .list_agents(&project, toron_core::mailbox::ListAgentsOptions::default())
-                    .await
-                    .map(|agents| agents.into_iter().map(|a| a.name).collect::<Vec<String>>())
-                    .unwrap_or_default();
-                let name = crate::resolve_mail_actor_roster(
-                    &crate::project_base(&project),
-                    None,
-                    &|key| std::env::var(key).ok(),
-                    &roster,
-                )
-                .unwrap_or_else(|| "flywheel".to_string());
-                if !roster.iter().any(|n| n == &name) {
-                    let profile = toron_core::nostr::identity::AgentProfile {
-                        name: name.clone(),
-                        program: Some("flywheel".to_string()),
-                        model: None,
-                        persona: None,
-                        task_description: Some("flywheel workflow actor".to_string()),
-                    };
-                    mailbox
-                        .register_agent(&project, &profile)
-                        .await
-                        .map_err(|e| anyhow::anyhow!("register workflow actor {name}: {e}"))?;
-                }
-                Ok(name)
+    let mail = crate::mail::Mail::from_config(Some(&cfg.toron_mail_config())).ok()??;
+    let send: MailSender = Arc::new(|message: SendMessage| {
+        let verb = json!({
+            "verb": "send",
+            "project": message.project_slug,
+            "sender": message.sender_name,
+            "to": message.to,
+            "cc": message.cc,
+            "bcc": message.bcc,
+            "subject": message.subject,
+            "body": message.body_md,
+            "importance": message.importance,
+            "thread": message.thread_id,
+            "ack_required": message.ack_required,
+            "tags": message
+                .extra_tags
+                .iter()
+                .map(|t| t.as_slice().to_vec())
+                .collect::<Vec<_>>(),
+        });
+        let sent = crate::backend::run_mail_off_runtime_sync(|| crate::toron_http::admin(&verb))?;
+        Ok(sent["count"].as_u64().unwrap_or(0) as usize)
+    });
+    let actor: MailActor = Arc::new(move |project: &str| {
+        let roster: Vec<String> =
+            crate::backend::run_mail_off_runtime_sync(|| mail.list_agents(project, None))
+                .ok()
+                .and_then(|v| v.as_array().cloned())
+                .unwrap_or_default()
+                .iter()
+                .filter_map(|a| a["name"].as_str().map(str::to_string))
+                .collect();
+        let name = crate::resolve_mail_actor_roster(
+            &crate::project_base(project),
+            None,
+            &|key| std::env::var(key).ok(),
+            &roster,
+        )
+        .unwrap_or_else(|| "flywheel".to_string());
+        if !roster.iter().any(|n| n == &name) {
+            crate::backend::run_mail_off_runtime_sync(|| {
+                crate::toron_http::admin(&json!({
+                    "verb": "ensure_registered",
+                    "project": project,
+                    "agent": name,
+                }))
             })
-        })
-    };
+            .map_err(|e| anyhow::anyhow!("register workflow actor {name}: {e:#}"))?;
+        }
+        Ok(name)
+    });
     Some(MailPlane { actor, send })
 }
 
@@ -1602,7 +1589,7 @@ mod tests {
         .expect("register the recipient");
         drop(mailbox);
         let plane = mail_plane(&crate::config::Config::default())
-            .expect("the default config is the in-process plane");
+            .expect("the default config reaches the test toron serve");
         let inner: EffectRunner =
             Arc::new(|inv: &ActionInvocation| Ok(json!({ "action": inv.action.type_name() })));
         let fx = effect_runner(inner, store.clone(), Some(plane));

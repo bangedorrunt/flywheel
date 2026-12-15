@@ -10498,24 +10498,14 @@ pub(crate) fn pinned_mail_identity(
             return None;
         }
     };
-    let daemon_mode = cfg
-        .toron_mail_config()
-        .url
-        .as_deref()
-        .map(|u| !u.is_empty())
-        .unwrap_or(false);
     let warn_no_identities = |e: &backend::MailError| {
-        if daemon_mode {
-            eprintln!(
-                "\n!!! WARNING: the toron mail daemon is unreachable — spawned \
-                 agents will have NO mail identities until it recovers.\n\
-                 Fix: start the daemon (toron serve), then the next assign / \
-                 loop dispatch auto-registers each identity on first contact.\n\
-                 (register_agent failed for {name}: {e})\n"
-            );
-        } else {
-            eprintln!("flywheel: mail register_agent failed for {name}: {e}");
-        }
+        eprintln!(
+            "\n!!! WARNING: toron serve is unreachable — spawned agents will have \
+             NO mail identities until it recovers.\n\
+             Fix: start toron serve, then the next assign / loop dispatch \
+             auto-registers each identity on first contact.\n\
+             (register_agent failed for {name}: {e})\n"
+        );
     };
     let mut register_effect =
         match agent_ref::AgentEffectGuard::begin(project, name, agent_ref::AgentPhase::Register) {
@@ -10562,15 +10552,7 @@ pub(crate) fn pinned_mail_identity(
             // project key as well: a re-spawn in the same project stays
             // deterministic, a different project draws a different pin.
             let seed = state::fnv1a64(&format!("{key}|{name}"));
-            let mut pin = unique_adjnoun_pin(&taken, seed);
-            for _ in 0..256 {
-                if daemon_mode || !mail::pin_bound_elsewhere(&key, &pin) {
-                    break;
-                }
-                taken.insert(pin.clone());
-                pin = unique_adjnoun_pin(&taken, seed);
-            }
-            pin
+            unique_adjnoun_pin(&taken, seed)
         });
     let profile = spawn_agent_profile(&mail_name, kind, project);
     if let Err(e) = backend::run_mail(mail.register_agent(&key, &profile)) {
@@ -16926,11 +16908,6 @@ mod wake_identity_tests {
             src.contains("Some(profile_name)"),
             "NEW-L8: squad spawn must bind"
         );
-        let shim = include_str!("mail.rs");
-        assert!(
-            shim.contains("refusing a silent skip"),
-            "NEW-L7: remote role-pin must fail-loud"
-        );
     }
 
     #[test]
@@ -18875,16 +18852,12 @@ fn cmd_loop(
                         }) {
                             continue;
                         }
-                        let args = toron_core::mailbox::messaging::SendMessage {
-                            project_slug: project.to_string(),
-                            sender_name: "captain".to_string(),
-                            to: vec![holder.clone()],
-                            subject: format!("[file-hold] {}", b.id),
-                            body_md: format!("bead={}\npath={}", b.id, pattern),
-                            ..Default::default()
-                        };
-                        match crate::mail::block_on(
-                            crate::mail::comms_mailbox()?.send_message(&args),
+                        match crate::toron_http::send(
+                            project,
+                            "captain",
+                            &[holder.as_str()],
+                            &format!("[file-hold] {}", b.id),
+                            &format!("bead={}\npath={}", b.id, pattern),
                         ) {
                             Ok(_) => {
                                 if let Err(e) = state::update_locked(
@@ -21215,15 +21188,7 @@ fn packed_from_flag(
 /// never an approval: `decision=expired` does not parse as approve/deny.
 fn mail_approval_notice(project: &str, asker: &str, key: &str) -> Result<()> {
     let body = request_receipts::approval_body(key, "expired", "approval wait bound elapsed", None);
-    let args = toron_core::mailbox::messaging::SendMessage {
-        project_slug: project.to_string(),
-        sender_name: asker.to_string(),
-        to: vec![asker.to_string()],
-        subject: "[approval] expired".to_string(),
-        body_md: body,
-        ..Default::default()
-    };
-    crate::mail::block_on(crate::mail::comms_mailbox()?.send_message(&args))?;
+    crate::toron_http::send(project, asker, &[asker], "[approval] expired", &body)?;
     Ok(())
 }
 
@@ -21297,15 +21262,13 @@ pub(crate) fn check_bead_file_hold(
     {
         return Ok(HoldVerdict::Held);
     }
-    let args = toron_core::mailbox::messaging::SendMessage {
-        project_slug: project_owned.to_string(),
-        sender_name: "captain".to_string(),
-        to: vec![holder.clone()],
-        subject: format!("[file-hold] {bead_id}"),
-        body_md: format!("bead={bead_id}\npath={pattern}"),
-        ..Default::default()
-    };
-    match crate::mail::block_on(crate::mail::comms_mailbox()?.send_message(&args)) {
+    match crate::toron_http::send(
+        project_owned,
+        "captain",
+        &[holder.as_str()],
+        &format!("[file-hold] {bead_id}"),
+        &format!("bead={bead_id}\npath={pattern}"),
+    ) {
         Ok(_) => {
             if let Err(e) = state::update_locked(
                 &state::resume_window_file(project_owned),

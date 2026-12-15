@@ -147,7 +147,7 @@ impl Clone for McpClient {
             endpoint: self.endpoint.clone(),
             token: self.token.clone(),
             kind: self.kind,
-            initialized: OnceLock::new(),
+            initialized: self.initialized.clone(),
             negotiated_version: self.negotiated_version.clone(),
             next_id: std::sync::atomic::AtomicU64::new(
                 self.next_id.load(std::sync::atomic::Ordering::Relaxed),
@@ -290,11 +290,17 @@ impl McpClient {
         let id = self
             .next_id
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        // The handshake offers our version; every later request uses the answer.
+        let version = if method == "initialize" {
+            PROTOCOL_VERSION
+        } else {
+            self.protocol_version()
+        };
         let mut map = params.as_object().cloned().unwrap_or_default();
         map.insert(
             "_meta".into(),
             json!({
-                "io.modelcontextprotocol/protocolVersion": self.protocol_version(),
+                "io.modelcontextprotocol/protocolVersion": version,
                 "io.modelcontextprotocol/clientCapabilities": {},
                 "io.modelcontextprotocol/clientInfo": { "name": "flywheel", "version": env!("CARGO_PKG_VERSION") },
             }),
@@ -306,7 +312,7 @@ impl McpClient {
             .post(&self.endpoint)
             .set("Content-Type", "application/json")
             .set("Accept", "application/json, text/event-stream")
-            .set("MCP-Protocol-Version", self.protocol_version());
+            .set("MCP-Protocol-Version", version);
         if let Some(token) = &self.token {
             req = req.set("Authorization", &format!("Bearer {token}"));
         }

@@ -153,16 +153,19 @@ fn directive_sender(cfg: &Config, r#as: Option<&str>) -> String {
 /// reservations are the registry of who is touching what). `sender` is never a
 /// recipient of its own intent.
 fn overlapping_holders(project: &str, path: &str, sender: &str) -> Vec<String> {
-    let Ok(mb) = crate::mail::comms_mailbox() else {
+    let Ok(Some(mail)) = crate::mail::Mail::from_config(None) else {
         return Vec::new();
     };
-    let reservations =
-        crate::mail::block_on(async { mb.active_reservations(project).await }).unwrap_or_default();
-    reservations
+    let board = mail
+        .list_active(project, None, Some(path))
+        .unwrap_or_default();
+    board["reservations"]
+        .as_array()
         .into_iter()
-        .filter(|r| toron_core::mailbox::overlaps(&r.path_pattern, path))
-        .map(|r| r.agent_name)
-        .filter(|pin| !pin.is_empty() && pin != sender)
+        .flatten()
+        .filter_map(|r| r["holder"].as_str())
+        .filter(|pin| !pin.is_empty() && *pin != sender)
+        .map(str::to_string)
         .collect::<std::collections::BTreeSet<_>>()
         .into_iter()
         .collect()
@@ -372,22 +375,6 @@ fn directive_from_cmd(cfg: &Config, cmd: &PeerCmd) -> P2pDirective {
 }
 
 fn toron_mail_send(directive: &P2pDirective, to: &str) -> Result<()> {
-    let in_process = (|| -> Result<()> {
-        let mb = crate::mail::comms_mailbox()?;
-        let send = toron_core::mailbox::messaging::SendMessage {
-            project_slug: directive.project.clone(),
-            sender_name: directive.sender.clone(),
-            to: vec![to.to_string()],
-            subject: directive.subject(),
-            body_md: serde_json::to_string(&directive.body).unwrap_or_else(|_| "{}".to_string()),
-            ..Default::default()
-        };
-        crate::mail::block_on(mb.send_message(&send)).map(|_| ())
-    })();
-    if in_process.is_ok() {
-        return Ok(());
-    }
-
     let args = directive.mail_args(to);
     let out = Command::new("toron")
         .args(&args)
@@ -411,18 +398,7 @@ fn toron_mail_send(directive: &P2pDirective, to: &str) -> Result<()> {
 }
 
 fn recipient_wm(project: &str, pin: &str) -> u64 {
-    let Ok(mb) = crate::mail::comms_mailbox() else {
-        return 0;
-    };
-    let Ok(store) = crate::comms_send::store() else {
-        return 0;
-    };
-    crate::mail::block_on(async {
-        let Ok(npub) = mb.comms_npub(project, pin).await else {
-            return 0;
-        };
-        store.head(&npub).await.unwrap_or(0)
-    })
+    crate::toron_http::inbox_head(project, pin)
 }
 
 fn harness_kind_for_target(project: &str, pane_id: &str, name: Option<&str>) -> String {

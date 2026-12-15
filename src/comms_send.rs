@@ -214,13 +214,21 @@ pub fn ring_with_route(
     Ok(wm)
 }
 
-/// The in-process comms store over the shared durable root.
+/// The comms inbox log in toron's index. toron serve owns the schema; this
+/// handle reads the log and appends to it (moving those appends behind toron
+/// serve is the wake work's next step).
 pub fn store() -> Result<InboxStore> {
-    let mb = crate::mail::comms_mailbox()?;
-    let pool = mb
+    #[cfg(test)]
+    let pool = crate::mail::mailbox()
         .index_pool()
         .cloned()
         .ok_or_else(|| anyhow!("comms inbox needs the index pool"))?;
+    #[cfg(not(test))]
+    let pool = {
+        let (_, index) = crate::mail::mailbox_roots();
+        let index = index.display().to_string();
+        crate::mail::block_on(toron_core::index::schema::connect(&index))?
+    };
     Ok(InboxStore::new(pool))
 }
 

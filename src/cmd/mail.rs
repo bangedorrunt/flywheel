@@ -811,31 +811,23 @@ pub(crate) fn cmd_mail(cfg: &Config, cmd: &MailCmd) -> Result<()> {
             let key = crate::project_dir_str(cfg, project)?;
             let mail = mail_as(cfg, &key, as_agent.as_deref())?;
             mail.ensure_project(&key)?;
-            let receipt = crate::mail::block_on(async {
-                let mb = crate::mail::try_mailbox()
-                    .ok_or_else(|| anyhow::anyhow!("no in-process toron mailbox"))?;
-                let store = mb
-                    .receipt_store()
-                    .map_err(|e| anyhow::anyhow!("receipts store unavailable: {e}"))?;
-                store.get(corr.trim()).await
-            })?;
-            match receipt {
+            let receipt = crate::toron_http::admin(
+                &serde_json::json!({"verb": "receipt", "corr": corr.trim()}),
+            )?;
+            match receipt["state"].as_str() {
                 None => anyhow::bail!(
                     "no receipt for corr {corr} — nothing to correlate; a fresh send is a NEW corr"
                 ),
-                Some(r) if r.state == toron_core::mailbox::ReceiptState::Resulted => {
+                Some("resulted") => {
                     anyhow::bail!(
                         "corr {corr} already resulted — do NOT resend (a resend would duplicate)"
                     );
                 }
-                Some(r) if r.state == toron_core::mailbox::ReceiptState::Degraded => {
+                Some("degraded") => {
                     anyhow::bail!("{}", toron_core::mailbox::receipts::DEGRADED_NOTE);
                 }
-                Some(r) => {
-                    let wake = r
-                        .wake
-                        .map(|w| w.as_str().to_string())
-                        .unwrap_or_else(|| "tasked".to_string());
+                Some(_) => {
+                    let wake = receipt["wake"].as_str().unwrap_or("tasked").to_string();
                     let targets: Vec<String> = to
                         .split(',')
                         .map(|s| crate::resolve_mail_target_registry(project, s.trim()))

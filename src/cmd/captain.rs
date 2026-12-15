@@ -1444,15 +1444,20 @@ fn cmd_captain_approve(
                     "approval wait bound elapsed",
                     None,
                 );
-                let args = toron_core::mailbox::messaging::SendMessage {
-                    project_slug: project.to_string(),
-                    sender_name: asker.clone(),
-                    to: vec![asker],
-                    subject: "[approval] expired".to_string(),
-                    body_md: body,
-                    ..Default::default()
-                };
-                crate::mail::block_on(crate::mail::comms_mailbox()?.send_message(&args))?;
+                crate::cmd::mail::mail_or_die(cfg)?
+                    .with_name(asker.clone())
+                    .send_with_wake(
+                        project,
+                        &[asker],
+                        "[approval] expired",
+                        &body,
+                        "normal",
+                        false,
+                        None,
+                        None,
+                        None,
+                        None,
+                    )?;
             }
             print_json(&json!({
                 "approval": "expired",
@@ -1466,18 +1471,18 @@ fn cmd_captain_approve(
     let mut row = row.expect("gate Ready means a row");
     let payload = row.payload.clone().expect("gate Ready means a payload");
     let asker = row.asker.clone().expect("gate Ready means an asker");
-    let approver_npub =
-        crate::mail::block_on(crate::mail::comms_mailbox()?.whois(project, approver))
-            .map_err(|_| {
-                anyhow::anyhow!(
-                    "captain approve: unknown approver {approver:?} — approval_mismatch"
-                )
-            })?
-            .npub;
-    let asker_npub = crate::mail::block_on(crate::mail::comms_mailbox()?.whois(project, &asker))
-        .ok()
-        .map(|w| w.npub);
-    if asker == approver || asker_npub.as_deref().is_some_and(|a| a == approver_npub) {
+    let mail = crate::cmd::mail::mail_or_die(cfg)?;
+    let npub_of = |who: &str| {
+        mail.whois(project, who)
+            .ok()
+            .and_then(|w| w["npub"].as_str().map(str::to_string))
+            .filter(|n| !n.is_empty())
+    };
+    let approver_npub = npub_of(approver).ok_or_else(|| {
+        anyhow::anyhow!("captain approve: unknown approver {approver:?} — approval_mismatch")
+    })?;
+    let asker_npub = npub_of(&asker);
+    if asker == approver || asker_npub.as_deref() == Some(approver_npub.as_str()) {
         print_json(&json!({
             "approval": "mismatch",
             "request_key": request_key,
@@ -1493,15 +1498,21 @@ fn cmd_captain_approve(
         note,
         cross_project.then_some(payload.project.as_str()),
     );
-    let args = toron_core::mailbox::messaging::SendMessage {
-        project_slug: project.to_string(),
-        sender_name: approver.to_string(),
-        to: vec![asker.clone()],
-        subject: format!("[approval] {decision} {request_key}"),
-        body_md: body.clone(),
-        ..Default::default()
-    };
-    let sent = crate::mail::block_on(crate::mail::mailbox().send_message(&args))
+    let sent = mail
+        .clone()
+        .with_name(approver.to_string())
+        .send_with_wake(
+            project,
+            std::slice::from_ref(&asker),
+            &format!("[approval] {decision} {request_key}"),
+            &body,
+            "normal",
+            false,
+            None,
+            None,
+            None,
+            None,
+        )
         .map_err(|e| anyhow::anyhow!("captain approve: approval mail not accepted: {e:#}"))?;
     if crate::request_receipts::parse_approval_body(&body)
         .filter(|p| p.decision == decision)
@@ -1509,7 +1520,7 @@ fn cmd_captain_approve(
     {
         anyhow::bail!("captain approve: generated body does not parse — approval_mismatch");
     }
-    if !sent.verified_sender {
+    if sent["verified_sender"].as_bool() != Some(true) {
         print_json(&json!({
             "approval": "mismatch",
             "request_key": request_key,
@@ -1518,24 +1529,21 @@ fn cmd_captain_approve(
         }));
         anyhow::bail!("captain approve: unverified sender — approval_mismatch");
     }
-    let inbox = crate::mail::block_on(crate::mail::comms_mailbox()?.fetch_inbox(
-        &toron_core::mailbox::messaging::FetchInbox {
-            project_slug: project.to_string(),
-            agent_name: asker.clone(),
-            unread_only: false,
-            limit: Some(10),
-            include_bodies: true,
-            ack_overdue_only: false,
-            urgent_only: false,
-            since_ts: None,
-            thread_id: None,
-        },
-    ))
-    .map_err(|e| anyhow::anyhow!("captain approve: inbox read-back failed: {e:#}"))?;
-    if !inbox
-        .iter()
-        .any(|m| m.sender == approver && m.body_md == body)
-    {
+    let inbox = mail
+        .inbox_filtered(
+            project,
+            &asker,
+            &crate::mail::MailInboxFilter {
+                include_bodies: true,
+                limit: 10,
+                ..Default::default()
+            },
+        )
+        .map_err(|e| anyhow::anyhow!("captain approve: inbox read-back failed: {e:#}"))?;
+    let inbox = crate::mail::inbox_json_rows(&inbox);
+    if !inbox.as_array().into_iter().flatten().any(|m| {
+        m["sender"].as_str() == Some(approver) && m["body_md"].as_str() == Some(body.as_str())
+    }) {
         print_json(&json!({
             "approval": "mismatch",
             "request_key": request_key,
