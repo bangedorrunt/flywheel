@@ -4326,7 +4326,6 @@ mod tests {
     fn the_rex_hc_seam_keys_on_the_resolved_plane() {
         for src in [
             include_str!("doorbell_host.rs"),
-            include_str!("inbox_ports.rs"),
             include_str!("health_page.rs"),
         ] {
             assert!(
@@ -4391,7 +4390,8 @@ mod tests {
     /// arm (and an explicit hc pin into rex) — a split-plane dispatch.
     #[test]
     fn send_arms_key_on_the_resolved_plane() {
-        for src in [include_str!("cmd/send.rs"), include_str!("comms_send.rs")] {
+        {
+            let src = include_str!("cmd/send.rs");
             assert!(
                 !src.contains("resolve_backend_name(cfg) != \"hc\""),
                 "send must not gate on the configured name"

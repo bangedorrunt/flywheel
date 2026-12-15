@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 use toron_core::delivery::Reject;
 use toron_core::envelope::Envelope;
 use toron_core::inbox::{
-    Appended, ContextFact, EpochClaim, HeadRow, InboxError, InboxStore, LeadRow, RoleFact,
+    Appended, ContextFact, EpochClaim, InboxError, InboxStore, LeadRow, RoleFact,
 };
 
 /// The store calls flywheel makes against toron's comms inbox.
@@ -31,8 +31,6 @@ pub trait InboxPort {
     async fn head(&self, npub: &str) -> Result<u64, InboxError>;
     /// `npub`'s own cursor (the one `toron next` commits).
     async fn cursor(&self, npub: &str) -> Result<u64, InboxError>;
-    async fn unread_head(&self, npub: &str, after: u64) -> Result<Option<HeadRow>, InboxError>;
-    async fn pending_urgent(&self, npub: &str, after: u64) -> Result<Option<HeadRow>, InboxError>;
     async fn claim_epoch(&self, producer: &str, holder: &str) -> Result<EpochClaim, InboxError>;
     async fn ingest_seq_for(&self, producer: &str, to: &str) -> Result<(u64, u64), InboxError>;
     async fn append_envelope(&self, env: &Envelope) -> Result<Appended, InboxError>;
@@ -56,12 +54,6 @@ impl InboxPort for InboxStore {
     }
     async fn cursor(&self, npub: &str) -> Result<u64, InboxError> {
         Ok(InboxStore::cursor(self, npub, npub).await?)
-    }
-    async fn unread_head(&self, npub: &str, after: u64) -> Result<Option<HeadRow>, InboxError> {
-        InboxStore::unread_head(self, npub, after).await
-    }
-    async fn pending_urgent(&self, npub: &str, after: u64) -> Result<Option<HeadRow>, InboxError> {
-        InboxStore::pending_urgent(self, npub, after).await
     }
     async fn claim_epoch(&self, producer: &str, holder: &str) -> Result<EpochClaim, InboxError> {
         Ok(InboxStore::claim_epoch(self, producer, holder).await?)
@@ -147,14 +139,6 @@ impl InboxPort for RemoteInbox {
     }
     async fn cursor(&self, npub: &str) -> Result<u64, InboxError> {
         Ok(self.levels(npub, None)?["cursor"].as_u64().unwrap_or(0))
-    }
-    async fn unread_head(&self, npub: &str, after: u64) -> Result<Option<HeadRow>, InboxError> {
-        let v = self.levels(npub, Some(after))?;
-        Ok(serde_json::from_value(v["unread_head"].clone()).unwrap_or(None))
-    }
-    async fn pending_urgent(&self, npub: &str, after: u64) -> Result<Option<HeadRow>, InboxError> {
-        let v = self.levels(npub, Some(after))?;
-        Ok(serde_json::from_value(v["pending_urgent"].clone()).unwrap_or(None))
     }
     /// The serve claims the epoch when it appends; this is its placeholder.
     async fn claim_epoch(&self, producer: &str, _holder: &str) -> Result<EpochClaim, InboxError> {

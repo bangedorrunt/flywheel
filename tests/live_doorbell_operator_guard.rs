@@ -72,9 +72,9 @@ pub fn pin_idle(status_json: &str, pin: &str) -> Option<bool> {
 /// bd-oo7zi: the live leg exercises `src/cmd/send.rs`'s door
 /// (`pane_read::defer_if_operator_typing`) against a REAL screen, addressed by
 /// pane id, which is a documented `--to` form. It deliberately skips pin -> pane
-/// resolution (spawn rows) and the toron mail half: the strict mail-wake form
-/// (`src/mail_wake.rs`, `defer_if_operator_typing_strict`) is covered by unit
-/// tests, and a rex block id is not a mail recipient.
+/// resolution (spawn rows) and the toron mail half: toron's typed wake note
+/// (`src/wake_orders.rs`) is covered by unit tests, and a rex block id is not
+/// a mail recipient.
 /// A freshly spawned seat's arrival turn can exceed two minutes under load.
 /// Give it ten minutes before calling setup broken; a setup timeout is named
 /// as such, never reported as a guard verdict.

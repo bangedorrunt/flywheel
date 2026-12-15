@@ -475,7 +475,7 @@ impl LivePort {
             self.loads += 1;
             self.inner = Some((
                 stamp,
-                crate::inbox_ports::FlywheelPorts::new(&cfg, &self.project, &self.project),
+                crate::inbox_ports::FlywheelPorts::new(&cfg, &self.project),
             ));
         }
         Ok(&mut self.inner.as_mut().expect("just built").1)

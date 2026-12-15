@@ -131,38 +131,9 @@ pub fn defer_if_operator_typing(
         Ok(input) => input,
         // A door the operator asked for by hand keeps working on a plane that
         // cannot read panes: the status gate still refuses a busy pane, and the
-        // send itself fails loud if the target is wrong. Background doors use
-        // the strict form below.
+        // send itself fails loud if the target is wrong.
         Err(_) => return Ok(()),
     };
-    if crate::pane_screen::may_inject(input) {
-        return Ok(());
-    }
-    if crate::pane_screen::wake_queued(input) {
-        return Err(format!(
-            "deferred: a wake line is already queued for {pin}; nothing was typed, and the mail stays queued"
-        ));
-    }
-    Err(format!(
-        "deferred: operator is typing in {pin}; nothing was typed, and the mail stays queued for the next idle edge"
-    ))
-}
-
-/// The background form (doorbell ring, mail wake): these will be retried, so a
-/// pane we cannot read is a deferral — the box may be holding operator text and
-/// guessing costs them their line.
-pub fn defer_if_operator_typing_strict(
-    reader: &dyn PaneReader,
-    harness: &str,
-    pane_id: &str,
-    project: &str,
-) -> Result<(), String> {
-    let pin = who(project, pane_id);
-    let input = gate(reader, harness, pane_id, project, None).map_err(|e| {
-        format!(
-            "deferred: cannot read {pin}'s pane ({e}); nothing was typed, and the mail stays queued"
-        )
-    })?;
     if crate::pane_screen::may_inject(input) {
         return Ok(());
     }
@@ -221,20 +192,12 @@ mod tests {
     #[test]
     fn a_queued_wake_line_defers_with_its_own_message() {
         let wake = opencode_fixture("wake-line-queued");
-        for err in [
-            defer_if_operator_typing(
-                &Fixed(Ok(wake.clone())),
-                "opencode",
-                "block:1",
-                "read-probe",
-            ),
-            defer_if_operator_typing_strict(
-                &Fixed(Ok(wake.clone())),
-                "opencode",
-                "block:1",
-                "read-probe",
-            ),
-        ] {
+        for err in [defer_if_operator_typing(
+            &Fixed(Ok(wake.clone())),
+            "opencode",
+            "block:1",
+            "read-probe",
+        )] {
             let err = err.expect_err("a queued wake line must defer");
             assert!(
                 err.starts_with("deferred: a wake line is already queued for "),
@@ -259,7 +222,7 @@ mod tests {
 
     /// A pane we cannot read is a deferral, not a guess.
     #[test]
-    fn an_unreadable_pane_defers_only_the_background_doors() {
+    fn an_unreadable_pane_does_not_defer() {
         defer_if_operator_typing(
             &Fixed(Err("socket closed".into())),
             "opencode",
@@ -267,14 +230,6 @@ mod tests {
             "read-probe",
         )
         .expect("a door the operator asked for keeps working on an unreadable plane");
-        let err = defer_if_operator_typing_strict(
-            &Fixed(Err("socket closed".into())),
-            "opencode",
-            "block:1",
-            "read-probe",
-        )
-        .expect_err("a background door must defer when it cannot read");
-        assert!(err.starts_with("deferred: cannot read"), "{err}");
     }
 
     /// Replay an opencode input box holding `text`, wrapped the way the TUI
@@ -309,20 +264,12 @@ mod tests {
         let _home = crate::config::test_state_home();
         seed_seat("block:1", "flywheel-demo-oc", "TestPin");
         let prime = crate::doorbell::identity_prime("flywheel-demo-oc", "TestPin", "demo");
-        for err in [
-            defer_if_operator_typing(
-                &Fixed(Ok(opencode_box_of(&prime))),
-                "opencode",
-                "block:1",
-                "demo",
-            ),
-            defer_if_operator_typing_strict(
-                &Fixed(Ok(opencode_box_of(&prime))),
-                "opencode",
-                "block:1",
-                "demo",
-            ),
-        ] {
+        for err in [defer_if_operator_typing(
+            &Fixed(Ok(opencode_box_of(&prime))),
+            "opencode",
+            "block:1",
+            "demo",
+        )] {
             err.expect("flywheel's own launch prime is not operator typing");
         }
     }
@@ -366,20 +313,12 @@ mod tests {
             .chars()
             .skip(prime.chars().count().saturating_sub(160))
             .collect();
-        for err in [
-            defer_if_operator_typing(
-                &Fixed(Ok(opencode_box_of(&tail))),
-                "opencode",
-                "block:1",
-                "demo",
-            ),
-            defer_if_operator_typing_strict(
-                &Fixed(Ok(opencode_box_of(&tail))),
-                "opencode",
-                "block:1",
-                "demo",
-            ),
-        ] {
+        for err in [defer_if_operator_typing(
+            &Fixed(Ok(opencode_box_of(&tail))),
+            "opencode",
+            "block:1",
+            "demo",
+        )] {
             err.expect("the scrolled peer prime tail is flywheel's own text");
         }
     }
@@ -417,15 +356,11 @@ mod tests {
     }
 
     /// Every door that types into a shared pane asks the same guard: the
-    /// captain-sent prompt, the two send paths, and the mail wake.
+    /// captain-sent prompt and the two send paths. (toron's wake orders ask
+    /// `pane_screen` directly; see `wake_orders`.)
     #[test]
     fn pane_screen_every_prompt_door_asks_the_input_guard() {
-        for file in [
-            "src/cmd/crew.rs",
-            "src/cmd/send.rs",
-            "src/cmd/internal.rs",
-            "src/mail_wake.rs",
-        ] {
+        for file in ["src/cmd/crew.rs", "src/cmd/send.rs", "src/cmd/internal.rs"] {
             let src = std::fs::read_to_string(format!("{}/{file}", env!("CARGO_MANIFEST_DIR")))
                 .unwrap_or_else(|e| panic!("{file}: {e}"));
             assert!(

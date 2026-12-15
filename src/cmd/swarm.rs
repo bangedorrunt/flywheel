@@ -435,7 +435,7 @@ pub(crate) fn cmd_swarm_apply(
         &apply_journal_scope(&record.id, pending.patches.len()),
         "swarm-apply",
     )?;
-    let mut ports = crate::supervisor_host::LivePorts::new(cfg, project, project);
+    let mut ports = crate::supervisor_host::LivePorts::new(cfg, project);
     let rep = dispatch_effects(&mut journal, &mut ports, &applied);
     if rep.failed > 0 {
         bail!(
@@ -690,7 +690,7 @@ pub(crate) fn cmd_retire(
         .unwrap_or_else(crate::operator_pin);
     let mail = crate::cmd::mail::mail_or_die(cfg)?;
     let mut journal = crate::supervisor_host::ToronEffectJournal::open("retire", "retire")?;
-    let mut ports = crate::supervisor_host::LivePorts::new(cfg, project, project);
+    let mut ports = crate::supervisor_host::LivePorts::new(cfg, project);
     let mut release = |pin: &str| -> Result<u64> {
         let r = mail.release_by_holder(&key, &actor, pin, false)?;
         Ok(r.get("released")
@@ -2443,29 +2443,6 @@ mod apply_gate_tests {
         assert_eq!(row.pane_id, "block:01a1e1c0");
         assert_eq!(row.harness_session.as_deref(), Some("ses-live-1"));
 
-        let pane = crate::hc::PaneInfo {
-            pane_id: row.pane_id.clone(),
-            terminal_id: "term-1".into(),
-            workspace_id: "wA".into(),
-            tab_id: "wA:t1".into(),
-            focused: false,
-            agent_status: crate::hc::AgentStatus::Idle,
-            revision: 0,
-            title: None,
-            cwd: None,
-            agent: None,
-            agent_session: None,
-            display_agent: None,
-            foreground_cwd: None,
-            label: Some("PinOne".into()),
-            scroll: None,
-            state_labels: serde_json::Map::new(),
-            terminal_title: None,
-            terminal_title_stripped: None,
-            tokens: serde_json::Map::new(),
-        };
-        let bind = crate::inbox_ports::verify_rex_block(&pane, "PinOne", "npub1test");
-        assert!(bind.verified, "the adopted rex block must verify: {bind:?}");
         let _ = std::fs::remove_dir_all(&root);
     }
 

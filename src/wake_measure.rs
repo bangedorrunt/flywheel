@@ -9,8 +9,6 @@
 //! (crew/captain prompt wakes) and `peer-wake` (peer p2p wakes).
 
 pub(crate) const INBOX_HOST: &str = "inbox-host";
-pub(crate) const COMMS_DIRECT: &str = "comms-direct";
-pub(crate) const MAIL_WAKE: &str = "mail-wake";
 pub(crate) const DOORBELL: &str = "doorbell";
 pub(crate) const CREW_PROMPT: &str = "crew-prompt";
 pub(crate) const PEER_WAKE: &str = "peer-wake";

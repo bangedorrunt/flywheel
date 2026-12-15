@@ -698,7 +698,6 @@ fn wake_outcome_to_brain(
         }
         WakeOutcome::EventsLost { .. } => {
             fw.note_events_lost();
-            crate::inbox_host::signal_invalidate(toron_core::inbox_program::Invalidate::EventsLost);
         }
         WakeOutcome::Died => {
             retired.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -1695,9 +1694,6 @@ impl RtHost {
                     Ok(StreamOutcome::EventsLost) => {
                         eprintln!(
                             "flywheel doorbell: events_lost — reconciling status via session.snapshot"
-                        );
-                        crate::inbox_host::signal_invalidate(
-                            toron_core::inbox_program::Invalidate::EventsLost,
                         );
                         reconcile_status_after_events_lost(
                             &socket_for_reconcile,
@@ -3936,7 +3932,6 @@ async fn run_embedded_async(
     host.detach_cursor_reads();
     host.set_generation(generation.clone());
     let mut sinks = SinkManager::new(tx.clone());
-    let mut _inbox_guard: Option<crate::inbox_host::InboxHost> = None;
     // The embedded host exists to TYPE. NoTextSink was the honest answer
     // while the plane could not inject; on rex it silently dropped every
     // wake (`injects=0 sheds=N`). The sink now types through the one
@@ -3955,24 +3950,7 @@ async fn run_embedded_async(
             ))
         },
     );
-    if crate::comms_send::enabled(&cfg) {
-        _inbox_guard = Some(crate::inbox_host::InboxHost::spawn(
-            crate::inbox_ports::FlywheelPorts::new(&cfg, project, workspace),
-            crate::inbox_host::HostCfg::try_from_env()?,
-        ));
-    }
-    // ADR-0041: ONE wake door. The comms envelope host rings while comms is
-    // enabled; the NIP-17 mail wake is the door only when it is not, because
-    // the one-turn peer handler stops when a pane finishes and a `done` pane
-    // still needs a DM wake.
-    let _mail_wake =
-        crate::mail_wake::mail_wake_owns(crate::comms_send::enabled(&cfg)).then(|| {
-            crate::mail_wake::MailWakeHost::spawn(
-                cfg.clone(),
-                project.to_string(),
-                workspace.to_string(),
-            )
-        });
+    // ADR-0049: toron serve alone wakes a seat for mail.
     // bd-jxjbr: serve webhook subscription rows (ported from the retired
     // doorbell-cli serve loop). A pane-less subscribed pin's digest batch
     // finally has a route: the row's own endpoint. Sits after the inbox and
@@ -5576,7 +5554,7 @@ mod inbox_flag_tests {
     /// every wake (`injects=0 sheds=N`) while the pane was woken by nothing.
     /// The registered sink resolves pin -> pane and prompts the one plane.
     #[test]
-    fn the_embedded_host_registers_the_plane_typer_and_starts_the_inbox_host() {
+    fn the_embedded_host_registers_the_plane_typer() {
         let src = include_str!("doorbell_host.rs");
         let a = src.find("fn run_embedded_async(").unwrap();
         let tail = &src[a..a + 2500];
@@ -5584,7 +5562,6 @@ mod inbox_flag_tests {
             tail.contains("PlanePromptSink::new("),
             "the embedded host must register the plane typer, not a no-text sink"
         );
-        assert!(tail.contains("InboxHost::spawn("));
     }
 
     /// bd-3v182: the registry is per-project, so a test pin can resolve to a

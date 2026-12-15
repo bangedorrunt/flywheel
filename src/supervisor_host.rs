@@ -1332,7 +1332,7 @@ pub struct LivePorts {
 
 impl LivePorts {
     /// Ports for `project`.
-    pub fn new(cfg: &crate::config::Config, project: &str, workspace: &str) -> Self {
+    pub fn new(cfg: &crate::config::Config, project: &str) -> Self {
         let relaunch_bin = std::env::var_os("FLYWHEEL_SUPERVISOR_RELAUNCH_BIN")
             .map(PathBuf::from)
             .or_else(|| std::env::current_exe().ok())
@@ -1342,7 +1342,7 @@ impl LivePorts {
         Self {
             cfg: cfg.clone(),
             project: project.into(),
-            inbox: crate::inbox_ports::FlywheelPorts::new(cfg, project, workspace),
+            inbox: crate::inbox_ports::FlywheelPorts::new(cfg, project),
             plane_up: None,
             facts_seen: BTreeSet::new(),
             deaf: None,
@@ -2533,7 +2533,7 @@ fn host_loop(
         &journal_owner(lease_ws, epoch),
     )?
     .with_clock(clock.clone());
-    let mut ports = LivePorts::new(cfg, project, project)
+    let mut ports = LivePorts::new(cfg, project)
         .with_lead(claim.lead)
         .with_clock(clock.clone());
     if let Some(c) = context {
@@ -3768,10 +3768,7 @@ mod tests {
         append_input(&paths, &crate::supervisor_program::SupMsg::WorkMoved).unwrap();
 
         let cfg = crate::config::Config::default();
-        let mut inbox = crate::inbox_ports::FlywheelPorts::new(&cfg, "modes", "ws");
-        crate::inbox_host::Ports::fact(&mut inbox, "modes-fact", json!({"kind": "bind"})).unwrap();
-        crate::inbox_host::Ports::save_budget(&mut inbox, &BTreeMap::new()).unwrap();
-        let mut live = LivePorts::new(&cfg, "modes", "ws");
+        let mut live = LivePorts::new(&cfg, "modes");
         live.fact("sup-fact", json!({"kind": "x"})).unwrap();
 
         assert_owner_only(paths.log.parent().unwrap());
@@ -4330,7 +4327,7 @@ mod tests {
         };
         unsafe { std::env::set_var("RELAUNCH_MARKER", &marker) };
         let cfg = crate::config::Config::default();
-        let mut live = LivePorts::new(&cfg, "exec", "exec");
+        let mut live = LivePorts::new(&cfg, "exec");
         let mut c = open(d.path());
         let mut j = MemJournal::default();
         let rep = round(
@@ -4380,7 +4377,7 @@ mod tests {
             )
         };
         unsafe { std::env::set_var("RELAUNCH_MARKER", &marker2) };
-        let mut live2 = LivePorts::new(&cfg, "exec", "exec");
+        let mut live2 = LivePorts::new(&cfg, "exec");
         let mut c2 = open(d2.path());
         let mut j2 = MemJournal::default();
         round(
@@ -6069,7 +6066,7 @@ mod tests {
         };
         unsafe { std::env::set_var("RELAUNCH_MARKER", &marker) };
         let cfg = crate::config::Config::default();
-        let mut live = LivePorts::new(&cfg, "proj", "proj");
+        let mut live = LivePorts::new(&cfg, "proj");
         let mut c = open(d.path());
         let mut j = MemJournal::default();
         round(
@@ -6231,7 +6228,7 @@ mod tests {
         };
         std::fs::write(&path, serde_json::json!({ "lease": lease }).to_string()).unwrap();
         let cfg = crate::config::Config::default();
-        let mut live = LivePorts::new(&cfg, "proj", "proj");
+        let mut live = LivePorts::new(&cfg, "proj");
         let alive = live.observe(&c.model, 1);
         assert!(
             alive.iter().all(|m| !matches!(m, SupMsg::Adopt { .. })),
@@ -6364,7 +6361,7 @@ mod tests {
         );
         let (n, reason) = fl.0.lock().unwrap().escalated[0].clone();
         let cfg = crate::config::Config::default();
-        LivePorts::new(&cfg, "proj", "proj")
+        LivePorts::new(&cfg, "proj")
             .in_context("plane")
             .escalate(n, &reason, "crew-a")
             .unwrap();
@@ -6374,7 +6371,7 @@ mod tests {
             "{\"kind\":\"pass\",\"n\":1}\n{\"kind\":\"progress\"}\n{\"kind\":\"done\"}\n",
         );
         std::fs::write(&path, text).unwrap();
-        let mut root = LivePorts::new(&cfg, "proj", "proj");
+        let mut root = LivePorts::new(&cfg, "proj");
         let msgs = root.observe(&c.model, 4_000);
         let ups: Vec<_> = msgs
             .iter()

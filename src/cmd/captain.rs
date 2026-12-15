@@ -252,7 +252,7 @@ fn captain_subjects(
 ) -> Vec<String> {
     rows.iter()
         .filter(|row| is_captain_row(row, pin, crew))
-        .filter(|row| !crate::mail_wake::is_system_notice_value(row))
+        .filter(|row| !is_system_notice(row))
         .map(
             |row| match row.get("subject").and_then(Value::as_str).map(str::trim) {
                 Some(subject) if !subject.is_empty() => subject.to_string(),
@@ -376,7 +376,7 @@ fn newest_since(rows: &[Value], baseline_us: i64) -> Option<&Value> {
     // subject reservation-release DM never wakes the captain.
     rows.iter()
         .filter(|row| created_us(row).is_some_and(|us| us > baseline_us))
-        .filter(|row| !crate::mail_wake::is_system_notice_value(row))
+        .filter(|row| !is_system_notice(row))
         .max_by_key(|row| created_us(row).unwrap_or(i64::MIN))
 }
 
@@ -1615,6 +1615,21 @@ fn cmd_captain_approve(
         "delivery": delivery.as_str(),
     }));
     out.map_err(|e| anyhow::anyhow!("captain approve: payload dispatch failed: {e:#}"))
+}
+
+/// A system notice (reservation-revoked, ack, read, release) is readable in
+/// the inbox but is transport chatter, never a brief a pin must answer.
+/// Tagged rows carry a `kind`; untagged ones have an empty subject and a key
+/// for a sender, or are a `reservation released:` notice.
+fn is_system_notice(row: &serde_json::Value) -> bool {
+    let field = |k: &str| row.get(k).and_then(serde_json::Value::as_str);
+    let subject = field("subject").unwrap_or("");
+    let sender = field("sender").unwrap_or("").trim();
+    let key_sender = sender.len() == 64 && sender.chars().all(|c| c.is_ascii_hexdigit())
+        || (sender.starts_with("npub1") && sender.len() > 20);
+    field("kind").is_some()
+        || (subject.trim().is_empty() && key_sender)
+        || subject.trim_start().starts_with("reservation released:")
 }
 
 #[cfg(test)]

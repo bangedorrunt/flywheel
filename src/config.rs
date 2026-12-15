@@ -699,9 +699,8 @@ impl Config {
         parse_enum("FLYWHEEL_SHIP_GATE_MODE", "block|warn", |v| {
             matches!(v, "block" | "warn").then(|| v.to_string())
         })?;
-        // Supervisor + inbox families: same constructors the domain calls.
+        // Supervisor family: same constructor the domain calls.
         crate::supervisor_host::HostCfg::try_from_env()?;
-        crate::inbox_host::HostCfg::try_from_env()?;
         Ok(())
     }
 
