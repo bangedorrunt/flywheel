@@ -110,14 +110,6 @@ pub struct LoopParams {
     /// loadable.
     #[serde(default)]
     pub wave_label: Option<String>,
-    /// send every prompt via `__send --confirm` (landing confirmation).
-    /// Default true — reliability is the default, --no-confirm is the escape
-    /// hatch. `#[serde(default)]` keeps pre-confirm saved params loadable.
-    #[serde(default = "default_true")]
-    pub confirm_sends: bool,
-    /// confirm timeout in ms; None → leaf default 45s.
-    #[serde(default)]
-    pub confirm_timeout_ms: Option<u64>,
     /// this invocation's id, set at run time (last-sent registry; empty when
     /// running from pre-registry params — such sends record no invocation).
     #[serde(default)]
@@ -1038,10 +1030,6 @@ fn default_claim_nudge_after_polls() -> u32 {
     DEFAULT_CLAIM_NUDGE_AFTER_POLLS
 }
 
-fn default_true() -> bool {
-    true
-}
-
 fn default_active_interval() -> u64 {
     30
 }
@@ -1769,11 +1757,6 @@ pub struct RespawnArgs {
     pub reason: String,
     /// Consecutive send failures for this agent, logged with the event.
     pub attempts: u64,
-    /// When a prompt is requeued with this respawn, the hash of that prompt
-    /// — its delivery record is INVALIDATED (the delivery died with the
-    /// respawned agent; the fresh agent must get the prompt again).
-    #[serde(default)]
-    pub text_hash: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1781,51 +1764,10 @@ pub struct SendArgs {
     pub project: String,
     pub name: String,
     pub text: String,
-    /// wait for the prompt to land (__send --confirm); default true in the loop
-    pub confirm: bool,
-    /// confirm timeout in ms; None → leaf default 45s
-    pub confirm_timeout_ms: Option<u64>,
-    /// loop invocation id (last-sent registry bookkeeping; empty when the
-    /// loop predates the registry)
+    /// loop invocation id (folds into the inbox task id; empty outside a loop)
     pub invocation: String,
-    /// loop iteration at send time (last-sent registry bookkeeping)
+    /// loop iteration at send time (folds into the inbox task id)
     pub iteration: u64,
-    /// profile name whose behavior preamble conditions the prompt (Spec C,
-    /// bd-gsvn.1). Empty = raw send (plain swarm agents — byte-identical
-    /// pre-migration behavior).
-    #[serde(default)]
-    pub profile: String,
-}
-
-/// Build the argv for the `__send` leaf invocation.
-///
-/// Pure (testable without spawning a process). `--confirm` is passed without
-/// a value when the timeout is None — the leaf's clap layer applies its own
-/// default (45s), keeping one source of truth for the default.
-pub fn send_prompt_argv(args: &SendArgs) -> Vec<String> {
-    let mut argv = vec![
-        "__send".to_string(),
-        args.project.clone(),
-        args.name.clone(),
-        args.text.clone(),
-    ];
-    if args.confirm {
-        argv.push("--confirm".to_string());
-        if let Some(ms) = args.confirm_timeout_ms {
-            argv.push(ms.to_string());
-        }
-    }
-    if !args.invocation.is_empty() {
-        argv.push("--invocation".to_string());
-        argv.push(args.invocation.clone());
-        argv.push("--iteration".to_string());
-        argv.push(args.iteration.to_string());
-    }
-    if !args.profile.is_empty() {
-        argv.push("--profile".to_string());
-        argv.push(args.profile.clone());
-    }
-    argv
 }
 
 /// bd-a7j: one in-flight reply expectation the workflow is verifying.
@@ -2725,19 +2667,6 @@ fn fill_brief(
         .replace("{peers}", &render_peer_contacts(board, pin))
 }
 
-/// The pointer brief (bd-dispatch-cap-conditioning-l7jh): the degraded form
-/// used when the full brief cannot fit the dispatch cap together with the
-/// agent's conditioning (behavior preamble + skills prefix). It names the
-/// bead, the `br show` read path that carries the full acceptance criteria,
-/// and the report contract — everything else is reachable, not embedded.
-/// Never truncated, and the `GOAL ` first line keeps the claim-watch bead-id
-/// extractor working ([`bead_id_from_prompt`]).
-pub fn pointer_brief(id: &str, project: &str, resume: bool) -> String {
-    let board = live_reservation_doc(project);
-    let pin = std::env::var("AGENT_NAME").unwrap_or_default();
-    pointer_brief_with(id, project, resume, &pin, board.as_ref())
-}
-
 /// Pure pointer form: the peer section is filled from the same injected board
 /// as the full brief, so an over-cap dispatch never leaks a literal {peers}.
 pub fn pointer_brief_with(
@@ -3098,56 +3027,6 @@ pub fn parse_read_output(v: &serde_json::Value) -> ReadOutput {
             .get("state")
             .filter(|s| !s.is_null())
             .and_then(|s| serde_json::from_value(s.clone()).ok()),
-    }
-}
-
-/// Resume-dedup verdict: should the loop (re-)send this prompt?
-///
-/// - no record → never sent → resend.
-/// - record from ANOTHER invocation → a fresh run legitimately re-delegates
-///   → resend.
-/// - landed, same invocation → delivered before the crash → skip (the work
-///   is in flight; the queue item was already consumed).
-/// - unlanded, same invocation → crashed mid-flight → resend (safe, needed).
-///
-/// Without confirmed sends the registry records nothing (or unlanded), so the
-/// guard degrades to today's always-resend behavior.
-pub fn should_resend(record: Option<&crate::state::SentRecord>, current_invocation: &str) -> bool {
-    match record {
-        None => true,
-        Some(r) => r.invocation != current_invocation || (!r.landed && !r.ambiguous),
-    }
-}
-
-/// bd-dedup-stale: should a LANDED dedup record be KEPT? Returns false (clear
-/// it) when the record is landed + same invocation + the target agent is
-/// IDLE/done (the prior dispatch stalled — the agent isn't working it). Without
-/// this, `should_resend` blocks re-dispatch of a re-queued bead forever (the
-/// re-queue-after-strand bug). Working/blocked/unknown agents' records are
-/// KEPT (genuinely in-flight → crash-resume dedup intact). Pure — unit-tested.
-fn keep_landed_record(
-    r: &crate::state::SentRecord,
-    invocation: &str,
-    states: &[AgentState],
-) -> bool {
-    if r.invocation != invocation || !r.landed {
-        return true;
-    }
-    match states.iter().find(|s| s.name == r.name) {
-        Some(s) => matches!(s.status.as_str(), "working" | "blocked" | "unknown"),
-        None => true,
-    }
-}
-
-/// Invalidate LANDED dedup records (same invocation) for idle/done agents.
-/// Call after polling states, before `plan_actions` dispatch. See
-/// [`keep_landed_record`].
-pub fn clear_stale_landed_for_idle(project: &str, invocation: &str, states: &[AgentState]) {
-    let mut records = crate::state::load_last_sent(project);
-    let before = records.len();
-    records.retain(|r| keep_landed_record(r, invocation, states));
-    if records.len() != before {
-        let _ = crate::state::save_last_sent(project, &records);
     }
 }
 
@@ -3683,13 +3562,6 @@ async fn respawn_agent(args: RespawnArgs) -> anyhow::Result<()> {
             String::from_utf8_lossy(&out.stderr).trim()
         ));
     }
-    if let Some(h) = args.text_hash {
-        let mut records = crate::state::load_last_sent(&args.project);
-        records.retain(|r| !(r.name == args.name && r.text_hash == h));
-        if let Err(e) = crate::state::save_last_sent(&args.project, &records) {
-            eprintln!("flywheel: cannot invalidate last-sent record: {e:#}");
-        }
-    }
     let _ = crate::state::log_event(
         &args.project,
         crate::state::EventKind::Respawn,
@@ -3725,70 +3597,30 @@ pub struct SendOutcome {
     pub deduped: bool,
 }
 
-/// Send one prompt via the flywheel binary. Checkpointed side effect.
-/// With confirm, returns the parsed landing verdict; the legacy path returns
-/// an outcome with `landed: None`.
+/// Send one prompt as inbox mail. Checkpointed side effect; toron serve
+/// decides the wake (ADR-0049).
 async fn send_prompt(args: SendArgs) -> anyhow::Result<SendOutcome> {
-    if let Ok(cfg) = crate::config::Config::load()
-        && crate::comms_send::enabled(&cfg)
-    {
-        let a = args.clone();
-        let out = crate::backend::run_mail_off_runtime(move || {
-            let task_id = if a.invocation.is_empty() {
-                crate::comms_send::loop_task_id(
-                    &crate::mint_task_id(),
-                    a.iteration,
-                    &a.name,
-                    &a.text,
-                )
-            } else {
-                crate::comms_send::loop_task_id(&a.invocation, a.iteration, &a.name, &a.text)
-            };
-            crate::comms_send::loop_send(&cfg, &a.project, &a.name, &a.text, &task_id)
-        })
-        .await?;
-        return serde_json::from_value::<SendOutcome>(out)
-            .map_err(|e| anyhow::anyhow!("inbox send outcome: {e}"));
-    }
-    let exe = self_exe()?;
-    let mut cmd = Command::new(&exe);
-    cmd.args(send_prompt_argv(&args));
-    let confirm_bound = std::time::Duration::from_millis(args.confirm_timeout_ms.unwrap_or(45_000))
-        + LEAF_WATCHDOG_GRACE;
-    let out = run_leaf_cmd_bounded(cmd, "__send", confirm_bound).await?;
-    if !out.status.success() {
-        return Err(anyhow::anyhow!(
-            "__send failed: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        ));
-    }
-    let raw = String::from_utf8_lossy(&out.stdout);
-    let outcome: SendOutcome = serde_json::from_str(raw.trim())
-        .map_err(|e| anyhow::anyhow!("__send bad JSON: {e}: {raw}"))?;
-    let _ = crate::state::log_event(
-        &args.project,
-        crate::state::EventKind::Send,
-        serde_json::json!({
-            "to": args.name,
-            "confirm": args.confirm,
-            "landed": outcome.landed,
-            "status": outcome.status,
-            "reason": outcome.reason,
-            "source": "loop",
-        }),
-    );
-    if outcome.deduped {
-        let _ = crate::state::log_event(
-            &args.project,
-            crate::state::EventKind::SkippedDup,
-            serde_json::json!({
-                "name": args.name,
-                "iteration": args.iteration,
-                "source": "loop",
-            }),
-        );
-    }
-    Ok(outcome)
+    let out = crate::backend::run_mail_off_runtime(move || {
+        let task_id = if args.invocation.is_empty() {
+            crate::comms_send::loop_task_id(
+                &crate::mint_task_id(),
+                args.iteration,
+                &args.name,
+                &args.text,
+            )
+        } else {
+            crate::comms_send::loop_task_id(
+                &args.invocation,
+                args.iteration,
+                &args.name,
+                &args.text,
+            )
+        };
+        crate::comms_send::loop_send(&args.project, &args.name, &args.text, &task_id)
+    })
+    .await?;
+    serde_json::from_value::<SendOutcome>(out)
+        .map_err(|e| anyhow::anyhow!("inbox send outcome: {e}"))
 }
 
 /// Current wall-clock in microseconds since the epoch. Only called INSIDE
@@ -6299,7 +6131,6 @@ async fn respawn_and_requeue(
         kind,
         reason: reason.to_string(),
         attempts,
-        text_hash: text.map(crate::state::fnv1a64),
     })
     .await
     {
@@ -8205,7 +8036,6 @@ async fn swarm_loop(
         let mut blocked_names: Vec<String> = Vec::new();
         let mut actions: Vec<LoopAction> = Vec::new();
         let wake_suppressed: std::collections::HashSet<String> = swarm.wake_suppressed();
-        clear_stale_landed_for_idle(&params.project, &params.invocation, &states);
         {
             let renew_extend = lease_renew_seconds(params.interval_secs);
             let board = reservation_board_live_with_holder(&params.project).await;
@@ -8776,30 +8606,8 @@ async fn swarm_loop(
                         project: params.project.clone(),
                         name: name.clone(),
                         text: text.clone(),
-                        confirm: params.confirm_sends,
-                        confirm_timeout_ms: params.confirm_timeout_ms,
                         invocation: params.invocation.clone(),
                         iteration,
-                        profile: match crate::elm::leaf::run_leaf_journaled(
-                            &params.project,
-                            "__profile",
-                            &[&params.project, name],
-                            &format!("profile:{}:{name}", params.project),
-                        ) {
-                            Ok(v) => v
-                                .as_str()
-                                .map(|s| s.to_string())
-                                .or_else(|| {
-                                    v.get("raw").and_then(|r| r.as_str()).map(|s| s.to_string())
-                                })
-                                .unwrap_or_default(),
-                            Err(e) => {
-                                eprintln!(
-                                    "flywheel: __profile failed for {name} (sending raw): {e}"
-                                );
-                                String::new()
-                            }
-                        },
                     })
                     .await
                     {
@@ -8919,11 +8727,8 @@ async fn swarm_loop(
                             project: params.project.clone(),
                             name: name.clone(),
                             text: crate::rot::compact_prompt().into(),
-                            confirm: params.confirm_sends,
-                            confirm_timeout_ms: params.confirm_timeout_ms,
                             invocation: params.invocation.clone(),
                             iteration,
-                            profile: String::new(),
                         })
                         .await;
                     }
@@ -8932,30 +8737,8 @@ async fn swarm_loop(
                             project: params.project.clone(),
                             name: name.clone(),
                             text: n.clone(),
-                            confirm: params.confirm_sends,
-                            confirm_timeout_ms: params.confirm_timeout_ms,
                             invocation: params.invocation.clone(),
                             iteration,
-                            profile: match crate::elm::leaf::run_leaf_journaled(
-                                &params.project,
-                                "__profile",
-                                &[&params.project, name],
-                                &format!("profile:{}:{name}", params.project),
-                            ) {
-                                Ok(v) => v
-                                    .as_str()
-                                    .map(|s| s.to_string())
-                                    .or_else(|| {
-                                        v.get("raw").and_then(|r| r.as_str()).map(|s| s.to_string())
-                                    })
-                                    .unwrap_or_default(),
-                                Err(e) => {
-                                    eprintln!(
-                                        "flywheel: __profile failed for {name} (sending raw): {e}"
-                                    );
-                                    String::new()
-                                }
-                            },
                         })
                         .await
                         {
@@ -12158,19 +11941,10 @@ mod tests {
         else {
             panic!("expected Send, got {:?}", actions);
         };
-        let argv = send_prompt_argv(&SendArgs {
-            project: "toron".into(),
-            name: name.clone(),
-            text: text.clone(),
-            confirm: true,
-            confirm_timeout_ms: None,
-            invocation: "test-inv".into(),
-            iteration: 1,
-            profile: String::new(),
-        });
+        assert_eq!(name, "flywheel-proj-oc");
         assert!(
-            argv.iter().any(|a| a == text),
-            "dispatch argv carries the planned text: {argv:?}"
+            text.contains("bd-12"),
+            "dispatch carries the planned brief: {text}"
         );
     }
 
@@ -13974,8 +13748,6 @@ mod tests {
             work: false,
             no_wave_gates: false,
             wave_label: None,
-            confirm_sends: true,
-            confirm_timeout_ms: Some(45_000),
             invocation: "inv-1".into(),
             unknown_diagnose_threshold: 3,
             respawn_budget: 2,
@@ -13998,8 +13770,6 @@ mod tests {
         assert_eq!(back.interval_secs, 300);
         assert_eq!(back.active_interval_secs, 15);
         assert_eq!(back.max_iterations, Some(10));
-        assert!(back.confirm_sends);
-        assert_eq!(back.confirm_timeout_ms, Some(45_000));
         assert_eq!(back.invocation, "inv-1");
         assert_eq!(back.unknown_diagnose_threshold, 3);
         assert_eq!(back.respawn_budget, 2);
@@ -14018,178 +13788,11 @@ mod tests {
             "on_blocked": "continue",
             "max_iterations": null,
             "work": false,
-            "confirm_sends": true,
-            "confirm_timeout_ms": null,
         });
         let back: LoopParams = serde_json::from_value(v).unwrap();
         assert_eq!(back.active_interval_secs, 30);
         assert_eq!(back.pane_stall_secs, PANE_STALL_DEFAULT_SECS);
         assert_eq!(back.dispatch_guard_ttl_us, DISPATCH_GUARD_TTL_US);
-    }
-
-    #[test]
-    fn params_confirm_defaults_true_when_absent() {
-        let v = serde_json::json!({
-            "project": "legacy",
-            "to": "all",
-            "interval_secs": 300,
-            "queue": [],
-            "nudge": null,
-            "on_blocked": "continue",
-            "max_iterations": null,
-            "work": false,
-        });
-        let p: LoopParams = serde_json::from_value(v).unwrap();
-        assert!(
-            p.confirm_sends,
-            "confirm_sends must default true for legacy params"
-        );
-        assert_eq!(p.confirm_timeout_ms, None);
-    }
-
-    #[test]
-    fn send_args_serde_roundtrip_with_confirm() {
-        let a = SendArgs {
-            project: "p".into(),
-            name: "a".into(),
-            text: "t".into(),
-            confirm: true,
-            confirm_timeout_ms: Some(45_000),
-            invocation: "inv-1".into(),
-            iteration: 3,
-            profile: String::new(),
-        };
-        let v = serde_json::to_value(&a).unwrap();
-        let back: SendArgs = serde_json::from_value(v).unwrap();
-        assert!(back.confirm);
-        assert_eq!(back.confirm_timeout_ms, Some(45_000));
-    }
-
-    #[test]
-    fn send_prompt_argv_confirm_flag() {
-        let args = SendArgs {
-            project: "p".into(),
-            name: "a".into(),
-            text: "t".into(),
-            confirm: true,
-            confirm_timeout_ms: Some(45_000),
-            invocation: "inv-1".into(),
-            iteration: 3,
-            profile: String::new(),
-        };
-        assert_eq!(
-            send_prompt_argv(&args),
-            vec![
-                "__send",
-                "p",
-                "a",
-                "t",
-                "--confirm",
-                "45000",
-                "--invocation",
-                "inv-1",
-                "--iteration",
-                "3",
-            ]
-        );
-        let args_no_ms = SendArgs {
-            project: "p".into(),
-            name: "a".into(),
-            text: "t".into(),
-            confirm: true,
-            confirm_timeout_ms: None,
-            invocation: "inv-1".into(),
-            iteration: 3,
-            profile: String::new(),
-        };
-        assert_eq!(
-            send_prompt_argv(&args_no_ms),
-            vec![
-                "__send",
-                "p",
-                "a",
-                "t",
-                "--confirm",
-                "--invocation",
-                "inv-1",
-                "--iteration",
-                "3",
-            ]
-        );
-        let args_legacy = SendArgs {
-            project: "p".into(),
-            name: "a".into(),
-            text: "t".into(),
-            confirm: false,
-            confirm_timeout_ms: None,
-            invocation: "inv-1".into(),
-            iteration: 3,
-            profile: String::new(),
-        };
-        assert_eq!(
-            send_prompt_argv(&args_legacy),
-            vec![
-                "__send",
-                "p",
-                "a",
-                "t",
-                "--invocation",
-                "inv-1",
-                "--iteration",
-                "3",
-            ]
-        );
-    }
-
-    #[test]
-    fn send_prompt_argv_omits_registry_flags_when_invocation_empty() {
-        let args = SendArgs {
-            project: "p".into(),
-            name: "a".into(),
-            text: "t".into(),
-            confirm: true,
-            confirm_timeout_ms: Some(45_000),
-            invocation: String::new(),
-            iteration: 3,
-            profile: String::new(),
-        };
-        assert_eq!(
-            send_prompt_argv(&args),
-            vec!["__send", "p", "a", "t", "--confirm", "45000"]
-        );
-    }
-
-    /// bd-gsvn.1: a resolved profile rides the argv as `--profile <name>`
-    /// (appended after the registry flags); empty profile → no flag
-    /// (byte-identical legacy argv).
-    #[test]
-    fn send_prompt_argv_profile_flag() {
-        let args = SendArgs {
-            project: "p".into(),
-            name: "a".into(),
-            text: "t".into(),
-            confirm: true,
-            confirm_timeout_ms: None,
-            invocation: "inv-1".into(),
-            iteration: 3,
-            profile: "planner".into(),
-        };
-        assert_eq!(
-            send_prompt_argv(&args),
-            vec![
-                "__send",
-                "p",
-                "a",
-                "t",
-                "--confirm",
-                "--invocation",
-                "inv-1",
-                "--iteration",
-                "3",
-                "--profile",
-                "planner",
-            ]
-        );
     }
 
     #[test]
@@ -16114,119 +15717,6 @@ mod tests {
 #[cfg(test)]
 mod resume_dedup_tests {
     use super::*;
-    use crate::state::SentRecord;
-
-    fn rec(name: &str, hash: u64, invocation: &str, landed: bool, ambiguous: bool) -> SentRecord {
-        SentRecord {
-            name: name.to_string(),
-            text_hash: hash,
-            invocation: invocation.to_string(),
-            iteration: 1,
-            landed,
-            ambiguous,
-        }
-    }
-
-    #[test]
-    fn should_resend_matrix() {
-        assert!(should_resend(None, "inv-1"));
-        assert!(!should_resend(
-            Some(&rec("a", 1, "inv-1", true, false)),
-            "inv-1"
-        ));
-        assert!(should_resend(
-            Some(&rec("a", 1, "inv-1", false, false)),
-            "inv-1"
-        ));
-        assert!(!should_resend(
-            Some(&rec("a", 1, "inv-1", false, true)),
-            "inv-1"
-        ));
-        assert!(should_resend(
-            Some(&rec("a", 1, "inv-0", true, false)),
-            "inv-1"
-        ));
-        assert!(should_resend(
-            Some(&rec("a", 1, "inv-0", false, false)),
-            "inv-1"
-        ));
-        assert!(should_resend(
-            Some(&rec("a", 1, "inv-0", false, true)),
-            "inv-1"
-        ));
-    }
-
-    fn st(name: &str, status: &str) -> AgentState {
-        AgentState {
-            name: name.to_string(),
-            status: status.to_string(),
-            kind: String::new(),
-            pane_id: String::new(),
-            mail_identity: None,
-            nudge_streak: 0,
-        }
-    }
-
-    #[test]
-    fn keep_landed_record_clears_stale_for_idle_or_done() {
-        assert!(!keep_landed_record(
-            &rec("a", 1, "inv-1", true, false),
-            "inv-1",
-            &[st("a", "idle")]
-        ));
-        assert!(!keep_landed_record(
-            &rec("a", 1, "inv-1", true, false),
-            "inv-1",
-            &[st("a", "done")]
-        ));
-    }
-
-    #[test]
-    fn keep_landed_record_preserves_in_flight() {
-        assert!(keep_landed_record(
-            &rec("a", 1, "inv-1", true, false),
-            "inv-1",
-            &[st("a", "working")]
-        ));
-        assert!(keep_landed_record(
-            &rec("a", 1, "inv-1", true, false),
-            "inv-1",
-            &[st("a", "blocked")]
-        ));
-        assert!(keep_landed_record(
-            &rec("a", 1, "inv-1", true, false),
-            "inv-1",
-            &[st("a", "unknown")]
-        ));
-    }
-
-    #[test]
-    fn keep_landed_record_keeps_non_stale_cases() {
-        assert!(keep_landed_record(
-            &rec("a", 1, "inv-0", true, false),
-            "inv-1",
-            &[st("a", "idle")]
-        ));
-        assert!(keep_landed_record(
-            &rec("a", 1, "inv-1", false, false),
-            "inv-1",
-            &[st("a", "idle")]
-        ));
-        assert!(keep_landed_record(
-            &rec("a", 1, "inv-1", true, false),
-            "inv-1",
-            &[st("other", "idle")]
-        ));
-    }
-
-    #[test]
-    fn should_resend_degrades_without_confirmation() {
-        assert!(should_resend(None, "inv-1"));
-        assert!(should_resend(
-            Some(&rec("a", 1, "inv-1", false, false)),
-            "inv-1"
-        ));
-    }
 
     #[test]
     fn escalation_starts_at_t0() {

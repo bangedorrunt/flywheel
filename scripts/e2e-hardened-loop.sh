@@ -386,13 +386,11 @@ say "=== scenario 4: blocked fast-alert (--on-blocked mail within ~2x active int
 SINCE=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 AGENT=$(pick_agent "idle,done")
 if [ -n "$AGENT" ]; then
-  # NOTE the fixed argv: `--confirm` takes the timeout as its own value
-  # (`--confirm 30000`); the old `--timeout-ms` is not a flag and died as
-  # a usage error, so the bait never sent. opencode + hc
+  # The bait goes in as inbox mail; toron serve wakes the seat. opencode + hc
   # full-lifecycle-hook does not surface approvals as `blocked` on this
   # build (probe-verified: prompt lands, agent works, status never leaves
   # working) — a miss is recorded, not gated.
-  "$FW" __send "$PROJ" "$AGENT" "Ask for permission to run this command and WAIT for the user: run the project test suite" --confirm 30000 >/dev/null 2>&1
+  "$FW" __send "$PROJ" "$AGENT" "Ask for permission to run this command and WAIT for the user: run the project test suite" >/dev/null 2>&1
   BLOCKED=""
   for i in $(seq 1 12); do
     BLOCKED=$(pick_agent "blocked")

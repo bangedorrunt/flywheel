@@ -63,12 +63,7 @@
 # [crew]
 # max = 5
 
-# Comms inbox. Absent is on. false opts out. TORON_COMMS_INBOX wins when set
-# (1|true|on on, 0|false|off off, any other set value off).
-# [comms]
-# inbox_log = true
-
 # One-shot watches (`flywheel timer`). Absent is on. false opts out.
-# FLYWHEEL_TIMER wins the same way as TORON_COMMS_INBOX. No stored shell.
+# FLYWHEEL_TIMER wins when set (1|true|on on, 0|false|off off). No stored shell.
 # [timer]
 # enabled = true

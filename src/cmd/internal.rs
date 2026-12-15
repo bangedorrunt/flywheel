@@ -9,13 +9,10 @@ use std::time::Duration;
 
 use crate::cmd::doorbell::doorbell_now_unix;
 use crate::cmd::mail::{mail_or_die, newest_urgent, wake_identity_pin, wake_urgent};
-use crate::cmd::send::{is_agent_not_ready, mint_task_id, not_ready_retry_target};
+use crate::cmd::send::mint_task_id;
 use crate::cmd::spawn::cmd_spawn;
 use crate::config::Config;
-use crate::hc::{
-    AgentInfo, AgentStatus, Client, SendVerdict, Subscription, WaitOptions, alt_screen_read_ladder,
-    classify_send_result,
-};
+use crate::hc::{AgentInfo, Client, Subscription, alt_screen_read_ladder};
 use crate::output::{kind_paint, print_json};
 use crate::state::EventKind;
 use crate::{
@@ -23,8 +20,8 @@ use crate::{
     extract_context_limit_from_inbox, extract_xproj_from_inbox, find_workspace, find_workspace_dyn,
     headless, load_inprogress_beads, load_ready_beads, log, mail_send, newest_in_thread,
     orchestrator_mail_name, plan_warning_notice, profile, profile_launch_args, project_dir,
-    project_dir_str, rebind_from_registry, reroute_next_profile, resolve_agents_dyn,
-    resolve_mail_target, resolve_mail_target_registry, resolve_role_flag, run_log, stage_prompt,
+    project_dir_str, reroute_next_profile, resolve_agents_dyn, resolve_mail_target,
+    resolve_mail_target_registry, resolve_role_flag, run_log, stage_prompt,
     stage_prompt_for_project, start_agent_with_retry_dyn_profile, stderr_is_only_warnings,
     swarm_label, terminal_mail_name, utf8_path,
 };
@@ -281,317 +278,28 @@ pub(crate) fn cmd_internal_poll(cfg: &Config, project: &str, to: &str) -> Result
 /// Bundled to keep the leaf's signature under clippy's argument cap; the
 /// core `cfg`/`project`/`name`/`text` params stay positional.
 pub(crate) struct SendOptions<'a> {
-    pub(crate) confirm_ms: Option<u64>,
     pub(crate) invocation: Option<&'a str>,
     pub(crate) iteration: Option<u64>,
-    pub(crate) profile: Option<&'a str>,
 }
 
-/// bd-eign.10: build the skill-load prefix for a profiled agent's FIRST
-/// dispatch — a single line listing the profile's skills via the skill://
-/// scheme (the harness resolves them). `None` when the agent already got it,
-/// has no profile, or the profile lists no skills.
-pub(crate) fn skill_injection_prefix(
-    entry: &state::SpawnEntry,
-    skills: &[String],
-) -> Option<String> {
-    if entry.profile.is_none() || entry.skills_injected || skills.is_empty() {
-        return None;
-    }
-    let paths = skills
-        .iter()
-        .map(|s| format!("skill://{s}"))
-        .collect::<Vec<_>>()
-        .join(" ");
-    Some(format!("Read {paths} before starting.\n\n"))
-}
-
-/// bd-83as/bd-mcax: first-dispatch predicate for the readiness gate —
-/// true while the spawn registry shows skills not yet injected, i.e. this
-/// pane booted fresh under the current spawn. Landed history is NOT
-/// consulted: terminal names are stable across respawns, so a landed record
-/// would silence the gate forever after the first send. Later dispatches
-/// (injected lane) skip the gate entirely.
-pub(crate) fn is_first_dispatch(skills_injected: bool) -> bool {
-    !skills_injected
-}
-
-/// bd-mcax: gate decision — a first dispatch gates when the agent row is
-/// missing (fresh pane still binding) or still booting. Anything else
-/// proceeds straight to the normal send path.
-pub(crate) fn should_gate_first_dispatch(first: bool, agent: Option<&AgentInfo>) -> bool {
-    first && agent.is_none_or(crate::hc::agent_still_booting)
-}
-
-/// bd-83as: have this agent's skills been injected yet (spawn registry)?
-/// Absent registry or entry reads as not-injected (fail toward gating —
-/// the gate is a no-op wait on already-booted panes).
-pub(crate) fn skills_injected_for(project: &str, name: &str) -> bool {
-    state::load_spawn_registry(project)
-        .iter()
-        .filter(|e| e.name == name)
-        .max_by_key(|e| e.incarnation)
-        .is_some_and(|e| e.skills_injected)
-}
-
-/// bd-83as: bounded readiness wait over an injected lister (scriptable —
-/// unit tests feed scripted boot sequences, production passes the live
-/// backend list). Returns the fresh row once the pane stops booting; past
-/// the deadline it fails typed, never hangs, never a bare ok:false downstream.
-pub(crate) fn await_agent_ready<F>(
-    mut list_agents: F,
-    name: &str,
-    ws_id: &str,
-    deadline: Duration,
-) -> anyhow::Result<AgentInfo>
-where
-    F: FnMut() -> anyhow::Result<Vec<AgentInfo>>,
-{
-    const GATE_BOUND: Duration = Duration::from_secs(10);
-    let bound = deadline.min(GATE_BOUND).max(Duration::from_millis(1));
-    let start = std::time::Instant::now();
-    loop {
-        let agents = list_agents()?;
-        if let Some(a) = agents
-            .iter()
-            .find(|a| a.workspace_id == ws_id && a.name.as_deref() == Some(name))
-            && !crate::hc::agent_still_booting(a)
-        {
-            return Ok(a.clone());
-        }
-        if start.elapsed() >= bound {
-            anyhow::bail!(
-                "agent {name} still booting or missing after {}s — first dispatch held at the readiness gate (bd-83as/bd-mcax)",
-                bound.as_secs()
-            );
-        }
-        std::thread::sleep(Duration::from_millis(200));
-    }
-}
-
-/// internal leaf: send one prompt to a named agent.
-///
-/// **ADR-0002 note:** this leaf is NOT yet migrated to the trait factory. The
-/// confirm-path uses `Client::agent_prompt_coded` (typed `PlaneError` code →
-/// `classify_send_result` landing semantics), which the trait surface doesn't
-/// expose (the trait's `agent_prompt` returns a minimal JSON, losing the coded
-/// error). Migrating requires either a trait-level coded-prompt method or a
-/// different landing-detection mechanism — a design question, deferred to a
-/// follow-up bead. The `__poll` and `__mail-blocked` leaves ARE migrated
-/// (they map cleanly onto trait methods).
-///
-/// Without `--confirm`: fire-and-forget (`wait: None`) — byte-identical to
-/// the legacy path. With `--confirm [TIMEOUT_MS]`: wait for the prompt to
-/// LAND (agent reaches working|blocked), classify the hc error code, and
-/// emit `{"ok": true, "name", "landed", "status", "reason"}`. Exit 1 only
-/// for hard errors (agent not found); landing failures exit 0 with flags.
+/// internal leaf: send one prompt to a named agent as inbox mail. toron
+/// serve decides the wake (ADR-0049); this prints the send outcome JSON.
 pub(crate) fn cmd_internal_send(
-    cfg: &Config,
     project: &str,
     name: &str,
     text: &str,
     opts: SendOptions<'_>,
 ) -> Result<()> {
     let SendOptions {
-        confirm_ms,
         invocation,
         iteration,
-        profile,
     } = opts;
-    if comms_send::enabled(cfg) {
-        let task_id = match invocation.filter(|i| !i.is_empty()) {
-            Some(inv) => comms_send::loop_task_id(inv, iteration.unwrap_or(0), name, text),
-            None => mint_task_id(),
-        };
-        let out = comms_send::loop_send(cfg, project, name, text, &task_id)?;
-        println!("{out}");
-        return Ok(());
-    }
-    let profile_name = profile.filter(|p| !p.is_empty());
-    let profile_obj = match profile_name {
-        Some(p) => {
-            let catalog = profile::ProfileCatalog::load()?;
-            if let Some(pr) = catalog.get(p) {
-                Some((
-                    p.to_string(),
-                    pr.harness.clone(),
-                    pr.model.clone(),
-                    pr.behavior.clone(),
-                    pr.skills.clone(),
-                ))
-            } else {
-                eprintln!(
-                    "flywheel: __send --profile {p} unknown (flywheel profile list) — sending raw"
-                );
-                None
-            }
-        }
-        None => None,
+    let task_id = match invocation.filter(|i| !i.is_empty()) {
+        Some(inv) => comms_send::loop_task_id(inv, iteration.unwrap_or(0), name, text),
+        None => mint_task_id(),
     };
-    let started = std::time::Instant::now();
-
-    if let Some(inv) = invocation.filter(|i| !i.is_empty()) {
-        let hash = state::fnv1a64(text);
-        let records = state::load_last_sent(project);
-        let record = state::find_last_sent(&records, name, hash);
-        if !durable::should_resend(record, inv) {
-            print_json(&json!({
-                "ok": true, "name": name, "landed": true,
-                "status": serde_json::Value::Null, "reason": "landed", "deduped": true,
-            }));
-            return Ok(());
-        }
-    }
-
-    let key = project_dir_str(cfg, project)?;
-    let mut send_base = text.to_string();
-    if let Some((_, _, _, _, skills)) = &profile_obj
-        && !skills.is_empty()
-    {
-        let mut entries = state::load_spawn_registry(&key);
-        let injected = entries
-            .iter_mut()
-            .find(|e| e.name == name)
-            .map(|entry| {
-                if let Some(prefix) = skill_injection_prefix(entry, skills) {
-                    send_base = format!("{prefix}{send_base}");
-                    entry.skills_injected = true;
-                    true
-                } else {
-                    false
-                }
-            })
-            .unwrap_or(false);
-        if injected && let Err(e) = state::save_spawn_registry(project, &entries) {
-            eprintln!("flywheel: cannot persist skills_injected for {name}: {e:#}");
-        }
-    }
-    let mut send_text = match &profile_obj {
-        Some((_, _, _, behavior, _)) => headless::conditioned_prompt(behavior, &send_base),
-        None => send_base.clone(),
-    };
-
-    if text.starts_with("GOAL ") && send_text.len() > durable::DISPATCH_PROMPT_CAP {
-        let bead = durable::bead_id_from_prompt(text).map(str::to_string);
-        let rebuilt = bead.as_deref().map(|id| {
-            let prefix = send_base.strip_suffix(text).unwrap_or_default();
-            let pointer = durable::pointer_brief(id, project, text.starts_with("GOAL Resume "));
-            let base = format!("{prefix}{pointer}");
-            match &profile_obj {
-                Some((_, _, _, behavior, _)) => headless::conditioned_prompt(behavior, &base),
-                None => base,
-            }
-        });
-        match rebuilt {
-            Some(degraded) if degraded.len() <= durable::DISPATCH_PROMPT_CAP => {
-                eprintln!(
-                    "flywheel: WARN dispatched prompt for bead {} is {} bytes — over the {} byte cap; degraded to the pointer brief ({} bytes)",
-                    bead.as_deref().unwrap_or("<unknown>"),
-                    send_text.len(),
-                    durable::DISPATCH_PROMPT_CAP,
-                    degraded.len(),
-                );
-                send_text = degraded;
-            }
-            _ => bail!(
-                "flywheel: dispatched prompt for bead {} is {} bytes — over the {} byte cap even as the pointer brief (loop bug; NOT sent, never truncated)",
-                bead.as_deref().unwrap_or("<unknown>"),
-                send_text.len(),
-                durable::DISPATCH_PROMPT_CAP,
-            ),
-        }
-    }
-
-    let backend = backend::multiplexer_backend(cfg)?;
-    let ws_id = find_workspace_dyn(&*backend, project)?;
-    let mut agent = backend
-        .agent_list()?
-        .into_iter()
-        .find(|a| a.workspace_id == ws_id && a.name.as_deref() == Some(name));
-    if agent.is_none() && rebind_from_registry(&*backend, project, name, &ws_id)? {
-        agent = backend
-            .agent_list()?
-            .into_iter()
-            .find(|a| a.workspace_id == ws_id && a.name.as_deref() == Some(name));
-    }
-    let first = is_first_dispatch(skills_injected_for(project, name));
-    let agent = if should_gate_first_dispatch(first, agent.as_ref()) {
-        await_agent_ready(
-            || backend.agent_list().map_err(anyhow::Error::from),
-            name,
-            &ws_id,
-            Duration::from_secs(10),
-        )?
-    } else {
-        agent.ok_or_else(|| anyhow!("agent {name} not found in {project}"))?
-    };
-    let target = agent_target(&agent).to_string();
-
-    let record = |landed: bool, ambiguous: bool| {
-        let rec = state::SentRecord {
-            name: name.to_string(),
-            text_hash: state::fnv1a64(text),
-            invocation: invocation.unwrap_or_default().to_string(),
-            iteration: iteration.unwrap_or(0),
-            landed,
-            ambiguous,
-        };
-        if let Err(e) = state::record_sent(project, rec) {
-            eprintln!("flywheel: cannot record sent prompt: {e:#}");
-        }
-    };
-
-    let Some(timeout_ms) = confirm_ms else {
-        // bd-0uzrq.3: the operator types in these same panes; never write over
-        // their half-typed line. A deferral is returned, never retried.
-        crate::pane_read::defer_if_operator_typing(
-            &crate::pane_read::PlaneReader(&*backend),
-            &crate::pane_read::harness_of(project, &target),
-            &target,
-            project,
-        )
-        .map_err(anyhow::Error::msg)?;
-        match backend.prompt(&target, &send_text, None) {
-            Ok(_) => {}
-            Err(e) if is_agent_not_ready(&e.code) => {
-                if let Some(pane) = not_ready_retry_target(&target, &agent, false) {
-                    eprintln!("flywheel: {name} agent_not_ready — retrying via pane id {pane}");
-                    backend.prompt(&pane, &send_text, None)?;
-                } else {
-                    return Err(e.into());
-                }
-            }
-            Err(e) => return Err(e.into()),
-        }
-        record(true, false);
-        if let Some((pname, _, _, _, _)) = &profile_obj {
-            log_engine_dispatch(project, pname, text, &send_text, started, true);
-        }
-        print_json(&json!({ "ok": true, "name": name }));
-        return Ok(());
-    };
-
-    let wait = WaitOptions {
-        timeout_ms: Some(timeout_ms),
-        until: vec![AgentStatus::Working, AgentStatus::Blocked],
-    };
-    let landing = backend.prompt_coded(&target, &send_text, Some(&wait))?;
-    let landing = if landing.code.as_deref() == Some("agent_not_ready")
-        && let Some(pane) = not_ready_retry_target(&target, &agent, false)
-    {
-        eprintln!("flywheel: {name} agent_not_ready — retrying via pane id {pane}");
-        backend.prompt_coded(&pane, &send_text, Some(&wait))?
-    } else {
-        landing
-    };
-    let verdict = classify_send_result(landing.code.as_deref(), landing.status);
-    let body = confirm_send_json(name, verdict.clone());
-    let landed = matches!(verdict, SendVerdict::Landed(_));
-    record(landed, matches!(verdict, SendVerdict::TimedOut));
-    if let Some((pname, _, _, _, _)) = &profile_obj {
-        log_engine_dispatch(project, pname, text, &send_text, started, landed);
-    }
-    print_json(&body);
+    let out = comms_send::loop_send(project, name, text, &task_id)?;
+    println!("{out}");
     Ok(())
 }
 
@@ -612,86 +320,6 @@ pub(crate) fn format_send_failure(
         stdout.len(),
         stderr.len(),
     )
-}
-
-/// The confirmed-send leaf JSON for ONE classified landing. Honesty contract
-/// (bd-adr0006-cosmetic-sweep-q0g0): a timeout is AMBIGUOUS — the prompt may
-/// have started — so it emits `landed: null` + `ambiguous: true`, never a
-/// definitive false that green completions would carry as a miss. Stalled and
-/// coded errors ARE definitive non-landings and keep `landed: false`.
-pub(crate) fn confirm_send_json(name: &str, verdict: SendVerdict) -> Value {
-    match verdict {
-        SendVerdict::Landed(st) => json!({
-            "ok": true, "name": name, "landed": true,
-            "status": st.map(|s| s.as_str().to_string()),
-            "reason": "landed",
-        }),
-        SendVerdict::Stalled => json!({
-            "ok": true, "name": name, "landed": false,
-            "status": Value::Null, "reason": "stalled",
-        }),
-        SendVerdict::TimedOut => json!({
-            "ok": true, "name": name, "landed": Value::Null,
-            "ambiguous": true, "status": Value::Null, "reason": "timeout",
-        }),
-        SendVerdict::Coded(code) => json!({
-            "ok": true, "name": name, "landed": false,
-            "status": Value::Null, "reason": format!("error:{code}"),
-        }),
-    }
-}
-
-/// bd-gsvn.1: write the runs/ entry for a profile-conditioned loop/pane
-/// dispatch (mode: pane — the engine's pane-runner logging gain). The
-/// entry's `prompt_hash` covers the CONDITIONED text (what the agent
-/// actually received); `model`/`harness` come from the profile.
-fn log_engine_dispatch(
-    project: &str,
-    profile_name: &str,
-    raw_text: &str,
-    sent_text: &str,
-    started: std::time::Instant,
-    landed: bool,
-) {
-    use sha1::Digest;
-    let _ = project;
-    let mut hasher = sha1::Sha1::new();
-    sha1::Digest::update(&mut hasher, sent_text.as_bytes());
-    let prompt_hash = hex::encode(sha1::Digest::finalize(hasher));
-    let (harness, model) = profile::ProfileCatalog::load()
-        .ok()
-        .and_then(|cat| cat.get(profile_name).cloned())
-        .map(|p| (p.harness, p.model))
-        .unwrap_or_default();
-    let entry = run_log::RunLogEntry {
-        run_id: run_log::new_run_id(),
-        ts: state::now_iso(),
-        workflow: String::new(),
-        stage: None,
-        cron: None,
-        profile: profile_name.to_string(),
-        harness,
-        model,
-        mode: "pane".into(),
-        prompt_hash,
-        response: String::new(),
-        status: if landed {
-            "success".into()
-        } else {
-            "fail".into()
-        },
-        tokens_in: 0,
-        tokens_out: 0,
-        duration_ms: started.elapsed().as_millis() as u64,
-        exit_code: i32::from(!landed),
-        error: None,
-        phase: None,
-        phase_degraded: false,
-    };
-    if let Err(e) = run_log::write_run(&entry) {
-        eprintln!("flywheel: cannot write run log for @{profile_name}: {e:#}");
-    }
-    let _ = raw_text;
 }
 
 /// internal leaf: ready beads as [{id, title}] via `br ready --json`.
@@ -966,26 +594,6 @@ pub(crate) fn cmd_internal_kind(cfg: &Config, project: &str, name: &str) -> Resu
         .find(|a| a.workspace_id == ws_id && a.name.as_deref() == Some(name))
         .ok_or_else(|| anyhow!("agent {name} not found in {project}"))?;
     println!("{}", agent.agent.as_deref().unwrap_or("unknown"));
-    Ok(())
-}
-
-/// internal leaf: the profile name an agent serves, from the spawn registry
-/// (bd-gsvn.1). Empty line when the agent has no profile (plain swarm
-/// spawns — byte-identical pre-migration behavior). Registry read only —
-/// never consults hc.
-pub(crate) fn cmd_internal_profile(cfg: &Config, project: &str, name: &str) -> Result<()> {
-    let dir = project_dir(cfg, project);
-    let key = match dir.to_str() {
-        Some(k) => k.to_string(),
-        None => return Ok(()),
-    };
-    let registry = state::load_spawn_registry(&key);
-    let profile = registry
-        .iter()
-        .find(|e| e.name == name)
-        .and_then(|e| e.profile.clone())
-        .unwrap_or_default();
-    println!("{profile}");
     Ok(())
 }
 
@@ -3132,7 +2740,6 @@ pub(crate) fn cmd_internal_remind_reply(
     let exe = crate::self_exe()?.canonicalize()?;
     let mut cmd = std::process::Command::new(exe);
     cmd.arg("__send").arg(project).arg(name).arg(&reminder);
-    cmd.arg("--confirm");
     if let Some(inv) = invocation {
         cmd.arg("--invocation").arg(inv);
         if let Some(it) = iteration {
@@ -5093,7 +4700,7 @@ fn load_closed_bead_ids(cfg: &Config, project: &str) -> Result<std::collections:
 #[cfg(test)]
 mod wait_output_tests {
     use super::*;
-    use crate::hc::{AgentInfo, PaneWaitResult};
+    use crate::hc::{AgentInfo, AgentStatus, PaneWaitResult};
 
     fn agent(name: Option<&str>, pane: &str) -> AgentInfo {
         AgentInfo {

@@ -216,7 +216,7 @@ use cmd::{
         cmd_internal_inprogress, cmd_internal_kind, cmd_internal_loop_run_verify,
         cmd_internal_mail_blocked, cmd_internal_mail_digest, cmd_internal_mail_done,
         cmd_internal_mail_not_ready, cmd_internal_pin_stamp, cmd_internal_poll,
-        cmd_internal_poll_events, cmd_internal_profile, cmd_internal_read, cmd_internal_ready,
+        cmd_internal_poll_events, cmd_internal_read, cmd_internal_ready,
         cmd_internal_reclaim_stranded, cmd_internal_release_bead_locks, cmd_internal_remind_reply,
         cmd_internal_renew_leases, cmd_internal_reopen_bead, cmd_internal_reservation_board,
         cmd_internal_respawn, cmd_internal_run_headless, cmd_internal_send,
@@ -240,10 +240,7 @@ use cmd::{
 };
 #[cfg(test)]
 use cmd::{
-    internal::{
-        bead_id_from_reason, delegation_deny, parse_leaf_output, skills_injected_for,
-        subagent_guard_decision,
-    },
+    internal::{bead_id_from_reason, delegation_deny, parse_leaf_output, subagent_guard_decision},
     mail::{mail_project, newest_urgent, wake_identity_pin, wake_urgent},
     send::{
         StallProbe, StallStep, classify_stall_probe, is_agent_not_ready, launch_pending_error,
@@ -1305,8 +1302,7 @@ enum Commands {
         unsafe_plane: bool,
         /// ADR-0041 / build-plan §5: deliver as one `task@1` envelope in each
         /// recipient's comms inbox (`--to` takes npubs, pins or pin@project);
-        /// the pane gets ONLY the constant wake line. The inbox is on unless
-        /// `TORON_COMMS_INBOX=0|false|off` or `[comms] inbox_log = false`.
+        /// toron serve decides the wake (ADR-0049).
         #[arg(long = "via-inbox")]
         via_inbox: bool,
         /// Sender pin or npub for --via-inbox (default: FLYWHEEL_MAIL_AS,
@@ -1335,7 +1331,7 @@ enum Commands {
         #[command(subcommand)]
         cmd: CaptainCmd,
     },
-    /// Supervisor facts and steers (Phase 4a; `TORON_COMMS_INBOX` on):
+    /// Supervisor facts and steers (Phase 4a):
     /// crews report `progress|done|exit|proved|usage`, the operator steers
     /// `redirect|pause|resume|cancel`, `view` prints the CrewView
     /// (`goal_proved` is the read-only subscriber), `halt` cancels one context.
@@ -2057,16 +2053,12 @@ enum Commands {
         #[arg(long)]
         after_seq: Option<u64>,
     },
-    /// internal: send one prompt (durable workflow leaf)
+    /// internal: send one prompt as inbox mail (durable workflow leaf)
     #[command(name = "__send", hide = true)]
     __Send {
         project: String,
         name: String,
         text: String,
-        /// Wait for the prompt to land (agent reaches working|blocked).
-        /// Optional timeout in ms (default 45_000 when given without a value).
-        #[arg(long, num_args = 0..=1, default_missing_value = "45000")]
-        confirm: Option<u64>,
         /// invocation id of the loop that delegated this prompt (last-sent
         /// registry bookkeeping)
         #[arg(long)]
@@ -2074,10 +2066,6 @@ enum Commands {
         /// loop iteration at send time (last-sent registry bookkeeping)
         #[arg(long)]
         iteration: Option<u64>,
-        /// profile name whose behavior preamble conditions the prompt
-        /// (Spec C, bd-gsvn.1). Empty = raw text (plain swarm sends).
-        #[arg(long)]
-        profile: Option<String>,
     },
     /// internal: block until a pane's output matches a pattern
     #[command(name = "__wait-output", hide = true)]
@@ -2092,13 +2080,6 @@ enum Commands {
         /// max wait in ms (default: server-side default)
         #[arg(long)]
         timeout_ms: Option<u64>,
-    },
-    /// internal: newest last-sent record for (agent, prompt-hash)
-    #[command(name = "__last-sent", hide = true)]
-    __LastSent {
-        project: String,
-        name: String,
-        hash: u64,
     },
     /// internal: notify a blocked agent via agent-mail (durable workflow leaf)
     #[command(name = "__mail-blocked", hide = true)]
@@ -2465,10 +2446,6 @@ enum Commands {
     /// internal: agent kind as text (durable workflow leaf)
     #[command(name = "__kind", hide = true)]
     __Kind { project: String, name: String },
-    /// internal: profile name for an agent from the spawn registry
-    /// (durable workflow leaf, bd-gsvn.1 — empty when none)
-    #[command(name = "__profile", hide = true)]
-    __Profile { project: String, name: String },
     /// internal: recent agent output as text (durable workflow leaf)
     #[command(name = "__read", hide = true)]
     __Read { project: String, name: String },
@@ -2528,14 +2505,6 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
-}
-fn cmd_internal_last_sent(_cfg: &Config, project: &str, name: &str, hash: u64) -> Result<()> {
-    let record = state::load_last_sent(project)
-        .into_iter()
-        .rev()
-        .find(|r| r.name == name && r.text_hash == hash);
-    print_json(&json!({ "record": record }));
-    Ok(())
 }
 
 #[derive(Args, Default, Clone, Debug)]
@@ -4025,8 +3994,6 @@ fn main() {
                 work,
                 no_wave_gates,
                 wave_label,
-                no_confirm,
-                confirm_timeout_ms,
                 engine,
                 force,
                 resume,
@@ -4062,8 +4029,6 @@ fn main() {
                             wave_label.as_deref(),
                             on_blocked,
                             to,
-                            *no_confirm,
-                            *confirm_timeout_ms,
                             *engine,
                             *force,
                             *resume,
@@ -4498,20 +4463,15 @@ fn main() {
             project,
             name,
             text,
-            confirm,
             invocation,
             iteration,
-            profile,
         }) => cmd_internal_send(
-            &cfg,
             project,
             name,
             text,
             SendOptions {
-                confirm_ms: *confirm,
                 invocation: invocation.as_deref(),
                 iteration: *iteration,
-                profile: profile.as_deref(),
             },
         ),
         Some(Commands::__MailBlocked {
@@ -4827,17 +4787,11 @@ fn main() {
             crate::cmd::wave_gate::cmd(&cfg, project, label)
         }
         Some(Commands::__Ready { project }) => cmd_internal_ready(&cfg, project),
-        Some(Commands::__LastSent {
-            project,
-            name,
-            hash,
-        }) => cmd_internal_last_sent(&cfg, project, name, *hash),
         Some(Commands::__Inprogress { project }) => cmd_internal_inprogress(&cfg, project),
         Some(Commands::__ReclaimStranded { project, live }) => {
             cmd_internal_reclaim_stranded(&cfg, project, live)
         }
         Some(Commands::__Kind { project, name }) => cmd_internal_kind(&cfg, project, name),
-        Some(Commands::__Profile { project, name }) => cmd_internal_profile(&cfg, project, name),
         Some(Commands::__Read { project, name }) => cmd_internal_read(&cfg, project, name),
         Some(Commands::__Respawn {
             project,
@@ -7657,63 +7611,13 @@ fn needs_in_arg_prime(_kind: &str) -> bool {
     false
 }
 
-/// Prime the agent.prompt gate via `pane.send_text` + Enter (H2): replaces
-/// the char-by-char send-keys hack (send-keys rejects multi-char text:
-/// `invalid_key`) and the MESSAGES-arg boot prime. Best-effort — a failed
-/// prime warns but never fails the spawn.
-///
-/// bd-umb3: retried — a transiently-busy pane (mid-boot, integration not yet
-/// reporting) must not silently stay unpromptable. Up to 3 attempts with a
-/// short settle between; on final failure the warning carries the manual
-/// socket one-liner so an operator can prime the pane by hand instead of
-/// discovering `agent_not_ready` on the first send.
-fn prime_via_send_text(c: &mut Client, pane_id: &str) {
-    prime_line_via_send_text(c, pane_id, &boot_prime_line());
-}
-
-/// Phase 3: is the inbox comms path on? Default on. `TORON_COMMS_INBOX=0`
-/// or `[comms] inbox_log = false` opts out. Spawn-time and doorbell wiring
-/// branch on it.
-fn comms_inbox_on() -> bool {
-    match Config::load() {
-        Ok(c) => comms_send::enabled(&c),
-        Err(_) => toron_core::inbox::try_enabled_with(None).unwrap_or(true),
-    }
-}
-
 /// The spawn-time prime for pane `pane_id` running hc kind `kind`. Flag on:
 /// the per-harness `PaneWrite::LaunchBootstrap` constant through the sink
 /// (pull contract: run `toron next`; no payload). Flag off: the legacy
 /// READY check, byte for byte as before.
 fn prime_bootstrap(c: &mut Client, pane_id: &str, kind: &str) {
-    prime_bootstrap_with(c, pane_id, kind, comms_inbox_on());
-}
-
-/// What the spawn-time prime does; pure so both arms are testable.
-#[derive(Debug, PartialEq, Eq)]
-enum PrimeChoice {
-    /// Flag on: `PaneWrite::LaunchBootstrap { harness }` through the sink.
-    Bootstrap(pane_write::Harness),
-    /// Flag off: the legacy READY check.
-    LegacyReady,
-}
-
-fn prime_choice(inbox: bool, kind: &str) -> PrimeChoice {
-    if inbox {
-        PrimeChoice::Bootstrap(pane_write::Harness::from_kind(kind))
-    } else {
-        PrimeChoice::LegacyReady
-    }
-}
-
-fn prime_bootstrap_with(c: &mut Client, pane_id: &str, kind: &str, inbox: bool) {
-    match prime_choice(inbox, kind) {
-        PrimeChoice::Bootstrap(h) => {
-            pane_write::launch_bootstrap_into(c, pane_id, h);
-            note_launch_hook(kind);
-        }
-        PrimeChoice::LegacyReady => prime_via_send_text(c, pane_id),
-    }
+    pane_write::launch_bootstrap_into(c, pane_id, pane_write::Harness::from_kind(kind));
+    note_launch_hook(kind);
 }
 
 /// Capable harness, comms flag already on (this only runs from the
@@ -10657,7 +10561,7 @@ pub(crate) fn bind_pane_mail_identity(
                             "flywheel: pane mail-identity stamp failed for {name} on {pane_id}: {e}"
                         );
                     }
-                    if comms_inbox_on() && !npub.is_empty() {
+                    if !npub.is_empty() {
                         record_spawn_comms_facts(project, pin, &npub);
                     }
                 }
@@ -17288,45 +17192,6 @@ mod wake_identity_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// bd-9w95: `incarnation` counts relaunches of ONE pane, so two fresh panes
-    /// serving the same name BOTH sit at 0 — the tie is the common case, and the
-    /// old comment claimed "highest generation wins" as if it were not. Among
-    /// equal incarnations the answer is the later registry row, because
-    /// `max_by_key` returns the last maximum and the registry is append-ordered.
-    /// This test states that rule instead of leaving it incidental; the hazard it
-    /// does NOT settle (folded legacy rows sort last) is in the learnings note.
-    #[test]
-    fn skills_injected_reads_the_later_registry_row_when_incarnations_tie() {
-        let _home = crate::config::test_state_home();
-        let project = "/tmp/fw-skills-tie-proj";
-        let name = "flywheel-toron-oc";
-        let injected = |pane: &str| {
-            let mut e = state::SpawnEntry::legacy(pane, name);
-            e.incarnation = 0;
-            e.skills_injected = true;
-            e
-        };
-        let pending = |pane: &str| {
-            let mut e = state::SpawnEntry::legacy(pane, name);
-            e.incarnation = 0;
-            e.skills_injected = false;
-            e
-        };
-        state::save_spawn_registry(project, &[injected("w1:p1"), pending("w2:p2")])
-            .expect("save registry");
-        assert!(
-            !skills_injected_for(project, name),
-            "the later row wins the shared incarnation, so the skill prefix is still owed"
-        );
-        state::save_spawn_registry(project, &[pending("w2:p2"), injected("w1:p1")])
-            .expect("save registry");
-        assert!(
-            skills_injected_for(project, name),
-            "and the rule is the registry's order, not the pane id: reversing the \
-             rows reverses the answer"
-        );
-    }
-
     /// S18: a rex block bound by arrive must be RENAMED to the pin (its
     /// plane name is the block label); skipping the rename leaves the
     /// pane named `shell` even though the registry binding is correct.
@@ -18591,8 +18456,6 @@ fn cmd_loop(
     wave_label: Option<&str>,
     on_blocked: &str,
     to: &str,
-    no_confirm: bool,
-    confirm_timeout_ms: Option<u64>,
     engine: bool,
     force: bool,
     resume: bool,
@@ -18653,8 +18516,6 @@ fn cmd_loop(
             work,
             no_wave_gates,
             wave_label: wave_label.map(String::from),
-            confirm_sends: !no_confirm,
-            confirm_timeout_ms,
             invocation: String::new(),
             unknown_diagnose_threshold: cfg.unknown_diagnose_threshold(),
             respawn_budget: cfg.respawn_budget(),
@@ -19076,16 +18937,8 @@ fn cmd_loop(
                     // the registry under the bare project spelling, never the
                     // absolute dir (which hashes to `<base>-<hash>` and splits
                     // the fleet from writers using the bare key).
-                    let agent_profile = state::load_spawn_registry(project)
-                        .into_iter()
-                        .find(|e| e.name == *name)
-                        .and_then(|e| e.profile)
-                        .unwrap_or_default();
                     let mut cmd = std::process::Command::new(std::env::current_exe()?);
                     cmd.arg("__send").arg(project).arg(name).arg(text);
-                    if !agent_profile.is_empty() {
-                        cmd.arg("--profile").arg(&agent_profile);
-                    }
                     let out = cmd
                         .output()
                         .map_err(|e| anyhow::anyhow!("__send for {name} failed: {e:#}"))?;
@@ -23639,8 +23492,7 @@ mod bd_bvwf1_orphan_workspaces {
 }
 
 /// bd-98gd acceptance: `flywheel send` conditions profiled targets (Spec C
-/// everywhere — the captain-facing CLI resolves the spawn registry like the
-/// loop's `__profile` leaf), sends raw to unprofiled ones, and `--raw`
+/// everywhere — the captain-facing CLI resolves the spawn registry), sends raw to unprofiled ones, and `--raw`
 /// bypasses conditioning. The VERIFY gate for the bead:
 /// `cargo test -p flywheel send_conditioning`.
 /// bd-register-portability-3c2b: the register-name decision. `None` explicit

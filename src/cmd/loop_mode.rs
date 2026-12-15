@@ -73,13 +73,6 @@ pub(crate) enum LoopCmd {
         /// schema-18 ships the typed `wave` field.
         #[arg(long)]
         wave_label: Option<String>,
-        /// send prompts without landing confirmation (escape hatch; confirm
-        /// is the default). Only affects the durable workflow.
-        #[arg(long)]
-        no_confirm: bool,
-        /// confirm timeout in ms for `__send --confirm` (default: leaf default 45s)
-        #[arg(long)]
-        confirm_timeout_ms: Option<u64>,
         /// run the loop as a WorkflowEngine durable function (bd-e0xk
         /// coexistence path): dispatches run as `loop-dispatch` engine
         /// workflows instead of the imperative body's send leaf

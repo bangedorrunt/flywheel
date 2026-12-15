@@ -461,23 +461,6 @@ impl PromptSink for MockSink {
         "mock"
     }
 }
-/// The comms flag as the daemon can see it. Unset is on, matching
-/// `toron_core::inbox::resolve_enabled` with no config key. The daemon has
-/// no flywheel config file, so `TORON_COMMS_INBOX=0` is how a unit opts out.
-pub fn comms_inbox_env() -> bool {
-    comms_flag_word(std::env::var("TORON_COMMS_INBOX").ok().as_deref())
-}
-
-/// Pure: the flag words. Unset and empty are on. `0|false|off` and any
-/// other set value are off.
-pub fn comms_flag_word(v: Option<&str>) -> bool {
-    match v {
-        None | Some("") => true,
-        Some("1" | "true" | "on") => true,
-        Some(_) => false,
-    }
-}
-
 /// Sink for hosts that run under the comms flag (bd-doorbell-daemon-sink-
 /// wake-only-yfqz). Under the flag the only thing that may write a pane is
 /// the flywheel inbox host (the constant wake line for the real log
@@ -791,18 +774,6 @@ mod tests {
         }
         assert_eq!(s.dropped(), 3);
         assert_eq!(s.name(), "comms-inbox-no-text");
-    }
-
-    #[test]
-    fn the_comms_flag_words_match_toron() {
-        for on in ["1", "true", "on"] {
-            assert!(comms_flag_word(Some(on)), "{on}");
-        }
-        for off in ["0", "false", "yes", "off"] {
-            assert!(!comms_flag_word(Some(off)), "{off}");
-        }
-        assert!(comms_flag_word(None));
-        assert!(comms_flag_word(Some("")));
     }
 
     use super::*;

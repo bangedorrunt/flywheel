@@ -360,10 +360,6 @@ pub struct Config {
     /// ADR-0011 D2: operator-owned pane cap. Repo `.flywheel/` must not raise it.
     #[serde(default)]
     pub crew: Option<CrewBudgetConfig>,
-    /// `[comms]` (ADR-0041, build-plan §5): absent means the inbox is on.
-    /// `inbox_log = false` opts out. A set `TORON_COMMS_INBOX` wins.
-    #[serde(default)]
-    pub comms: Option<CommsSection>,
     /// `[timer]`: one-shot watches. Absent means on. `enabled = false` opts out.
     #[serde(default)]
     pub timer: Option<TimerSection>,
@@ -375,12 +371,6 @@ pub struct Config {
     /// idle this long, keeping its pin and reservations. Absent means never.
     #[serde(default)]
     pub swarm: Option<SwarmSection>,
-}
-
-/// `[comms]`. Absent `inbox_log` means on. `false` opts out.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct CommsSection {
-    pub inbox_log: Option<bool>,
 }
 
 /// `[timer] enabled`. Absent means on. `false` opts out.

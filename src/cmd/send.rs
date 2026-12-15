@@ -10,10 +10,7 @@ use serde_json::{Value, json};
 use toron_plane::backend::{BackendError, error::BackendErrorCode};
 
 use crate::cmd::doorbell::doorbell_note_observed_wake;
-use crate::cmd::internal::skill_injection_prefix;
 use crate::config::Config;
-#[cfg(test)]
-use crate::hc::SendVerdict;
 use crate::hc::{AgentInfo, AgentStatus, Client, WaitOptions};
 use crate::output::{dim, print_json, status_paint};
 use crate::{
@@ -36,9 +33,6 @@ pub(crate) fn cmd_send_via_inbox(
     from: Option<&str>,
     legacy_flags: (bool, bool, bool, bool, bool, bool, Option<u64>),
 ) -> Result<()> {
-    if !comms_send::enabled(cfg) {
-        return Err(comms_send::SendError::Disabled.into());
-    }
     let (wait, respawn, raw, ff, plane, unsafe_plane, timeout) = legacy_flags;
     if wait || respawn || raw || ff || plane || unsafe_plane || timeout.is_some() {
         bail!(
@@ -79,16 +73,13 @@ pub(crate) fn cmd_send_via_inbox(
         }
     }
     let task = comms_send::task_from_text(&text, bead.as_deref(), scope);
-    let rows = comms_send::send(
-        cfg,
-        comms_send::Request {
-            project,
-            from,
-            to,
-            task_id: &task_id,
-            task,
-        },
-    )?;
+    let rows = comms_send::send(comms_send::Request {
+        project,
+        from,
+        to,
+        task_id: &task_id,
+        task,
+    })?;
     crate::log(
         project,
         state::EventKind::Send,
@@ -1405,6 +1396,25 @@ pub(crate) fn bare_short_group_matches(
     }
 }
 
+/// bd-eign.10: build the skill-load prefix for a profiled agent's FIRST
+/// dispatch — a single line listing the profile's skills via the skill://
+/// scheme (the harness resolves them). `None` when the agent already got it,
+/// has no profile, or the profile lists no skills.
+pub(crate) fn skill_injection_prefix(
+    entry: &state::SpawnEntry,
+    skills: &[String],
+) -> Option<String> {
+    if entry.profile.is_none() || entry.skills_injected || skills.is_empty() {
+        return None;
+    }
+    let paths = skills
+        .iter()
+        .map(|s| format!("skill://{s}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    Some(format!("Read {paths} before starting.\n\n"))
+}
+
 /// bd-98gd: Spec C everywhere — condition ONE captain `flywheel send`
 /// target. The target's spawn-registry entry carries its profile; the
 /// profile's behavior preamble is prepended via conditioned_prompt (the
@@ -1454,6 +1464,41 @@ pub(crate) fn condition_send_target(
 #[cfg(test)]
 mod send_conditioning_tests {
     use super::*;
+
+    #[test]
+    fn skill_prefix_built_once_for_fresh_profiled_agent() {
+        let entry = state::SpawnEntry::profiled(
+            "w1:p1",
+            "flywheel-flywheel-coder",
+            "coder",
+            "opencode",
+            None,
+        );
+        let skills = vec!["code-quality".to_string(), "tdd".to_string()];
+        let p =
+            skill_injection_prefix(&entry, &skills).expect("fresh profiled agent gets the prefix");
+        assert_eq!(
+            p,
+            "Read skill://code-quality skill://tdd before starting.\n\n"
+        );
+        let mut injected = entry;
+        injected.skills_injected = true;
+        assert!(skill_injection_prefix(&injected, &skills).is_none());
+    }
+
+    #[test]
+    fn skill_prefix_skips_legacy_and_skillless() {
+        let legacy = state::SpawnEntry::legacy("w1:p1", "flywheel-flywheel-oc");
+        assert!(skill_injection_prefix(&legacy, &["x".to_string()]).is_none());
+        let profiled = state::SpawnEntry::profiled(
+            "w1:p1",
+            "flywheel-flywheel-coder",
+            "coder",
+            "opencode",
+            None,
+        );
+        assert!(skill_injection_prefix(&profiled, &[]).is_none());
+    }
 
     fn catalog_with(behavior: &str, skills: Vec<&str>) -> profile::ProfileCatalog {
         let mut profiles = std::collections::BTreeMap::new();
@@ -1652,54 +1697,6 @@ mod send_result_row_tests {
         assert_eq!(row["delivery"], "queued");
     }
 
-    /// bd-adr0006-cosmetic-sweep-q0g0: a confirm TIMEOUT is AMBIGUOUS (the
-    /// prompt may have started — cg6.5), so the leaf JSON must NOT claim a
-    /// definitive `landed: false`. The 98io graduation run surfaced this:
-    /// the verify-stage reviewer's 45s confirm expired, the step output read
-    /// `landed: false`, and the run still completed green — the flag lied.
-    #[test]
-    fn confirm_send_json_timeout_is_ambiguous_not_false() {
-        let v = crate::cmd::internal::confirm_send_json("reviewer-1", SendVerdict::TimedOut);
-        assert_eq!(v["reason"], "timeout");
-        assert!(
-            v["landed"].is_null(),
-            "timeout is unknown, never a definitive false: {v}"
-        );
-        assert_eq!(v["ambiguous"], true);
-        let outcome: durable::SendOutcome = serde_json::from_value(v).expect("parse");
-        assert_eq!(outcome.landed, None);
-        assert_eq!(
-            durable::escalate(&outcome, 9),
-            durable::Escalation::Accept,
-            "timeout stays an accept at any failure count"
-        );
-    }
-
-    /// bd-adr0006-cosmetic-sweep-q0g0: the other verdicts keep their exact
-    /// wire shape — only the timeout flag was dishonest.
-    #[test]
-    fn confirm_send_json_landed_and_stalled_unchanged() {
-        let landed = crate::cmd::internal::confirm_send_json(
-            "a",
-            SendVerdict::Landed(Some(AgentStatus::Working)),
-        );
-        assert_eq!(landed["landed"], true);
-        assert_eq!(landed["status"], "working");
-        assert_eq!(landed["reason"], "landed");
-        let stalled = crate::cmd::internal::confirm_send_json("a", SendVerdict::Stalled);
-        assert_eq!(
-            stalled["landed"], false,
-            "stall IS a definitive non-landing"
-        );
-        assert_eq!(stalled["reason"], "stalled");
-        let coded = crate::cmd::internal::confirm_send_json(
-            "a",
-            SendVerdict::Coded("agent_not_found".into()),
-        );
-        assert_eq!(coded["landed"], false);
-        assert_eq!(coded["reason"], "error:agent_not_found");
-    }
-
     /// bd-pin-public-plane-s-easy.9: interrupt of a working agent needs
     /// --force — a captain must not nudge a working agent off its task
     /// because the send JSON showed prior idle. Pure guard, unit-tested.
@@ -1735,126 +1732,6 @@ mod send_failure_log_tests {
             "stderr bytes kept: {line:?}"
         );
         assert!(line.contains("status=1"), "exit status kept: {line:?}");
-    }
-}
-
-#[cfg(test)]
-mod first_dispatch_gate_tests {
-    use super::*;
-
-    fn agent_row(booting: bool) -> AgentInfo {
-        AgentInfo {
-            agent: None,
-            agent_status: AgentStatus::Idle,
-            cwd: None,
-            display_agent: None,
-            focused: false,
-            foreground_cwd: None,
-            interactive_ready: !booting,
-            launch_pending: booting,
-            name: Some("crew-x-planner".to_string()),
-            pane_id: "w9:p1".to_string(),
-            revision: 0,
-            state_change_seq: 0,
-            completion_seq: None,
-            state_labels: serde_json::Map::new(),
-            tab_id: "w9:t1".to_string(),
-            terminal_id: "term-1".to_string(),
-            terminal_title: None,
-            workspace_id: "w9".to_string(),
-        }
-    }
-
-    /// bd-83as/bd-mcax: first dispatch = skills not yet injected (fresh
-    /// spawn). Landed history never silences the gate — terminal names are
-    /// stable across respawns, so a landed record would mute it forever.
-    #[test]
-    fn first_dispatch_predicate() {
-        assert!(crate::cmd::internal::is_first_dispatch(false));
-        assert!(!crate::cmd::internal::is_first_dispatch(true));
-    }
-
-    /// bd-mcax (red first): the gate decision — first dispatch gates when
-    /// the agent is missing (fresh pane still binding) or still booting.
-    /// Later dispatches, and found-and-ready agents, never gate.
-    #[test]
-    fn gate_decision_covers_missing_and_booting() {
-        assert!(crate::cmd::internal::should_gate_first_dispatch(true, None));
-        assert!(crate::cmd::internal::should_gate_first_dispatch(
-            true,
-            Some(&agent_row(true))
-        ));
-        assert!(!crate::cmd::internal::should_gate_first_dispatch(
-            true,
-            Some(&agent_row(false))
-        ));
-        assert!(!crate::cmd::internal::should_gate_first_dispatch(
-            false, None
-        ));
-        assert!(!crate::cmd::internal::should_gate_first_dispatch(
-            false,
-            Some(&agent_row(true))
-        ));
-    }
-
-    /// bd-mcax (red first): scripted missing then present proceeds —
-    /// the live gap was a missing row failing instantly.
-    #[test]
-    fn missing_then_present_proceeds() {
-        let script = [vec![], vec![], vec![agent_row(false)]];
-        let calls = std::cell::Cell::new(0);
-        let out = crate::cmd::internal::await_agent_ready(
-            || {
-                let i = calls.get();
-                calls.set(i + 1);
-                Ok(script[i.min(script.len() - 1)].clone())
-            },
-            "crew-x-planner",
-            "w9",
-            std::time::Duration::from_secs(10),
-        )
-        .expect("present on third listing");
-        assert_eq!(calls.get(), 3);
-        assert!(!out.launch_pending);
-    }
-
-    /// bd-83as T2 (red first): scripted not-ready then ready proceeds and
-    /// observes every listing.
-    #[test]
-    fn first_dispatch_waits_for_readiness() {
-        let script = [
-            vec![agent_row(true)],
-            vec![agent_row(true)],
-            vec![agent_row(false)],
-        ];
-        let calls = std::cell::Cell::new(0);
-        let out = crate::cmd::internal::await_agent_ready(
-            || {
-                let i = calls.get();
-                calls.set(i + 1);
-                Ok(script[i.min(script.len() - 1)].clone())
-            },
-            "crew-x-planner",
-            "w9",
-            std::time::Duration::from_secs(10),
-        )
-        .expect("ready on third listing");
-        assert_eq!(calls.get(), 3);
-        assert!(!out.launch_pending);
-    }
-
-    /// bd-83as T2 (red first): a pane that never leaves boot fails typed
-    /// inside the bound — never hangs, never a bare ok:false downstream.
-    #[test]
-    fn boot_timeout_is_typed() {
-        let err = crate::cmd::internal::await_agent_ready(
-            || Ok(vec![agent_row(true)]),
-            "crew-x-planner",
-            "w9",
-            std::time::Duration::from_millis(120),
-        )
-        .expect_err("must time out");
-        assert!(err.to_string().contains("still booting"), "{err:?}");
     }
 }
 

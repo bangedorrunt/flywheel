@@ -1732,10 +1732,8 @@ pub(crate) fn cmd_collab(
     {
         let mut entries = state::load_expected_replies(project);
         let ts = crate::state::now_iso();
-        let flag = crate::comms_inbox_on();
         for t in &targets {
             state::upsert_expected_reply(
-                flag,
                 &mut entries,
                 state::ExpectedReply {
                     agent: t.clone(),

@@ -10,8 +10,6 @@ use std::time::Duration;
 use anyhow::{Context, Result, anyhow, bail};
 use serde_json::{Value, json};
 
-#[cfg(test)]
-use crate::cmd::internal::skill_injection_prefix;
 use crate::cmd::send::launch_pending_error;
 use crate::config::Config;
 use crate::hc::{AgentInfo, Client};
@@ -168,14 +166,14 @@ mod retired_harness_tests {
 use crate::uncommitted_decision_docs;
 use crate::{
     LaunchCtx, ProfileLaunchPlan, SpawnOpts, agent_name_n, bare_model_launch,
-    bind_pane_mail_identity, bind_spawn_role, check_project_spelling, cmd_arrive, comms_inbox_on,
-    dead_panes, ensure_and_join_channels, free_spawn_ordinal, is_still_booting, log,
-    note_role_bind_result, pane_takes_hc_stamp, peer_prompt_template, pinned_mail_identity,
-    preflight_kind_integration, prime_bootstrap, prime_line_via_send_text, probe_agent_liveness,
-    profile_launch_plan, project_dir, project_workspaces, publish_presence_for_registry,
-    read_integration_statuses, recipe_counts, refuse_unpinned_spawn, slugify_label,
-    spawn_items_from_plan, spawn_join_notice, spawn_model_rows, start_agent_with_retry_profile,
-    swarm_label, utf8_path, verify_or_respawn_pane,
+    bind_pane_mail_identity, bind_spawn_role, check_project_spelling, cmd_arrive, dead_panes,
+    ensure_and_join_channels, free_spawn_ordinal, is_still_booting, log, note_role_bind_result,
+    pane_takes_hc_stamp, peer_prompt_template, pinned_mail_identity, preflight_kind_integration,
+    prime_bootstrap, prime_line_via_send_text, probe_agent_liveness, profile_launch_plan,
+    project_dir, project_workspaces, publish_presence_for_registry, read_integration_statuses,
+    recipe_counts, refuse_unpinned_spawn, slugify_label, spawn_items_from_plan, spawn_join_notice,
+    spawn_model_rows, start_agent_with_retry_profile, swarm_label, utf8_path,
+    verify_or_respawn_pane,
 };
 use crate::{
     agent_ref, backend, config, doorbell, hc, models, pane, profile, request_receipts, state,
@@ -3345,9 +3343,7 @@ projects available: {}",
             }
             if has_peer_prime {
                 prime_line_via_send_text(&mut c, &pane_id, &peer_args[0]);
-                if comms_inbox_on() {
-                    prime_bootstrap(&mut c, &pane_id, &kind);
-                }
+                prime_bootstrap(&mut c, &pane_id, &kind);
             } else {
                 prime_line_via_send_text(
                     &mut c,
@@ -5664,41 +5660,6 @@ mod spawn_profile_plan_tests {
             "the model still reaches the seat, by env"
         );
     }
-
-    #[test]
-    fn skill_prefix_built_once_for_fresh_profiled_agent() {
-        let entry = state::SpawnEntry::profiled(
-            "w1:p1",
-            "flywheel-flywheel-coder",
-            "coder",
-            "opencode",
-            None,
-        );
-        let skills = vec!["code-quality".to_string(), "tdd".to_string()];
-        let p =
-            skill_injection_prefix(&entry, &skills).expect("fresh profiled agent gets the prefix");
-        assert_eq!(
-            p,
-            "Read skill://code-quality skill://tdd before starting.\n\n"
-        );
-        let mut injected = entry;
-        injected.skills_injected = true;
-        assert!(skill_injection_prefix(&injected, &skills).is_none());
-    }
-
-    #[test]
-    fn skill_prefix_skips_legacy_and_skillless() {
-        let legacy = state::SpawnEntry::legacy("w1:p1", "flywheel-flywheel-oc");
-        assert!(skill_injection_prefix(&legacy, &["x".to_string()]).is_none());
-        let profiled = state::SpawnEntry::profiled(
-            "w1:p1",
-            "flywheel-flywheel-coder",
-            "coder",
-            "opencode",
-            None,
-        );
-        assert!(skill_injection_prefix(&profiled, &[]).is_none());
-    }
 }
 
 #[cfg(test)]
@@ -6177,8 +6138,8 @@ mod workspace_origin_tests {
     use super::*;
     use crate::hc::{AgentInfo, AgentStatus, WorkspaceInfo};
     use crate::{
-        PrimeChoice, SpawnWorkspace, WorkspaceOrigin, add_target_from_split,
-        classify_spawn_workspace, classify_workspace_origin, partition_workspaces, prime_choice,
+        SpawnWorkspace, WorkspaceOrigin, add_target_from_split, classify_spawn_workspace,
+        classify_workspace_origin, partition_workspaces,
     };
 
     fn ws(id: &str, label: &str, panes: u64) -> WorkspaceInfo {
@@ -6351,22 +6312,9 @@ mod workspace_origin_tests {
     }
 
     #[test]
-    fn spawn_prime_is_launch_bootstrap_under_the_flag_and_ready_check_without() {
+    fn spawn_prime_is_launch_bootstrap() {
         use crate::pane_write::Harness;
-        assert_eq!(prime_choice(false, "pi"), PrimeChoice::LegacyReady);
-        assert_eq!(prime_choice(false, "claude"), PrimeChoice::LegacyReady);
-        assert_eq!(
-            prime_choice(true, "pi"),
-            PrimeChoice::Bootstrap(Harness::Pi)
-        );
-        assert_eq!(
-            prime_choice(true, "claude"),
-            PrimeChoice::Bootstrap(Harness::Claude)
-        );
-        assert_eq!(
-            prime_choice(true, "who-knows"),
-            PrimeChoice::Bootstrap(Harness::Other)
-        );
+        assert_eq!(Harness::from_kind("who-knows"), Harness::Other);
         let text = pane_write::launch_bootstrap(Harness::Pi);
         assert!(text.contains("toron next") && !text.contains("READY"));
         let src = crate::test_source::crate_source();
@@ -6385,15 +6333,13 @@ mod workspace_origin_tests {
             0,
             "no spawn path calls the legacy prime directly"
         );
-        let a = src.find("\nfn prime_bootstrap_with(").unwrap();
+        let a = src.find("\nfn prime_bootstrap(").unwrap();
         let body = &src[a..a + src[a..].find("\n}\n").unwrap()];
         assert!(
-            body.contains("pane_write::launch_bootstrap_into(c, pane_id, h);")
+            body.contains("pane_write::launch_bootstrap_into(")
                 && body.contains("note_launch_hook(kind);"),
-            "the flag arm goes through the PaneWrite sink: {body}"
+            "the prime goes through the PaneWrite sink: {body}"
         );
-        let arm = concat!("=> prime_via", "_send_text(c, pane_id)");
-        assert_eq!(src.matches(arm).count(), 1);
     }
 
     #[test]

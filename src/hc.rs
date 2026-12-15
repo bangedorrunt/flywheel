@@ -22,8 +22,8 @@ use toron_plane::backend::hc::Client as HcClient;
 /// Was HDR_PROTOCOL on hc; hc advertises generation via HC_GENERATION.
 pub use toron_plane::backend::hc::HC_GENERATION as HDR_PROTOCOL;
 pub use toron_plane::backend::types::{
-    AgentInfo, AgentSessionInfo, AgentSessionRefKind, AgentStatus, PaneInfo, SendVerdict,
-    Subscription, WaitOptions, WorkspaceInfo, classify_send_result,
+    AgentInfo, AgentSessionInfo, AgentSessionRefKind, AgentStatus, PaneInfo, Subscription,
+    WaitOptions, WorkspaceInfo,
 };
 
 /// Flywheel-facing hc client. Deref to toron `hc::Client` for native methods;

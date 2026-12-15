@@ -2395,10 +2395,7 @@ pub fn pane_dispatch_scoped(
                 cmd.arg("__send")
                     .arg(&send_project)
                     .arg(&send_agent)
-                    .arg(&send_prompt)
-                    .arg("--confirm")
-                    .arg("--profile")
-                    .arg(&send_profile);
+                    .arg(&send_prompt);
                 let output = match toron_core::proc::run_bounded(
                     &mut cmd,
                     dispatch_attempt_timeout(),
@@ -3616,13 +3613,7 @@ fn dispatch_spawn_mission(
     };
     let prompt = headless::base_prompt_for(w, &json!({}));
     let mut cmd = Command::new(std::env::current_exe()?);
-    cmd.arg("__send")
-        .arg(project)
-        .arg(name)
-        .arg(&prompt)
-        .arg("--confirm")
-        .arg("--profile")
-        .arg(&plan.profile);
+    cmd.arg("__send").arg(project).arg(name).arg(&prompt);
     let output = cmd
         .output()
         .with_context(|| format!("__send spawn mission for {name} (workflow {w})"))?;

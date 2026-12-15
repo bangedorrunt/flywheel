@@ -48,7 +48,7 @@ pub use runner::{ACK_SLA_SECS, HostRunner, RunnerConfig, SWEEP_SECS};
 pub use sensors::{SensorHandle, bridge, interval_ticker, supervise};
 #[cfg(any(test, feature = "test-support"))]
 pub use sinks::MockSink;
-pub use sinks::{NoTextSink, PromptSink, SendOutcome, SinkManager, Undelivered, comms_inbox_env};
+pub use sinks::{NoTextSink, PromptSink, SendOutcome, SinkManager, Undelivered};
 pub use store::{FileStore, Fold, TornTail};
 pub use subscribe::{
     Actor, Budget, Filter, Identity, Refusal, Scope, SinkKind, Subscription, SubscriptionStore,

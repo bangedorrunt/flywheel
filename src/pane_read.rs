@@ -356,11 +356,11 @@ mod tests {
     }
 
     /// Every door that types into a shared pane asks the same guard: the
-    /// captain-sent prompt and the two send paths. (toron's wake orders ask
-    /// `pane_screen` directly; see `wake_orders`.)
+    /// captain-sent prompt and the operator send path. (toron's wake orders
+    /// ask `pane_screen` directly; see `wake_orders`.)
     #[test]
     fn pane_screen_every_prompt_door_asks_the_input_guard() {
-        for file in ["src/cmd/crew.rs", "src/cmd/send.rs", "src/cmd/internal.rs"] {
+        for file in ["src/cmd/crew.rs", "src/cmd/send.rs"] {
             let src = std::fs::read_to_string(format!("{}/{file}", env!("CARGO_MANIFEST_DIR")))
                 .unwrap_or_else(|e| panic!("{file}: {e}"));
             assert!(

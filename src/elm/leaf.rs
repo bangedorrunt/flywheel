@@ -191,7 +191,6 @@ fn leaf_label(argv: &[String]) -> &'static str {
         Some("__remind-reply") => "__remind-reply",
         Some("__loop-run-verify") => "__loop-run-verify",
         Some("__kind") => "__kind",
-        Some("__profile") => "__profile",
         _ => "leaf",
     }
 }

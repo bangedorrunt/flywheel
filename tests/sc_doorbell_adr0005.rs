@@ -212,16 +212,8 @@ fn sc_d1_live_dispatcher_uses_apply_watch_line() {
         "the flag-off pane typer stays deleted"
     );
     assert!(
-        host.contains("subscribe_trusted") && host.contains("spawn_wake_consumer"),
-        "in-process watch first, wake-sock fallback"
-    );
-    assert!(
-        !host.contains("9,7,43001"),
-        "watch filter stays tight: reactions (kind 7) are not wake-worthy (bd-qsed.4)"
-    );
-    assert!(
-        host.contains("20001") && host.contains("30013") && host.contains("toron_kind(14)"),
-        "watch must include presence 20001, profile 30013, and rumor 14"
+        host.contains("spawn_wake_consumer"),
+        "arrivals come through the wake socket (toron serve owns the store)"
     );
     assert!(
         host.contains("inbox_filtered") && host.contains("mail_inbox_fallback_argv"),

@@ -92,11 +92,6 @@ pub(crate) const SETTINGS: &[Setting] = &[
         default_hint: "unset",
     },
     Setting {
-        key: "comms.inbox_log",
-        summary: "Comms inbox. Absent is on. false opts out. TORON_COMMS_INBOX wins when set.",
-        default_hint: "true",
-    },
-    Setting {
         key: "doorbell.beads_poller",
         summary: "Read-only br WAL poll. true unless set false. The poller never writes.",
         default_hint: "true",
@@ -171,7 +166,6 @@ fn effective_setting(cfg: &Config, key: &str) -> String {
             .and_then(|c| c.max)
             .map(|n| n.to_string())
             .unwrap_or_else(|| "5".into()),
-        "comms.inbox_log" => crate::comms_send::enabled(cfg).to_string(),
         "doorbell.beads_poller" => cfg.doorbell_beads_poller().to_string(),
         "doorbell.cron_doorbell_sink" => cfg.doorbell_cron_sink().to_string(),
         "doorbell.arrival_triple" => cfg.doorbell_arrival_triple().to_string(),
@@ -214,8 +208,7 @@ pub(crate) fn apply_key(table: &mut toml::Table, key: &str, value: &str) -> Resu
     }
     let bool_key = matches!(
         key,
-        "comms.inbox_log"
-            | "doorbell.beads_poller"
+        "doorbell.beads_poller"
             | "doorbell.cron_doorbell_sink"
             | "doorbell.arrival_triple"
             | "doorbell.cross_workspace"
@@ -513,8 +506,7 @@ mod config_key_tests {
                 "5"
             } else if setting.key == "on_captain_death" {
                 "stop"
-            } else if setting.key.contains("inbox_log")
-                || setting.key.contains("beads_poller")
+            } else if setting.key.contains("beads_poller")
                 || setting.key.contains("cron_doorbell")
                 || setting.key.contains("arrival_triple")
                 || setting.key.contains("cross_workspace")

@@ -5932,10 +5932,6 @@ mod tests {
             "the command runs the SupervisorProgram"
         );
         assert!(
-            !body.contains("comms_send::enabled(cfg)"),
-            "no config flag picks between two supervisors"
-        );
-        assert!(
             !body.contains("supervise_pass_argv("),
             "the legacy child-process pass is gone"
         );

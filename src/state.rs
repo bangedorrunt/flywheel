@@ -927,35 +927,11 @@ pub fn ask_key(from: &str, msg_id: &str) -> String {
     format!("{from}\u{1f}{msg_id}")
 }
 
-/// Insert `new`. Flag off replaces every ask from that agent. Flag on
-/// replaces only the same `(agent, head)`, so two asks from one agent stay.
-pub fn upsert_expected_reply(flag: bool, entries: &mut Vec<ExpectedReply>, new: ExpectedReply) {
-    if flag {
-        entries.retain(|e| !(e.agent == new.agent && e.head == new.head));
-    } else {
-        entries.retain(|e| e.agent != new.agent);
-    }
+/// Insert `new`, replacing only the same `(agent, head)`, so two asks from
+/// one agent stay.
+pub fn upsert_expected_reply(entries: &mut Vec<ExpectedReply>, new: ExpectedReply) {
+    entries.retain(|e| !(e.agent == new.agent && e.head == new.head));
     entries.push(new);
-}
-
-/// Outstanding asks beside the agent-keyed list. Flag off: one slot per
-/// `from` (a later ask overwrites). Flag on: one slot per [`ask_key`].
-/// The value is the thread id. Pure; the collab insert does not call this.
-#[cfg_attr(not(test), allow(dead_code))]
-pub fn record_outstanding_asks<'a>(
-    flag: bool,
-    asks: impl IntoIterator<Item = (&'a str, &'a str, &'a str)>,
-) -> BTreeMap<String, String> {
-    let mut map = BTreeMap::new();
-    for (from, msg_id, thread) in asks {
-        let key = if flag {
-            ask_key(from, msg_id)
-        } else {
-            from.to_string()
-        };
-        map.insert(key, thread.to_string());
-    }
-    map
 }
 
 /// Per-project expected-reply file: `expected-replies/<project>.json`.
@@ -1703,68 +1679,6 @@ pub fn project_checkpoint_dir(project: &str) -> PathBuf {
     state_dir().join("checkpoints").join(state_key(project))
 }
 
-/// One delivered (or attempted) prompt send.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SentRecord {
-    /// agent terminal name
-    pub name: String,
-    /// stable FNV-1a 64 hash of the exact prompt text
-    pub text_hash: u64,
-    /// invocation id that delegated the prompt (dedup filters to the SAME
-    /// invocation — a fresh run legitimately re-delegates)
-    pub invocation: String,
-    /// loop iteration at send time (diagnostics)
-    pub iteration: u64,
-    /// true when hc confirmed the prompt landed (working|blocked)
-    pub landed: bool,
-    /// cg6.5: a timeout-confirm send is AMBIGUOUS — the prompt may have
-    /// started, so resume-dedup must NOT re-delegate it (the next poll is
-    /// the correctness floor). `#[serde(default)] false` keeps legacy
-    /// records resend-eligible (unchanged behavior); only NEW timeout
-    /// records carry the flag.
-    #[serde(default)]
-    pub ambiguous: bool,
-}
-
-/// Bound on the per-project registry (FIFO trim). A long-running loop can
-/// send thousands of prompts; unbounded growth is a leak.
-pub const LAST_SENT_CAP: usize = 50;
-
-pub fn last_sent_file(project: &str) -> PathBuf {
-    state_dir()
-        .join("last_sent")
-        .join(format!("{}.json", state_key(project)))
-}
-
-/// Load the project's sent records. Missing or corrupt files yield an empty
-/// vec — never an error or panic (bookkeeping must not break the loop).
-pub fn load_last_sent(project: &str) -> Vec<SentRecord> {
-    let raw = std::fs::read_to_string(last_sent_file(project)).unwrap_or_default();
-    serde_json::from_str(&raw).unwrap_or_default()
-}
-
-/// Append one record and persist atomically (temp + rename — a crash
-/// mid-write cannot tear the registry). Best-effort by contract: callers log
-/// and continue on error. The lock keeps a loop pass and a captain `send`
-/// from each writing the registry they loaded before the other's append.
-pub fn record_sent(project: &str, record: SentRecord) -> Result<()> {
-    update_locked(&last_sent_file(project), |records: &mut Vec<SentRecord>| {
-        records.push(record);
-        trim_last_sent(records);
-    })
-}
-
-/// Persist the registry atomically (temp + rename).
-pub fn save_last_sent(project: &str, records: &[SentRecord]) -> Result<()> {
-    let path = last_sent_file(project);
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let body = serde_json::to_string_pretty(records)?;
-    crate::project_state::write_atomic(&path, body.as_bytes())?;
-    Ok(())
-}
-
 /// Total wall-clock wait before a blocked writer gives up. Small on purpose:
 /// bookkeeping must never stall a loop pass for long.
 ///
@@ -2102,14 +2016,6 @@ pub fn record_attempt_resume(
     Ok(recorded)
 }
 
-/// Keep the newest `LAST_SENT_CAP` records (FIFO: drop the oldest).
-pub fn trim_last_sent(records: &mut Vec<SentRecord>) {
-    if records.len() > LAST_SENT_CAP {
-        let drop = records.len() - LAST_SENT_CAP;
-        records.drain(0..drop);
-    }
-}
-
 /// One entry in the live-loop pid registry (`loop-pids.json`). The registry
 /// exists so a second `flywheel loop run <project>` refuses to start while a live
 /// loop process for the same project exists — stale nohup'd loops can no
@@ -2352,19 +2258,6 @@ fn terminate_loop_entry(entry: &LoopPidEntry) {
         return;
     }
     terminate_loop_pid(entry.pid);
-}
-
-/// Find the newest record for (agent, prompt-hash). `bd-resume-dedup` uses
-/// this to decide whether a prompt was already delivered.
-pub fn find_last_sent<'a>(
-    records: &'a [SentRecord],
-    name: &str,
-    text_hash: u64,
-) -> Option<&'a SentRecord> {
-    records
-        .iter()
-        .rev()
-        .find(|r| r.name == name && r.text_hash == text_hash)
 }
 
 /// FNV-1a 64: a trivial, byte-stable hash. Chosen over
@@ -3368,117 +3261,12 @@ mod tests {
 mod last_sent_tests {
     use super::*;
 
-    fn rec(name: &str, hash: u64, invocation: &str, landed: bool, ambiguous: bool) -> SentRecord {
-        SentRecord {
-            name: name.into(),
-            text_hash: hash,
-            invocation: invocation.into(),
-            iteration: 1,
-            landed,
-            ambiguous,
-        }
-    }
-
     #[test]
     fn fnv1a64_is_stable_and_distinct() {
         assert_eq!(fnv1a64("prompt A"), fnv1a64("prompt A"));
         assert_eq!(fnv1a64(""), fnv1a64(""));
         assert_eq!(fnv1a64("a"), 0xaf63dc4c8601ec8c);
         assert_ne!(fnv1a64("prompt A"), fnv1a64("prompt B"));
-    }
-
-    #[test]
-    fn trim_keeps_newest_50() {
-        let mut v: Vec<SentRecord> = (0..60).map(|i| rec("a", i, "inv", true, false)).collect();
-        trim_last_sent(&mut v);
-        assert_eq!(v.len(), 50);
-        assert_eq!(v[0].text_hash, 10);
-        assert_eq!(v[49].text_hash, 59);
-    }
-
-    #[test]
-    fn trim_under_cap_is_noop() {
-        let mut v: Vec<SentRecord> = (0..3).map(|i| rec("a", i, "inv", true, false)).collect();
-        trim_last_sent(&mut v);
-        assert_eq!(v.len(), 3);
-    }
-
-    #[test]
-    fn load_save_roundtrip() {
-        let _g = crate::config::test_state_home();
-        let dir =
-            std::env::temp_dir().join(format!("flywheel-lastsent-test-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let project = "__test_roundtrip__";
-        let _ = std::fs::remove_file(last_sent_file(project));
-        record_sent(project, rec("a", 1, "inv1", true, false)).unwrap();
-        record_sent(project, rec("b", 2, "inv1", false, false)).unwrap();
-        let v = load_last_sent(project);
-        assert_eq!(v.len(), 2);
-        assert_eq!(v[0].name, "a");
-        assert_eq!(v[1].name, "b");
-        assert!(v[0].landed);
-        let _ = std::fs::remove_file(last_sent_file(project));
-        let _ = std::fs::remove_file(last_sent_file(project).with_extension("json.tmp"));
-        drop(dir);
-    }
-
-    /// bd-state-cas-fpwq: `last_sent` has two real writers (a loop pass and a
-    /// captain `send`); neither append may be lost to the other's snapshot.
-    #[test]
-    fn concurrent_sent_records_do_not_clobber() {
-        let _g = crate::config::test_state_home();
-        let project = format!("__test_sent_cas_{}__", std::process::id());
-        let writers: Vec<_> = (0..8)
-            .map(|t| {
-                let project = project.clone();
-                std::thread::spawn(move || {
-                    for i in 0..5 {
-                        record_sent(
-                            &project,
-                            rec(&format!("agent-{t}-{i}"), 1, "inv1", true, false),
-                        )
-                        .unwrap_or_else(|e| panic!("writer {t}.{i}: {e}"));
-                    }
-                })
-            })
-            .collect();
-        for w in writers {
-            w.join().unwrap();
-        }
-        let records = load_last_sent(&project);
-        assert_eq!(
-            records.len(),
-            40,
-            "all 40 appends survive (cap is {LAST_SENT_CAP})"
-        );
-        let names: std::collections::BTreeSet<&str> =
-            records.iter().map(|r| r.name.as_str()).collect();
-        assert_eq!(names.len(), 40, "no duplicate or lost record");
-        let _ = std::fs::remove_file(last_sent_file(&project));
-    }
-
-    #[test]
-    fn load_corrupt_file_returns_empty() {
-        let _g = crate::config::test_state_home();
-        let project = "__test_corrupt__";
-        let p = last_sent_file(project);
-        let _ = std::fs::create_dir_all(p.parent().unwrap());
-        std::fs::write(&p, "{not json!!").unwrap();
-        assert_eq!(load_last_sent(project), [] as [SentRecord; 0]);
-        let _ = std::fs::remove_file(&p);
-    }
-
-    #[test]
-    fn find_last_sent_matches_name_and_hash() {
-        let v = vec![
-            rec("a", 11, "inv1", true, false),
-            rec("b", 22, "inv1", true, false),
-        ];
-        assert!(find_last_sent(&v, "a", 11).is_some());
-        assert!(find_last_sent(&v, "a", 22).is_none());
-        assert!(find_last_sent(&v, "b", 22).is_some());
-        assert!(find_last_sent(&v, "c", 11).is_none());
     }
 
     #[test]
@@ -3654,45 +3442,19 @@ mod loops_sidecar_tests {
         let _ = std::fs::remove_file(path.with_extension("json.tmp"));
     }
 
-    /// Flag on, two asks from one agent both stay. Flag off, the second
-    /// overwrites (today's collab retain).
     #[test]
-    fn ask_key_keeps_two_asks_from_one_agent_when_the_flag_is_on() {
-        let asks = [("CalmGate", "m1", "t1"), ("CalmGate", "m2", "t2")];
-        let off = record_outstanding_asks(false, asks);
-        assert_eq!(off.len(), 1);
-        assert_eq!(off.get("CalmGate").map(String::as_str), Some("t2"));
-        let on = record_outstanding_asks(true, asks);
-        assert_eq!(on.len(), 2);
-        assert_eq!(
-            on.get(&ask_key("CalmGate", "m1")).map(String::as_str),
-            Some("t1")
-        );
-        assert_eq!(
-            on.get(&ask_key("CalmGate", "m2")).map(String::as_str),
-            Some("t2")
-        );
-        assert_ne!(ask_key("CalmGate", "m1"), "CalmGate");
-    }
-
-    #[test]
-    fn upsert_keeps_two_asks_from_one_agent_only_when_the_flag_is_on() {
+    fn upsert_keeps_two_asks_from_one_agent() {
         let mk = |head: &str, thread: &str| ExpectedReply {
             agent: "CalmGate".into(),
             thread: thread.into(),
             head: Some(head.into()),
             created_ts: "t".into(),
         };
-        let mut off = Vec::new();
-        upsert_expected_reply(false, &mut off, mk("m1", "t1"));
-        upsert_expected_reply(false, &mut off, mk("m2", "t2"));
-        assert_eq!(off.len(), 1);
-        assert_eq!(off[0].head.as_deref(), Some("m2"));
         let mut on = Vec::new();
-        upsert_expected_reply(true, &mut on, mk("m1", "t1"));
-        upsert_expected_reply(true, &mut on, mk("m2", "t2"));
+        upsert_expected_reply(&mut on, mk("m1", "t1"));
+        upsert_expected_reply(&mut on, mk("m2", "t2"));
         assert_eq!(on.len(), 2);
-        upsert_expected_reply(true, &mut on, mk("m1", "t-new"));
+        upsert_expected_reply(&mut on, mk("m1", "t-new"));
         assert_eq!(on.len(), 2);
         assert!(
             on.iter()

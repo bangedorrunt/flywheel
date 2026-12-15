@@ -31,8 +31,6 @@
 //! its own task, this run's intent never landed and is re-minted under a
 //! fresh triple; the same task id with a different brief is still a hard
 //! error, caught on this run's recorded intent before any send.
-//!
-//! Default on. Opt out with `TORON_COMMS_INBOX=0` or `[comms] inbox_log = false`.
 
 use anyhow::{Result, anyhow};
 use serde::Serialize;
@@ -40,16 +38,6 @@ use serde_json::{Value, json};
 use toron_core::contracts::task_v1::TaskV1;
 #[cfg(any(test, feature = "backend-superlogical"))]
 use toron_plane::backend::AgentInfo;
-
-use crate::config::Config;
-
-/// The comms flag. Absent config and an unset env are on.
-/// `inbox_log = false` opts out. A set `TORON_COMMS_INBOX` wins:
-/// `1|true|on` on, `0|false|off` and any other value off.
-pub fn enabled(cfg: &Config) -> bool {
-    toron_core::inbox::try_enabled_with(cfg.comms.as_ref().and_then(|c| c.inbox_log))
-        .unwrap_or(false)
-}
 
 pub use toron_core::comms_task::{Address, SendError, parse_address};
 
@@ -159,10 +147,7 @@ fn cross_project_refusal(
 pub const WAKE_BY_TORON: &str = "left to toron (events adapter, else a typed note)";
 
 /// Resolve and append once. Returns the rows (one per recipient).
-pub fn send(cfg: &Config, req: Request<'_>) -> Result<Vec<SentRow>> {
-    if !enabled(cfg) {
-        return Err(SendError::Disabled.into());
-    }
+pub fn send(req: Request<'_>) -> Result<Vec<SentRow>> {
     let tokens: Vec<String> = req
         .to
         .split(',')
@@ -286,27 +271,18 @@ pub fn loop_task_id(invocation: &str, iteration: u64, name: &str, text: &str) ->
 /// the leaf's `SendOutcome` JSON: `landed` is the envelope fact (appended
 /// once), `deduped` when a re-executed leaf found its envelope already in
 /// the log.
-pub fn loop_send(
-    cfg: &Config,
-    project: &str,
-    name: &str,
-    text: &str,
-    task_id: &str,
-) -> Result<Value> {
+pub fn loop_send(project: &str, name: &str, text: &str, task_id: &str) -> Result<Value> {
     let registry = crate::state::load_spawn_registry(project);
     let pin = crate::registry_entry_for_token(&registry, project, name)
         .and_then(|e| e.mail_identity.clone())
         .unwrap_or_else(|| name.to_string());
-    let rows = send(
-        cfg,
-        Request {
-            project,
-            from: None,
-            to: &pin,
-            task_id,
-            task: task_from_text(text, None, Vec::new()),
-        },
-    )?;
+    let rows = send(Request {
+        project,
+        from: None,
+        to: &pin,
+        task_id,
+        task: task_from_text(text, None, Vec::new()),
+    })?;
     let row = rows.first().ok_or_else(|| anyhow!("no recipient row"))?;
     let landed = row.state == "appended" || row.state == "already-appended";
     Ok(json!({
