@@ -1559,6 +1559,12 @@ mod tests {
         entry.model = Some("m".into());
         crate::state::save_spawn_registry("demo", &[entry]).expect("save registry");
         let mux = FakeMux::default();
+        // The role turn goes through the wake gate, which types only into
+        // an idle or done agent: the seat's agent is idle here.
+        mux.agents
+            .lock()
+            .unwrap()
+            .push(agent("Coder", "wA:p1", "wA"));
         crate::supervisor_host::inject_role_into(&mux, "demo", "Coder", "planner")
             .expect("inject ok");
         let prompts = mux.prompts.lock().unwrap();

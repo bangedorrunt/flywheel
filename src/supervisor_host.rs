@@ -2009,7 +2009,7 @@ pub(crate) fn inject_role_into(
     }
     let text = role_morph_prompt(role);
     backend
-        .prompt(&entry.pane_id, &text, None)
+        .wake_prompt(&entry.pane_id, &text)
         .map_err(|e| format!("seat inject {pin} -> {role}: {e:#}"))?;
     eprintln!("flywheel supervisor: injected role {role} into {pin}");
     Ok(())

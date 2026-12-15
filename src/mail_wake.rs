@@ -344,7 +344,7 @@ fn poll_once(
             eprintln!("flywheel mail-wake: {pin} {deferred}");
             continue;
         }
-        match backend.prompt(&entry.pane_id, &text, None) {
+        match backend.wake_prompt(&entry.pane_id, &text) {
             Ok(_) => {
                 high_water.0.insert(pin.clone(), row.created_ts_us);
                 last_try.remove(&pin);

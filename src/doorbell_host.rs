@@ -7292,6 +7292,61 @@ pub(crate) fn route_pin_to_pane(
         })
 }
 
+/// bd-9mjla: a mid-turn or in-dialog pane is a DEFERRAL, not a delivery
+/// failure. The reducer keeps the wake and rings it at the next at-prompt
+/// status; anything else stays a loud prompt failure.
+pub(crate) fn wake_send_error(
+    pin: &str,
+    e: &toron_plane::backend::BackendError,
+) -> doorbell_rt::RtError {
+    if toron_plane::backend::is_wake_deferral(e) || e.message.contains("not at a prompt") {
+        doorbell_rt::RtError::PaneBusy(pin.to_string())
+    } else {
+        doorbell_rt::RtError::PromptFailed(format!("{e}"))
+    }
+}
+
+#[cfg(test)]
+mod wake_send_error_tests {
+    use super::*;
+    use toron_plane::backend::{AgentStatus, Backend, BackendError, BackendErrorCode};
+
+    /// A wake refused because the agent sits in a permission, question or
+    /// sign-in dialog is a deferral: nothing was typed and the wake stays
+    /// owed. Mutation: map AgentBlocked to PromptFailed and this fails.
+    #[test]
+    fn a_dialog_refusal_is_a_deferral_not_a_failure() {
+        let e = toron_plane::backend::wake_refusal("pane-1", AgentStatus::Blocked);
+        assert!(matches!(
+            wake_send_error("BlueRidge", &e),
+            doorbell_rt::RtError::PaneBusy(p) if p == "BlueRidge"
+        ));
+        let busy = BackendError::new(BackendErrorCode::AgentNotIdle, "mid-turn");
+        assert!(matches!(
+            wake_send_error("BlueRidge", &busy),
+            doorbell_rt::RtError::PaneBusy(_)
+        ));
+        let gone = BackendError::new(BackendErrorCode::Connect, "rex down");
+        assert!(matches!(
+            wake_send_error("BlueRidge", &gone),
+            doorbell_rt::RtError::PromptFailed(_)
+        ));
+    }
+
+    /// End to end on the plane mock: a blocked agent gets no keystroke.
+    #[test]
+    fn the_wake_door_types_nothing_into_a_blocked_agent() {
+        let mock = toron_plane::backend::mock::MockBackend::new();
+        mock.set_wake_status(AgentStatus::Blocked);
+        let err = mock.wake_prompt("pane-1", "[wake]").expect_err("refused");
+        assert!(matches!(
+            wake_send_error("BlueRidge", &err),
+            doorbell_rt::RtError::PaneBusy(_)
+        ));
+        assert!(mock.prompts().is_empty(), "nothing typed into the dialog");
+    }
+}
+
 pub struct PlanePromptSink {
     cfg: Config,
     project: String,
@@ -7329,23 +7384,13 @@ impl doorbell_rt::PromptSink for PlanePromptSink {
         let Some(pane) = route_pin_to_pane(&registry, pin, &self.workspace, live.as_deref()) else {
             return Err(doorbell_rt::RtError::UndeliveredPin(pin.to_string()));
         };
-        backend.prompt(&pane, line, None).map(|_| ()).map_err(|e| {
-            // bd-9mjla: a mid-turn pane is a DEFERRAL, not a delivery
-            // failure. The reducer keeps the wake and rings it at the next
-            // at-prompt status; anything else stays a loud prompt failure.
-            let busy = matches!(
-                e.code(),
-                toron_plane::backend::BackendErrorCode::AgentNotIdle
-            ) || matches!(
-                e.code(),
-                toron_plane::backend::BackendErrorCode::Other(code) if code == "busy"
-            ) || e.message.contains("not at a prompt");
-            if busy {
-                doorbell_rt::RtError::PaneBusy(pin.to_string())
-            } else {
-                doorbell_rt::RtError::PromptFailed(format!("{e}"))
-            }
-        })
+        // A wake goes only to an idle or done agent: never into a
+        // permission, question or sign-in dialog, where its Enter could
+        // answer the dialog (`wake_prompt`, not the operator's `prompt`).
+        backend
+            .wake_prompt(&pane, line)
+            .map(|_| ())
+            .map_err(|e| wake_send_error(pin, &e))
     }
 
     fn name(&self) -> &str {

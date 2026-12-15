@@ -1368,7 +1368,7 @@ pub(crate) fn cmd_doorbell_re_inject(cfg: &Config, project: &str) -> Result<()> 
         ));
         let mut ok = true;
         for line in lines {
-            if let Err(err) = backend.prompt(&e.pane_id, &line, None) {
+            if let Err(err) = backend.wake_prompt(&e.pane_id, &line) {
                 eprintln!(
                     "re-inject {}: pane {} not promptable ({err}) — skipped; the rest continue",
                     e.name, e.pane_id
@@ -3894,8 +3894,8 @@ mod host_key_tests {
             "re-inject must resolve the active backend"
         );
         assert!(
-            body.contains("backend.prompt"),
-            "re-inject must prompt through the backend trait"
+            body.contains("backend.wake_prompt"),
+            "re-inject must prompt through the backend trait's wake gate"
         );
         assert!(
             !body.contains("hc::Client::connect"),

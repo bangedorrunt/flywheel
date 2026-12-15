@@ -15139,7 +15139,7 @@ fn cmd_kill(
             let bead = dispatched.first().cloned().unwrap_or_else(|| name.clone());
             al.drain_pending.insert(name.clone(), bead.clone());
             if let Some(a) = agents.iter().find(|a| a.name.as_deref() == Some(name)) {
-                let _ = backend.prompt(&a.pane_id, &crate::durable::drain_prompt(&bead), None);
+                let _ = backend.wake_prompt(&a.pane_id, &crate::durable::drain_prompt(&bead));
             }
         }
         state::save_active_loop(project, &al)?;
@@ -21739,7 +21739,9 @@ fn prime_profile_identity(
             "flywheel: warn: {name} ({pane_id}) not input-ready within 15s — typing the identity prime anyway"
         );
     }
-    if let Err(e) = backend.prompt(pane_id, &doorbell::identity_prime(name, pin, project), None) {
+    // A fresh agent can open a trust or sign-in dialog first; the prime's
+    // Enter must never answer it, so it goes through the wake gate.
+    if let Err(e) = backend.wake_prompt(pane_id, &doorbell::identity_prime(name, pin, project)) {
         eprintln!("flywheel: warn: identity prime for {name} ({pane_id}) failed: {e:#}");
     }
 }

@@ -261,8 +261,10 @@ pub struct RexPanes<'a>(pub &'a dyn crate::backend::MultiplexerBackend);
 #[cfg(feature = "backend-superlogical")]
 impl PaneTyper for RexPanes<'_> {
     fn prompt(&self, target: &str, line: &str) -> anyhow::Result<()> {
+        // Every write through this typer is automatic: the wake gate keeps
+        // it out of a permission, question or sign-in dialog.
         self.0
-            .prompt(target, line, None)
+            .wake_prompt(target, line)
             .map(|_| ())
             .map_err(|e| anyhow::anyhow!("rex block prompt {target}: {e}"))
     }
@@ -786,6 +788,16 @@ mod tests {
                 .unwrap()
                 .push(format!("prompt {target} {text}"));
             Ok(serde_json::Value::Null)
+        }
+
+        /// The scripted pane is always idle, so the wake gate lets the line
+        /// through; the gate itself is tested in toron-plane.
+        fn wake_prompt(
+            &self,
+            target: &str,
+            text: &str,
+        ) -> Result<serde_json::Value, toron_plane::backend::BackendError> {
+            self.prompt(target, text, None)
         }
 
         fn agent_send_keys(
