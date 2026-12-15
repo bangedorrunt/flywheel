@@ -158,6 +158,11 @@ impl Clone for McpClient {
 }
 
 impl McpClient {
+    /// The `{base}/mcp` endpoint this client talks to.
+    pub fn endpoint(&self) -> &str {
+        &self.endpoint
+    }
+
     /// Build a client for a server at `base_url` (e.g. `http://127.0.0.1:8765`
     /// or `http://127.0.0.1:18080`). Lazy: constructs the endpoint string only,
     /// never dials. A base already ending in `/mcp` is accepted as-is (no

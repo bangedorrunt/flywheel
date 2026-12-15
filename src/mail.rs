@@ -803,10 +803,14 @@ impl Mail {
                 let report = block_on(mailbox().health_check());
                 Ok(report.to_json())
             }
-            BackendKind::Remote(_) => {
+            BackendKind::Remote(client) => {
+                let store = toron_store_check(client.endpoint())?;
                 let mut v =
                     self.call_remote("health_check", crate::backend::wire::health_check_args())?;
                 v["transport"] = json!("http");
+                if let Some(store) = store {
+                    v["store"] = store;
+                }
                 Ok(v)
             }
         }
@@ -2801,6 +2805,70 @@ fn guard_targets(targets: &[String], mut whois: impl FnMut(&str) -> Option<Value
     Ok(())
 }
 
+/// Step 0 of the architecture proposal ("stop silent failure"): ask a
+/// loopback toron daemon which store it serves (`GET /health`) and compare
+/// with the store this flywheel would open. A different id is a loud error,
+/// not a quiet split between two stores. A remote (non-loopback) daemon, a
+/// daemon without `/health` (older toron) or a store never served yet
+/// passes; the answer, when there is one, rides along as `store`.
+fn toron_store_check(endpoint: &str) -> Result<Option<Value>> {
+    let base = endpoint.trim_end_matches('/').trim_end_matches("/mcp");
+    if !is_loopback_url(base) {
+        return Ok(None);
+    }
+    let Ok(resp) = ureq::get(&format!("{base}/health"))
+        .timeout(std::time::Duration::from_secs(2))
+        .call()
+    else {
+        return Ok(None);
+    };
+    let Ok(body) = resp.into_json::<Value>() else {
+        return Ok(None);
+    };
+    let (Some(reported), Some(data_root)) = (
+        body.get("store_id").and_then(Value::as_str),
+        body.get("data_root").and_then(Value::as_str),
+    ) else {
+        return Ok(None);
+    };
+    let local_root = toron_core::config::mailbox_root(&mailbox_roots().0);
+    let expected = toron_core::store_id::read_store_id(&local_root).unwrap_or(None);
+    store_verdict(expected.as_deref(), reported, data_root, &local_root)
+}
+
+/// The decision half of [`toron_store_check`], kept pure for tests.
+fn store_verdict(
+    expected: Option<&str>,
+    reported: &str,
+    data_root: &str,
+    local_root: &Path,
+) -> Result<Option<Value>> {
+    if let toron_core::store_id::StoreMatch::Different { expected, reported } =
+        toron_core::store_id::compare_store_ids(expected, Some(reported))
+    {
+        bail!(
+            "the toron daemon serves another store (id {reported}, data root {data_root}), not the one flywheel opens ({}, id {expected}); stop that serve or point [mail.toron] url at the right one",
+            local_root.display()
+        );
+    }
+    Ok(Some(
+        json!({ "store_id": reported, "data_root": data_root }),
+    ))
+}
+
+/// `http://127.0.0.1:…`, `http://localhost:…` or `http://[::1]:…`.
+fn is_loopback_url(url: &str) -> bool {
+    let host = url
+        .split("://")
+        .nth(1)
+        .unwrap_or(url)
+        .split('/')
+        .next()
+        .unwrap_or("");
+    let host = host.rsplit_once(':').map_or(host, |(h, _)| h);
+    matches!(host, "127.0.0.1" | "localhost" | "[::1]")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2913,6 +2981,38 @@ mod tests {
         let mail = Mail::from_config(Some(&cfg)).expect("ok").expect("Some");
         assert_eq!(mail.name, "orchestrator");
         assert!(matches!(&mail.backend, BackendKind::Remote(_)));
+    }
+
+    #[test]
+    fn a_daemon_of_another_store_fails_health_loudly() {
+        let root = Path::new("/tmp/flywheel-store");
+        let err = store_verdict(
+            Some("0123456789abcdef0123456789abcdef"),
+            "ffffffffffffffffffffffffffffffff",
+            "/elsewhere",
+            root,
+        )
+        .unwrap_err();
+        assert!(format!("{err}").contains("another store"), "{err}");
+        let same = store_verdict(
+            Some("0123456789abcdef0123456789abcdef"),
+            "0123456789abcdef0123456789abcdef",
+            "/tmp/flywheel-store",
+            root,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(same["store_id"], "0123456789abcdef0123456789abcdef");
+        // A store never served yet has no id: nothing to compare.
+        assert!(store_verdict(None, "ffffffffffffffffffffffffffffffff", "/x", root).is_ok());
+    }
+
+    #[test]
+    fn only_loopback_daemons_are_compared() {
+        assert!(is_loopback_url("http://127.0.0.1:18080"));
+        assert!(is_loopback_url("http://localhost:18080"));
+        assert!(is_loopback_url("http://[::1]:18080"));
+        assert!(!is_loopback_url("http://mac.tail.ts.net:18080"));
     }
 
     #[test]
