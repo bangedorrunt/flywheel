@@ -164,6 +164,7 @@ mod upstream_parity;
 mod verdict;
 mod wake_liveness;
 mod wake_measure;
+mod wake_orders;
 mod wake_rung;
 mod work;
 mod work_unit;
@@ -22516,6 +22517,8 @@ async fn serve_async(cfg: config::Config, port: u16) -> Result<()> {
         .with_state(st);
 
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await?;
+    // toron ADR-0049: this daemon carries out toron's wake orders.
+    crate::wake_orders::spawn(cfg.clone());
     println!(
         "flywheel serve on http://127.0.0.1:{port} (/health /api/v1/snapshot /api/v1/send /events /openapi.json)"
     );

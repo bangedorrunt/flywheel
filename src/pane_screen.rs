@@ -43,7 +43,10 @@ pub fn input_box(line: InputLine) -> toron_plane::guard::InputBox {
 
 /// The ONE neutral marker every agent-facing wake starts with (bd-ofa1s).
 /// A box holding it is a queued wake line, not operator text (bd-8wdgn).
-pub const WAKE_PREFIXES: &[&str] = &[doorbell_core::agent_text::WAKE_PREFIX];
+pub const WAKE_PREFIXES: &[&str] = &[
+    doorbell_core::agent_text::WAKE_PREFIX,
+    toron_core::fallback::NOTE_PREFIX,
+];
 
 fn is_wake_line(content: &str) -> bool {
     WAKE_PREFIXES.iter().any(|p| content.starts_with(p))

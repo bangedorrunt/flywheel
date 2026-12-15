@@ -14,6 +14,8 @@ pub(crate) const MAIL_WAKE: &str = "mail-wake";
 pub(crate) const DOORBELL: &str = "doorbell";
 pub(crate) const CREW_PROMPT: &str = "crew-prompt";
 pub(crate) const PEER_WAKE: &str = "peer-wake";
+/// A note typed on toron's fallback order (ADR-0049 in toron).
+pub(crate) const FALLBACK: &str = "fallback";
 
 /// Record one delivered ring. Never fails the caller.
 pub(crate) fn ring(
