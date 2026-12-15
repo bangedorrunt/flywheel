@@ -1,5 +1,5 @@
 // Assigning a bead refuses when another pin holds it, and a newer brief
-// on the same bead withdraws the older one (bd-vk0do).
+// on the same bead retires the older one (bd-vk0do).
 //
 // Rust: src/main.rs cmd_assign (the assign gate, refuse vs --reassign plus
 // withdrawal mail); src/crew_briefs.rs BriefBook (the brief supersede and
@@ -7,6 +7,11 @@
 // Boundary: one bead, two pins, two brief ids. Leases, peer intents and
 // open briefs are one abstract holders set; the mail transport is out of
 // scope (a withdrawal counts as notified the moment it is sent).
+//
+// Who is told to stand down: the pin that --reassign replaces, once, by
+// mail. A newer brief only retires the older brief; it never withdraws the
+// pin it is opened for, and it sends no mail of its own, so whoever lost
+// the bead to another pin must already have been told by the reassign.
 
 type Pin;
 
@@ -17,44 +22,52 @@ type Bug =
     | DoubleClaim
     | NoWithdraw
     | SilentReassign
+    | WithdrawHolder
 
 const BUG: Bug;
 
 struct State {
     holders: Set<Pin>,
     live: Set<Brief>,
+    // Briefs a newer brief on the bead replaced (BriefBook withdrawn_ts_us).
+    retired: Set<Brief>,
+    // Which pin each opened brief was for.
+    owned: Set<(Brief, Pin)>,
+    // Pins currently told to stand down; a re-grant clears the pin.
     withdrawn_pins: Set<Pin>,
     notified: Set<Pin>,
 }
 
 impl State {
     action init() -> State {
-        State { holders: {}, live: {}, withdrawn_pins: {}, notified: {} }
+        State { holders: {}, live: {}, retired: {}, owned: {}, withdrawn_pins: {}, notified: {} }
     }
 
     // Grant the bead. A held bead refuses a plain assign (no state change);
     // --reassign replaces the holder and notifies whoever it replaces.
     action assign(self, p: Pin, reassign: Bool) -> State {
         require self.holders.len() == 0 || reassign;
-        if reassign && self.holders.len() != 0 {
+        let replaced = self.holders - {p};
+        if reassign && replaced.len() != 0 {
             if BUG == SilentReassign {
                 Self {
                     ..self,
                     holders: {p},
-                    withdrawn_pins: self.withdrawn_pins | self.holders,
+                    withdrawn_pins: (self.withdrawn_pins - {p}) | replaced,
                 }
             } else {
                 Self {
                     ..self,
                     holders: {p},
-                    withdrawn_pins: self.withdrawn_pins | self.holders,
-                    notified: self.notified | self.holders,
+                    withdrawn_pins: (self.withdrawn_pins - {p}) | replaced,
+                    notified: self.notified | replaced,
                 }
             }
         } else {
             Self {
                 ..self,
                 holders: {p},
+                withdrawn_pins: self.withdrawn_pins - {p},
             }
         }
     }
@@ -71,29 +84,34 @@ impl State {
         }
     }
 
-    // Open a brief for the bead. A second live brief withdraws the first and
-    // notifies its pin; the negative fixture leaves both live.
-    action brief(self, b: Brief) -> State {
-        require self.holders.len() != 0;
+    // Open a brief for the bead's holder p. A live brief is retired; the
+    // negative fixtures leave both live, or withdraw the holder p itself
+    // (the shape this model had before bd-vk0do's trace check).
+    action brief(self, b: Brief, p: Pin) -> State {
+        require p in self.holders;
         require !(b in self.live);
-        if self.live.len() != 0 {
-            if BUG == NoWithdraw {
-                Self {
-                    ..self,
-                    live: self.live | {b},
-                }
-            } else {
-                Self {
-                    ..self,
-                    live: {b},
-                    withdrawn_pins: self.withdrawn_pins | self.holders,
-                    notified: self.notified | self.holders,
-                }
+        require !(b in self.retired);
+        if self.live.len() != 0 && BUG == NoWithdraw {
+            Self {
+                ..self,
+                live: self.live | {b},
+                owned: self.owned | {(b, p)},
+            }
+        } else if self.live.len() != 0 && BUG == WithdrawHolder {
+            Self {
+                ..self,
+                live: {b},
+                retired: self.retired | self.live,
+                owned: self.owned | {(b, p)},
+                withdrawn_pins: self.withdrawn_pins | self.holders,
+                notified: self.notified | self.holders,
             }
         } else {
             Self {
                 ..self,
                 live: {b},
+                retired: self.retired | self.live,
+                owned: self.owned | {(b, p)},
             }
         }
     }
@@ -110,29 +128,12 @@ impl State {
     action next(self) -> State {
         any p: Pin,
         b: Brief,
-        r: Bool { self.assign(p, r), self.steal(p), self.brief(b), self.done(b) }
+        r: Bool { self.assign(p, r), self.steal(p), self.brief(b, p), self.done(b) }
     }
 
     fn type_ok(self) -> Bool {
-        all p in self.holders {
-            exists q: Pin {
-                p == q
-            }
-        }
-        && all b in self.live {
-            exists bb: Brief {
-                b == bb
-            }
-        }
-        && all p in self.withdrawn_pins {
-            exists q: Pin {
-                p == q
-            }
-        }
-        && all p in self.notified {
-            exists q: Pin {
-                p == q
-            }
+        all b in self.live {
+            !(b in self.retired)
         }
     }
 
@@ -150,6 +151,23 @@ impl State {
     fn withdrawal_delivered(self) -> Bool {
         self.withdrawn_pins <= self.notified
     }
+
+    // The pin that holds the bead is never told to stand down.
+    fn holder_never_withdrawn(self) -> Bool {
+        all p in self.holders {
+            !(p in self.withdrawn_pins)
+        }
+    }
+
+    // A retired brief's pin either still holds the bead (it was re-briefed)
+    // or was told to stand down when it lost the bead.
+    fn retired_owner_told(self) -> Bool {
+        all b in self.retired {
+            all q: Pin {
+                !((b, q) in self.owned) || q in self.holders || q in self.notified
+            }
+        }
+    }
 }
 
 model fixed {
@@ -163,6 +181,8 @@ model fixed {
         State::one_claimant,
         State::one_live_brief,
         State::withdrawal_delivered,
+        State::holder_never_withdrawn,
+        State::retired_owner_told,
     ];
     deadlock = false;
 }
@@ -189,4 +209,12 @@ model bug_silent_reassign {
     ..fixed;
     const BUG = SilentReassign;
     expect = invariant(State::withdrawal_delivered);
+}
+
+// Negative fixture: a newer brief withdraws and mails the pin it is opened
+// for, which is the bead's own holder.
+model bug_withdraw_holder {
+    ..fixed;
+    const BUG = WithdrawHolder;
+    expect = invariant(State::holder_never_withdrawn);
 }

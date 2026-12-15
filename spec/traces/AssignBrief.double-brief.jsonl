@@ -1,4 +1,4 @@
-{"state":{"holders":[],"live":[],"withdrawn_pins":[],"notified":[]}}
-{"action":"assign","args":["p1",false],"state":{"holders":["p1"],"live":[],"withdrawn_pins":[],"notified":[]}}
-{"action":"brief","args":["b1"],"state":{"holders":["p1"],"live":["b1"],"withdrawn_pins":[],"notified":[]}}
-{"action":"brief","args":["b1"],"state":{"holders":["p1"],"live":["b1"],"withdrawn_pins":[],"notified":[]}}
+{"state":{"holders":[],"live":[],"retired":[],"owned":[],"withdrawn_pins":[],"notified":[]}}
+{"action":"assign","args":["p1",false],"state":{"holders":["p1"],"live":[],"retired":[],"owned":[],"withdrawn_pins":[],"notified":[]}}
+{"action":"brief","args":["b1","p1"],"state":{"holders":["p1"],"live":["b1"],"retired":[],"owned":[["b1","p1"]],"withdrawn_pins":[],"notified":[]}}
+{"action":"brief","args":["b1","p1"],"state":{"holders":["p1"],"live":["b1"],"retired":[],"owned":[["b1","p1"]],"withdrawn_pins":[],"notified":[]}}

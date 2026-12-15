@@ -363,9 +363,11 @@ mod tests {
     /// bd-vk0do: a real book run (open, supersede, done) conforms to
     /// `spec/fleet/assign_brief.spock`; briefing the live id twice is
     /// rejected. bd-82tyn: checked with `spock trace` (everystate retired).
-    /// The book owns only the live set, so each observation carries `live`
-    /// and leaves the grant and notice sets (cmd_assign's and the mail's) to
-    /// the model; `spock trace` treats an absent field as unknown. The test
+    /// The book owns the live and retired briefs, so each observation carries
+    /// `live` and `retired` and leaves the grant and notice sets (cmd_assign's
+    /// and the mail's) to the model; `spock trace` treats an absent field as
+    /// unknown. Superseding b1 with p2's brief retires b1 and withdraws no
+    /// one: p1 was told to stand down by the reassign, never p2. The test
     /// runs `spock` itself when it is on PATH (override with `FLYWHEEL_SPOCK`).
     #[test]
     fn a_recorded_open_supersede_done_conforms() {
@@ -382,19 +384,33 @@ mod tests {
             live.sort();
             live
         }
+        fn retired_of(book: &BriefBook) -> Vec<&str> {
+            let mut retired: Vec<&str> = book
+                .briefs
+                .iter()
+                .filter(|b| b.withdrawn_ts_us.is_some())
+                .filter(|b| b.bead.as_deref() == Some("bd-x"))
+                .map(|b| b.id.as_str())
+                .collect();
+            retired.sort();
+            retired
+        }
+        fn state_of(book: &BriefBook) -> serde_json::Value {
+            json!({ "live": live_of(book), "retired": retired_of(book) })
+        }
         fn obs(book: &BriefBook, action: &str, args: serde_json::Value) -> serde_json::Value {
-            json!({ "action": action, "args": args, "state": { "live": live_of(book) } })
+            json!({ "action": action, "args": args, "state": state_of(book) })
         }
 
         let mut book = BriefBook::default();
-        let mut trace = vec![json!({ "state": { "live": live_of(&book) } })];
+        let mut trace = vec![json!({ "state": state_of(&book) })];
         // Open for A: the grant, then the brief.
         trace.push(obs(&book, "assign", json!(["p1", false])));
         book.reduce(Msg::Opened {
             brief: bead_brief("b1", "p1", "bd-x", 1),
             now_us: 1,
         });
-        trace.push(obs(&book, "brief", json!(["b1"])));
+        trace.push(obs(&book, "brief", json!(["b1", "p1"])));
         // Open for B: a re-grant, then the superseding brief withdraws b1.
         trace.push(obs(&book, "assign", json!(["p2", true])));
         book.reduce(Msg::Opened {
@@ -407,7 +423,7 @@ mod tests {
                 .any(|b| b.id == "b1" && b.withdrawn_ts_us.is_some()),
             "the superseding brief must withdraw b1"
         );
-        trace.push(obs(&book, "brief", json!(["b2"])));
+        trace.push(obs(&book, "brief", json!(["b2", "p2"])));
         // Close the live brief.
         book.reduce(Msg::Done {
             id: "b2".into(),
@@ -431,7 +447,9 @@ mod tests {
                 .filter(|l| !l.trim().is_empty())
                 .map(|l| {
                     let v: serde_json::Value = serde_json::from_str(l).expect("trace json");
-                    let mut o = json!({ "state": { "live": v["state"]["live"] } });
+                    let mut o = json!({
+                        "state": { "live": v["state"]["live"], "retired": v["state"]["retired"] }
+                    });
                     if let Some(action) = v.get("action") {
                         o["action"] = action.clone();
                         o["args"] = v["args"].clone();

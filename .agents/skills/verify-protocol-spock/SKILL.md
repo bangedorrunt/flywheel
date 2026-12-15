@@ -67,11 +67,12 @@ are checked against the models:
 - Fixtures: `spec/traces/<Model>.recorded.jsonl` must conform;
   `spec/traces/<Model>.<bug>.jsonl` (a doctored step) must be rejected.
   `verify-spock.sh` discovers both kinds from the file names.
-- AssignBrief: the book owns only the live brief set, so its observations
-  carry `live` and leave the grant and notice sets to the model. Note: the
-  model's `brief` withdraws the current holders, while `BriefBook` withdraws
-  the superseded brief's pin, so a full-state AssignBrief trace would not
-  conform today.
+- AssignBrief: the book owns the live and retired briefs, so its
+  observations carry `live` and `retired` and leave the grant and notice
+  sets to the model. A newer brief retires the older brief and withdraws no
+  one; the pin that lost the bead was told by `--reassign`
+  (`retired_owner_told`), and the holder is never told to stand down
+  (`holder_never_withdrawn`; `bug_withdraw_holder` is the old model's shape).
 
 ## Bounds, assumptions, limitations
 
