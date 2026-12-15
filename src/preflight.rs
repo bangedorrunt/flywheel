@@ -1503,6 +1503,9 @@ mod tests {
     /// remedy.
     const PANE_HC_FAKE_REX: &str = r#"#!/bin/sh
 printf '%s\n' "$*" >> @@LOG@@
+case "$*" in
+  *server.version*) printf '%s\n' '{"api_revision": 39}'; exit 0 ;;
+esac
 cmd=""
 for arg in "$@"; do
   case "$arg" in
