@@ -13,8 +13,14 @@ fn the_fence_refuses_a_staged_caller_without_its_callee() {
     let status = sandbox
         .command("/bin/bash")
         .env("PATH", sandbox.path_env())
-        .env("RUSTUP_HOME", format!("{real_home}/.rustup"))
-        .env("CARGO_HOME", format!("{real_home}/.cargo"))
+        .env(
+            "RUSTUP_HOME",
+            std::env::var("RUSTUP_HOME").unwrap_or_else(|_| format!("{real_home}/.rustup")),
+        )
+        .env(
+            "CARGO_HOME",
+            std::env::var("CARGO_HOME").unwrap_or_else(|_| format!("{real_home}/.cargo")),
+        )
         .arg(format!("{root}/scripts/test-fence.sh"))
         .current_dir(root)
         .status()

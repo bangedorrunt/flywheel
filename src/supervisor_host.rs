@@ -1952,7 +1952,7 @@ pub(crate) fn spawn_seats(
             placement: crate::seat_binder::SeatPlacement::Pane,
             context_warm_allowed: true,
         };
-        let info = crate::cmd::internal::respawn_binding(
+        let info = crate::cmd::internal::respawn_binding_as(
             backend,
             cfg,
             project,
@@ -1960,6 +1960,7 @@ pub(crate) fn spawn_seats(
             &harness,
             true,
             Some(&want),
+            mail.as_deref(),
         )
         .map_err(|e| format!("seat spawn {role} x{count}: {e:#}"))?;
         let mut entry = crate::state::SpawnEntry::profiled(

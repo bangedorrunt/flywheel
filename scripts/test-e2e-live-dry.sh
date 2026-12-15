@@ -161,9 +161,14 @@ guard_witness
 
 # bd-833ya: seed the throwaway project's registration and supervisor unit, so
 # cleanup is witnessed to remove both on a run that tears down its session.
-mkdir -p "$TMP/xdg/state/flywheel/agents" "$TMP/home/Library/LaunchAgents"
+if [ "$(uname -s)" = Darwin ]; then
+    unit_file="$TMP/home/Library/LaunchAgents/dev.flywheel.doorbell.e2e-live-five.plist"
+else
+    unit_file="$TMP/home/.config/systemd/user/flywheel-doorbell-e2e-live-five.service"
+fi
+mkdir -p "$TMP/xdg/state/flywheel/agents" "$(dirname "$unit_file")"
 printf '[]\n' >"$TMP/xdg/state/flywheel/agents/e2e-live-five.json"
-printf '<plist/>\n' >"$TMP/home/Library/LaunchAgents/dev.flywheel.doorbell.e2e-live-five.plist"
+printf '<plist/>\n' >"$unit_file"
 
 # --selftest drives the create + parse + teardown against the fake rex, so the
 # session.create JSON parse is witnessed without a live server.
@@ -189,9 +194,14 @@ grep -q "flywheel kill e2e-live-five --force --force-working --reap-crews" "$TMP
     || fail "the throwaway project must not survive the run"
 pass "cleanup deregisters the throwaway project"
 
-grep -q "launchctl bootout gui/.*/dev.flywheel.doorbell.e2e-live-five" "$TMP/shims.log" \
+if [ "$(uname -s)" = Darwin ]; then
+    supervisor_stop='launchctl bootout gui/.*/dev.flywheel.doorbell.e2e-live-five'
+else
+    supervisor_stop='systemctl --user disable --now flywheel-doorbell-e2e-live-five.service'
+fi
+grep -q "$supervisor_stop" "$TMP/shims.log" \
     || fail "cleanup must boot out the throwaway supervisor: $(cat "$TMP/shims.log")"
-[ ! -e "$TMP/home/Library/LaunchAgents/dev.flywheel.doorbell.e2e-live-five.plist" ] \
+[ ! -e "$unit_file" ] \
     || fail "the throwaway supervisor unit must be removed"
 pass "cleanup boots out and removes the throwaway doorbell unit"
 

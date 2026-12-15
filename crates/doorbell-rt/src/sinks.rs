@@ -398,7 +398,9 @@ async fn worker_loop(
                 .await;
             return;
         }
-        let _ = degraded_tx.send(BrainMsg::Delivered { pin }).await;
+        let _ = degraded_tx
+            .send(BrainMsg::Delivered { pin, event_id })
+            .await;
     }
 }
 

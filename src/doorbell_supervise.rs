@@ -208,7 +208,7 @@ pub fn ensure_armed_hosts(cfg: &crate::config::Config) -> anyhow::Result<Vec<Ens
     let snap = crate::snapshot::assemble(cfg, &project, crate::doorbell_now_unix());
     let workspaces =
         crate::doorbell::canonical_workspaces(&workspaces, &snap.workspace, &snap.workspace_id);
-    let exe = std::env::current_exe()?;
+    let exe = crate::self_exe()?;
     let state_dir = crate::config::state_dir();
     let home = home_dir().ok();
     ensure_armed_hosts_in(&project, &workspaces, &exe, &state_dir, home.as_deref())

@@ -898,7 +898,7 @@ impl RtHost {
         let state_log_writer = state_log
             .clone()
             .map(crate::run_state_recorder::spawn_writer);
-        let exe_path = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("flywheel"));
+        let exe_path = crate::self_exe().unwrap_or_else(|_| PathBuf::from("flywheel"));
         let rich_index = build_index(&cfg, project);
         merge_index(&mut model.doorbell.index, &rich_index);
         // bd-jxjbr (bd-cak3 port): the registry only knows spawned crews.
@@ -2807,9 +2807,12 @@ impl Host for RtHost {
             let _ = crate::state::save_session_topology(&self.project, topo);
         }
         let cmds = self.run_durable_audit(cmds);
+        // The durable edge above already wrote every Audit row; handing them
+        // to the workspace drain too printed each audit line twice.
+        let drain_cmds_now = without_audits(&cmds);
         crate::cmd::doorbell::handle_workspace_cmds(
             &mut self.model,
-            &cmds,
+            &drain_cmds_now,
             &self.project,
             &self.cfg,
             drain_waits,
@@ -3342,7 +3345,7 @@ pub fn run_embedded(cfg: &Config, project: &str, workspace: &str) -> anyhow::Res
             )));
         }
     };
-    let exe_path = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("flywheel"));
+    let exe_path = crate::self_exe().unwrap_or_else(|_| PathBuf::from("flywheel"));
     // Always capture THIS host's binary. Reusing a gen left by a pre-install
     // spawn made the liveness check see a stale binary and exit-loop under
     // launchd (the host itself is the current binary).
@@ -3647,6 +3650,47 @@ fn union_subscription_pins(
         {
             into.insert_pin(p.clone(), into.npub(p).map(str::to_string));
         }
+    }
+}
+
+/// The commands the workspace drain still has to run once the durable audit
+/// edge has written the Audit rows (each row is written exactly once).
+fn without_audits(cmds: &[workspace::Cmd]) -> Vec<workspace::Cmd> {
+    cmds.iter()
+        .filter(|cmd| !matches!(cmd, workspace::Cmd::Audit { .. }))
+        .cloned()
+        .collect()
+}
+
+#[cfg(test)]
+mod audit_once_tests {
+    use crate::workspace::Cmd;
+
+    #[test]
+    fn the_drain_never_sees_an_audit_the_durable_edge_wrote() {
+        let cmds = vec![
+            Cmd::Audit {
+                kind: "already_rung".into(),
+                pin: "P".into(),
+                detail: "x".into(),
+            },
+            Cmd::LoudMiss { why: "y".into() },
+        ];
+        let rest = super::without_audits(&cmds);
+        assert_eq!(rest, vec![Cmd::LoudMiss { why: "y".into() }]);
+    }
+
+    #[test]
+    fn the_host_step_hands_the_drain_the_audit_free_list() {
+        let src = include_str!("doorbell_host.rs");
+        let at = src
+            .find("let cmds = self.run_durable_audit(cmds);")
+            .expect("step");
+        let tail = &src[at..at + 600];
+        assert!(
+            tail.contains("without_audits(&cmds)"),
+            "audits must not reach the drain twice"
+        );
     }
 }
 
@@ -4046,7 +4090,7 @@ async fn run_embedded_async(
         doorbell_rt::pollers::spawn_external_rering(tx.clone(), repo, foreign)
     });
     let state_path = doorbell::state_file(&config::state_dir(), workspace);
-    let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("flywheel"));
+    let exe = crate::self_exe().unwrap_or_else(|_| PathBuf::from("flywheel"));
     let probe_cfg = cfg.clone();
     let probe_project = project.to_string();
     let probe_ws = workspace.to_string();
@@ -5680,8 +5724,63 @@ mod inbox_flag_tests {
         let tail = &src[b..b + 3000];
         assert!(tail.contains("fn send("), "guard must cover send()");
         assert!(
-            tail.contains("pane_in_workspace"),
+            tail.contains("route_pin_to_pane("),
             "PlanePromptSink::send must filter registry panes by workspace session"
+        );
+    }
+
+    fn row(pane: &str, pin: &str) -> crate::state::SpawnEntry {
+        crate::state::SpawnEntry::with_mail_identity(pane, format!("seat-{pin}"), pin)
+    }
+
+    /// The live respawn finding: a pane split three minutes after its
+    /// session has a different UUIDv7 time prefix, so the id compare called
+    /// it foreign and every wake for the respawned pin was shed as
+    /// "delivered nowhere". The plane's own session list routes it.
+    #[test]
+    fn a_late_pane_in_this_session_is_routable() {
+        let ws = "session:01a26cef-3630-7e30-9851-1df3666784e2";
+        let pane = "block:01a26cf2-64c1-7df0-80a6-cc8f1dcc6376";
+        let reg = vec![row(pane, "RusticShore")];
+        let live = vec![(pane.to_string(), ws.to_string())];
+        assert_eq!(
+            super::route_pin_to_pane(&reg, "RusticShore", ws, Some(&live)),
+            Some(pane.to_string())
+        );
+    }
+
+    /// bd-3v182 still holds with the live list: a pane the plane places in
+    /// another session is never typed into, whatever its id prefix says.
+    #[test]
+    fn a_pane_in_another_session_stays_undelivered() {
+        let ws = "session:01a23ffd-278b-754f-ba86-6c399f0c90cf";
+        let pane = "block:01a23ffd-ccc3-7860-b76d-8136b11eac04";
+        let reg = vec![row(pane, "AmberProbe")];
+        let live = vec![(
+            pane.to_string(),
+            "session:01a20fdb-0000-7000-8000-000000000000".to_string(),
+        )];
+        assert_eq!(
+            super::route_pin_to_pane(&reg, "AmberProbe", ws, Some(&live)),
+            None
+        );
+        // A pane the plane no longer lists is gone: nothing to type into.
+        assert_eq!(
+            super::route_pin_to_pane(&reg, "AmberProbe", ws, Some(&[])),
+            None
+        );
+    }
+
+    /// Plane unreachable: the id-prefix heuristic is the fallback.
+    #[test]
+    fn without_a_live_list_the_prefix_check_decides() {
+        let ws = "session:01a23ffd-278b-754f-ba86-6c399f0c90cf";
+        let near = "block:01a23ffd-4a45-73f7-a8db-cadaca012986";
+        let far = "block:01a20fdb-ccc3-7860-b76d-8136b11eac04";
+        let reg = vec![row(far, "P"), row(near, "P")];
+        assert_eq!(
+            super::route_pin_to_pane(&reg, "P", ws, None),
+            Some(near.to_string())
         );
     }
 }
@@ -6384,9 +6483,20 @@ mod off_runtime_tests {
             !grants.iter().any(|pin| pin == "BlueRidge"),
             "a lost claim must spend no budget: {grants:?}"
         );
+        // A conflict Prompt is a peer request, so it is a direct wake: the
+        // live gate never charges it, and the budget row must not list it
+        // either, or a restart would refold it as a charge the brain never
+        // made (bd-0hkqh follow-up).
         assert!(
-            grants.iter().any(|pin| pin == "LilacChapel"),
-            "a won claim must spend its budget: {grants:?}"
+            doorbell_core::is_urgent_line(&doorbell_core::doorbell_line(
+                doorbell_core::EventClass::RequestRelease,
+                "toron next"
+            )),
+            "a conflict Prompt must stay a direct wake"
+        );
+        assert!(
+            !grants.iter().any(|pin| pin == "LilacChapel"),
+            "a won direct wake must not be journaled as a budget charge: {grants:?}"
         );
     }
 
@@ -7161,6 +7271,27 @@ fn panes_in_session(
         .collect()
 }
 
+/// Resolve a pin to the pane the embedded host may type into: the pin's
+/// registry pane, only when it sits in `workspace`. With the plane's live
+/// `(pane, session)` list the check is exact; without it (plane down) the
+/// id-prefix heuristic [`state::pane_in_workspace`] is the fallback.
+pub(crate) fn route_pin_to_pane(
+    registry: &[state::SpawnEntry],
+    pin: &str,
+    workspace: &str,
+    live: Option<&[(String, String)]>,
+) -> Option<String> {
+    registry
+        .iter()
+        .filter(|e| e.mail_identity.as_deref() == Some(pin))
+        .map(|e| e.pane_id.clone())
+        .filter(|p| !p.is_empty())
+        .find(|p| match live {
+            Some(live) => live.iter().any(|(id, ws)| id == p && ws == workspace),
+            None => crate::state::pane_in_workspace(p, workspace),
+        })
+}
+
 pub struct PlanePromptSink {
     cfg: Config,
     project: String,
@@ -7180,21 +7311,24 @@ impl PlanePromptSink {
 impl doorbell_rt::PromptSink for PlanePromptSink {
     fn send(&mut self, pin: &str, line: &str) -> Result<(), doorbell_rt::RtError> {
         let registry = state::load_spawn_registry(&self.project);
-        let Some(pane) = registry
-            .iter()
-            // bd-3v182: the registry is per-project, so a pin can resolve to
-            // a pane from another session (a test pin typed into a live
-            // pane). Only this host's session is routable; anything else is
-            // undelivered (loud), never a cross-session type.
-            .filter(|e| crate::state::pane_in_workspace(&e.pane_id, &self.workspace))
-            .find(|e| e.mail_identity.as_deref() == Some(pin))
-            .map(|e| e.pane_id.clone())
-            .filter(|p| !p.is_empty())
-        else {
-            return Err(doorbell_rt::RtError::UndeliveredPin(pin.to_string()));
-        };
         let backend = crate::backend::factory::multiplexer_backend(&self.cfg)
             .map_err(|e| doorbell_rt::RtError::PromptFailed(format!("plane: {e}")))?;
+        // bd-3v182: the registry is per-project, so a pin can resolve to a
+        // pane from another session (a test pin typed into a live pane).
+        // Only this host's session is routable; anything else is undelivered
+        // (loud), never a cross-session type. The session comes from the
+        // plane itself: a block id shares only its UUIDv7 time prefix with
+        // its session, so a pane split a minute or more after the session
+        // started (a respawn, a late spawn) looks foreign to an id compare.
+        let live = backend.pane_list(None).ok().map(|panes| {
+            panes
+                .into_iter()
+                .map(|p| (p.pane_id, p.workspace_id))
+                .collect::<Vec<_>>()
+        });
+        let Some(pane) = route_pin_to_pane(&registry, pin, &self.workspace, live.as_deref()) else {
+            return Err(doorbell_rt::RtError::UndeliveredPin(pin.to_string()));
+        };
         backend.prompt(&pane, line, None).map(|_| ()).map_err(|e| {
             // bd-9mjla: a mid-turn pane is a DEFERRAL, not a delivery
             // failure. The reducer keeps the wake and rings it at the next

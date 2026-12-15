@@ -109,7 +109,10 @@ fn live_env() -> Option<LiveEnv> {
                 .ok()
                 .map(|h| PathBuf::from(h).join(".local/state/flywheel"))
         })?;
-    let flywheel_bin = var("FLYWHEEL_BIN").unwrap_or_else(|| "flywheel".to_string());
+    // The live leg proves the revision under test, never whatever flywheel is
+    // on PATH (bd-w5tgg): fall back to the binary cargo built for this test.
+    let flywheel_bin =
+        var("FLYWHEEL_BIN").unwrap_or_else(|| env!("CARGO_BIN_EXE_flywheel").to_string());
     let toron_bin = var("TORON_BIN").unwrap_or_else(|| "toron".to_string());
     let harness_filter = var("FLYWHEEL_LIVE_HARNESSES")
         .map(|s| {

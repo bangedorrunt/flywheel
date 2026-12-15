@@ -1601,7 +1601,6 @@ pub fn strip_host_args(args: &[String]) -> Vec<String> {
 /// search, and its fail-closed gate refuses loudly if the bin is still
 /// missing. That is the right place for the failure: the installer does not
 /// invent a path.
-#[cfg(target_os = "macos")]
 fn resolved_bin_value(name: &str) -> String {
     doorbell_rt::binpath::resolve_cli(name)
         .map(|p| p.display().to_string())
@@ -1659,6 +1658,27 @@ pub fn render_autostart(
             .replace("DOORBELL_TORON_MCP_URL_VALUE", toron_mcp_url)
             .replace("DOORBELL_TORON_MCP_URL_KEY", "TORON_MCP_URL")
             .replace("DOORBELL_SERVE_ARGS", &args.join(" "))
+            .replace(
+                "DOORBELL_TORON_BIN_KEY",
+                doorbell_rt::binpath::TORON_BIN_ENV,
+            )
+            .replace("DOORBELL_HC_BIN_KEY", doorbell_rt::binpath::HC_BIN_ENV)
+            .replace("DOORBELL_TORON_BIN_VALUE", &resolved_bin_value("toron"))
+            .replace("DOORBELL_HC_BIN_VALUE", &resolved_bin_value("hc"))
+            .lines()
+            // An unresolved bin must not render as `KEY=`: the daemon reads a
+            // set-but-empty override verbatim and would spawn "", so leave the
+            // key unset and let its own search run.
+            .filter(|line| {
+                ![
+                    doorbell_rt::binpath::TORON_BIN_ENV,
+                    doorbell_rt::binpath::HC_BIN_ENV,
+                ]
+                .iter()
+                .any(|key| *line == format!("Environment={key}="))
+            })
+            .map(|line| format!("{line}\n"))
+            .collect()
     }
 }
 
@@ -2238,15 +2258,25 @@ mod tests {
             &hosts,
             "http://127.0.0.1:18080/mcp",
         );
+        let fd_key = if cfg!(target_os = "macos") {
+            "<key>LimitMaxFiles</key>"
+        } else {
+            "LimitNOFILE="
+        };
         assert!(
-            body.contains("<key>LimitMaxFiles</key>"),
+            body.contains(fd_key),
             "the unit must raise the fd budget: launchd's default is 256 and the daemon holds \
              one descriptor per subscriber"
         );
-        for key in [
-            doorbell_rt::binpath::TORON_BIN_ENV,
-            doorbell_rt::binpath::HC_BIN_ENV,
+        for (key, bin) in [
+            (doorbell_rt::binpath::TORON_BIN_ENV, "toron"),
+            (doorbell_rt::binpath::HC_BIN_ENV, "hc"),
         ] {
+            // The systemd unit leaves an unresolved bin unset rather than
+            // empty, so on Linux the key is owed only when the bin resolves.
+            if !cfg!(target_os = "macos") && doorbell_rt::binpath::resolve_cli(bin).is_none() {
+                continue;
+            }
             assert!(
                 body.contains(key),
                 "the unit must carry {key}: launchd gives the job no HOME"

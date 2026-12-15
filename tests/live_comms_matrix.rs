@@ -395,7 +395,9 @@ fn matrix_env() -> Option<MatrixEnv> {
     Some(MatrixEnv {
         project,
         state_dir,
-        flywheel_bin: var("FLYWHEEL_BIN").unwrap_or_else(|| "flywheel".to_string()),
+        // bd-w5tgg: the revision under test, never the flywheel on PATH.
+        flywheel_bin: var("FLYWHEEL_BIN")
+            .unwrap_or_else(|| env!("CARGO_BIN_EXE_flywheel").to_string()),
         toron_bin: var("TORON_BIN").unwrap_or_else(|| "toron".to_string()),
     })
 }
@@ -556,17 +558,63 @@ fn remove_supervisor_unit(ctl: &str, label: &str, agents_dir: Option<&Path>) -> 
             .map(|o| o.status.success())
             .unwrap_or(false);
         actions.push(format!("systemctl disable --now {svc}: {ok}"));
+        // `disable` leaves the unit file flywheel wrote; drop it so the next
+        // run cannot start a stale supervisor.
+        if let Some(dir) = agents_dir {
+            let unit = dir.join(&svc);
+            let gone = std::fs::remove_file(&unit).is_ok() || !unit.exists();
+            actions.push(format!("remove {}: {gone}", unit.display()));
+            let reload = Command::new(ctl)
+                .args(["--user", "daemon-reload"])
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false);
+            actions.push(format!("systemctl daemon-reload: {reload}"));
+        }
     }
     actions
 }
 
-/// The macOS agents dir holding per-project doorbell plists (systemd owns
-/// its unit files, so this is macOS-only).
+/// The per-project doorbell unit name flywheel installs
+/// (`doorbell_supervise::host_label` on macOS, `host_service` on Linux).
+fn supervisor_unit_name(project: &str) -> String {
+    let slug: String = project
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '-' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    if cfg!(target_os = "macos") {
+        format!("dev.flywheel.doorbell.{slug}")
+    } else {
+        format!("flywheel-doorbell-{slug}")
+    }
+}
+
+/// The unit file for `unit` in the supervisor dir.
+fn supervisor_unit_file(dir: &Path, unit: &str) -> PathBuf {
+    if cfg!(target_os = "macos") {
+        dir.join(format!("{unit}.plist"))
+    } else {
+        dir.join(format!("{unit}.service"))
+    }
+}
+
+/// The dir holding per-project doorbell units: launchd agents on macOS,
+/// the systemd user dir flywheel writes on Linux (`doorbell_supervise`).
 fn supervisor_agents_dir() -> Option<PathBuf> {
-    std::env::var("HOME")
-        .ok()
-        .filter(|_| cfg!(target_os = "macos"))
-        .map(|h| PathBuf::from(h).join("Library").join("LaunchAgents"))
+    std::env::var("HOME").ok().map(|h| {
+        let home = PathBuf::from(h);
+        if cfg!(target_os = "macos") {
+            home.join("Library").join("LaunchAgents")
+        } else {
+            home.join(".config").join("systemd").join("user")
+        }
+    })
 }
 
 /// Raw agent name for a pane from `flywheel --robot-status` (the spawn
@@ -630,14 +678,14 @@ impl Drop for MatrixTeardown {
         // run's supervisor). Every installed unit goes through
         // remove_supervisor_unit so a failure still removes the plist; a
         // leftover plist is loud, never silent.
-        let label = format!("dev.flywheel.doorbell.{}", self.project);
+        let label = supervisor_unit_name(&self.project);
         let agents = supervisor_agents_dir();
         let actions = remove_supervisor_unit(supervisor_ctl(), &label, agents.as_deref());
         if agents
             .as_deref()
-            .is_some_and(|d| d.join(format!("{label}.plist")).exists())
+            .is_some_and(|d| supervisor_unit_file(d, &label).exists())
         {
-            eprintln!("matrix teardown: supervisor plist still present: {actions:?}");
+            eprintln!("matrix teardown: supervisor unit file still present: {actions:?}");
         }
     }
 }
@@ -1736,6 +1784,12 @@ fn opencode_plugin_kind(env: &MatrixEnv) -> Option<String> {
 /// disk state (bd-0jaqn: S15's kill left crew_b dead and S17 waited on a
 /// stale receipt). Callers keep waiting for a live host instead.
 fn pid_alive(pid: u64) -> bool {
+    // A pid is a positive pid_t. procps `kill` reads 4294967295 as -1, and
+    // `kill -0 -1` asks about every process, so an out-of-range pid would
+    // read as alive on Linux.
+    if pid == 0 || pid > i32::MAX as u64 {
+        return false;
+    }
     std::process::Command::new("kill")
         .args(["-0", &pid.to_string()])
         .output()
@@ -2876,7 +2930,7 @@ fn s20_teardown_removes_the_doorbell_unit(world: &MatrixWorld) {
         ]),
         "flywheel kill for S20",
     );
-    let label = format!("dev.flywheel.doorbell.{}", world.env.project);
+    let label = supervisor_unit_name(&world.env.project);
     let agents = supervisor_agents_dir();
     let _ = remove_supervisor_unit(supervisor_ctl(), &label, agents.as_deref());
     assert!(
@@ -2884,7 +2938,7 @@ fn s20_teardown_removes_the_doorbell_unit(world: &MatrixWorld) {
         "S20: supervisor unit {label} still loaded after teardown"
     );
     if let Some(dir) = supervisor_agents_dir() {
-        let plist = dir.join(format!("{label}.plist"));
+        let plist = supervisor_unit_file(&dir, &label);
         assert!(
             !plist.exists(),
             "S20: supervisor plist still on disk after teardown: {}",
@@ -3033,7 +3087,8 @@ mod matrix_unit_tests {
         DeliveryRow, MatrixCollector, S17Verdict, find_journal_for_pin, find_seat_pane, live_model,
         live_require_all_value, own_spawn_rows, parse_brief_id, pid_alive, read_delivery_rows,
         remove_supervisor_unit, s17_verdict, seat_summaries, seats_all_idle, skip_decision,
-        slice_rings_for_pin, swarm_rows, wait_delivery_growth,
+        slice_rings_for_pin, supervisor_unit_file, supervisor_unit_name, swarm_rows,
+        wait_delivery_growth,
     };
     use std::time::Duration;
 
@@ -3221,15 +3276,24 @@ mod matrix_unit_tests {
         let tmp = tempfile::tempdir().expect("temp state dir");
         let dir = tmp.path().join("journals");
         std::fs::create_dir_all(&dir).expect("journals dir");
-        std::fs::write(
-            dir.join("doorbell-journal-session:x.jsonl"),
-            "{\"actions\":[],\"msg\":{\"pin\":\"GrayBluff\"}}\n",
-        )
-        .expect("write journal");
         std::fs::write(dir.join("doorbell-journal-session:y.jsonl"), "{}\n")
             .expect("write journal");
         std::fs::write(dir.join("not-a-journal.txt"), "GrayBluff\n").expect("write other");
+        // bd-0hkqh: only a journal that grows after the lookup starts is this
+        // run's, so the pin row lands once the lookup is waiting.
+        let writer = {
+            let dir = dir.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(300));
+                std::fs::write(
+                    dir.join("doorbell-journal-session:x.jsonl"),
+                    "{\"actions\":[],\"msg\":{\"pin\":\"GrayBluff\"}}\n",
+                )
+                .expect("write journal");
+            })
+        };
         let found = find_journal_for_pin(tmp.path(), "GrayBluff", Duration::from_secs(5));
+        writer.join().expect("journal writer");
         assert_eq!(
             found.file_name().and_then(|n| n.to_str()),
             Some("doorbell-journal-session:x.jsonl")
@@ -3269,8 +3333,10 @@ mod matrix_unit_tests {
             perms.set_mode(0o755);
             std::fs::set_permissions(bin.join("launchctl"), perms).expect("shim +x");
         }
-        let label = "dev.flywheel.doorbell.e2e-red";
-        std::fs::write(agents.join(format!("{label}.plist")), "<plist/>").expect("plant plist");
+        let label = supervisor_unit_name("e2e-red");
+        let label = label.as_str();
+        let unit_file = supervisor_unit_file(&agents, label);
+        std::fs::write(&unit_file, "<plist/>").expect("plant unit file");
 
         let actions = remove_supervisor_unit(
             bin.join("launchctl").to_str().unwrap(),
@@ -3279,8 +3345,8 @@ mod matrix_unit_tests {
         );
 
         assert!(
-            !agents.join(format!("{label}.plist")).exists(),
-            "the installed plist must be removed"
+            !unit_file.exists(),
+            "the installed unit file must be removed"
         );
         let calls = std::fs::read_to_string(&seen).unwrap_or_default();
         assert!(

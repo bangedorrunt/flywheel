@@ -16310,6 +16310,51 @@ fn bind_spawn_role(
     }
     Ok(())
 }
+/// bd-w5tgg: on Linux `current_exe()` reads `/proc/self/exe`, which names
+/// `<path> (deleted)` once the running binary was replaced (cargo build or
+/// install over a live flywheel). Spawning that path fails ENOENT, so a
+/// long-lived host could never start a doorbell or respawn a seat again after
+/// an upgrade. Fall back to the live file at the same path.
+pub(crate) fn self_exe() -> std::io::Result<std::path::PathBuf> {
+    std::env::current_exe().map(live_exe_path)
+}
+
+fn live_exe_path(exe: std::path::PathBuf) -> std::path::PathBuf {
+    if exe.exists() {
+        return exe;
+    }
+    if let Some(stripped) = exe.to_str().and_then(|s| s.strip_suffix(" (deleted)")) {
+        let live = std::path::PathBuf::from(stripped);
+        if live.exists() {
+            return live;
+        }
+    }
+    exe
+}
+
+#[cfg(test)]
+mod self_exe_tests {
+    use super::live_exe_path;
+
+    #[test]
+    fn a_replaced_binary_resolves_to_the_live_file() {
+        let dir = std::env::temp_dir().join(format!("fw-self-exe-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let live = dir.join("flywheel");
+        std::fs::write(&live, b"x").unwrap();
+        let deleted = std::path::PathBuf::from(format!("{} (deleted)", live.display()));
+        assert_eq!(live_exe_path(deleted), live);
+        assert_eq!(live_exe_path(live.clone()), live);
+        let gone = dir.join("gone (deleted)");
+        assert_eq!(
+            live_exe_path(gone.clone()),
+            gone,
+            "no live file: keep the honest path"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
 /// Spawn-path role-bind is best-effort: the pane is the product and the alias
 /// is re-bindable via `toron role pin`. A failed bind warns loud and lets the
 /// spawn continue — it must never abort panes 2..N (1-pane-cap root cause).
@@ -16330,6 +16375,46 @@ mod role_bind_best_effort_tests {
     fn role_bind_result_never_aborts() {
         note_role_bind_result(Ok(()), "proj");
         note_role_bind_result(Err(anyhow::anyhow!("daemon down")), "proj");
+    }
+
+    /// bd-w5tgg: every seat-launching path (spawn, add, rex add, profile,
+    /// squad) binds after the pane is live and registered, so none may `?`
+    /// the bind. A remote mailbox always fails the pin (ADR-0027); `add`
+    /// used to exit 1 there with the seat already up.
+    #[test]
+    fn no_seat_path_propagates_a_role_bind_failure() {
+        for (file, src) in [
+            ("cmd/spawn.rs", include_str!("cmd/spawn.rs")),
+            ("cmd/profile.rs", include_str!("cmd/profile.rs")),
+            ("cmd/squad.rs", include_str!("cmd/squad.rs")),
+        ] {
+            let mut calls = 0;
+            for (at, _) in src.match_indices("bind_spawn_role(") {
+                let open = at + "bind_spawn_role".len();
+                let mut depth = 0usize;
+                let mut close = None;
+                for (i, c) in src[open..].char_indices() {
+                    match c {
+                        '(' => depth += 1,
+                        ')' => {
+                            depth -= 1;
+                            if depth == 0 {
+                                close = Some(open + i);
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                let close = close.expect("balanced bind_spawn_role call");
+                calls += 1;
+                assert!(
+                    !src[close + 1..].trim_start().starts_with('?'),
+                    "{file}: a role-bind failure must warn via note_role_bind_result, not abort a launched seat"
+                );
+            }
+            assert!(calls > 0, "{file}: expected a bind_spawn_role call");
+        }
     }
 }
 

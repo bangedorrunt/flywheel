@@ -431,6 +431,17 @@ fn toron_restart_with_idle_seats_brings_every_watch_back() {
     assert_ne!(port, 18080, "never use the live daemon port");
     let addr = format!("127.0.0.1:{port}");
     let url = format!("http://{addr}/mcp");
+    // Every flywheel call talks to this sandbox toron, never the operator's
+    // TORON_MCP_URL or the :18080 default (AGENTS.md: tests never touch it).
+    let fw = || {
+        let mut c = Command::new(&bin);
+        c.env("TORON_MCP_URL", &url)
+            .env("TORON_DATA_DIR", sb.data_dir())
+            .env_remove("TORON_OPERATOR_KEY")
+            .env_remove("TORON_KEY_PASSPHRASE")
+            .env_remove("TORON_KEY_PASSPHRASE_FILE");
+        c
+    };
     let log1 = sb.state.join("daemon1.log");
     let mut daemon = DaemonGuard {
         child: sb
@@ -539,10 +550,7 @@ fn toron_restart_with_idle_seats_brings_every_watch_back() {
     );
 
     // Project dir for spawn (init only creates the workspace dir).
-    let init_out = run_ok(
-        Command::new(&bin).arg("init").arg(&project),
-        "flywheel init S21 project",
-    );
+    let init_out = run_ok(fw().arg("init").arg(&project), "flywheel init S21 project");
     cleanup.dir = String::from_utf8_lossy(&init_out)
         .lines()
         .filter_map(|line| line.strip_prefix("created "))
@@ -563,7 +571,7 @@ fn toron_restart_with_idle_seats_brings_every_watch_back() {
 
     let delivery_dir = state.join("delivery-logs");
     std::fs::create_dir_all(&delivery_dir).expect("delivery log dir");
-    let mut spawn_cmd = Command::new(&bin);
+    let mut spawn_cmd = fw();
     spawn_cmd
         .env("FLYWHEEL_TEST_DELIVERY_LOG_DIR", &delivery_dir)
         .env("TORON_MCP_URL", &url)
@@ -584,7 +592,7 @@ fn toron_restart_with_idle_seats_brings_every_watch_back() {
     run_ok(&mut spawn_cmd, "spawn two idle opencode seats (S21)");
 
     let status_raw = run_ok(
-        Command::new(&bin).args(["swarm", "status", &project, "--json"]),
+        fw().args(["swarm", "status", &project, "--json"]),
         "swarm status (S21)",
     );
     let status_doc: serde_json::Value = serde_json::from_slice(&status_raw).expect("status JSON");
@@ -616,10 +624,7 @@ fn toron_restart_with_idle_seats_brings_every_watch_back() {
     assert_sandbox_hint(&state, &project, &url, &sb.data_dir());
 
     // Plane status sanity (never pane text): both panes read idle|done.
-    let status_raw = run_ok(
-        Command::new(&bin).arg("--robot-status"),
-        "robot status (S21 initial)",
-    );
+    let status_raw = run_ok(fw().arg("--robot-status"), "robot status (S21 initial)");
     let status_doc: serde_json::Value =
         serde_json::from_slice(&status_raw).expect("robot status JSON");
     for pin in &pins {
@@ -667,10 +672,7 @@ fn toron_restart_with_idle_seats_brings_every_watch_back() {
     // The sandbox hint assert above proves the dispatcher child runs
     // against this sandbox store; the journal-mid poll below proves the
     // host actually saw each mail before its silence counts as no-ring.
-    let status_raw = run_ok(
-        Command::new(&bin).arg("--robot-status"),
-        "robot status (S21 journals)",
-    );
+    let status_raw = run_ok(fw().arg("--robot-status"), "robot status (S21 journals)");
     let status_doc: serde_json::Value =
         serde_json::from_slice(&status_raw).expect("robot status JSON");
     let mut journal_starts: Vec<(String, PathBuf, usize)> = Vec::new();

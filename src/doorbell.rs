@@ -2562,7 +2562,7 @@ pub fn dead_dispatchers(state_dir: &Path) -> Vec<(String, String)> {
 /// The per-project heal the cron runs when the owner is switched off: restart
 /// every dead dispatcher.
 pub fn legacy_heal(state_dir: &Path) -> anyhow::Result<Vec<String>> {
-    let exe = std::env::current_exe()?;
+    let exe = crate::self_exe()?;
     let mut healed = Vec::new();
     for (label, project) in dead_dispatchers(state_dir) {
         if project_retired(state_dir, &project) {

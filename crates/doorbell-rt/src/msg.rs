@@ -53,7 +53,13 @@ pub enum BrainMsg {
     Degraded { source: String, reason: String },
     /// F5: delivery receipt — worker confirms adapter.send succeeded.
     /// Hear/deaf tracking keys off this, not enqueue.
-    Delivered { pin: String },
+    /// `event_id` is the claimed wake the worker just typed, when the intent
+    /// carried one: the brain closes that owed intent on this receipt, so a
+    /// sweep never types the same wake a second time.
+    Delivered {
+        pin: String,
+        event_id: Option<String>,
+    },
     /// bd-9mjla: the pane refused the prompt as busy; the reducer keeps the
     /// wake (one per pin) and rings it once at the next at-prompt status.
     PromptRefused {

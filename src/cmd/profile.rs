@@ -420,13 +420,16 @@ pub(crate) fn cmd_profile(cfg: &Config, cmd: &ProfileCmd) -> Result<()> {
                 );
                 bind_pane_mail_identity(cfg, host_project, &agent_name, &info.pane_id, Some(pin));
             }
-            bind_spawn_role(
-                cfg,
+            crate::note_role_bind_result(
+                bind_spawn_role(
+                    cfg,
+                    host_project,
+                    Some(name),
+                    name,
+                    mail_identity.as_deref(),
+                ),
                 host_project,
-                Some(name),
-                name,
-                mail_identity.as_deref(),
-            )?;
+            );
             record_spawn_entry(
                 cfg,
                 host_project,

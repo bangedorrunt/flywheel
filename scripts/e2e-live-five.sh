@@ -268,8 +268,11 @@ retire_throwaway_project() { # project
         launchctl bootout "gui/$(id -u)/$label" >/dev/null 2>&1 || true
         rm -f "$HOME/Library/LaunchAgents/$label.plist"
     else
-        systemctl --user disable --now "$1.service" >/dev/null 2>&1 || true
-        rm -f "$HOME/.config/systemd/user/$1.service"
+        # doorbell_supervise::host_service: flywheel-doorbell-<project>.service
+        # (e2e-* names are already slug-safe).
+        systemctl --user disable --now "flywheel-doorbell-$1.service" >/dev/null 2>&1 || true
+        rm -f "$HOME/.config/systemd/user/flywheel-doorbell-$1.service"
+        systemctl --user daemon-reload >/dev/null 2>&1 || true
     fi
 }
 # Lists what this run left alive; waits briefly for kill to land first.
@@ -404,6 +407,9 @@ if [ -z "$FLYWHEEL_BIN" ]; then
         || die "cannot build flywheel from the export of $PROVEN_SHA"
     FLYWHEEL_BIN="$CARGO_TARGET_DIR/debug/flywheel"
 fi
+# The suites that shell out to flywheel must run the binary built from this
+# export, never one on the operator's PATH (bd-w5tgg).
+export FLYWHEEL_BIN
 echo "e2e-live-five: proving $PROVEN_SHA (clean export $TEST_REPO) model=$FLYWHEEL_LIVE_MODEL"
 [ -x "$FLYWHEEL_BIN" ] || die "flywheel binary missing at $FLYWHEEL_BIN"
 [ -n "$TORON_BIN" ] || die "TORON_BIN not found; name the toron binary"
@@ -419,6 +425,9 @@ export FLYWHEEL_LIVE_AS="$AS"
 # daemon dir makes every seat_dir/journal lookup miss.
 export FLYWHEEL_LIVE_STATE_DIR="${FLYWHEEL_LIVE_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/flywheel}"
 export TORON_BIN
+# bd-w5tgg: suites run in an env_clear()ed sandbox (PATH = its shim dir),
+# so rex is only reachable through REX_BIN_DIR. Hand it the rex resolved above.
+export REX_BIN_DIR="${REX_BIN_DIR:-$(dirname "$REX_BIN")}"
 
 # bd-oo7zi: the operator-typing guard needs a REAL harness pane: a bare zsh box
 # classifies as Unknown, which may_inject allows. Spawn one in THIS project only,

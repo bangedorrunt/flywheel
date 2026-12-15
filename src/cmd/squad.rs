@@ -205,13 +205,16 @@ pub(crate) fn cmd_squad(cfg: &Config, cmd: &SquadCmd) -> Result<()> {
                             Some(pin),
                         );
                     }
-                    bind_spawn_role(
-                        cfg,
+                    crate::note_role_bind_result(
+                        bind_spawn_role(
+                            cfg,
+                            project_key,
+                            Some(profile_name),
+                            profile_name,
+                            mail_identity.as_deref(),
+                        ),
                         project_key,
-                        Some(profile_name),
-                        profile_name,
-                        mail_identity.as_deref(),
-                    )?;
+                    );
                     record_spawn_entry(
                         cfg,
                         project_key,

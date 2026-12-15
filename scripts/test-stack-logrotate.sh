@@ -4,6 +4,12 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+# The side plist is a launchd unit and plutil is its validator: both are
+# macOS-only, and stack.sh treats the plist as valid where plutil is absent.
+if ! command -v plutil >/dev/null 2>&1; then
+  echo "SKIP: plutil not found; the toron logrotate plist is macOS launchd only"
+  exit 0
+fi
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/stack-logrotate.XXXXXX")"
 trap 'rm -rf "$TMP"' EXIT
 fail() { echo "FAIL: $*" >&2; exit 1; }

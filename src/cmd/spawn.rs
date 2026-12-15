@@ -677,7 +677,11 @@ pub(crate) fn cmd_add_rex(
                     harness_session: setup.harness_session.as_deref(),
                 },
             );
-            crate::bind_spawn_role(cfg, project, None, short, mail_identity.as_deref())?;
+            // bd-w5tgg: best-effort like spawn — the seat is already launched and
+            // registered, so a remote mailbox's failed role pin (ADR-0027) must warn,
+            // not exit 1 with the pane line unprinted.
+            let bound = crate::bind_spawn_role(cfg, project, None, short, mail_identity.as_deref());
+            crate::note_role_bind_result(bound, project);
             println!("  {} {}", kind_paint(&kind), prev);
             spawned.push(json!({ "name": name, "kind": kind, "pane_id": prev }));
         }
@@ -1067,7 +1071,11 @@ pub(crate) fn cmd_add(cfg: &Config, project: &str, opts: AddOpts) -> Result<()> 
                     harness_session: setup.harness_session.as_deref(),
                 },
             );
-            crate::bind_spawn_role(cfg, project, None, short, mail_identity.as_deref())?;
+            // bd-w5tgg: best-effort like spawn — the seat is already launched and
+            // registered, so a remote mailbox's failed role pin (ADR-0027) must warn,
+            // not exit 1 with the pane line unprinted.
+            let bound = crate::bind_spawn_role(cfg, project, None, short, mail_identity.as_deref());
+            crate::note_role_bind_result(bound, project);
             println!("  {} {}", crate::output::kind_paint(&kind), agent.pane_id);
             spawned
                 .push(json!({ "name": agent.name, "kind": agent.agent, "pane_id": agent.pane_id }));
@@ -3841,7 +3849,7 @@ the panes may still be live in hc; `--no-verify` skips this check in scripts"
     }
 
     if peer_aware {
-        let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("flywheel"));
+        let exe = crate::self_exe().unwrap_or_else(|_| PathBuf::from("flywheel"));
         doorbell::ensure_running(
             &exe,
             &config::state_dir(),
@@ -4788,7 +4796,7 @@ pub(crate) fn cmd_spawn_rex(
     }
 
     if peer_aware {
-        let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("flywheel"));
+        let exe = crate::self_exe().unwrap_or_else(|_| PathBuf::from("flywheel"));
         doorbell::ensure_running(
             &exe,
             &config::state_dir(),

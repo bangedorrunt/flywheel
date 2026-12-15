@@ -179,9 +179,12 @@ restart_label() {
   fi
 }
 
-# The installed binary's build stamp: (mtime, len) in BSD then GNU stat form.
+# The installed binary's build stamp: (mtime, len) in GNU then BSD stat form.
+# GNU first: GNU `stat -f` is --file-system, so the BSD form prints a
+# filesystem report on stdout before it fails, and the fallback's output is
+# appended to it. BSD stat rejects -c without printing anything.
 binary_stamp() {
-  stat -f '%m %z' "$1" 2>/dev/null || stat -c '%Y %s' "$1" 2>/dev/null
+  stat -c '%Y %s' "$1" 2>/dev/null || stat -f '%m %z' "$1" 2>/dev/null
 }
 
 # Unix seconds for a pid's lstart (BSD date, then GNU).

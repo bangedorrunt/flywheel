@@ -240,6 +240,12 @@ pub struct Brain<H: Host> {
     /// Their replay must not depend on a marker we could never own; ordinary
     /// owed intents keep the owner check (ADR-0024).
     owed_fallback: BTreeSet<String>,
+    /// Owed intents already handed to a sink worker this run, with the unix
+    /// second they were queued. The sweep's replay skips them: the worker's
+    /// `Delivered` receipt closes them, and a busy refusal or a parked sink
+    /// hands them back. Without this the first sweep after a ring typed the
+    /// same wake again, because the receipt carried no id to close it.
+    inflight: BTreeMap<String, u64>,
     intent_seen: BTreeSet<String>,
     sweep_last: Option<u64>,
     live_pins_read_at: Option<u64>,
@@ -462,6 +468,7 @@ impl<H: Host> Brain<H> {
             owed,
             owed_at,
             owed_fallback,
+            inflight: BTreeMap::new(),
             intent_seen,
             sweep_last: None,
             live_pins_read_at: None,
@@ -695,6 +702,9 @@ impl<H: Host> Brain<H> {
                 line,
                 event_id,
             } => {
+                if let Some(id) = &event_id {
+                    self.inflight.remove(id);
+                }
                 let effects = self.host.tick(&BrainMsg::PromptRefused {
                     pin: pin.clone(),
                     line: line.clone(),
@@ -782,7 +792,10 @@ impl<H: Host> Brain<H> {
                 }
                 self.maybe_flush_digest().await;
             }
-            BrainMsg::Delivered { pin } => {
+            BrainMsg::Delivered { pin, event_id } => {
+                if let Some(id) = event_id {
+                    self.close_delivered(&id, &pin);
+                }
                 self.hear.note_inject(
                     &pin,
                     self.host.pin_npub(&pin).as_deref(),
@@ -1015,7 +1028,8 @@ impl<H: Host> Brain<H> {
         if watch_journal_due(injects.len()) {
             self.flush_journal("watch");
         }
-        let delivered = self.deliver_prompts(injects).await;
+        let ids = prompt_ids(&effects);
+        let delivered = self.deliver_prompts_with_ids(injects, &ids).await;
         let woke = delivered.first().cloned();
         self.persist_wake(woke.as_deref(), "watch");
     }
@@ -1050,7 +1064,8 @@ impl<H: Host> Brain<H> {
             );
         }
         self.flush_journal("events");
-        let delivered = self.deliver_prompts(injects).await;
+        let ids = prompt_ids(&effects);
+        let delivered = self.deliver_prompts_with_ids(injects, &ids).await;
         self.persist_wake(delivered.first().map(String::as_str), "events");
     }
 
@@ -1091,7 +1106,8 @@ impl<H: Host> Brain<H> {
             &raw.iter().map(|(p, _)| p.clone()).collect::<Vec<_>>(),
         );
         self.flush_journal("status");
-        let delivered = self.deliver_prompts(injects).await;
+        let ids = prompt_ids(&effects);
+        let delivered = self.deliver_prompts_with_ids(injects, &ids).await;
         let s = status.to_ascii_lowercase();
         // bd-jhz8x.2 arm (a): the clock starts when the pane ENTERS blocked and
         // is cleared the moment it leaves — a flapping pane never accumulates.
@@ -1462,8 +1478,14 @@ impl<H: Host> Brain<H> {
                 }),
             });
         }
+        // Rows the fold settled for good (already rung under one of their
+        // ids, or already pulled by the seat) can never ring again. Holding
+        // the cursor on them re-fetched the same rows on every sweep, about
+        // once a second per pin, each with a toron cursor read and an
+        // already_rung audit (seen live as a 14-lines-a-second log).
+        let settled = rows_all_settled(&effects, wake_rows);
         if let Some(hw) = hw
-            && (wake_rows == 0 || decided || queued || unroutable)
+            && (wake_rows == 0 || decided || queued || unroutable || settled)
         {
             self.wake.since_by_pin.insert(pin.clone(), hw);
             self.flush_wake("inbox-cursor");
@@ -1615,17 +1637,7 @@ impl<H: Host> Brain<H> {
     async fn deliver(&mut self, effects: Vec<Effect>, _stage: &str) -> Vec<String> {
         let effects = self.claim_effects(effects);
         self.absorb_digests(&effects);
-        let ids: std::collections::HashMap<(String, String), Option<String>> = effects
-            .iter()
-            .filter_map(|effect| match effect {
-                Effect::Prompt {
-                    pin,
-                    line,
-                    event_id,
-                } => Some(((pin.clone(), line.clone()), event_id.clone())),
-                _ => None,
-            })
-            .collect();
+        let ids = prompt_ids(&effects);
         let raw = self.prompts_of(&effects);
         if raw.is_empty() {
             self.maybe_flush_digest().await;
@@ -1652,9 +1664,13 @@ impl<H: Host> Brain<H> {
         });
         let mut allowed =
             take_allowed_like(raw, &mut self.budgets, now, b.window_minutes, b.max_prompts);
+        // Only the charged grants go in the budget row: a rebuild refolds
+        // every pin listed there, so listing direct wakes would charge them
+        // after a restart when the live brain never did.
+        let charged: Vec<String> = allowed.iter().map(|(p, _)| p.clone()).collect();
         allowed.extend(direct);
-        if !allowed.is_empty() {
-            let grants: Vec<String> = allowed.iter().map(|(p, _)| p.clone()).collect();
+        if !charged.is_empty() {
+            let grants = charged;
             self.journal(
                 &serde_json::json!({"rt_kind": "Budget"}),
                 &[],
@@ -1696,6 +1712,7 @@ impl<H: Host> Brain<H> {
         self.host.has_route(pin) || self.sinks.has(sink)
     }
 
+    #[cfg(test)]
     async fn deliver_prompts(&mut self, injects: Vec<(String, String)>) -> Vec<String> {
         let none = std::collections::HashMap::new();
         self.deliver_prompts_with_ids(injects, &none).await
@@ -1713,8 +1730,12 @@ impl<H: Host> Brain<H> {
             }
             let sink = self.sink_for(&pin);
             let event_id = ids.get(&(pin.clone(), line.clone())).cloned().flatten();
+            let owed_id = event_id.clone().filter(|id| self.owed.contains_key(id));
             match self.sinks.send_with_id(&sink, &pin, &line, event_id).await {
                 crate::sinks::SendOutcome::Queued => {
+                    if let Some(id) = owed_id {
+                        self.inflight.insert(id, self.host.now_unix());
+                    }
                     self.stats.injects += 1;
                     queued.push(pin);
                 }
@@ -1997,9 +2018,14 @@ impl<H: Host> Brain<H> {
             return;
         }
         let ws = self.cfg.workspace.clone();
+        // A worker that holds an intent answers with Delivered or a refusal.
+        // Only an intent whose receipt never came back is replayed.
+        self.inflight
+            .retain(|_, queued| now.saturating_sub(*queued) <= INFLIGHT_RECEIPT_SECS);
         let ready: Vec<(String, String, String)> = self
             .owed
             .iter()
+            .filter(|(id, _)| !self.inflight.contains_key(id.as_str()))
             .filter_map(|(id, (pin, line))| {
                 let ours = self
                     .host
@@ -2023,20 +2049,30 @@ impl<H: Host> Brain<H> {
             .map(|(_, pin, line)| (pin.clone(), line.clone()))
             .collect();
         let injects = self.gated(raw, now);
-        let delivered = self.deliver_prompts(injects).await;
-        for pin in delivered {
-            if let Some((id, p, _)) = ready.iter().find(|(_, p, _)| *p == pin) {
-                self.journal(
-                    &serde_json::json!({"rt_kind": "WakeClaim"}),
-                    &[],
-                    serde_json::json!({"stage": "delivered", "event_id": id}),
-                    std::slice::from_ref(p),
-                );
-                self.owed.remove(id);
-                self.owed_at.remove(id);
-                self.owed_fallback.remove(id);
-            }
+        // The replayed intent stays owed until its own receipt closes it.
+        let ids: std::collections::HashMap<(String, String), Option<String>> = ready
+            .iter()
+            .map(|(id, pin, line)| ((pin.clone(), line.clone()), Some(id.clone())))
+            .collect();
+        self.deliver_prompts_with_ids(injects, &ids).await;
+    }
+
+    /// The sink typed this owed wake: journal the terminal row and drop it
+    /// from the replay set. An id we do not owe (already closed, or a wake
+    /// with no claim) is a no-op.
+    fn close_delivered(&mut self, id: &str, pin: &str) {
+        self.inflight.remove(id);
+        if self.owed.remove(id).is_none() {
+            return;
         }
+        self.owed_at.remove(id);
+        self.owed_fallback.remove(id);
+        self.journal(
+            &serde_json::json!({"rt_kind": "WakeClaim"}),
+            &[],
+            serde_json::json!({"stage": "delivered", "event_id": id}),
+            &[pin.to_string()],
+        );
     }
 
     /// Close an owed intent when a sink refuses it. The line is the only key
@@ -2163,6 +2199,45 @@ impl<H: Host> Brain<H> {
         s
     }
 }
+
+/// The claimed wake id of every Prompt, keyed the way the sink queue is fed
+/// (pin, line). Every arm hands these to the sink so the worker's receipt can
+/// close the owed intent; an arm that dropped them left the wake owed and the
+/// next sweep typed it a second time.
+fn prompt_ids(effects: &[Effect]) -> std::collections::HashMap<(String, String), Option<String>> {
+    effects
+        .iter()
+        .filter_map(|effect| match effect {
+            Effect::Prompt {
+                pin,
+                line,
+                event_id,
+            } => Some(((pin.clone(), line.clone()), event_id.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+/// True when the fold of a fetched batch did nothing but settle each wake
+/// row: every effect is an `already_rung` or `already-pulled` audit, one or
+/// more per row. Anything else (a ring, a queue, a deferral, a parked read)
+/// keeps the old hold so a wake still in flight is never skipped.
+fn rows_all_settled(effects: &[Effect], wake_rows: usize) -> bool {
+    let settled_kind = |kind: &str| matches!(kind, "already_rung" | "already-pulled");
+    let mut settled = 0usize;
+    for effect in effects {
+        match effect {
+            Effect::Audit { kind, .. } if settled_kind(kind) => settled += 1,
+            _ => return false,
+        }
+    }
+    wake_rows > 0 && settled >= wake_rows
+}
+
+/// How long a queued intent may wait for its sink receipt before the sweep
+/// treats the receipt as lost and replays it. A rex prompt waits up to 10 s
+/// for the pane to reach a prompt, so this sits well above one send.
+const INFLIGHT_RECEIPT_SECS: u64 = 60;
 
 /// rv23 #3: does this tick decide anything worth a journal row? The inbox
 /// fetch request alone is the sweep's clock, not a decision: it re-enters as
@@ -2910,6 +2985,198 @@ mod tests {
             sent2.lock().unwrap().len(),
             1,
             "crash before the receipt replays the owed fallback once"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Live finding (2026-12-13): one urgent mail typed two [wake] lines
+    /// 0.6 s apart. The ring queued the claimed wake, the worker typed it,
+    /// and the next sweep's replay typed it again because the receipt
+    /// carried no id to close the owed intent. A typed wake is closed by
+    /// its own receipt; the sweep never re-types a wake a worker holds.
+    #[tokio::test]
+    async fn a_typed_wake_is_closed_by_its_receipt_not_retyped_by_the_sweep() {
+        let dir = std::env::temp_dir().join(format!("dbrt-no-retype-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+        let mut host = MockHost::new(1_700_000_000);
+        host.script.push_back(vec![Effect::Prompt {
+            pin: "p".into(),
+            line: "urgent-wake".into(),
+            event_id: Some("bus-1".into()),
+        }]);
+        let (sink, sent) = MockSink::new();
+        let mut sinks = crate::sinks::SinkManager::new(tx);
+        sinks.add_sink("hc", Box::new(sink));
+        let mut brain = Brain::new(
+            BrainConfig::new("w"),
+            host,
+            crate::store::FileStore::new(&dir),
+            sinks,
+        );
+        brain
+            .dispatch(BrainMsg::ToronCursor {
+                pin: "p".into(),
+                cursor_us: Some(0),
+                cursor_ids: Vec::new(),
+                read_at_secs: 1_700_000_000,
+            })
+            .await;
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(sent.lock().unwrap().len(), 1, "the ring types once");
+        // A sweep that runs before the receipt is folded must not re-type.
+        brain.dispatch(BrainMsg::Sweep { now: 1_700_000_001 }).await;
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            sent.lock().unwrap().len(),
+            1,
+            "the sweep never re-types a held wake"
+        );
+        // The worker's receipt names the wake and closes it.
+        let receipt = rx.try_recv().expect("the worker reports Delivered");
+        assert!(
+            matches!(&receipt, BrainMsg::Delivered { event_id: Some(id), .. } if id == "bus-1"),
+            "the receipt carries the wake id: {receipt:?}"
+        );
+        brain.dispatch(receipt).await;
+        assert!(
+            !brain.owed.contains_key("bus-1"),
+            "the receipt closes the owed wake"
+        );
+        brain.dispatch(BrainMsg::Sweep { now: 1_700_000_002 }).await;
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            sent.lock().unwrap().len(),
+            1,
+            "still one [wake] for one mail"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The live path: the ring came from a watch line, whose arm used to
+    /// drop the wake id on the way to the sink.
+    #[tokio::test]
+    async fn a_watch_ring_is_not_retyped_by_the_next_sweep() {
+        let dir = std::env::temp_dir().join(format!("dbrt-watch-retype-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+        let mut host = MockHost::new(1_700_000_000);
+        host.script.push_back(vec![Effect::Prompt {
+            pin: "p".into(),
+            line: "urgent-wake".into(),
+            event_id: Some("bus-3".into()),
+        }]);
+        let (sink, sent) = MockSink::new();
+        let mut sinks = crate::sinks::SinkManager::new(tx);
+        sinks.add_sink("hc", Box::new(sink));
+        let mut brain = Brain::new(
+            BrainConfig::new("w"),
+            host,
+            crate::store::FileStore::new(&dir),
+            sinks,
+        );
+        brain
+            .dispatch(BrainMsg::Watch(
+                r#"{"id":"bus-3","kind":9,"created_at":1700000000,"tags":[]}"#.into(),
+            ))
+            .await;
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(sent.lock().unwrap().len(), 1, "the watch ring types once");
+        brain.dispatch(BrainMsg::Sweep { now: 1_700_000_001 }).await;
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(sent.lock().unwrap().len(), 1, "the sweep never re-types it");
+        let receipt = rx.try_recv().expect("receipt");
+        brain.dispatch(receipt).await;
+        assert!(!brain.owed.contains_key("bus-3"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn only_rows_settled_for_good_release_the_fetch_cursor() {
+        let rung = |kind: &str| Effect::Audit {
+            kind: kind.into(),
+            pin: "p".into(),
+            detail: serde_json::Value::Null,
+        };
+        assert!(super::rows_all_settled(&[rung("already_rung")], 1));
+        assert!(super::rows_all_settled(
+            &[rung("already_rung"), rung("already-pulled")],
+            2
+        ));
+        assert!(
+            !super::rows_all_settled(&[rung("already_rung")], 2),
+            "one row still open"
+        );
+        assert!(
+            !super::rows_all_settled(&[rung("already_rung"), rung("deferred-owns-it")], 1),
+            "a deferral still owns delivery"
+        );
+        assert!(!super::rows_all_settled(&[], 0), "no rows is not a settle");
+        assert!(!super::rows_all_settled(
+            &[Effect::Prompt {
+                pin: "p".into(),
+                line: "l".into(),
+                event_id: None
+            }],
+            1
+        ));
+    }
+
+    /// A busy refusal hands the wake back: it stays owed and the sweep may
+    /// replay it, exactly as before the receipt fix.
+    #[tokio::test]
+    async fn a_refused_wake_stays_owed_for_the_sweep() {
+        let dir = std::env::temp_dir().join(format!("dbrt-refused-owed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (tx, _rx) = tokio::sync::mpsc::channel(16);
+        let mut host = MockHost::new(1_700_000_000);
+        host.script.push_back(vec![Effect::Prompt {
+            pin: "p".into(),
+            line: "busy-wake".into(),
+            event_id: Some("bus-2".into()),
+        }]);
+        let (sink, _sent) = MockSink::new();
+        let mut sinks = crate::sinks::SinkManager::new(tx);
+        sinks.add_sink("hc", Box::new(sink));
+        let mut brain = Brain::new(
+            BrainConfig::new("w"),
+            host,
+            crate::store::FileStore::new(&dir),
+            sinks,
+        );
+        brain
+            .dispatch(BrainMsg::ToronCursor {
+                pin: "p".into(),
+                cursor_us: Some(0),
+                cursor_ids: Vec::new(),
+                read_at_secs: 1_700_000_000,
+            })
+            .await;
+        assert!(brain.inflight.contains_key("bus-2"), "queued wake is held");
+        brain
+            .dispatch(BrainMsg::PromptRefused {
+                pin: "p".into(),
+                line: "busy-wake".into(),
+                event_id: Some("bus-2".into()),
+            })
+            .await;
+        assert!(
+            !brain.inflight.contains_key("bus-2"),
+            "refusal hands it back"
+        );
+        assert!(
+            brain.owed.contains_key("bus-2"),
+            "and it stays owed for replay"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -5216,7 +5483,10 @@ mod tests {
             "enqueue must not stamp hear"
         );
         brain
-            .dispatch(BrainMsg::Delivered { pin: "p".into() })
+            .dispatch(BrainMsg::Delivered {
+                pin: "p".into(),
+                event_id: None,
+            })
             .await;
         let expired = brain
             .hear
@@ -5443,6 +5713,56 @@ mod tests {
     /// store. Acceptance: 3 prompts fill the window, restart, 0 further
     /// prompts in the window; refold reproduces budget state exactly; every
     /// delivered intent was journaled first; resume logs its redelivery row.
+    /// ADR-0012 D4.5: refold reproduces the window exactly. Urgent wakes
+    /// skip the budget live, so the budget row must not list them, or a
+    /// restart charges them and starves the pin's next plain mail.
+    #[tokio::test]
+    async fn urgent_wakes_are_not_charged_to_the_budget_after_a_restart() {
+        let dir = std::env::temp_dir().join(format!("dbrt-urgent-budget-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mail = "[wake] new mail for p in project demo. Read it with: toron next";
+        let urgent = "[wake] urgent mail for p in project demo. Read it with: toron next";
+        assert!(doorbell_core::is_urgent_line(urgent) && !doorbell_core::is_urgent_line(mail));
+        let mk = |script: Vec<Vec<Effect>>| {
+            let (tx, rx) = tokio::sync::mpsc::channel(crate::BRAIN_CAP);
+            let mut host = MockHost::new(1_000_000);
+            host.script = VecDeque::from(script);
+            let sinks = SinkManager::new(tx.clone());
+            let brain = Brain::new(BrainConfig::new("w"), host, FileStore::new(&dir), sinks);
+            (brain, rx, tx)
+        };
+        let prompt = |line: &str| {
+            vec![Effect::Prompt {
+                event_id: None,
+                pin: "p".into(),
+                line: line.into(),
+            }]
+        };
+        let (mut a, _rx, _tx) = mk(vec![
+            prompt(urgent),
+            prompt(urgent),
+            prompt(urgent),
+            prompt(urgent),
+            prompt(mail),
+        ]);
+        let (sink, _sent) = MockSink::new();
+        a.sinks.add_sink("hc", Box::new(sink));
+        a.dispatch(BrainMsg::Watch("{\"kind\":9}".into())).await;
+        for s in ["x", "y", "z", "u"] {
+            a.dispatch(BrainMsg::Fact { summary: s.into() }).await;
+        }
+        assert_eq!(a.stats.injects, 5, "four urgent and one mail wake all pass");
+        assert_eq!(a.budgets.get("p").map(|b| b.prompts.len()), Some(1));
+        drop(a);
+        let (b, _rx2, _tx2) = mk(Vec::new());
+        assert_eq!(
+            b.budgets.get("p").map(|b| b.prompts.len()),
+            Some(1),
+            "a restart charges only the one plain mail the live brain charged"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[tokio::test]
     async fn crash_abort_restart_grants_zero_further_in_window() {
         let dir = std::env::temp_dir().join(format!("dbrt-crash-{}", std::process::id()));

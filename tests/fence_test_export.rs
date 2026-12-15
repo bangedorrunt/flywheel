@@ -12,8 +12,14 @@ fn fence_test_export_witness() {
     let status = sandbox
         .command("/bin/bash")
         .env("PATH", sandbox.path_env())
-        .env("RUSTUP_HOME", format!("{real_home}/.rustup"))
-        .env("CARGO_HOME", format!("{real_home}/.cargo"))
+        .env(
+            "RUSTUP_HOME",
+            std::env::var("RUSTUP_HOME").unwrap_or_else(|_| format!("{real_home}/.rustup")),
+        )
+        .env(
+            "CARGO_HOME",
+            std::env::var("CARGO_HOME").unwrap_or_else(|_| format!("{real_home}/.cargo")),
+        )
         .arg(format!("{root}/scripts/test-fence.sh"))
         .current_dir(root)
         .status()
@@ -29,8 +35,14 @@ fn fence_test_export_witness() {
     let stock = sandbox
         .command("/bin/bash")
         .env("PATH", sandbox.path_env())
-        .env("RUSTUP_HOME", format!("{real_home}/.rustup"))
-        .env("CARGO_HOME", format!("{real_home}/.cargo"))
+        .env(
+            "RUSTUP_HOME",
+            std::env::var("RUSTUP_HOME").unwrap_or_else(|_| format!("{real_home}/.rustup")),
+        )
+        .env(
+            "CARGO_HOME",
+            std::env::var("CARGO_HOME").unwrap_or_else(|_| format!("{real_home}/.cargo")),
+        )
         .arg(format!("{root}/scripts/test-fence.sh"))
         .current_dir(root)
         .status()

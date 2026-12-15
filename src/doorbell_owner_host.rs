@@ -960,7 +960,7 @@ impl Children for LiveChildren {
 
 /// Run the owner on this machine until the core exits; returns its exit code.
 pub fn run_live(workspace_root: PathBuf, state_dir: &Path) -> anyhow::Result<i32> {
-    let exe = std::env::current_exe()?;
+    let exe = crate::self_exe()?;
     let env = HostEnv {
         state_dir: state_dir.to_path_buf(),
         workspace_root,

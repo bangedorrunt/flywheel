@@ -455,6 +455,17 @@ fn lease_renews_frees_on_commit_and_holds_dirty_on_death() {
     assert_ne!(port, 18080, "never use the live daemon port");
     let addr = format!("127.0.0.1:{port}");
     let url = format!("http://{addr}/mcp");
+    // Every flywheel call talks to this sandbox toron, never the operator's
+    // TORON_MCP_URL or the :18080 default (AGENTS.md: tests never touch it).
+    let fw = || {
+        let mut c = Command::new(&bin);
+        c.env("TORON_MCP_URL", &url)
+            .env("TORON_DATA_DIR", sb.data_dir())
+            .env_remove("TORON_OPERATOR_KEY")
+            .env_remove("TORON_KEY_PASSPHRASE")
+            .env_remove("TORON_KEY_PASSPHRASE_FILE");
+        c
+    };
     let log_path = sb.state.join("daemon.log");
     let daemon = DaemonGuard {
         child: sb
@@ -543,10 +554,7 @@ fn lease_renews_frees_on_commit_and_holds_dirty_on_death() {
         log_tail(&log_path)
     );
 
-    let init_out = run_ok(
-        Command::new(&bin).arg("init").arg(&project),
-        "flywheel init S25 project",
-    );
+    let init_out = run_ok(fw().arg("init").arg(&project), "flywheel init S25 project");
     cleanup.dir = String::from_utf8_lossy(&init_out)
         .lines()
         .filter_map(|line| line.strip_prefix("created "))
@@ -598,7 +606,7 @@ fn lease_renews_frees_on_commit_and_holds_dirty_on_death() {
 
     let delivery_dir = state.join("delivery-logs");
     std::fs::create_dir_all(&delivery_dir).expect("delivery log dir");
-    let mut spawn_cmd = Command::new(&bin);
+    let mut spawn_cmd = fw();
     spawn_cmd
         .env("FLYWHEEL_TEST_DELIVERY_LOG_DIR", &delivery_dir)
         .env("TORON_MCP_URL", &url)
@@ -619,7 +627,7 @@ fn lease_renews_frees_on_commit_and_holds_dirty_on_death() {
     run_ok(&mut spawn_cmd, "spawn two idle opencode seats (S25)");
 
     let status_raw = run_ok(
-        Command::new(&bin).args(["swarm", "status", &project, "--json"]),
+        fw().args(["swarm", "status", &project, "--json"]),
         "swarm status (S25)",
     );
     let status_doc: serde_json::Value = serde_json::from_slice(&status_raw).expect("status JSON");
@@ -746,7 +754,7 @@ fn lease_renews_frees_on_commit_and_holds_dirty_on_death() {
         text(&denied)
     );
 
-    let mut commit_cmd = Command::new(&bin);
+    let mut commit_cmd = fw();
     commit_cmd
         .current_dir(&project_dir)
         .env("AGENT_NAME", &seat_a)
@@ -787,10 +795,7 @@ fn lease_renews_frees_on_commit_and_holds_dirty_on_death() {
 
     // Kill seat B's pane process tree without retire/release: close its rex
     // block. The lease then expires dirty; no renewal follows.
-    let status_raw = run_ok(
-        Command::new(&bin).arg("--robot-status"),
-        "robot status (S25 kill)",
-    );
+    let status_raw = run_ok(fw().arg("--robot-status"), "robot status (S25 kill)");
     let status_doc: serde_json::Value =
         serde_json::from_slice(&status_raw).expect("robot status JSON");
     let pane_b = status_doc["agents"]
@@ -854,10 +859,7 @@ fn lease_renews_frees_on_commit_and_holds_dirty_on_death() {
     // Leg 3 (bd-uiyf7): one addressed mail to the surviving seat A must be
     // plugin-delivered exactly once, the sandbox-seeing doorbell host must
     // have seen it (its id in the journal), and no ring may follow.
-    let status_raw = run_ok(
-        Command::new(&bin).arg("--robot-status"),
-        "robot status (S25 ring leg)",
-    );
+    let status_raw = run_ok(fw().arg("--robot-status"), "robot status (S25 ring leg)");
     let status_doc: serde_json::Value =
         serde_json::from_slice(&status_raw).expect("robot status JSON");
     let pane_a = status_doc["agents"]

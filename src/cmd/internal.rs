@@ -1062,15 +1062,50 @@ pub(crate) fn respawn_binding(
     force: bool,
     to: Option<&crate::seat_reconcile::DesiredSeat>,
 ) -> Result<AgentInfo> {
+    respawn_binding_as(backend, cfg, project, name, kind, force, to, None)
+}
+
+/// [`respawn_binding`] with the seat's mail pin supplied by the caller, for a
+/// seat whose registry row does not exist yet (`seat_spawn` writes the row
+/// after the launch). A recorded row's pin wins over the hint.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn respawn_binding_as(
+    backend: &dyn backend::MultiplexerBackend,
+    cfg: &Config,
+    project: &str,
+    name: &str,
+    kind: &str,
+    force: bool,
+    to: Option<&crate::seat_reconcile::DesiredSeat>,
+    pin_hint: Option<&str>,
+) -> Result<AgentInfo> {
     let ws_id = find_workspace_dyn(backend, project)?;
     let dir = project_dir(cfg, project);
     let kind = to.map(|w| w.harness.as_str()).unwrap_or(kind);
+    // bd-01q9d: read the seat's recorded row BEFORE building the launch. A
+    // respawn keeps the opencode conversation by default; a fresh one is an
+    // explicit choice, not the side effect of a patch.
+    let recorded = project_dir_str(cfg, project).ok().and_then(|key| {
+        state::load_spawn_registry(&key)
+            .into_iter()
+            .find(|e| e.name == name)
+    });
+    // The seat's mail pin. Spawn labels the pane with the pin, so the old
+    // pane is found by the pin as well as by the registry name, and the new
+    // pane is labelled with it again (a pane renamed to its registry name
+    // loses the pin the doorbell and `toron` route by).
+    let identity: Option<String> = recorded
+        .as_ref()
+        .and_then(|e| e.mail_identity.clone())
+        .or_else(|| pin_hint.map(str::to_string))
+        .filter(|p| !p.trim().is_empty());
+    let label = identity.clone().unwrap_or_else(|| name.to_string());
     let agents = backend.agent_list()?;
-    if !force
-        && let Some(a) = agents
-            .iter()
-            .find(|a| a.workspace_id == ws_id && a.name.as_deref() == Some(name))
-    {
+    let is_seat = |a: &AgentInfo| {
+        a.workspace_id == ws_id
+            && (a.name.as_deref() == Some(name) || a.name.as_deref() == Some(label.as_str()))
+    };
+    if !force && let Some(a) = agents.iter().find(|a| is_seat(a)) {
         let healthy = matches!(a.agent_status.as_str(), "idle" | "working" | "blocked");
         if healthy {
             if to.is_none() {
@@ -1083,16 +1118,92 @@ pub(crate) fn respawn_binding(
             return Ok(a.clone());
         }
     }
-    let agent = agents
-        .into_iter()
-        .find(|a| a.workspace_id == ws_id && a.name.as_deref() == Some(name));
-    let old_pane = agent.as_ref().map(|a| a.pane_id.clone());
+    let agent = agents.into_iter().find(|a| is_seat(a));
+    let old_pane = agent
+        .as_ref()
+        .map(|a| a.pane_id.clone())
+        .or_else(|| recorded.as_ref().map(|e| e.pane_id.clone()))
+        .filter(|p| !p.is_empty());
     let same_pane = kind == "omp" && to.is_none();
-    let mut launched = false;
-    let new_pane = if same_pane {
-        old_pane.clone().ok_or_else(|| {
+    // bd-0jaqn gate 45: every arm launches from a setup, never bare argv — a
+    // recorded seat resumes its setup, a rebind derives a transient setup for
+    // the new harness (the recorded setup names the old harness), an
+    // unregistered seat derives transiently and never persists. ONE setup per
+    // respawn, built before the pane exists, so the pane env (seat identity,
+    // toron address, model pin, events wiring) is known at split time.
+    let (setup, launch, profile): (
+        crate::seat_setup::SeatSetup,
+        crate::seat_setup::SeatLaunch,
+        Option<String>,
+    ) = match to {
+        None => match &recorded {
+            Some(entry) => {
+                let profile = entry.profile.clone();
+                let setup = crate::seat_setup::setup_for_pin(
+                    &crate::config::state_dir(),
+                    &crate::state::effective_registry_root(),
+                    &crate::state::spawn_registry_key(project),
+                    entry,
+                    Some(project),
+                    &crate::seat_setup::gather_edge(kind, &crate::config::state_dir()),
+                )?;
+                let launch = crate::seat_setup::SeatLaunch::resume(&setup);
+                (setup, launch, profile)
+            }
+            None => {
+                let plan_args = respawn_launch_args(cfg, project, name, kind);
+                let setup =
+                    crate::seat_setup::setup_for_spawn_plan(crate::seat_setup::SpawnPlanInputs {
+                        project_slug: project.to_string(),
+                        pin: label.clone(),
+                        harness: kind.to_string(),
+                        plan_args,
+                        env_model_pin: None,
+                        mail_identity: identity.clone(),
+                        harness_session: None,
+                        workspace: None,
+                        persist_sidecar: false,
+                    })?;
+                let launch = crate::seat_setup::SeatLaunch::spawn(&setup);
+                (setup, launch, None)
+            }
+        },
+        Some(want) => {
+            let (plan_args, env_pin) = binding_args(want);
+            let session = recorded.as_ref().and_then(|e| e.harness_session.clone());
+            let persist = recorded.is_some();
+            let setup =
+                crate::seat_setup::setup_for_spawn_plan(crate::seat_setup::SpawnPlanInputs {
+                    project_slug: project.to_string(),
+                    pin: label.clone(),
+                    harness: want.harness.to_string(),
+                    plan_args,
+                    env_model_pin: env_pin,
+                    mail_identity: identity.clone(),
+                    harness_session: session,
+                    workspace: None,
+                    persist_sidecar: persist,
+                })?;
+            let launch = crate::seat_setup::SeatLaunch::spawn(&setup);
+            (setup, launch, None)
+        }
+    };
+    let fresh = if same_pane {
+        let pane = old_pane.clone().ok_or_else(|| {
             anyhow!("omp respawn for {name} in {project}: no live pane to restart in")
-        })?
+        })?;
+        start_agent_with_retry_dyn_profile(
+            backend,
+            &label,
+            kind,
+            &pane,
+            launch,
+            LaunchCtx {
+                profile_name: profile.as_deref(),
+                project: Some(project),
+                cfg: Some(cfg),
+            },
+        )?
     } else {
         let panes = backend.pane_list(Some(&ws_id))?;
         let anchor = old_pane
@@ -1105,102 +1216,25 @@ pub(crate) fn respawn_binding(
             })
             .or_else(|| panes.first().map(|p| p.pane_id.clone()))
             .ok_or_else(|| anyhow!("no pane in {project} to split for respawn"))?;
-        let (pane, done) = split_for_binding(backend, cfg, project, name, &anchor, to, &dir)?;
-        launched = done;
-        if let Some(old) = &old_pane {
+        let env = seat_launch_env(cfg, &setup)?;
+        let fresh = launch_seat_pane(
+            backend,
+            cfg,
+            &label,
+            kind,
+            &anchor,
+            &dir,
+            &env,
+            launch,
+            profile.as_deref(),
+            project,
+        )?;
+        if let Some(old) = &old_pane
+            && old != &fresh.pane_id
+        {
             let _ = backend.pane_close(old);
         }
-        pane
-    };
-    // bd-01q9d: read the seat's recorded session BEFORE building the launch.
-    // A respawn keeps the opencode conversation by default; a fresh one is an
-    // explicit choice, not the side effect of a patch. bd-0jaqn gate 45: every
-    // arm launches from a setup, never bare argv — a recorded seat resumes
-    // its setup, a rebind derives a transient setup for the new harness (the
-    // recorded setup names the old harness), an unregistered seat derives
-    // transiently and never persists. Lazy: when split_for_binding already
-    // launched (rex env-pin arm), no second setup is derived and no second
-    // session is minted.
-    let recorded = project_dir_str(cfg, project).ok().and_then(|key| {
-        state::load_spawn_registry(&key)
-            .into_iter()
-            .find(|e| e.name == name)
-    });
-    let fresh = if launched {
-        backend
-            .agent_list()?
-            .into_iter()
-            .find(|a| a.pane_id == new_pane)
-            .ok_or_else(|| anyhow!("rex seat relaunch on {new_pane} did not register an agent"))?
-    } else {
-        let (launch, profile): (crate::seat_setup::SeatLaunch, Option<String>) = match to {
-            None => match recorded {
-                Some(entry) => {
-                    let profile = entry.profile.clone();
-                    let setup = crate::seat_setup::setup_for_pin(
-                        &crate::config::state_dir(),
-                        &crate::state::effective_registry_root(),
-                        &crate::state::spawn_registry_key(project),
-                        &entry,
-                        Some(project),
-                        &crate::seat_setup::gather_edge(kind, &crate::config::state_dir()),
-                    )?;
-                    (crate::seat_setup::SeatLaunch::resume(&setup), profile)
-                }
-                None => {
-                    let plan_args = respawn_launch_args(cfg, project, name, kind);
-                    let setup = crate::seat_setup::setup_for_spawn_plan(
-                        crate::seat_setup::SpawnPlanInputs {
-                            project_slug: project.to_string(),
-                            pin: name.to_string(),
-                            harness: kind.to_string(),
-                            plan_args,
-                            env_model_pin: None,
-                            mail_identity: None,
-                            harness_session: None,
-                            workspace: None,
-                            persist_sidecar: false,
-                        },
-                    )?;
-                    (crate::seat_setup::SeatLaunch::spawn(&setup), None)
-                }
-            },
-            Some(want) => {
-                let (plan_args, env_pin) = binding_args(want);
-                let pin = recorded
-                    .as_ref()
-                    .and_then(|e| e.mail_identity.clone())
-                    .unwrap_or_else(|| name.to_string());
-                let identity = recorded.as_ref().and_then(|e| e.mail_identity.clone());
-                let session = recorded.as_ref().and_then(|e| e.harness_session.clone());
-                let persist = recorded.is_some();
-                let setup =
-                    crate::seat_setup::setup_for_spawn_plan(crate::seat_setup::SpawnPlanInputs {
-                        project_slug: project.to_string(),
-                        pin,
-                        harness: want.harness.to_string(),
-                        plan_args,
-                        env_model_pin: env_pin,
-                        mail_identity: identity,
-                        harness_session: session,
-                        workspace: None,
-                        persist_sidecar: persist,
-                    })?;
-                (crate::seat_setup::SeatLaunch::spawn(&setup), None)
-            }
-        };
-        start_agent_with_retry_dyn_profile(
-            backend,
-            name,
-            kind,
-            &new_pane,
-            launch,
-            LaunchCtx {
-                profile_name: profile.as_deref(),
-                project: Some(project),
-                cfg: Some(cfg),
-            },
-        )?
+        fresh
     };
     if let Some(want) = to
         && let Ok(key) = project_dir_str(cfg, project)
@@ -1226,11 +1260,13 @@ pub(crate) fn respawn_binding(
         {
             eprintln!("flywheel: mail clear_pane_identity failed for {old}: {e}");
         }
-        if let Err(e) = backend::run_mail(mail.write_pane_identity(
-            key,
-            &fresh.pane_id,
-            &terminal_mail_name(name),
-        )) {
+        // The pane's mail identity is the seat's pin, the same binding spawn
+        // writes (`bind_pane_mail_identity`). A name minted from the
+        // registry name would make the pane read `identity_divergent`.
+        let pane_identity = identity.clone().unwrap_or_else(|| terminal_mail_name(name));
+        if let Err(e) =
+            backend::run_mail(mail.write_pane_identity(key, &fresh.pane_id, &pane_identity))
+        {
             eprintln!(
                 "flywheel: mail write_pane_identity failed for {name} on {}: {e}",
                 fresh.pane_id
@@ -1248,109 +1284,100 @@ pub(crate) fn respawn_binding(
     Ok(fresh)
 }
 
-/// The argv and env pin a binding launches with: model/effort through the
-/// one interactive plan, then the harness's mode args. `mode` is not a
-/// registry column today, so it is delivered but not re-derivable from the
-/// plan tier (`shortcut: effort/mode are launch-only until SpawnEntry carries
-/// them, add the columns then`).
-fn binding_args(want: &crate::seat_reconcile::DesiredSeat) -> (Vec<String>, Option<String>) {
-    let plan = crate::headless::interactive_model_plan(
-        want.harness.as_str(),
-        want.model.as_deref().unwrap_or(""),
-        want.effort.as_deref(),
-    );
-    let mut args = plan.args().to_vec();
-    if let Some(mode) = want.mode.as_deref() {
-        let (mode_args, _) = crate::headless::mode_launch_args(want.harness.as_str(), mode);
-        args.extend(mode_args);
-    }
-    (args, plan.env_pin().map(str::to_string))
+/// The pane env a respawned/rebound seat launches with: the SAME
+/// construction spawn uses (`pane_env_for_launch` with the setup's pin and
+/// model pin, then `prepare_seat_events` on the setup's spec). A respawn that
+/// skips this launches with the rex server's env, so the seat loses its
+/// `AGENT_NAME`, its toron address and its events wiring.
+fn seat_launch_env(
+    cfg: &Config,
+    setup: &crate::seat_setup::SeatSetup,
+) -> Result<std::collections::BTreeMap<String, String>> {
+    let mut env = crate::pane::pane_env_for_launch(
+        cfg,
+        setup.mail_identity.as_deref(),
+        setup.env_model_pin.as_deref(),
+    )?;
+    let cli = crate::events_tokens::ToronTokenCli {
+        bin: std::env::var("TORON_BIN").unwrap_or_else(|_| "toron".to_string()),
+    };
+    let now_us = chrono::Utc::now().timestamp_micros();
+    crate::cmd::spawn::prepare_seat_events(&cli, &setup.spec(), now_us, &mut env);
+    Ok(env)
 }
 
-/// Split a fresh pane for a seat rebind. An env-delivered model rides the new
-/// pane's env (hc: split env; rex: `pane_run` with an env prefix) because a
-/// process env is fixed at creation. Anything else is a plain split.
-fn split_for_binding(
+/// Split a fresh pane next to `anchor` and launch the seat in it with its
+/// env. hc takes the env at split time and the launch line is typed into the
+/// pane (with the usual retry and reroute). rex has no split env, so the
+/// launch runs as one `env K=V … harness …` command, the same shape spawn
+/// uses, and the pane is labelled with the seat's pin.
+#[allow(clippy::too_many_arguments)]
+fn launch_seat_pane(
     backend: &dyn backend::MultiplexerBackend,
     cfg: &Config,
-    project: &str,
-    name: &str,
+    label: &str,
+    kind: &str,
     anchor: &str,
-    to: Option<&crate::seat_reconcile::DesiredSeat>,
     dir: &std::path::Path,
-) -> Result<(String, bool)> {
-    let Some(want) = to else {
-        return Ok((
-            backend
-                .pane_split(anchor, "down", Some(&utf8_path(dir, "workspace dir")?))?
-                .pane_id,
-            false,
-        ));
-    };
-    let (args, env_pin) = binding_args(want);
-    let Some(model) = env_pin.as_deref() else {
-        return Ok((
-            backend
-                .pane_split(anchor, "down", Some(&utf8_path(dir, "workspace dir")?))?
-                .pane_id,
-            false,
-        ));
-    };
-    let identity = crate::state::load_spawn_registry(project)
-        .into_iter()
-        .find(|e| e.name == name)
-        .and_then(|e| e.mail_identity)
-        .filter(|p| !p.is_empty());
-    let env = crate::pane::pane_env_for_launch(cfg, identity.as_deref(), Some(model))?;
+    env: &std::collections::BTreeMap<String, String>,
+    launch: crate::seat_setup::SeatLaunch,
+    profile: Option<&str>,
+    project: &str,
+) -> Result<AgentInfo> {
+    let cwd = utf8_path(dir, "workspace dir")?;
     if backend.name() == "hc" {
         let c = crate::hc::Client::connect(Some(&cfg.socket_path()))?;
-        let pane = crate::hc::pane_split(
-            &c,
-            anchor,
-            "down",
-            Some(&utf8_path(dir, "workspace dir")?),
-            Some(&env),
-        )?;
-        return Ok((pane.pane_id, false));
+        let pane = crate::hc::pane_split(&c, anchor, "down", Some(&cwd), Some(env))?;
+        return start_agent_with_retry_dyn_profile(
+            backend,
+            label,
+            kind,
+            &pane.pane_id,
+            launch,
+            LaunchCtx {
+                profile_name: profile,
+                project: Some(project),
+                cfg: Some(cfg),
+            },
+        );
     }
-    let pane = backend.pane_split(anchor, "down", Some(&utf8_path(dir, "workspace dir")?))?;
+    let pane = backend.pane_split(anchor, "down", Some(&cwd))?;
+    if !crate::inbox_ports::is_rex_block(&pane.pane_id) {
+        // A plane that is neither hc nor rex starts agents itself.
+        return start_agent_with_retry_dyn_profile(
+            backend,
+            label,
+            kind,
+            &pane.pane_id,
+            launch,
+            LaunchCtx {
+                profile_name: profile,
+                project: Some(project),
+                cfg: Some(cfg),
+            },
+        );
+    }
     crate::pane::wait_rex_shell_ready(
         backend,
         &pane.pane_id,
-        name,
+        label,
         &pane.pane_id,
         std::time::Duration::from_secs(15),
     )?;
-    // bd-0jaqn gate 45: the rebind launch rides a transient setup for the
-    // new harness (the recorded setup names the old harness). The recorded
-    // session carries over, same as the hc respawn arm above.
-    let session = crate::state::load_spawn_registry(project)
-        .into_iter()
-        .find(|e| e.name == name)
-        .and_then(|e| e.harness_session);
-    let setup = crate::seat_setup::setup_for_spawn_plan(crate::seat_setup::SpawnPlanInputs {
-        project_slug: project.to_string(),
-        pin: identity.as_deref().unwrap_or(name).to_string(),
-        harness: want.harness.to_string(),
-        plan_args: args,
-        env_model_pin: env_pin,
-        mail_identity: identity.clone(),
-        harness_session: session,
-        workspace: None,
-        persist_sidecar: false,
-    })?;
-    let command = crate::pane::rex_env_command(
-        &env,
-        want.harness.as_str(),
-        crate::seat_setup::SeatLaunch::spawn(&setup),
-    );
+    let command = crate::pane::prepare_rex_launch_command(
+        &crate::config::state_dir(),
+        label,
+        env,
+        kind,
+        launch,
+    )?;
     if let Err(e) = backend.pane_run(&pane.pane_id, &command) {
         let _ = backend.pane_close(&pane.pane_id);
         return Err(anyhow!("rex seat relaunch run on {}: {e}", pane.pane_id));
     }
-    if let Err(e) = backend.agent_rename(&pane.pane_id, Some(name)) {
+    if let Err(e) = backend.agent_rename(&pane.pane_id, Some(label)) {
         eprintln!(
-            "flywheel: warn: rex seat relaunch rename {} → {name} failed: {e}",
+            "flywheel: warn: rex seat relaunch rename {} → {label} failed: {e}",
             pane.pane_id
         );
     }
@@ -1364,7 +1391,48 @@ fn split_for_binding(
             Some(90_000),
         )
         .map_err(|e| anyhow!("rex seat relaunch on {} not confirmed: {e}", pane.pane_id))?;
-    Ok((pane.pane_id, true))
+    let mut fresh = backend
+        .agent_list()?
+        .into_iter()
+        .find(|a| a.pane_id == pane.pane_id)
+        .ok_or_else(|| {
+            anyhow!(
+                "rex seat relaunch on {} did not register an agent",
+                pane.pane_id
+            )
+        })?;
+    if fresh.name.is_none() {
+        fresh.name = Some(label.to_string());
+    }
+    Ok(fresh)
+}
+
+/// The argv and env pin a binding launches with: model/effort through the
+/// one interactive plan, then the harness's mode args. `mode` is not a
+/// registry column today, so it is delivered but not re-derivable from the
+/// plan tier (`shortcut: effort/mode are launch-only until SpawnEntry carries
+/// them, add the columns then`). A binding with no model launches on the
+/// harness default: an empty model must never reach argv as `--model ""`
+/// (rex joins argv with spaces, so the empty value vanishes and the harness
+/// sees a bare `--model`).
+fn binding_args(want: &crate::seat_reconcile::DesiredSeat) -> (Vec<String>, Option<String>) {
+    let model = want
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+        .unwrap_or(crate::models::HARNESS_DEFAULT);
+    let plan = crate::headless::interactive_model_plan(
+        want.harness.as_str(),
+        model,
+        want.effort.as_deref(),
+    );
+    let mut args = plan.args().to_vec();
+    if let Some(mode) = want.mode.as_deref() {
+        let (mode_args, _) = crate::headless::mode_launch_args(want.harness.as_str(), mode);
+        args.extend(mode_args);
+    }
+    (args, plan.env_pin().map(str::to_string))
 }
 
 /// bd-ude8: respawn argv = the agent's registry-pinned profile launch args
@@ -2141,7 +2209,7 @@ pub(crate) fn headless_dispatch(
     );
     let harness =
         headless::effective_step_harness(headless::dispatch_spec_harness(spec), &profile.harness);
-    let mut cmd = Command::new(std::env::current_exe()?);
+    let mut cmd = Command::new(crate::self_exe()?);
     for arg in headless_leaf_argv(&HeadlessLeafArgs {
         profile_name,
         prompt: &prompt,
@@ -3063,7 +3131,7 @@ pub(crate) fn cmd_internal_remind_reply(
     let reminder = format!(
         "REMINDER: your reply is still missing in thread {thread} — send it now via: flywheel mail reply {project} --message-id {thread} --body [your reply] (do not just acknowledge; the orchestrator verifies the thread moved)"
     );
-    let exe = std::env::current_exe()?.canonicalize()?;
+    let exe = crate::self_exe()?.canonicalize()?;
     let mut cmd = std::process::Command::new(exe);
     cmd.arg("__send").arg(project).arg(name).arg(&reminder);
     cmd.arg("--confirm");
@@ -5462,5 +5530,62 @@ mod headless_stage_argv_tests {
         let named = headless_leaf_argv(&args(Some("ce-execute")));
         let at = named.iter().position(|a| a == "--stage").expect("--stage");
         assert_eq!(named.get(at + 1).map(String::as_str), Some("ce-execute"));
+    }
+}
+
+#[cfg(test)]
+mod respawn_binding_launch_tests {
+    fn seat(harness: &str, model: Option<&str>) -> crate::seat_reconcile::DesiredSeat {
+        crate::seat_reconcile::DesiredSeat {
+            pin: Some("RusticShore".into()),
+            role: "crew".into(),
+            harness: harness.into(),
+            model: model.map(str::to_string),
+            effort: None,
+            mode: None,
+            placement: crate::seat_binder::SeatPlacement::Pane,
+            context_warm_allowed: true,
+        }
+    }
+
+    /// The live respawn finding: `swarm apply --patch X.harness=pi` carries
+    /// no model, and the binding launched `pi --model ""`. rex joins argv
+    /// with spaces, so pi saw a bare `--model`. No model is the harness
+    /// default: no model argv at all.
+    #[test]
+    fn a_binding_without_a_model_emits_no_model_flag() {
+        for harness in ["pi", "opencode", "grok", "claude"] {
+            let (args, pin) = super::binding_args(&seat(harness, None));
+            assert!(
+                !args.iter().any(|a| a == "--model" || a.is_empty()),
+                "{harness}: {args:?}"
+            );
+            assert_eq!(pin, None, "{harness}");
+            let (args, _) = super::binding_args(&seat(harness, Some("  ")));
+            assert!(!args.iter().any(|a| a == "--model"), "{harness}: {args:?}");
+        }
+        let (args, _) = super::binding_args(&seat("pi", Some("x/y")));
+        assert!(args.iter().any(|a| a == "x/y"), "{args:?}");
+    }
+
+    /// Every respawn/rebind arm builds the seat env the way spawn does, so
+    /// the seat keeps AGENT_NAME, its toron address and its events wiring,
+    /// and the new pane is labelled with the pin, not the registry name.
+    #[test]
+    fn respawn_launches_with_the_seat_env_and_pin_label() {
+        let src = include_str!("internal.rs");
+        let a = src.find("pub(crate) fn respawn_binding_as(").unwrap();
+        let b = src.find("fn binding_args(").unwrap();
+        let body = &src[a..b];
+        assert!(body.contains("seat_launch_env(cfg, &setup)"));
+        assert!(body.contains("prepare_seat_events("));
+        assert!(body.contains("pane_env_for_launch("));
+        assert!(body.contains("backend.agent_rename(&pane.pane_id, Some(label))"));
+        let flat: String = body.split_whitespace().collect();
+        assert!(flat.contains("write_pane_identity(key,&fresh.pane_id,&pane_identity)"));
+        assert!(
+            !body.contains("agent_rename(&pane.pane_id, Some(name))"),
+            "a respawned pane must carry the pin label"
+        );
     }
 }

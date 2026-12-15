@@ -425,8 +425,14 @@ pub(crate) fn cmd_swarm_apply(
         // and as one write, right before the effects they describe.
         crate::state::append_plan_events(project, &pending.patches[record.patches.len()..])?;
     }
+    // The journal scope is the plan AT THIS APPLY (its event count), so an
+    // effect key (`seat:respawn:<pin>:<fields>`, which names no target) is
+    // idempotent for a retry of this apply but never skips a LATER patch of
+    // the same field on the same seat. Scoped by plan id alone, a second
+    // `--patch X.harness=...` was journaled Settled already and silently ran
+    // nothing ("planned", ran 0, skipped 1).
     let mut journal = crate::supervisor_host::ToronEffectJournal::open(
-        &format!("plan:{}", record.id),
+        &apply_journal_scope(&record.id, pending.patches.len()),
         "swarm-apply",
     )?;
     let mut ports = crate::supervisor_host::LivePorts::new(cfg, project, project);
@@ -458,7 +464,13 @@ pub(crate) fn cmd_swarm_apply(
         for effect in &applied {
             println!(
                 "{} {}",
-                if rep.ran > 0 { "applied" } else { "planned" },
+                if rep.ran > 0 {
+                    "applied"
+                } else if rep.skipped > 0 {
+                    "already applied"
+                } else {
+                    "planned"
+                },
                 effect_line(effect)
             );
         }
@@ -714,6 +726,12 @@ pub(crate) fn cmd_retire(
         );
     }
     Ok(())
+}
+
+/// The effect-journal scope of one `swarm apply`: the plan id at its event
+/// count after this apply's patches are folded in.
+pub(crate) fn apply_journal_scope(plan_id: &str, plan_events: usize) -> String {
+    format!("plan:{plan_id}@{plan_events}")
 }
 
 /// Dispatch the reconciler's effects through the 5d interpreter. Exposed for
@@ -2531,5 +2549,21 @@ mod apply_gate_tests {
         let after = std::fs::read(&path).expect("plan file still exists");
         assert_eq!(before, after, "a refused apply wrote to the plan of record");
         let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod apply_journal_scope_tests {
+    /// The live finding: harness=pi then harness=opencode on one seat share
+    /// the effect key `seat:respawn:<pin>:harness`, so with one journal per
+    /// plan the second apply was skipped as already Settled. Each apply
+    /// revision gets its own scope; a retry of the same revision keeps it.
+    #[test]
+    fn each_plan_revision_has_its_own_journal_scope() {
+        let a = super::apply_journal_scope("plan-1", 1);
+        let b = super::apply_journal_scope("plan-1", 2);
+        assert_ne!(a, b);
+        assert_eq!(a, super::apply_journal_scope("plan-1", 1));
+        assert!(a.starts_with("plan:plan-1"));
     }
 }
