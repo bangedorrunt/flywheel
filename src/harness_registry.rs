@@ -86,14 +86,12 @@ pub enum EventsPlugin {
 
 /// How a harness receives MCP Events wakes (`HarnessSpec.events_client`).
 ///
-/// Every in-seat door is a `Plugin(...)` row; `DaemonPump` is the shared pump
-/// and `None` means doorbell only.
+/// Every in-seat door is a `Plugin(...)` row; `None` means toron's typed
+/// note is the only wake (ADR-0049).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EventsClient {
     /// No MCP Events door; doorbell only.
     None,
-    /// Daemon-side `events_source` pump (`codex`).
-    DaemonPump,
     /// Pinned MCP Events plugin installed into the seat.
     Plugin(EventsPlugin),
 }
@@ -102,13 +100,7 @@ impl EventsClient {
     /// True when seats of this harness get a per-pin toron events token at spawn.
     #[must_use]
     pub const fn has_events_door(self) -> bool {
-        matches!(self, Self::DaemonPump | Self::Plugin(_))
-    }
-
-    /// True when the daemon-side `events_source` pump polls toron on the seat's behalf.
-    #[must_use]
-    pub const fn is_events_only(self) -> bool {
-        matches!(self, Self::DaemonPump)
+        matches!(self, Self::Plugin(_))
     }
 
     /// True when the harness runs an in-seat events client (so doorbell defers/tracks it in `events_door_pins`).
@@ -274,7 +266,7 @@ pub const REGISTRY: &[HarnessSpec] = &[
         phase_plan: (&[], true),
         phase_implement: (&[], false),
         api: ApiDoor::None,
-        events_client: EventsClient::DaemonPump,
+        events_client: EventsClient::None,
     },
     HarnessSpec {
         canonical: "claude",
@@ -437,12 +429,6 @@ pub fn events_client(name: &str) -> EventsClient {
 #[must_use]
 pub fn has_events_door(name: &str) -> bool {
     events_client(name).has_events_door()
-}
-
-/// True when `name` receives events via the daemon-side `events_source` pump.
-#[must_use]
-pub fn is_events_only(name: &str) -> bool {
-    events_client(name).is_events_only()
 }
 
 /// True when `name` runs an in-seat events client (recorded in `events_door_pins`).
@@ -914,17 +900,16 @@ mod tests {
 
     #[test]
     fn door_table_pins_api_and_events_client_for_all_rows() {
-        let expected_events: Vec<(&str, bool, bool, bool, bool, bool)> = vec![
-            // (canonical, has_events_door, is_events_only, is_events_door_pin, is_pi_style, has_plugin_dir)
-            ("opencode", true, false, true, false, false),
-            ("pi", true, false, true, true, false),
-            ("codex", true, true, false, false, false),
-            ("claude", true, false, true, false, true),
-            ("antigravity", true, false, true, false, false),
+        let expected_events: Vec<(&str, bool, bool, bool, bool)> = vec![
+            // (canonical, has_events_door, is_events_door_pin, is_pi_style, has_plugin_dir)
+            ("opencode", true, true, false, false),
+            ("pi", true, true, true, false),
+            ("codex", false, false, false, false),
+            ("claude", true, true, false, true),
+            ("antigravity", true, true, false, false),
         ];
-        for (name, door, only, pin, pi_style, plugin_dir) in expected_events {
+        for (name, door, pin, pi_style, plugin_dir) in expected_events {
             assert_eq!(has_events_door(name), door, "{name}.has_events_door");
-            assert_eq!(is_events_only(name), only, "{name}.is_events_only");
             assert_eq!(is_events_door_pin(name), pin, "{name}.is_events_door_pin");
             assert_eq!(
                 is_pi_style_events(name),
@@ -948,15 +933,12 @@ mod tests {
         assert!(has_events_door("oc"));
         assert!(is_events_door_pin("oc"));
         assert!(is_events_door_pin("agy"));
-        assert!(!is_events_only("agy"));
         assert!(is_events_door_pin("antigravity-cli"));
-        assert!(!is_events_only("antigravity"));
         assert_eq!(
             plugin_dir_args_with_data_home("cc", "/data"),
             vec!["--plugin-dir", "/data/mcp-events/claude/plugins/mcp-events"]
         );
         assert!(!has_events_door("unknown-harness"));
-        assert!(!is_events_only("unknown-harness"));
         assert!(!is_events_door_pin("unknown-harness"));
     }
 

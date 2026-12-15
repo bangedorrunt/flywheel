@@ -219,19 +219,6 @@ pub fn write_token_file(path: &Path, plaintext: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Read the current token from a file. Consumers call this on startup and
-/// again on 401 so a rotated token is picked up without a restart.
-pub fn read_token_file(path: &Path) -> Result<String, String> {
-    let token = std::fs::read_to_string(path)
-        .map_err(|e| format!("token file read failed: {e}"))?
-        .trim()
-        .to_string();
-    if token.is_empty() {
-        return Err("token file is empty".to_string());
-    }
-    Ok(token)
-}
-
 /// Mint a fresh pin token, journal the intent BEFORE the CLI runs and the hash
 /// AFTER (no plaintext in either row), write the 0600 file, return its state.
 pub fn mint_and_store<C: TokenCli>(
@@ -343,14 +330,6 @@ pub fn last_minted(
     ))
 }
 
-/// Whether any per-pin events token file exists under the state dir
-/// (bd-rrlo2): the doorbell pump turns on by default once tokens exist.
-pub fn any_token_file(state_dir: &Path) -> bool {
-    std::fs::read_dir(state_dir.join("events-tokens"))
-        .map(|mut entries| entries.next().is_some())
-        .unwrap_or(false)
-}
-
 /// Where the per-seat token lives. Under the seat's state dir, never in the
 /// MCP config (which carries only this path via TORON_TOKEN_FILE).
 pub fn token_path(state_dir: &Path, project: &str, pin: &str) -> PathBuf {
@@ -450,20 +429,6 @@ mod tests {
         );
         assert!(parse_mint_output("not json").is_err());
         assert!(parse_mint_output(r#"{"token":""}"#).is_err());
-    }
-
-    #[test]
-    fn token_file_is_reread_after_rotation() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let path = dir.path().join("seat.token");
-        write_token_file(&path, "first").expect("write first");
-        assert_eq!(read_token_file(&path).unwrap(), "first");
-        write_token_file(&path, "rotated").expect("write rotated");
-        assert_eq!(
-            read_token_file(&path).unwrap(),
-            "rotated",
-            "a consumer re-reading on 401 picks up the new token"
-        );
     }
 
     #[test]

@@ -181,18 +181,6 @@ const ALLOW: &[(&str, &str, usize, &str)] = &[
     ),
     (
         "src/doorbell_host.rs",
-        "now_us(",
-        3,
-        "doorbell_host.rs:171 row, :185 now_us helper, :218 run_events_pump (OUT)",
-    ),
-    (
-        "src/doorbell_host.rs",
-        "SystemTime::now",
-        1,
-        "doorbell_host.rs:186 now_us helper body (OUT)",
-    ),
-    (
-        "src/doorbell_host.rs",
         "now_unix(",
         1,
         "doorbell_host.rs Host::now_unix trait impl signature; body uses self.clock",

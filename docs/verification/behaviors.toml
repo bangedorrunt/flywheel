@@ -99,37 +99,6 @@ tests = [
 ]
 
 [[behavior]]
-id = "mail-wake.system-notice-never-rings"
-owner = "src/mail_wake.rs"
-status = "proven"
-concurrent = false
-tests = [
-  "src/mail_wake.rs::reservation_revoked_notice_never_rings",
-  "src/mail_wake.rs::wire_values_share_the_system_notice_predicate",
-  "src/mail_wake.rs::spawn_refuses_while_the_envelope_owns_wakes",
-]
-
-[[behavior]]
-id = "comms.envelope-send"
-owner = "src/comms_send.rs"
-status = "proven"
-concurrent = false
-tests = [
-  "src/comms_send.rs::a_retry_resends_the_recorded_msg_id_and_never_mints_twice",
-  "src/comms_send.rs::task_envelope_is_npub_addressed_and_valid",
-]
-
-[[behavior]]
-id = "inbox-host.restart-budget"
-owner = "src/inbox_host.rs"
-status = "proven"
-concurrent = false
-tests = [
-  "src/inbox_host.rs::a_restart_does_not_refresh_the_ring_budget",
-  "src/inbox_host.rs::a_restored_binding_rings_only_after_it_is_reverified",
-]
-
-[[behavior]]
 id = "doorbell-host.presence-bridge"
 owner = "src/doorbell_host.rs"
 status = "proven"
@@ -189,13 +158,21 @@ tests = [
 ]
 
 [[behavior]]
+id = "comms.envelope-send"
+owner = "src/comms_send.rs"
+status = "proven"
+concurrent = false
+tests = [
+  "src/comms_send.rs::cross_project_send_is_unarrived",
+  "src/comms_send.rs::sent_rows_carry_the_delivery_word",
+]
+
+[[behavior]]
 id = "fleet.captain-only-mutation"
 owner = "src/authority.rs"
 status = "proven"
 concurrent = false
 tests = [
-  "src/authority.rs::a_crew_pin_may_not_install_or_bounce_the_fleet",
-  "src/authority.rs::an_unpinned_crew_pane_may_not_mutate_the_fleet",
   "src/hc.rs::env_marks_the_pane_for_the_fleet_guard",
   "tests/fleet_guard.rs::upgrade_refuses_a_crew_pane_with_no_pin",
   "tests/fleet_guard.rs::upgrade_refuses_a_crew_pin",
@@ -214,15 +191,6 @@ formal = "spec/doorbell/doorbell_mail_push.spock"
 tests = [
   "crates/doorbell-core/src/lib.rs::mail_delivered_watch_rings_once_then_poll_dedups",
   "crates/doorbell-core/src/lib.rs::two_mails_on_one_thread_to_idle_pin_give_two_rings",
-]
-
-[[behavior]]
-id = "stack.recover-absent-legacy-daemon"
-owner = "scripts/stack.sh"
-status = "proven"
-concurrent = false
-tests = [
-  "tests/stack_recover.rs::stack_recover_script_cases",
 ]
 
 [[behavior]]
@@ -525,7 +493,6 @@ status = "proven"
 concurrent = false
 tests = [
   "src/headless.rs::phase_args_never_split_a_flag_from_its_value",
-  "src/headless.rs::grok_argv_does_not_end_with_the_prompt",
 ]
 
 [[behavior]]
@@ -604,7 +571,6 @@ concurrent = false
 tests = [
   "src/main.rs::vbf2_a_shared_microsecond_resolves_by_id_in_either_order",
   "src/main.rs::vbf2_newest_urgent_wins_regardless_of_wire_order",
-  "src/main.rs::skills_injected_reads_the_later_registry_row_when_incarnations_tie",
 ]
 
 [[behavior]]
@@ -929,7 +895,6 @@ tests = [
   "src/cmd/spawn.rs::only_events_door_harnesses_get_a_token",
   "src/cmd/spawn.rs::spawn_mints_a_per_pin_token_before_launch",
   "src/cmd/spawn.rs::respawning_one_seat_never_revokes_another_seat_token",
-  "src/config.rs::toron_events_default_follows_minted_tokens",
   "src/cmd/stack.rs::tokenless_seats_match_by_pin_not_project",
 ]
 
@@ -970,21 +935,7 @@ concurrent = false
 tests = [
   "src/events_tokens.rs::minted_token_is_0600_and_journal_has_no_plaintext",
   "src/events_tokens.rs::rotation_triggers_before_expiry_not_after",
-  "src/events_tokens.rs::token_file_is_reread_after_rotation",
   "src/events_tokens.rs::rotate_revokes_the_old_hash_after_the_new_file_exists",
-]
-
-[[behavior]]
-id = "events.claude-channel-bridge"
-owner = "src/events_client.rs"
-status = "proven"
-concurrent = false
-tests = [
-  "src/events_bridge.rs::a_burst_of_wake_events_is_one_hint_with_a_count",
-  "src/events_bridge.rs::stream_frames_are_routed_by_subscription_and_decoded",
-  "src/events_client.rs::a_stream_failure_falls_back_to_poll",
-  "src/events_client.rs::a_gap_stream_frame_is_a_resync_page",
-  "src/main.rs::claude_channel_server_is_the_stdio_bridge",
 ]
 
 [[behavior]]

@@ -69,11 +69,8 @@ mod durable_resume;
 mod durable_transition;
 mod effect_journal;
 mod elm;
-mod events_bridge;
-mod events_client;
 mod events_load_marker;
 mod events_proof;
-mod events_source;
 mod events_tokens;
 mod failure;
 mod fs_util;
@@ -1566,41 +1563,11 @@ enum Commands {
         #[command(subcommand)]
         cmd: MailCmd,
     },
-    /// stdio MCP server that bridges toron events into a harness's inbound
-    /// channel (ADR-0039 D8, bd-si4b5). Declares claude/channel and emits the
-    /// D2 hint only. Phase A: pure protocol + transport port; Phase B wires the
-    /// real toron events client (bd-o4bgx).
     /// Provision/rotate per-seat events tokens (bd-5vi2x; cron rotation tick).
     #[command(name = "events-token", hide = true)]
     EventsToken {
         #[command(subcommand)]
         cmd: EventsTokenCmd,
-    },
-    #[command(name = "mcp-events", hide = true)]
-    McpEvents {
-        /// subscription id (pin-scoped); the transport keys its cursor on this
-        #[arg(long, default_value = "default")]
-        subscription: String,
-        /// project the seat reads mail in; the channel hint names
-        /// `toron next --project <project> --as <pin>` from this and `pin`
-        /// (brief AmberGorge-1796300926658012)
-        #[arg(long, default_value = "flywheel")]
-        project: String,
-        /// seat pin the hint is rendered for; empty keeps the bare pull command.
-        /// Only pass a pin the launcher knows (never guess from the opaque
-        /// subscription id).
-        #[arg(long, default_value = "")]
-        pin: String,
-        /// print the initialize result and exit (protocol smoke check)
-        #[arg(long)]
-        probe: bool,
-        /// client protocolVersion to negotiate (--probe only)
-        #[arg(long)]
-        client_version: Option<String>,
-        /// self-driving mode: poll internally and write notifications to stdout
-        /// with no stdin (bd-krzqu; Claude plugin spawn input is a one-shot string)
-        #[arg(long)]
-        follow: bool,
     },
     /// Auto-wire the toron MCP server into the agent MCP configs
     /// (opencode ~/.config/opencode/opencode.json, pi ~/.pi/agent/mcp.json).
@@ -1611,7 +1578,7 @@ enum Commands {
         /// toron MCP server URL (default http://127.0.0.1:18080/mcp)
         #[arg(long)]
         url: Option<String>,
-        /// which agents to wire: opencode,pi,claude (comma-sep; default opencode,pi)
+        /// which agents to wire: opencode,pi (comma-sep; default opencode,pi)
         #[arg(long, default_value = "opencode,pi")]
         agents: String,
         /// also boot a toron serve --mcp-http <port> daemon (needs the toron
@@ -4222,21 +4189,6 @@ fn main() {
                 before_secs,
             } => cmd_events_token_rotate(pin, project, token_file, journal, *before_secs),
         },
-        Some(Commands::McpEvents {
-            subscription,
-            project,
-            pin,
-            probe,
-            client_version,
-            follow,
-        }) => {
-            if *probe {
-                print_json(&events_bridge::initialize_result(client_version.as_deref()));
-                Ok(())
-            } else {
-                cmd_mcp_events(&cfg, subscription, project, pin, *follow)
-            }
-        }
         Some(Commands::SetupMcp {
             url,
             agents,
@@ -15468,234 +15420,6 @@ fn cmd_events_token_rotate(
     Ok(())
 }
 
-/// bd-si4b5 Phase A: a stdio MCP server that declares claude/channel and speaks
-/// JSON-RPC line protocol. The events transport is a port; Phase B (bd-o4bgx)
-/// supplies the real toron client. Phase A wires a no-op transport so the
-/// protocol seam is real and testable without a live toron events endpoint.
-/// One poll step: emit the fresh notifications and journal the cursor. Shared
-/// by the stdin JSON-RPC loop and `--follow` (bd-krzqu) so the two doors cannot
-/// drift on emit-first/journal-after.
-#[allow(clippy::too_many_arguments)]
-fn mcp_events_poll_once(
-    transport: &dyn events_bridge::EventsTransport,
-    subscription: &str,
-    deduper: &mut events_bridge::Deduper,
-    cursor: &mut String,
-    state_path: &std::path::Path,
-    out: &mut impl std::io::Write,
-    project: &str,
-    pin: &str,
-) -> std::io::Result<()> {
-    let timing = events_bridge::BridgeTiming {
-        last_hb_ms: 0,
-        now_ms: 0,
-        interval_ms: 1000,
-        attempt: 0,
-        rand_unit: 0.0,
-    };
-    match events_bridge::bridge_step(
-        transport,
-        subscription,
-        deduper,
-        cursor,
-        &timing,
-        project,
-        pin,
-    ) {
-        Ok(step) => {
-            for notice in step.notifications {
-                if events_bridge::should_ring(&config::state_dir(), &notice) {
-                    writeln!(out, "{}", notice)?;
-                }
-            }
-            out.flush()?;
-            if step
-                .cmds
-                .iter()
-                .any(|c| matches!(c, events_bridge::BridgeCmd::JournalCursor(_)))
-                && let Err(e) = std::fs::write(state_path, &cursor)
-            {
-                eprintln!("flywheel mcp-events: cursor journal failed: {e}");
-            }
-            if step.dead {
-                eprintln!(
-                    "flywheel mcp-events: stream liveness stale; reconnect in {:?}ms",
-                    step.reconnect_ms
-                );
-            }
-        }
-        Err(e) => eprintln!("flywheel mcp-events: poll failed: {e}"),
-    }
-    Ok(())
-}
-
-fn cmd_mcp_events(
-    _cfg: &Config,
-    subscription: &str,
-    project: &str,
-    pin: &str,
-    follow: bool,
-) -> Result<()> {
-    use std::io::{BufRead, Write};
-    let stdin = std::io::stdin();
-    let stdout = std::io::stdout();
-    let mut out = stdout.lock();
-
-    // bd-si4b5 Phase B: the real SEP-3415 client is the transport behind the
-    // port. A missing token keeps the stdio seam usable (initialize/probe) but
-    // degrades to the no-op port with a loud stderr note — never a silent lie.
-    let url = config::toron_url().unwrap_or_else(|| "http://127.0.0.1:18080".to_string());
-    // bd-5vi2x: the bridge reads the token FILE, never a plaintext env value.
-    let token_file = std::env::var("TORON_TOKEN_FILE")
-        .ok()
-        .filter(|t| !t.is_empty());
-    let state_path = config::state_dir().join(format!(
-        "events-bridge-{}.json",
-        subscription
-            .chars()
-            .map(|c| if c.is_ascii_alphanumeric() || c == '-' {
-                c
-            } else {
-                '_'
-            })
-            .collect::<String>()
-    ));
-    let mut cursor = std::fs::read_to_string(&state_path).unwrap_or_default();
-    let transport: Box<dyn events_bridge::EventsTransport> = match token_file {
-        Some(path) => {
-            let mut client = events_client::ToronEventsClient::new(
-                events_client::UreqRpc::new(&url, &path),
-                subscription,
-                86_400, // TTL cap: 24h; refreshed before expiry by the caller.
-            );
-            match client.subscribe() {
-                Ok(_) => Box::new(client),
-                Err(e) => {
-                    eprintln!("flywheel mcp-events: subscribe failed: {e}");
-                    Box::new(events_bridge::NoopTransport)
-                }
-            }
-        }
-        None => {
-            eprintln!("flywheel mcp-events: TORON_TOKEN_FILE unset; no events will arrive");
-            Box::new(events_bridge::NoopTransport)
-        }
-    };
-    let mut deduper = events_bridge::Deduper::new(1024);
-
-    // bd-krzqu: the Claude plugin's process.spawn takes a one-shot stdin STRING
-    // that is closed after writing, so it cannot drive a line-based JSON-RPC
-    // server. --follow drives the same poll internally and writes only the
-    // notifications/claude/channel frames to stdout; no stdin, no request ids.
-    if follow {
-        loop {
-            mcp_events_poll_once(
-                &*transport,
-                subscription,
-                &mut deduper,
-                &mut cursor,
-                &state_path,
-                &mut out,
-                project,
-                pin,
-            )?;
-            std::thread::sleep(std::time::Duration::from_millis(1000));
-        }
-    }
-
-    for line in stdin.lock().lines() {
-        let line = line?;
-        let req: serde_json::Value = match serde_json::from_str(&line) {
-            Ok(v) => v,
-            Err(_) => continue,
-        };
-        let method = req
-            .get("method")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("");
-        let id = req.get("id").cloned();
-        match method {
-            "initialize" => {
-                let client_version = req
-                    .get("params")
-                    .and_then(|p| p.get("protocolVersion"))
-                    .and_then(serde_json::Value::as_str);
-                let result = events_bridge::initialize_result(client_version);
-                let mut msg = serde_json::json!({ "jsonrpc": "2.0", "result": result });
-                if let Some(rid) = id {
-                    msg["id"] = rid;
-                }
-                writeln!(out, "{}", msg)?;
-                out.flush()?;
-            }
-            "ping" => {
-                let mut msg = serde_json::json!({ "jsonrpc": "2.0", "result": {} });
-                if let Some(rid) = id {
-                    msg["id"] = rid;
-                }
-                writeln!(out, "{}", msg)?;
-                out.flush()?;
-            }
-            "events/list" => {
-                let mut msg = serde_json::json!({
-                    "jsonrpc": "2.0",
-                    "result": events_bridge::native_list_result(),
-                });
-                if let Some(rid) = id {
-                    msg["id"] = rid;
-                }
-                writeln!(out, "{}", msg)?;
-                out.flush()?;
-            }
-            "events/subscribe" => {
-                // The upstream subscription is already open; echo the pin as
-                // the local subscription id (bd-o1z4m).
-                let expires_us = chrono::Utc::now().timestamp_micros() + 86_400_000_000;
-                let mut msg = serde_json::json!({
-                    "jsonrpc": "2.0",
-                    "result": events_bridge::native_subscribe_result(subscription, &cursor, expires_us),
-                });
-                if let Some(rid) = id {
-                    msg["id"] = rid;
-                }
-                writeln!(out, "{}", msg)?;
-                out.flush()?;
-            }
-            "events/poll" => {
-                mcp_events_poll_once(
-                    &*transport,
-                    subscription,
-                    &mut deduper,
-                    &mut cursor,
-                    &state_path,
-                    &mut out,
-                    project,
-                    pin,
-                )?;
-                let mut msg = serde_json::json!({ "jsonrpc": "2.0", "result": {} });
-                if let Some(rid) = id {
-                    msg["id"] = rid;
-                }
-                writeln!(out, "{}", msg)?;
-                out.flush()?;
-            }
-            "notifications/initialized" => {}
-            _ => {
-                let mut msg = serde_json::json!({
-                    "jsonrpc": "2.0",
-                    "error": { "code": -32601, "message": "method not found" }
-                });
-                if let Some(rid) = id {
-                    msg["id"] = rid;
-                }
-                writeln!(out, "{}", msg)?;
-                out.flush()?;
-            }
-        }
-    }
-    Ok(())
-}
-
 /// One reason an assign must refuse: who holds the bead and through what.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct BeadHold {
@@ -19554,7 +19278,6 @@ pub(crate) fn prompt_install_status_in(
 /// Idempotent upsert per agent kind:
 /// - opencode  ~/.config/opencode/opencode.json   `mcp.toron`   (JSON, remote)
 /// - pi        ~/.pi/agent/mcp.json               `mcpServers.toron` (JSON)
-/// - claude    ~/.claude.json                     the stdio events bridge
 ///
 /// Never clobbers other MCP servers; only the `toron` key is added/updated.
 /// `dry_run` prints the target change without touching any file.
@@ -19594,18 +19317,12 @@ fn toron_setup_mcp(
                     let p = home.join(".pi/agent/mcp.json");
                     changed.push(upsert_pi_toron(&p, url, dry_run)?);
                 }
-                "claude" => {
-                    // bd-si4b5 Phase B: the Claude channel server is the stdio
-                    // events bridge, not the toron remote MCP endpoint.
-                    let p = home.join(".claude.json");
-                    changed.push(upsert_claude_channel(&p, dry_run)?);
-                }
                 other if crate::harness_registry::retired(other).is_some() => {
                     crate::harness_registry::refuse_retired_harness("setup-mcp --agents", other)?;
                 }
                 other => {
                     eprintln!(
-                        "flywheel: unknown agent kind '{other}' — use opencode,pi,claude (short oc)"
+                        "flywheel: unknown agent kind '{other}' — use opencode,pi (short oc; claude seats wake through the mcp-events plugin)"
                     );
                 }
             }
@@ -19637,97 +19354,6 @@ fn toron_setup_mcp(
         println!("(--dry-run) would boot toron serve --mcp-http 127.0.0.1:{boot_port}");
     }
     Ok(())
-}
-
-/// The claude/channel MCP server entry (bd-si4b5 Phase B). The bridge runs as
-/// `flywheel mcp-events --subscription <pin> --project <p> [--pin <pin>]` over
-/// stdio; it emits only the D2 hint, never the event body. Kept pure so a unit
-/// test pins the wire shape. The pin is passed only when the launcher knows
-/// the seat pin (never guessed from the opaque subscription id); without it
-/// the hint still names the exact project.
-pub(crate) fn claude_channel_server(
-    subscription: &str,
-    project: &str,
-    pin: &str,
-    token_path: Option<&str>,
-) -> serde_json::Value {
-    let mut args = vec![
-        "mcp-events".to_string(),
-        "--subscription".to_string(),
-        subscription.to_string(),
-        "--project".to_string(),
-        project.to_string(),
-    ];
-    if !pin.is_empty() {
-        args.push("--pin".to_string());
-        args.push(pin.to_string());
-    }
-    let mut server = serde_json::json!({
-        "command": "flywheel",
-        "args": args,
-        "type": "stdio"
-    });
-    // bd-5vi2x: the config carries only the PATH to the 0600 token file, never
-    // the secret and never a plaintext env value.
-    if let Some(path) = token_path {
-        server["env"] = serde_json::json!({ "TORON_TOKEN_FILE": path });
-    }
-    server
-}
-
-/// Claude Code reads MCP servers from `~/.claude.json` under `mcpServers`.
-/// Idempotent: an unchanged entry is a no-op; a neighbour's servers survive.
-fn upsert_claude_channel(path: &std::path::Path, dry: bool) -> Result<String> {
-    let subscription =
-        std::env::var("FLYWHEEL_MCP_SUBSCRIPTION").unwrap_or_else(|_| "default".to_string());
-    let project = std::env::var("FLYWHEEL_MCP_PROJECT").unwrap_or_else(|_| "flywheel".to_string());
-    // The seat pin when the launcher knows it (spawn sets it; hand-run seats
-    // may export it). Never derived from the opaque subscription id.
-    let pin = std::env::var("FLYWHEEL_MCP_PIN").unwrap_or_default();
-    let token_path = events_tokens::token_path(&config::state_dir(), &project, &subscription);
-    let token_path_str = token_path.display().to_string();
-
-    // Mint + store BEFORE writing the config: a seat whose config points at a
-    // missing token is worse than one with no bridge at all.
-    if !dry {
-        let cli = events_tokens::ToronTokenCli {
-            bin: std::env::var("TORON_BIN").unwrap_or_else(|_| "toron".to_string()),
-        };
-        let journal = config::state_dir().join("events-token-journal.jsonl");
-        let now_us = chrono::Utc::now().timestamp_micros();
-        events_tokens::mint_and_store(
-            &cli,
-            &subscription,
-            &project,
-            events_tokens::PIN_TTL_SECS,
-            &token_path,
-            &journal,
-            now_us,
-        )
-        .map_err(|e| anyhow::anyhow!("cannot provision events token for {subscription}: {e}"))?;
-    }
-
-    let mut v: serde_json::Value = load_json_or_default(path)?;
-    let obj = v
-        .as_object_mut()
-        .ok_or_else(|| anyhow::anyhow!("claude config root must be an object"))?;
-    if !obj.contains_key("mcpServers") || !obj["mcpServers"].is_object() {
-        obj.insert("mcpServers".into(), serde_json::json!({}));
-    }
-    let servers = obj["mcpServers"].as_object_mut().expect("ensured above");
-    let want = claude_channel_server(&subscription, &project, &pin, Some(&token_path_str));
-    let name = "flywheel-events";
-    let action = match servers.get(name) {
-        Some(prev) if prev == &want => return Ok("claude channel unchanged".to_string()),
-        Some(_) => "updated",
-        None => "added",
-    };
-    servers.insert(name.into(), want);
-    if dry {
-        return Ok(format!("claude channel {action} ({})", pretty_path(path)));
-    }
-    std::fs::write(path, serde_json::to_string_pretty(&v)? + "\n")?;
-    Ok(format!("claude channel {action} ({})", pretty_path(path)))
 }
 
 /// opencode: `mcp.toron` in top-level JSON config.
@@ -19886,49 +19512,6 @@ fn setup_flywheel_backend(url: &str, dry: bool) -> Result<String> {
 #[cfg(test)]
 mod setup_mcp_tests {
     use super::*;
-
-    /// bd-si4b5 Phase B: the Claude channel server is the stdio events bridge,
-    /// keyed by the pin subscription, and never carries an event body.
-    /// brief AmberGorge-1796300926658012: the args name the exact pull
-    /// command's project (and pin when the launcher knows it).
-    #[test]
-    fn claude_channel_server_is_the_stdio_bridge() {
-        let server = super::claude_channel_server(
-            "AmberProbe",
-            "toron",
-            "AmberProbe",
-            Some("/state/amber.token"),
-        );
-        assert_eq!(server["command"], "flywheel");
-        assert_eq!(server["args"][0], "mcp-events");
-        assert_eq!(server["args"][2], "AmberProbe");
-        assert_eq!(server["args"][3], "--project");
-        assert_eq!(server["args"][4], "toron");
-        assert_eq!(server["args"][5], "--pin");
-        assert_eq!(server["args"][6], "AmberProbe");
-        assert_eq!(server["env"]["TORON_TOKEN_FILE"], "/state/amber.token");
-        assert!(
-            !server.to_string().contains("Bearer"),
-            "no plaintext token in the config: {server}"
-        );
-        assert!(!server.to_string().contains("body"));
-        // Unknown pin: project still named, no pin guessed.
-        let bare = super::claude_channel_server("default", "flywheel", "", None);
-        assert_eq!(bare["args"][3], "--project");
-        assert_eq!(bare["args"][4], "flywheel");
-        assert!(
-            !bare.to_string().contains("--pin"),
-            "no pin flag without a known pin: {bare}"
-        );
-    }
-
-    /// dry-run also covers the Claude channel server without writing.
-    #[test]
-    fn setup_mcp_dry_run_includes_claude() {
-        let _guard = crate::config::lock_env();
-        toron_setup_mcp(Some("http://127.0.0.1:18080/mcp"), "claude", 0, true, false)
-            .expect("dry run never fails");
-    }
 
     /// pi 1.8 reads `protocol` (not `protocolVersion`) and keeps unknown
     /// fields silently, so the toron entry is exactly url + protocol, the

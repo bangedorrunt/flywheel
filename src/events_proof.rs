@@ -50,7 +50,6 @@ pub fn harness_proof_specs() -> Vec<HarnessProofSpec> {
         .map(|spec| {
             let (mode, plugin_kind, plugin_rel_dir, record_path) = match spec.events_client {
                 EventsClient::None => ("none", None, None, None),
-                EventsClient::DaemonPump => ("daemon_pump", None, None, None),
                 EventsClient::Plugin(plugin) => {
                     let (kind, rel_dir, record) = plugin_meta(plugin);
                     ("plugin", Some(kind), rel_dir, Some(record))

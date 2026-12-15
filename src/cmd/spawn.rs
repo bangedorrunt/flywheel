@@ -1980,7 +1980,7 @@ pub(crate) fn plan_seat_events(spec: &SeatEventsSpec) -> Vec<SeatEventsEffect> {
     let seat_config_path = seat_root.join("mcp-events.json");
 
     let mut effects = match spec.client {
-        EventsClient::None | EventsClient::DaemonPump => vec![SeatEventsEffect::EnsureToken {
+        EventsClient::None => vec![SeatEventsEffect::EnsureToken {
             token_path: token_path.clone(),
         }],
         EventsClient::Plugin(plugin) => {
@@ -4892,27 +4892,19 @@ mod spawn_profile_plan_tests {
         }
     }
 
-    /// bd-rrlo2: only harnesses with an events door get a token minted —
-    /// config-file bridges plus the pump's no-door seats.
+    /// bd-rrlo2: the harnesses with an events adapter.
     #[test]
     fn only_events_door_harnesses_get_a_token() {
-        for kind in [
-            "opencode",
-            "oc",
-            "pi",
-            "agy",
-            "antigravity",
-            "codex",
-            "claude",
-        ] {
+        for kind in ["opencode", "oc", "pi", "agy", "antigravity", "claude"] {
             assert!(
                 crate::harness_registry::has_events_door(kind),
                 "{kind} has an events door"
             );
         }
-        // grok and fx are switched off (2026-12-15); the rest are unknown
-        // names and must not be guessed into a door.
-        for kind in ["grok", "fx", "codex-unknown", "", "Muse"] {
+        // codex has no adapter yet (toron types its wakes); grok and fx are
+        // switched off (2026-12-15); the rest are unknown names and must not
+        // be guessed into a door.
+        for kind in ["codex", "grok", "fx", "codex-unknown", "", "Muse"] {
             assert!(
                 !crate::harness_registry::has_events_door(kind),
                 "{kind} keeps the doorbell fallback"
@@ -4987,8 +4979,6 @@ mod spawn_profile_plan_tests {
         let outcome =
             super::ensure_seat_events_token(&cli, &state, "demo", "PiSeat", late).expect("rotate");
         assert_eq!(outcome, super::SeatTokenOutcome::Rotated);
-        let enabled = crate::config::Config::default().doorbell_toron_events_in(&state);
-        assert!(enabled, "minted tokens switch the default pump on");
         assert!(
             crate::events_tokens::token_path(&state, "demo", "ClaudeSeat").is_file(),
             "claude is an events door and keeps its token"
@@ -4996,14 +4986,6 @@ mod spawn_profile_plan_tests {
         assert!(
             !crate::events_tokens::token_path(&state, "demo", "FxSeat").is_file(),
             "a registered no-door harness keeps no token file"
-        );
-        // The pump covers the no-door seat once its token exists. codex is
-        // the daemon-pump witness (agy rides its own plugin, not the pump).
-        let seats = vec![("codex".to_string(), Some("CodexSeat".to_string()), true)];
-        assert_eq!(
-            crate::events_source::seats_to_pump(enabled, &seats),
-            vec!["CodexSeat".to_string()],
-            "the pump covers the no-door seat once its token exists (pi/opencode ride their own config)"
         );
     }
 
@@ -11064,7 +11046,6 @@ mod prepare_seat_events_tests {
         use crate::harness_registry::EventsPlugin;
         let state = PathBuf::from("/state");
         for client in [
-            EventsClient::DaemonPump,
             EventsClient::Plugin(EventsPlugin::OpencodeInline),
             EventsClient::Plugin(EventsPlugin::AgyBridge),
             EventsClient::Plugin(EventsPlugin::ClaudePlugin {
@@ -11414,9 +11395,9 @@ mod prepare_seat_events_tests {
             "pi strict schema forbids sessionDelivery"
         );
 
-        // DaemonPump is the only non-plugin door.
+        // A seat with no plugin still gets its token; toron types its wakes.
         assert_eq!(
-            plan_seat_events(&test_spec(&state, "SeatOne", EventsClient::DaemonPump)),
+            plan_seat_events(&test_spec(&state, "SeatOne", EventsClient::None)),
             vec![
                 SeatEventsEffect::EnsureToken {
                     token_path: expected_token.clone()
@@ -11424,10 +11405,6 @@ mod prepare_seat_events_tests {
                 SeatEventsEffect::SetEnv {
                     key: crate::toron_http::TOKEN_FILE_ENV,
                     value: expected_token.display().to_string(),
-                },
-                SeatEventsEffect::SetEnv {
-                    key: "FLYWHEEL_MCP_PIN",
-                    value: "SeatOne".to_string(),
                 },
             ]
         );

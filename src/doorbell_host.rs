@@ -299,109 +299,6 @@ const WORKSPACE_PROBE_SECS: u64 = 30;
 // The PURE mapper/fold lives in `events_source.rs`; this file is the effect
 // layer: journal before invoke, stream/poll transport, cursor persistence.
 
-/// Journal row for an events-source effect. No payload/token ever rides it.
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum EventsJournalOp {
-    Subscribe,
-    Fetch,
-    Cursor(String),
-}
-
-fn events_journal_path(state_dir: &std::path::Path, pin: &str) -> PathBuf {
-    state_dir
-        .join("doorbell")
-        .join(format!("events-{pin}.jsonl"))
-}
-
-fn events_cursor_path(state_dir: &std::path::Path, pin: &str) -> PathBuf {
-    state_dir
-        .join("doorbell")
-        .join(format!("events-{pin}.cursor"))
-}
-
-fn read_events_cursor(state_dir: &std::path::Path, pin: &str) -> String {
-    std::fs::read_to_string(events_cursor_path(state_dir, pin))
-        .unwrap_or_default()
-        .trim()
-        .to_string()
-}
-
-fn write_events_cursor(state_dir: &std::path::Path, pin: &str, cursor: &str) {
-    let path = events_cursor_path(state_dir, pin);
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    let _ = std::fs::write(path, cursor);
-}
-
-/// Journal-before-invoke: append the row BEFORE the RPC runs so a crash can
-/// replay from the last cursor; the bus id deduper absorbs the duplicate.
-fn append_events_journal(
-    state_dir: &std::path::Path,
-    pin: &str,
-    op: &EventsJournalOp,
-    now_us: i64,
-) {
-    use std::io::Write as _;
-    let path = events_journal_path(state_dir, pin);
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    let row = match op {
-        EventsJournalOp::Subscribe => {
-            serde_json::json!({"op":"subscribe","pin":pin,"ts_us":now_us})
-        }
-        EventsJournalOp::Fetch => serde_json::json!({"op":"fetch","pin":pin,"ts_us":now_us}),
-        EventsJournalOp::Cursor(c) => {
-            serde_json::json!({"op":"cursor","pin":pin,"cursor":c,"ts_us":now_us})
-        }
-    };
-    if let Ok(mut file) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
-    {
-        let _ = writeln!(file, "{row}");
-    }
-}
-
-struct FileEventsJournal<'a> {
-    state_dir: &'a std::path::Path,
-    pin: &'a str,
-}
-
-impl crate::events_source::PumpJournal for FileEventsJournal<'_> {
-    fn row(&mut self, op: &str, cursor: Option<&str>) {
-        let op = match op {
-            "fetch" => EventsJournalOp::Fetch,
-            "cursor" => {
-                let c = cursor.unwrap_or("").to_string();
-                write_events_cursor(self.state_dir, self.pin, &c);
-                EventsJournalOp::Cursor(c)
-            }
-            other => EventsJournalOp::Cursor(other.to_string()),
-        };
-        append_events_journal(self.state_dir, self.pin, &op, now_us());
-    }
-}
-
-struct BrainEventsSink<'a> {
-    tx: &'a mpsc::Sender<BrainMsg>,
-}
-
-impl crate::events_source::PumpSink for BrainEventsSink<'_> {
-    fn send(&mut self, msg: BrainMsg) {
-        let _ = self.tx.blocking_send(msg);
-    }
-}
-
-fn now_us() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_micros() as i64)
-        .unwrap_or(0)
-}
-
 /// Parse `toron inbox cursor` stdout into rumor-time micros (bd-yc6jf).
 /// None on any shape failure — the caller rings anyway (fail-open), so a
 /// broken read degrades to the old behavior, never to a dropped wake.
@@ -421,87 +318,6 @@ fn parse_toron_cursor(raw: &[u8]) -> (Option<i64>, Vec<String>) {
         })
         .unwrap_or_default();
     (cursor_us, cursor_ids)
-}
-
-/// Stop flag shared by every events pump; set on graceful shutdown.
-static EVENTS_STOP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// One seat's pump. `subscribe` once, then stream with a poll fallback, fold
-/// every page through the pure kernel, emit msgs BEFORE journaling the cursor.
-fn run_events_pump(tx: mpsc::Sender<BrainMsg>, project: String, pin: String, url: String) {
-    let state_dir = config::state_dir();
-    let token_path = crate::events_tokens::token_path(&state_dir, &project, &pin);
-    let name = format!("flywheel-doorbell-{project}-{pin}");
-    let mut client = crate::events_client::ToronEventsClient::new(
-        crate::events_client::UreqRpc::new(&url, &token_path.to_string_lossy()),
-        &name,
-        3_600,
-    );
-    let stopped = || EVENTS_STOP.load(std::sync::atomic::Ordering::Relaxed);
-    while !stopped() {
-        append_events_journal(&state_dir, &pin, &EventsJournalOp::Subscribe, now_us());
-        match client.subscribe() {
-            Ok(_) => break,
-            Err(_) => std::thread::sleep(Duration::from_secs(5)),
-        }
-    }
-    let mut cursor = read_events_cursor(&state_dir, &pin);
-    let mut deduper = crate::events_bridge::Deduper::new(1024);
-    let mut journal = FileEventsJournal {
-        state_dir: &state_dir,
-        pin: &pin,
-    };
-    let mut sink = BrainEventsSink { tx: &tx };
-    while !stopped() {
-        if crate::events_source::pump_once(
-            &client,
-            &mut cursor,
-            &mut deduper,
-            &project,
-            &pin,
-            &mut journal,
-            &mut sink,
-        )
-        .is_err()
-        {
-            let _ = tx.blocking_send(BrainMsg::Degraded {
-                source: format!("events:{pin}"),
-                reason: "events fetch failed; will retry".into(),
-            });
-        }
-        std::thread::sleep(Duration::from_secs(2));
-    }
-}
-
-/// Arm one events pump per no-door seat that has a provisioned token. Opt-in
-/// only: with the flag off this spawns nothing, so behaviour is byte-identical.
-fn spawn_events_pumps(cfg: &Config, project: &str, tx: &mpsc::Sender<BrainMsg>) {
-    if !cfg.doorbell_toron_events() {
-        return;
-    }
-    let url = cfg
-        .toron_url
-        .clone()
-        .unwrap_or_else(|| "http://127.0.0.1:18080".to_string());
-    let state_dir = config::state_dir();
-    EVENTS_STOP.store(false, std::sync::atomic::Ordering::Relaxed);
-    let seats: Vec<(String, Option<String>, bool)> = state::load_spawn_registry(project)
-        .into_iter()
-        .map(|seat| {
-            let pin = seat.mail_identity.clone();
-            let has_token = pin.as_ref().is_some_and(|pin| {
-                crate::events_tokens::token_path(&state_dir, project, pin).is_file()
-            });
-            (seat.harness.clone().unwrap_or_default(), pin, has_token)
-        })
-        .collect();
-    for pin in crate::events_source::seats_to_pump(cfg.doorbell_toron_events(), &seats) {
-        let tx = tx.clone();
-        let project = project.to_string();
-        let url = url.clone();
-        let pin = pin.clone();
-        std::thread::spawn(move || run_events_pump(tx, project, pin, url));
-    }
 }
 
 /// Hook-reported turn state beats the plane's screen-derived status while it
@@ -3951,11 +3767,6 @@ async fn run_embedded_async(
     // (typer, then inbox) is untouched.
     register_webhook_sinks(&mut sinks, project, workspace);
     let store = FileStore::new(config::state_dir());
-    // bd-l5vb2: arm the opt-in toron events source alongside wake.sock.
-    // bd-rrlo2: the pump arms from the SPAWN REGISTRY, which is keyed by
-    // project — passing the workspace (session id) found no seats and left
-    // the events path inert even after the token mint was fixed.
-    spawn_events_pumps(&cfg, project, &tx);
     let watch_slot = host.wake_task.clone();
     {
         let tx_w = tx.clone();
@@ -4133,7 +3944,6 @@ async fn run_embedded_async(
         doorbell::retire_workspace(&config::state_dir(), workspace, std::process::id());
     }
     _lease_beat.abort();
-    EVENTS_STOP.store(true, std::sync::atomic::Ordering::Relaxed);
     if let Ok(mut g) = watch_slot.lock() {
         let _ = g.take();
     }
@@ -8067,24 +7877,6 @@ mod bd_8uozb_rearm_tests {
 #[cfg(test)]
 mod events_pump_arming_tests {
     use std::sync::Arc;
-
-    /// bd-rrlo2: the pump reads the spawn registry, which is keyed by PROJECT.
-    /// Arming it with the workspace (session id) finds no seats and leaves the
-    /// events path inert; the live witness cannot see a journal row then.
-    #[test]
-    fn events_pumps_are_armed_by_project_not_workspace() {
-        let src = crate::test_source::crate_source();
-        let start = src
-            .find("async fn run_embedded_async(")
-            .expect("the embedded host runner");
-        let window = &src[start..start + 12_000];
-        // Built from pieces so this test's own source cannot satisfy it.
-        let expected = format!("spawn_events_pumps(&cfg, {}, &tx);", "project");
-        assert!(
-            window.contains(&expected),
-            "the daemon must arm events pumps with the project key"
-        );
-    }
 
     #[test]
     fn events_door_pins_follows_harness_registry_door_table() {

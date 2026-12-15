@@ -265,10 +265,6 @@ pub struct DoorbellSection {
     /// opt-in so migration parity holds with the flag off.
     #[serde(default)]
     pub arrival_triple: bool,
-    /// toron events as a wake source for harnesses with no inbound door
-    /// (ADR-0039 D8, bd-l5vb2). Default false — flag-off is byte-identical.
-    #[serde(default)]
-    pub toron_events: bool,
     /// rex `program_status_changed` push as the authoritative status source
     /// (bd-sfxu1), on by default: the stream covers status, exits and block
     /// closes, and the poll stays as the fallback while it is down. Set
@@ -740,22 +736,6 @@ impl Config {
             .as_ref()
             .map(|d| d.services.clone())
             .unwrap_or_default()
-    }
-
-    /// Toron events as a wake source for harnesses with no inbound door
-    /// (ADR-0039 D8, bd-l5vb2, bd-rrlo2). On when the flag is set, or by
-    /// default once any per-pin token file exists. A deployment with no
-    /// tokens stays flag-off byte-identical.
-    pub fn doorbell_toron_events(&self) -> bool {
-        self.doorbell_toron_events_in(&crate::config::state_dir())
-    }
-
-    pub(crate) fn doorbell_toron_events_in(&self, state_dir: &std::path::Path) -> bool {
-        self.doorbell
-            .as_ref()
-            .map(|d| d.toron_events)
-            .unwrap_or(false)
-            || crate::events_tokens::any_token_file(state_dir)
     }
 
     /// bd-sfxu1: rex program_status push. On by default; the poll remains the
@@ -1626,28 +1606,6 @@ daily = [
             Some(v) => unsafe { std::env::set_var("XDG_CONFIG_HOME", v) },
             None => unsafe { std::env::remove_var("XDG_CONFIG_HOME") },
         }
-    }
-
-    /// 193.2: `state_dir()` honors `XDG_STATE_HOME` first (hermetic state
-    /// for tests/prod) — mirror of the XDG_CONFIG_HOME contract.
-    /// bd-rrlo2: the events default follows minted tokens — off with an
-    /// empty token dir, on once any per-pin token file exists. Reads the
-    /// dir directly (no global state), so parallel tests cannot flake.
-    #[test]
-    fn toron_events_default_follows_minted_tokens() {
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let dir = tmp.path().to_path_buf();
-        assert!(
-            !crate::events_tokens::any_token_file(&dir),
-            "no tokens: the default stays flag-off"
-        );
-        let tokens = dir.join("events-tokens");
-        std::fs::create_dir_all(&tokens).expect("token dir");
-        std::fs::write(tokens.join("demo-AmberProbe.token"), "s3").expect("token");
-        assert!(
-            crate::events_tokens::any_token_file(&dir),
-            "a minted token switches the default pump on"
-        );
     }
 
     #[test]
