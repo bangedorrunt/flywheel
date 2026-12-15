@@ -147,8 +147,10 @@ impl State {
 
     fn termination() -> Temporal {
         eventually(
-            |s: State| all a: Lander {
-                s.phase[a] == Done || s.phase[a] == Exhausted
+            fn(s: State) {
+                all a: Lander {
+                    s.phase[a] == Done || s.phase[a] == Exhausted
+                }
             }
         )
     }
@@ -170,7 +172,7 @@ model fixed {
     properties = [State::termination];
     fairness = [
         all a: Lander {
-            weakly_fair(|s: State| s.step(a))
+            weakly_fair(fn(s: State) { s.step(a) })
         },
     ];
     deadlock = false;

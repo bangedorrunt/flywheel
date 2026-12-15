@@ -200,8 +200,10 @@ impl State {
 
     fn accounted_eventually() -> Temporal {
         eventually(
-            |s: State| all m in s.arrived {
-                m in s.rung || m in s.audited
+            fn(s: State) {
+                all m in s.arrived {
+                    m in s.rung || m in s.audited
+                }
             }
         )
     }
@@ -222,9 +224,9 @@ model fixed {
     ];
     properties = [State::accounted_eventually];
     fairness = [
-        weakly_fair(|s: State| s.deliver_mail()),
-        weakly_fair(|s: State| s.deliver_status()),
-        weakly_fair(|s: State| s.reach_prompt()),
+        weakly_fair(fn(s: State) { s.deliver_mail() }),
+        weakly_fair(fn(s: State) { s.deliver_status() }),
+        weakly_fair(fn(s: State) { s.reach_prompt() }),
     ];
     deadlock = false;
 }
