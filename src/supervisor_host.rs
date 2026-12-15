@@ -484,7 +484,7 @@ pub(crate) fn assign_envelope(
         acceptance: Vec::new(),
         bead,
     };
-    let env = crate::comms_send::task_envelope(
+    let env = toron_core::comms_task::task_envelope(
         producer,
         to_npub,
         toron_core::envelope::MsgId {

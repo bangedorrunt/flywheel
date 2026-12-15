@@ -157,6 +157,7 @@ mod test_env_contract;
 mod test_source;
 mod timer_watch;
 mod toron_argv;
+mod toron_http;
 mod unanswered_triage;
 mod upstream_parity;
 mod verdict;
