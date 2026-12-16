@@ -2872,7 +2872,7 @@ fn try_tick_receipt(workspace_model: &mut workspace::WorkspaceModel, corr: &str)
     let Ok(r) = got else {
         return false;
     };
-    let Some(rec) = workspace_receipt(&r) else {
+    let Some(rec) = workspace_receipt(&r["receipt"]) else {
         return false;
     };
     let msg = workspace::Msg::Receipt {

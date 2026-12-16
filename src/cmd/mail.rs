@@ -813,7 +813,8 @@ pub(crate) fn cmd_mail(cfg: &Config, cmd: &MailCmd) -> Result<()> {
             mail.ensure_project(&key)?;
             let receipt = crate::toron_http::admin(
                 &serde_json::json!({"verb": "receipt", "corr": corr.trim()}),
-            )?;
+            )?["receipt"]
+                .take();
             match receipt["state"].as_str() {
                 None => anyhow::bail!(
                     "no receipt for corr {corr} — nothing to correlate; a fresh send is a NEW corr"

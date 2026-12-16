@@ -773,7 +773,7 @@ impl Mail {
         let v = crate::toron_http::admin(&json!({
             "verb": "role_pin", "project": project_key, "role": role, "pin": pin,
         }))?;
-        Ok(v["name"].as_str().unwrap_or(pin).to_string())
+        Ok(v["pin"].as_str().unwrap_or(pin).to_string())
     }
 
     /// Undo [`Self::pin_role_alias`] (GS-033 compensate path when
@@ -782,7 +782,7 @@ impl Mail {
         let v = crate::toron_http::admin(&json!({
             "verb": "role_unpin", "project": project_key, "role": role,
         }))?;
-        Ok(v["prior"].as_str().map(str::to_string))
+        Ok(v["previous"].as_str().map(str::to_string))
     }
 
     /// `presence publish`: toron serve signs `pin`'s kind-20001 heartbeat

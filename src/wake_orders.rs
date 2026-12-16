@@ -306,7 +306,7 @@ mod tests {
             p.typed.borrow().as_slice(),
             &[(
                 "pane-1".to_string(),
-                "[wake from toron] when you are free, run toron next (2 new)".to_string()
+                "[wake from toron] when you are free, call the toron next tool or run toron next (2 new)".to_string()
             )]
         );
         assert_eq!(t.reports.borrow().as_slice(), &[(7, true)]);
