@@ -3659,10 +3659,10 @@ impl Client {
     /// Enter in that terminal (hc has no remote-run — spawning a sibling
     /// terminal here orphaned a shell per call).
     pub fn pane_run(&self, pane_id: &str, command: &str) -> Result<(), BackendError> {
-        self.terminal_send(pane_id, command, None).map(|_| ())
+        self.terminal_send(pane_id, command, None, None).map(|_| ())
     }
     pub fn pane_send_text(&self, pane_id: &str, text: &str) -> Result<(), BackendError> {
-        self.terminal_send(pane_id, text, None).map(|_| ())
+        self.terminal_send(pane_id, text, None, None).map(|_| ())
     }
     pub fn pane_send_input(&self, pane_id: &str, keys: &[&str]) -> Result<(), BackendError> {
         self.terminal_keys(pane_id, keys).map(|_| ())
@@ -3682,7 +3682,7 @@ impl Client {
     ) -> Result<AgentInfo, BackendError> {
         let _ = name;
         let line = crate::recipe_launch_command(&crate::harness_launch_binary(kind), args);
-        self.terminal_send(pane_id, &line, None)?;
+        self.terminal_send(pane_id, &line, None, None)?;
         self.agent_get(pane_id)
     }
     /// Rename the agent by stamping its mail pin: `terminal.label` with
@@ -3713,7 +3713,7 @@ impl Client {
         wait: Option<WaitOptions>,
     ) -> Result<AgentInfo, BackendError> {
         let timeout = wait.as_ref().and_then(|w| w.timeout_ms);
-        let _ = self.terminal_send(target, text, timeout)?;
+        let _ = self.terminal_send(target, text, timeout, None)?;
         self.agent_get(target)
     }
     pub fn agent_wait(
