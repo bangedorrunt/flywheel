@@ -13,7 +13,7 @@
 
 [[sibling]]
 path = "../toron"
-rev = "0a28cba7a748b9828db3f89888cc08cfec7da3ed"
+rev = "aa65ba95d1bd6c5df3bb37b0259532ba5af83a05"
 
 # bd-events-plugins-uniform-05zl7: unified mcp-events monorepo (all four harness adapters).
 [[sibling]]
