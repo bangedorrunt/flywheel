@@ -94,7 +94,6 @@ forms, never a silent off/default. `Today` marks what the code currently does:
 | `FLYWHEEL_PANE_STALL_SECS` | 1800 s (must be >0) | L today |
 | `FLYWHEEL_STALE_ESCALATE_SECS` | 240 s | L today |
 | `FLYWHEEL_BUSY_TURN_MAX_SECS` | 3600 s | L today |
-| `FLYWHEEL_INBOX_TICK_MS` | struct default (must be >0) | L today |
 | `FLYWHEEL_INBOX_DEBUG_ROUND` | off (set = DBG eprintln lines) | – (debug-only) |
 | `FLYWHEEL_INBOX_CLOCK_SCALE` | struct default (must be >0) | L today |
 | `FLYWHEEL_DIGEST_SECS` | 300 s (`DIGEST_INTERVAL_DEFAULT_SECS`) | L today |

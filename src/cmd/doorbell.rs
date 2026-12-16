@@ -12,8 +12,8 @@ use crate::budget_effect;
 use crate::cmd::workflow::{WorkflowCmd, cmd_workflow};
 use crate::config::Config;
 use crate::{
-    backend, cmd_binding_rebind, config, doorbell, doorbell_tick, live_decide_snapshot,
-    project_dir_str, snapshot, state, workspace,
+    backend, cmd_binding_rebind, config, doorbell, live_decide_snapshot, project_dir_str, snapshot,
+    state, workspace,
 };
 
 /// Subcommands of `flywheel doorbell` (bd-durable-doorbell-lngf): the
@@ -1549,134 +1549,10 @@ pub(crate) fn cmd_doorbell_why(
             .cloned()
             .unwrap_or(serde_json::Value::Null);
         normalize_action_shapes(&mut actions_val);
-        let replay_msg: Option<workspace::Msg> = if let Some(m) = journal_msg_to_workspace(&msg_val)
-        {
-            Some(m)
-        } else if let Ok(m) = serde_json::from_value::<workspace::Msg>(msg_val.clone()) {
-            Some(m)
-        } else if let Ok(dm) = serde_json::from_value::<doorbell_tick::DoorbellMsg>(msg_val.clone())
-        {
-            Some(match dm {
-                doorbell_tick::DoorbellMsg::EventsHint {
-                    event_id,
-                    pin,
-                    line,
-                    mid,
-                } => workspace::Msg::EventsHint {
-                    event_id,
-                    pin,
-                    line,
-                    mid,
-                },
-                doorbell_tick::DoorbellMsg::EventsGap { pin } => workspace::Msg::EventsGap { pin },
-                doorbell_tick::DoorbellMsg::PluginDelivered { pin, mid } => {
-                    workspace::Msg::PluginDelivered { pin, mid }
-                }
-                doorbell_tick::DoorbellMsg::WatchNdjson { line } => {
-                    workspace::Msg::WatchNdjson { line }
-                }
-                // bd-cursor-reask: an internal refold step; replay treats
-                // it as the fresh watch it decided from (its decision is
-                // journaled on the ToronCursor row either way).
-                doorbell_tick::DoorbellMsg::WatchDecideOnly { line } => {
-                    workspace::Msg::WatchNdjson { line }
-                }
-                doorbell_tick::DoorbellMsg::InboxItems { raw, pin } => {
-                    workspace::Msg::InboxItems { raw, pin }
-                }
-                doorbell_tick::DoorbellMsg::InboxRows { rows, pin } => {
-                    workspace::Msg::InboxRows { rows, pin }
-                }
-                doorbell_tick::DoorbellMsg::PlaneStatus {
-                    pin,
-                    status,
-                    now_us,
-                } => workspace::Msg::PlaneStatus {
-                    pin,
-                    status,
-                    now_us,
-                },
-                doorbell_tick::DoorbellMsg::Sweep { .. } => return Ok(()),
-                doorbell_tick::DoorbellMsg::PromptRefused {
-                    pin,
-                    line,
-                    event_id,
-                } => workspace::Msg::PromptRefused {
-                    pin,
-                    line,
-                    event_id,
-                },
-                doorbell_tick::DoorbellMsg::Fact { summary } => workspace::Msg::Fact { summary },
-                doorbell_tick::DoorbellMsg::ToronCursor {
-                    pin,
-                    cursor_us,
-                    cursor_ids,
-                    read_at_secs,
-                } => workspace::Msg::ToronCursor {
-                    pin,
-                    cursor_us,
-                    cursor_ids,
-                    read_at_secs,
-                },
-                doorbell_tick::DoorbellMsg::AckExpired(payload) => {
-                    let doorbell_core::AckExpiredMsg {
-                        pin,
-                        key,
-                        event_id,
-                        mid,
-                        line,
-                        created_us,
-                        age_us,
-                        clock_source,
-                        reason,
-                        answered,
-                        cursor_us,
-                        cursor_ids,
-                        plugin_delivered,
-                        has_pane,
-                        thread,
-                        kind,
-                    } = *payload;
-                    workspace::Msg::AckExpired {
-                        pin,
-                        key,
-                        event_id,
-                        mid,
-                        line,
-                        created_us,
-                        age_us,
-                        clock_source,
-                        reason,
-                        answered,
-                        cursor_us,
-                        cursor_ids,
-                        plugin_delivered,
-                        has_pane,
-                        thread,
-                        kind,
-                    }
-                }
-                doorbell_tick::DoorbellMsg::AckSlaTick { now } => {
-                    workspace::Msg::AckSlaTick { now }
-                }
-                doorbell_tick::DoorbellMsg::WatchDied => workspace::Msg::WatchDied,
-            })
-        } else {
-            None
-        };
+        let replay_msg: Option<workspace::Msg> = journal_msg_to_workspace(&msg_val)
+            .or_else(|| serde_json::from_value::<workspace::Msg>(msg_val.clone()).ok());
         let expected: Vec<workspace::Cmd> =
-            if let Ok(v) = serde_json::from_value::<Vec<workspace::Cmd>>(actions_val.clone()) {
-                v
-            } else if let Ok(legacy) =
-                serde_json::from_value::<Vec<doorbell_tick::DoorbellAction>>(actions_val.clone())
-            {
-                legacy
-                    .into_iter()
-                    .map(workspace::Cmd::from_doorbell)
-                    .collect()
-            } else {
-                Vec::new()
-            };
+            serde_json::from_value(actions_val.clone()).unwrap_or_default();
         let folded = replay_msg.is_some();
         let actual: Vec<workspace::Cmd> = if let Some(msg) = replay_msg.clone() {
             let (next, actual) = {
@@ -1689,7 +1565,7 @@ pub(crate) fn cmd_doorbell_why(
                 });
                 if let Some(pins) = entry.get("pins").and_then(|p| p.as_array()) {
                     for pin in pins.iter().filter_map(|v| v.as_str()) {
-                        model.doorbell.index.insert_pin(pin.to_string(), None);
+                        model.index.insert_pin(pin.to_string(), None);
                     }
                 }
                 workspace::tick(model, &msg)
@@ -1736,7 +1612,7 @@ pub(crate) fn cmd_doorbell_why(
             let effective: Vec<workspace::Cmd> = actual
                 .iter()
                 .filter(|c| match c {
-                    workspace::Cmd::Prompt { pin: p, .. } => !dropped.contains(p),
+                    workspace::Cmd::Notify { pin: p, .. } => !dropped.contains(p),
                     _ => true,
                 })
                 .cloned()
@@ -1982,7 +1858,7 @@ pub(crate) fn cmd_doorbell_afk(cfg: &Config, project: &str, limit: usize) -> Res
             });
             if let Some(pins) = entry.get("pins").and_then(|p| p.as_array()) {
                 for pin in pins.iter().filter_map(|v| v.as_str()) {
-                    model.doorbell.index.insert_pin(pin.to_string(), None);
+                    model.index.insert_pin(pin.to_string(), None);
                 }
             }
             let (next, _) = workspace::tick(model, &msg);
@@ -2534,22 +2410,10 @@ fn journal_msg_to_workspace(v: &serde_json::Value) -> Option<workspace::Msg> {
         "Fact" => Some(workspace::Msg::Fact {
             summary: text("summary")?,
         }),
-        "AckSlaTick" => Some(workspace::Msg::AckSlaTick {
-            now: v.get("now")?.as_u64()?,
-        }),
         "Presence" => Some(workspace::Msg::Presence {
             pin: text("pin")?,
             state: text("state")?,
         }),
-        "SlaFired" => Some(workspace::Msg::SlaFired {
-            posts: v
-                .get("posts")?
-                .as_array()?
-                .iter()
-                .filter_map(|p| p.as_str().map(str::to_string))
-                .collect(),
-        }),
-        "WatchDied" => Some(workspace::Msg::WatchDied),
         _ => None,
     }
 }
@@ -2561,7 +2425,7 @@ fn why_entry_mentions_pin(
     entry_pins: &[String],
 ) -> bool {
     let cmd_hit = cmds.iter().any(|c| match c {
-        workspace::Cmd::Prompt { pin: p, .. } => p == pin,
+        workspace::Cmd::Notify { pin: p, .. } => p == pin,
         workspace::Cmd::Audit { pin: p, .. } => p == pin,
         _ => false,
     });
@@ -2573,9 +2437,7 @@ fn why_entry_mentions_pin(
     }
     let Some(msg) = msg else { return false };
     match msg {
-        workspace::Msg::InboxItems { pin: p, .. }
-        | workspace::Msg::InboxRows { pin: p, .. }
-        | workspace::Msg::PlaneStatus { pin: p, .. } => p == pin,
+        workspace::Msg::PlaneStatus { pin: p, .. } => p == pin,
         workspace::Msg::WatchNdjson { line } => line.contains(pin),
         _ => false,
     }
@@ -2587,7 +2449,7 @@ mod timeout_presence_tests {
     fn timeout_arm_ticks_presence_not_only_hear() {
         let host = include_str!("../doorbell_host.rs");
         assert!(
-            host.contains("presence.jsonl") && host.contains("Msg::Presence"),
+            host.contains("timeout_presence_rows") && host.contains("Msg::Presence"),
             "RED (55nx.5): sweep must project presence.jsonl rows into tick Msg::Presence"
         );
         let brain = include_str!("../../crates/doorbell-rt/src/brain.rs");
@@ -2842,15 +2704,11 @@ pub(crate) fn handle_workspace_cmds(
     project: &str,
     cfg: &Config,
     drain_waits: bool,
-) -> bool {
-    let mut fetch_inbox = false;
+) {
     for cmd in cmds {
         match cmd {
             workspace::Cmd::SqliteUpsert { corr, receipt } => {
                 upsert_workspace_receipt(corr, receipt);
-            }
-            workspace::Cmd::FetchInbox => {
-                fetch_inbox = true;
             }
             workspace::Cmd::WaitCorr { .. } => {}
             workspace::Cmd::Publish {
@@ -2896,21 +2754,8 @@ pub(crate) fn handle_workspace_cmds(
                     eprintln!("flywheel: [LoudMiss] invoke {corr} ({workflow}): {e:#}");
                 }
             }
-            workspace::Cmd::Prompt { pin, .. } => {
-                // The wake was delivered: clear the hook's mail signal.
-                let _ = crate::turn_hooks::write_mail(
-                    &crate::config::state_dir(),
-                    project,
-                    pin,
-                    &crate::turn_hooks::MailSignal::default(),
-                );
-            }
-            workspace::Cmd::CheckAckSla
-            | workspace::Cmd::RestartWatch
-            | workspace::Cmd::ReadToronCursor { .. } => {}
-            // ReadToronCursor is answered by the brain dispatch (ToronCursor row), never by
-            // this drain: a parked candidate here resolves when the full
-            // log replays, not from local drain work.
+            // A note goes out as toron mail through the host's sink.
+            workspace::Cmd::Notify { .. } => {}
             workspace::Cmd::Audit { kind, pin, detail } => {
                 eprintln!("flywheel: [Audit {kind}] {pin}: {detail}");
             }
@@ -3002,14 +2847,13 @@ pub(crate) fn handle_workspace_cmds(
                 if let Some(topo) = workspace_model.session_topology.as_deref() {
                     let _ = state::save_session_topology(project, topo);
                 }
-                let _ = handle_workspace_cmds(workspace_model, &more, project, cfg, false);
+                handle_workspace_cmds(workspace_model, &more, project, cfg, false);
             }
         }
     }
     if drain_waits {
         drain_pending_wait_corrs(workspace_model);
     }
-    fetch_inbox
 }
 
 fn drain_pending_wait_corrs(workspace_model: &mut workspace::WorkspaceModel) {

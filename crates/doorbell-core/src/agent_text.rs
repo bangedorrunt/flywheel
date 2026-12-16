@@ -13,12 +13,12 @@ use crate::{EventClass, WakeKind};
 pub const WAKE_PREFIX: &str = "[wake]";
 
 /// The closing sentence of every wake: reading mail never ends the reader's task.
-pub const CARRY_ON: &str = "Then go back to the task you were on.";
+pub(crate) const CARRY_ON: &str = "Then go back to the task you were on.";
 
 /// Jargon tokens the lint refuses in any agent-facing string. The verify list
 /// from bd-ofa1s is authoritative; these are the exact spellings seen in the
 /// old wake lines.
-pub const JARGON_TOKENS: &[&str] = &[
+pub(crate) const JARGON_TOKENS: &[&str] = &[
     "plane-P",
     "plane-S",
     "plane P",
@@ -41,7 +41,7 @@ pub const JARGON_TOKENS: &[&str] = &[
 const MAIL_NAMES_REPLY: &str = "the command the mail names, or ";
 
 #[derive(Debug, Default, Clone, Copy)]
-pub struct WakeCtx<'a> {
+pub(crate) struct WakeCtx<'a> {
     pub recipient: &'a str,
     pub project: &'a str,
     pub sender: &'a str,
@@ -52,7 +52,7 @@ pub struct WakeCtx<'a> {
 
 /// Sanitize an optional wake preview (`D4`): single line, <=120 chars, and
 /// dropped if it contains jargon tokens or secret markers.
-pub fn sanitize_preview(raw: &str) -> Option<String> {
+pub(crate) fn sanitize_preview(raw: &str) -> Option<String> {
     let cleaned = raw.replace(['\n', '\r'], " ");
     let trimmed = cleaned.trim();
     if trimmed.is_empty() {
@@ -96,34 +96,11 @@ fn pull(ctx: &WakeCtx<'_>) -> String {
     format!("Read it with: {full}")
 }
 
-/// The dialog a blocked pane is showing, from the wire line when known
-/// (OSC 7501 kind=permission|question|auth). Never stack jargon in the text.
-pub fn blocked_kind(line: &str) -> &'static str {
-    let lower = line.to_ascii_lowercase();
-    if lower.contains("permission") {
-        "permission prompt"
-    } else if lower.contains("question") {
-        "question prompt"
-    } else if lower.contains("auth") {
-        "sign-in prompt"
-    } else {
-        "prompt"
-    }
-}
-
-/// One plain-language notice for a seat held behind a dialog (bd-6qae0).
-/// Says WHO is waiting and ON WHAT; the effect layer emits it once per episode.
-pub fn blocked_notice(pin: &str, kind: &str) -> String {
-    format!(
-        "{pin} is waiting on a {kind}. The mail is held; clear the prompt, then run toron next."
-    )
-}
-
 /// Render every wake class in plain, actionable English. One match, one
 /// owner. The envelope (bd-ofa1s addendum) names the sender, says the message
 /// is from a peer and not an operator instruction, gives the exact read
 /// command, and says how to reply — all on ONE line with no newline.
-pub fn render(class: EventClass, ctx: &WakeCtx<'_>) -> String {
+pub(crate) fn render(class: EventClass, ctx: &WakeCtx<'_>) -> String {
     let sender = if ctx.sender.is_empty() {
         "a teammate"
     } else {
@@ -198,22 +175,9 @@ pub fn render(class: EventClass, ctx: &WakeCtx<'_>) -> String {
     .replace(['\n', '\r'], " ")
 }
 
-/// A short digest line for a class that is folded, not paged immediately.
-pub fn digest(label: &str, project: &str, recipient: &str) -> String {
-    format!(
-        "{WAKE_PREFIX} {label}. {}. {CARRY_ON}",
-        pull(&WakeCtx {
-            command: "toron next",
-            project,
-            recipient,
-            ..Default::default()
-        })
-    )
-}
-
 /// Classify a rendered line by its plain-English lead, never by jargon tokens.
 /// Kept beside the renderer so there is one source of truth for wake text.
-pub fn classify(line: &str) -> WakeKind {
+pub(crate) fn classify(line: &str) -> WakeKind {
     let lower = line.to_ascii_lowercase();
     if lower.contains("system notice") {
         WakeKind::Notice
@@ -267,35 +231,32 @@ pub fn peer_contact_notice(holder: &str, paths: &[String]) -> String {
     )
 }
 
-/// Every canonical golden string. The lint test scans these plus the source
-/// of this module, so a jargon token cannot enter agent-facing text unnoticed.
-pub fn golden_strings() -> Vec<String> {
-    let ctx = WakeCtx {
-        recipient: "SlateHarbor",
-        project: "flywheel",
-        sender: "BoldCliff",
-        path: "src/peer.rs",
-        command: "toron next --project flywheel --as SlateHarbor",
-        ..Default::default()
-    };
-    [
-        EventClass::PlanePMail,
-        EventClass::PlanePUrgent,
-        EventClass::Channel,
-        EventClass::Job,
-        EventClass::RequestRelease,
-        EventClass::ReservationConflict,
-        EventClass::P2p,
-    ]
-    .into_iter()
-    .map(|c| render(c, &ctx))
-    .chain([digest("system notice", ctx.project, ctx.recipient)])
-    .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn golden_strings() -> Vec<String> {
+        let ctx = WakeCtx {
+            recipient: "SlateHarbor",
+            project: "flywheel",
+            sender: "BoldCliff",
+            path: "src/peer.rs",
+            command: "toron next --project flywheel --as SlateHarbor",
+            ..Default::default()
+        };
+        [
+            EventClass::PlanePMail,
+            EventClass::PlanePUrgent,
+            EventClass::Channel,
+            EventClass::Job,
+            EventClass::RequestRelease,
+            EventClass::ReservationConflict,
+            EventClass::P2p,
+        ]
+        .into_iter()
+        .map(|c| render(c, &ctx))
+        .collect()
+    }
 
     #[test]
     fn every_wake_sends_the_reader_back_to_their_task() {
@@ -307,7 +268,7 @@ mod tests {
     #[test]
     fn every_wake_class_is_plain_self_contained_english() {
         let lines = golden_strings();
-        assert_eq!(lines.len(), 8, "one golden per wake class + digest");
+        assert_eq!(lines.len(), 7, "one golden per wake class");
         for line in &lines {
             assert!(
                 line.starts_with(WAKE_PREFIX),
@@ -407,7 +368,9 @@ mod tests {
     #[test]
     fn no_jargon_in_agent_text() {
         let src = include_str!("agent_text.rs");
-        let start = src.find("pub const JARGON_TOKENS").expect("token list");
+        let start = src
+            .find("pub(crate) const JARGON_TOKENS")
+            .expect("token list");
         let end = src[start..].find("];").expect("token list end") + start + 2;
         let body = format!("{}{}", &src[..start], &src[end..]);
         for token in JARGON_TOKENS {

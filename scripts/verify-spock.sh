@@ -8,12 +8,10 @@
 #   2. every spec/traces/*.jsonl against its spec's fixed model:
 #      Model.x.jsonl -> spec/*/<snake_case model>.spock; recorded traces
 #      must exit 0, every other trace must exit 14
-#   3. tear: doorbell-tear host build, seeds 7 and 11 at --runs 2000 must
-#      pass, --plant-bug must fail
-#   4. tear: ../mcp-events store.tear.ts at --runs 300 must pass,
+#   3. tear: ../mcp-events store.tear.ts at --runs 300 must pass,
 #      --plant-bug must fail (npm ci first when node_modules is absent,
 #      as in a clean-proof export)
-#   5. spock check spec/ in ../mcp-events
+#   4. spock check spec/ in ../mcp-events
 #
 # Overrides: FLYWHEEL_SPOCK (binary), FLYWHEEL_TEAR (binary),
 # FLYWHEEL_SPOCK_SPEC_DIR, FLYWHEEL_SPOCK_TRACES_DIR,
@@ -83,30 +81,11 @@ for trace in "$TRACES"/*.jsonl; do
 done
 [ "$trace_count" -gt 0 ] || bad "no traces found in $TRACES"
 
-# 3+4. Tear model tests against the real code.
+# 3. Tear model test against the real code.
 if [ -z "${FLYWHEEL_SPOCK_SKIP_TEAR:-}" ]; then
   if [ -z "$TEAR" ]; then
     bad "tear binary not found (set FLYWHEEL_TEAR)"
   else
-    HOST="${CARGO_TARGET_DIR:-$ROOT/target}/debug/doorbell-tear"
-    if mbx +nightly-aarch64-apple-darwin build -p doorbell-tear >"$WORK/build.log" 2>&1 && [ -x "$HOST" ]; then
-      pass "tear build doorbell-tear"
-      for seed in 7 11; do
-        if "$TEAR" test --host "$HOST" --runs 2000 --seed "$seed" >"$WORK/tear.log" 2>&1; then
-          pass "tear doorbell-tear seed $seed --runs 2000"
-        else
-          bad "tear doorbell-tear seed $seed must pass: $(last_line "$WORK/tear.log")"
-        fi
-      done
-      if "$TEAR" test --host "$HOST" --runs 2000 --seed 7 --plant-bug >"$WORK/tear-bug.log" 2>&1; then
-        bad "tear doorbell-tear --plant-bug must fail"
-      else
-        pass "tear doorbell-tear --plant-bug rejected"
-      fi
-    else
-      bad "tear build doorbell-tear: $(last_line "$WORK/build.log")"
-    fi
-
     # Three distinct failures (proof #33): dir missing / tear test
     # missing at this rev / tear run failed — never one line for all.
     if [ ! -d "$MCP_EVENTS" ]; then

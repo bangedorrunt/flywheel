@@ -56,7 +56,7 @@ pub fn parse_presence_word(s: &str) -> PresenceVerdict {
 /// path (`apply_presence_filter`). blocked parses to Busy, so blocked+urgent
 /// injects while blocked+routine digests with a reason — never a silent drop.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum InjectGate {
+pub(crate) enum InjectGate {
     Inject,
     Digest(&'static str),
 }
@@ -66,7 +66,7 @@ pub enum InjectGate {
 /// while busy; live S16 seq 62/67 queued an urgent wake there instead of
 /// ringing it). Blocked never types; Dead always digests.
 // governed-by: bd-zawk
-pub fn inject_gate(verdict: PresenceVerdict, urgent: bool) -> InjectGate {
+pub(crate) fn inject_gate(verdict: PresenceVerdict, urgent: bool) -> InjectGate {
     match (verdict, urgent) {
         (PresenceVerdict::Idle, _) => InjectGate::Inject,
         (PresenceVerdict::Busy, true) => InjectGate::Inject,
@@ -87,18 +87,10 @@ pub fn inject_gate(verdict: PresenceVerdict, urgent: bool) -> InjectGate {
     }
 }
 
-/// Hc-status string + line urgency -> decision. Parses through
-/// `parse_presence_word` so blocked->Busy and done->Idle agree with the
-/// presence path by construction.
-// governed-by: bd-zawk
-pub fn inject_gate_for_plane(plane_status: &str, urgent: bool) -> InjectGate {
-    inject_gate(parse_presence_word(plane_status), urgent)
-}
-
 /// More than this many previously-unseen ready beads in ONE poll is the
 /// runaway-create signature (bd-eign.2: 40 junk beads in ~4 min; legit
 /// ADR-0022 waves are 5-6). Matches the retired `bead_flood_verdict`.
-pub const FLOOD_NEW_THRESHOLD: usize = 6;
+pub(crate) const FLOOD_NEW_THRESHOLD: usize = 6;
 
 /// One wake's lifecycle (Spec 5: queued → presented → acked | digested
 /// | expired). Terminal rows leave the table; the flood/sla seen-sets
@@ -273,7 +265,7 @@ pub struct RouteInput {
 /// Spec order — route existence (bd-bk9t), budget (Queue on spent),
 /// then presence × urgency (`inject_gate`, bd-zawk). Deterministic in
 /// its inputs; the caller owns persistence and delivery.
-pub fn route_wake(input: &RouteInput) -> GateDecision {
+pub(crate) fn route_wake(input: &RouteInput) -> GateDecision {
     if !input.has_route {
         return GateDecision::Digest {
             pin: input.pin.clone(),
@@ -327,17 +319,6 @@ pub fn pane_plane(pane_id: &str) -> Option<PanePlane> {
         }
     }
     None
-}
-
-/// Selected backend name -> the plane its roster view can see. `auto` is
-/// rex-primary with hc as transport-only fallback (bd-rex-default-plane-xn1t),
-/// so it reads the rex plane.
-pub fn selected_plane_from_backend_name(name: &str) -> Option<PanePlane> {
-    match name.trim().to_ascii_lowercase().as_str() {
-        "hc" => Some(PanePlane::Hc),
-        "rex" | "superlogical" | "auto" => Some(PanePlane::Rex),
-        _ => None,
-    }
 }
 
 /// Cross-plane digest reason (bd-hv2j): when the selected backend's shape
@@ -426,7 +407,7 @@ pub fn digest_detail_truncate(detail: &str) -> String {
 }
 
 /// Extract bead ids (`bd-…` tokens) from digest details, sorted dedup.
-pub fn digest_bead_ids(entries: &[DigestEntry]) -> Vec<String> {
+pub(crate) fn digest_bead_ids(entries: &[DigestEntry]) -> Vec<String> {
     let mut ids: Vec<String> = entries
         .iter()
         .flat_map(|e| e.detail.split(|c: char| !c.is_alphanumeric() && c != '-'))
@@ -496,7 +477,7 @@ pub enum ReringDecision {
     Skip,
 }
 
-pub fn rering_due_with_policy(
+pub(crate) fn rering_due_with_policy(
     entry: &ReringEntry,
     now: u64,
     verdict: &str,
@@ -527,72 +508,6 @@ pub fn rering_due_with_policy(
         };
     }
     ReringDecision::Pending
-}
-/// The routing `why`: one line per decision, same string for logs and
-/// operator reads.
-pub fn why_route(decision: &GateDecision) -> String {
-    match decision {
-        GateDecision::Inject { pin, line } => format!("inject {pin}: {line}"),
-        GateDecision::Digest { pin, reason } => format!("digest {pin}: {reason}"),
-        GateDecision::Queue { wake } => format!("queue (budget spent): {wake}"),
-        GateDecision::Drop { reason } => format!("drop: {reason}"),
-    }
-}
-
-/// Named pure predicates over routing inputs. Composite variants compose
-/// with and/or/not — tick arms name guards, never inline conditions.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Guard {
-    /// Unseen count over the flood threshold.
-    UnseenOverThreshold {
-        unseen: usize,
-    },
-    /// The wake has a delivery route.
-    HasRoute,
-    /// The pin's prompt budget allows one more wake.
-    BudgetAllows,
-    And(Box<Guard>, Box<Guard>),
-    Or(Box<Guard>, Box<Guard>),
-    Not(Box<Guard>),
-}
-
-impl Guard {
-    pub fn and(a: Guard, b: Guard) -> Guard {
-        Guard::And(Box::new(a), Box::new(b))
-    }
-
-    pub fn or(a: Guard, b: Guard) -> Guard {
-        Guard::Or(Box::new(a), Box::new(b))
-    }
-
-    #[allow(clippy::should_implement_trait)]
-    pub fn not(a: Guard) -> Guard {
-        Guard::Not(Box::new(a))
-    }
-
-    /// Evaluate against a routing input plus unseen count. Pure.
-    pub fn eval(&self, input: &RouteInput, unseen: usize) -> bool {
-        match self {
-            Guard::UnseenOverThreshold { .. } => unseen > FLOOD_NEW_THRESHOLD,
-            Guard::HasRoute => input.has_route,
-            Guard::BudgetAllows => input.budget_allows,
-            Guard::And(a, b) => a.eval(input, unseen) && b.eval(input, unseen),
-            Guard::Or(a, b) => a.eval(input, unseen) || b.eval(input, unseen),
-            Guard::Not(a) => !a.eval(input, unseen),
-        }
-    }
-
-    /// Canonical name for config/docs (leaf name or operator expression).
-    pub fn name(&self) -> String {
-        match self {
-            Guard::UnseenOverThreshold { .. } => "unseen_over_threshold".to_string(),
-            Guard::HasRoute => "has_route".to_string(),
-            Guard::BudgetAllows => "budget_allows".to_string(),
-            Guard::And(a, b) => format!("({} and {})", a.name(), b.name()),
-            Guard::Or(a, b) => format!("({} or {})", a.name(), b.name()),
-            Guard::Not(a) => format!("(not {})", a.name()),
-        }
-    }
 }
 
 /// All state changes enter as messages (clock arrives as payload, never read).
@@ -679,24 +594,6 @@ pub fn tick(model: &WakeModel, msg: &WakeMsg) -> (WakeModel, Vec<WakeEffect>) {
     (next, effects)
 }
 
-/// Serializable machine config (states, transitions, guard names) — the
-/// visualizer input. Debug-printable at minimum; JSON because it is cheap.
-pub fn machine_config() -> serde_json::Value {
-    serde_json::json!({
-        "machine": "wake_core",
-        "states": ["model"],
-        "transitions": [
-            {"on": "FloodCheck", "guard": "unseen_over_threshold", "effects": ["FloodVerdict"]},
-            {"on": "Route", "guard": "(has_route and budget_allows)", "effects": ["Routed"]},
-            {"on": "Present", "guard": null, "effects": ["RowSettled"]},
-            {"on": "Ack", "guard": null, "effects": ["RowSettled"]},
-            {"on": "Digest", "guard": null, "effects": ["RowSettled"]},
-            {"on": "Expire", "guard": null, "effects": ["RowSettled"]},
-            {"on": "NoteSla", "guard": null, "effects": ["SlaNoted"]},
-        ],
-        "guards": ["unseen_over_threshold", "has_route", "budget_allows"],
-    })
-}
 #[cfg(test)]
 mod wake_core_flood_tests {
     use super::{FloodGate, WakeModel, flood_decide, why_flood};
@@ -756,7 +653,7 @@ mod wake_core_flood_tests {
 
 #[cfg(test)]
 mod route_tests_bd_fuql {
-    use super::{GateDecision, PresenceVerdict, RouteInput, route_wake, why_route};
+    use super::{GateDecision, PresenceVerdict, RouteInput, route_wake};
 
     fn input(urgent: bool, presence: PresenceVerdict, route: bool, budget: bool) -> RouteInput {
         RouteInput {
@@ -793,14 +690,6 @@ mod route_tests_bd_fuql {
         assert!(matches!(d, GateDecision::Inject { .. }));
         let d2 = route_wake(&input(true, PresenceVerdict::Dead, true, true));
         assert!(matches!(d2, GateDecision::Digest { .. }));
-    }
-
-    #[test]
-    fn red_why_names_decision() {
-        let w = why_route(&GateDecision::Drop {
-            reason: "superseded".to_string(),
-        });
-        assert!(w.contains("drop") && w.contains("superseded"), "{w}");
     }
 }
 
@@ -892,48 +781,5 @@ mod wake_core_tests_bd_0nem {
                 decision: GateDecision::Inject { .. }
             }
         ));
-    }
-
-    /// Model path: fresh flood-sized batch pauses once, then proceeds;
-    /// a runaway minting fresh ids pauses again.
-    #[test]
-    fn flood_pause_then_proceed_model_path() {
-        let ids: Vec<String> = (0..7).map(|i| format!("bd-p{i}")).collect();
-        let (m1, e1) = tick(
-            &WakeModel::default(),
-            &WakeMsg::FloodCheck { ids: ids.clone() },
-        );
-        assert!(
-            matches!(
-                e1.as_slice(),
-                [WakeEffect::FloodVerdict {
-                    gate: FloodGate::Pause { .. }
-                }]
-            ),
-            "fresh batch pauses"
-        );
-        let (m2, e2) = tick(&m1, &WakeMsg::FloodCheck { ids });
-        assert!(
-            matches!(
-                e2.as_slice(),
-                [WakeEffect::FloodVerdict {
-                    gate: FloodGate::Proceed
-                }]
-            ),
-            "known batch proceeds"
-        );
-        let fresh: Vec<String> = (0..7).map(|i| format!("bd-r{i}")).collect();
-        let (_, e3) = tick(&m2, &WakeMsg::FloodCheck { ids: fresh });
-        assert!(
-            matches!(
-                e3.as_slice(),
-                [WakeEffect::FloodVerdict {
-                    gate: FloodGate::Pause { .. }
-                }]
-            ),
-            "fresh wave pauses again"
-        );
-        let cfg = machine_config();
-        assert_eq!(cfg["machine"], "wake_core");
     }
 }

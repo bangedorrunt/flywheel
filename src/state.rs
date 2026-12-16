@@ -713,25 +713,6 @@ pub struct SpawnEntry {
     pub incarnation: u64,
 }
 
-/// bd-3v182: a rex pane id carries its session (`block:<session>-...`) and a
-/// doorbell workspace names its session (`session:<session>-...`). The spawn
-/// registry is per-project, so a test pin can resolve to a live pane from
-/// another session; the prompt sink must refuse those. Unknown formats stay
-/// routable (fail-open, matching `panes_in_session`): only a proven session
-/// mismatch refuses.
-pub fn pane_in_workspace(pane_id: &str, workspace: &str) -> bool {
-    let pane = pane_id
-        .strip_prefix("block:")
-        .and_then(|s| s.split('-').next());
-    let ws = workspace
-        .strip_prefix("session:")
-        .and_then(|s| s.split('-').next());
-    match (pane, ws) {
-        (Some(p), Some(w)) => p == w,
-        _ => true,
-    }
-}
-
 impl SpawnEntry {
     /// A legacy-format entry: pane + name, no profile.
     pub fn legacy(pane_id: impl Into<String>, name: impl Into<String>) -> Self {
@@ -1094,19 +1075,20 @@ pub fn dedupe_spawn_entries(entries: Vec<SpawnEntry>) -> Vec<SpawnEntry> {
         .collect()
 }
 
-/// Project-local pane→name bindings (bd-eign.3 A): mirrors the spawn
-/// registry but lives INSIDE the project (`.flywheel/agent-names.json`),
-/// so a lost state dir cannot lose the binding. Written for beads, which
-/// reads it; flywheel itself reads only the spawn registry.
+/// The assignee export for beads (`.beads/assignees.json`): the spawn
+/// registry's pane → name → pin rows, written into beads' own directory so
+/// `br` never reads flywheel's private files. flywheel itself reads only
+/// the spawn registry.
 pub fn agent_names_file(dir: &std::path::Path) -> PathBuf {
     crate::project_state::agent_names_json(dir)
 }
 
-/// Atomically persist the project-local pane→name mapping.
+/// Atomically write the assignee export. A project without `.beads/` has
+/// no reader, so nothing is written.
 pub fn save_agent_names(dir: &std::path::Path, entries: &[SpawnEntry]) -> Result<()> {
     let path = agent_names_file(dir);
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
+    if !path.parent().is_some_and(std::path::Path::is_dir) {
+        return Ok(());
     }
     let body = serde_json::to_string_pretty(entries)?;
     crate::project_state::write_atomic(&path, body.as_bytes())?;
@@ -1361,44 +1343,6 @@ pub fn loop_journal_file(project: &str) -> PathBuf {
     state_dir()
         .join("journals")
         .join(format!("{}.jsonl", state_key(project)))
-}
-
-/// Append one wake-route event. `phase` is `intent` (before invoke) or
-/// `outcome` (after); `seed` is the idempotent effect key. Bounded like the loop
-/// journal. Best-effort: a journal failure never drops the wake.
-pub fn journal_wake_route(pin: &str, seed: &str, phase: &str, route: &str) {
-    let path = crate::config::state_dir().join("wake-routes.jsonl");
-    if let Some(parent) = path.parent()
-        && std::fs::create_dir_all(parent).is_err()
-    {
-        return;
-    }
-    let entry = serde_json::json!({
-        "ts": now_iso(),
-        "pin": pin,
-        "seed": seed,
-        "phase": phase,
-        "route": route,
-    });
-    use std::io::Write;
-    if let Ok(mut f) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&path)
-    {
-        let _ = writeln!(f, "{}", serde_json::to_string(&entry).unwrap_or_default());
-        drop(f);
-    }
-    if let Ok(meta) = std::fs::metadata(&path)
-        && meta.len() > 5 * 1024 * 1024
-        && let Ok(raw) = std::fs::read_to_string(&path)
-    {
-        let lines: Vec<&str> = raw.lines().collect();
-        if lines.len() > 5000 {
-            let keep = lines[lines.len() - 5000..].join("\n") + "\n";
-            let _ = std::fs::write(&path, keep);
-        }
-    }
 }
 
 pub fn journal_loop_msg(
@@ -3634,9 +3578,8 @@ mod loops_sidecar_tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// bd-eign.3 A: the project-local agent-names mirror round-trips and
-    /// lives at `.flywheel/agent-names.json` inside the PROJECT dir (not the
-    /// state dir) — a state-dir wipe must not lose the binding.
+    /// The assignee export round-trips inside the project's `.beads/`, and
+    /// a project without `.beads/` gets none.
     #[test]
     fn agent_names_roundtrip_in_project_dir() {
         let _g = loops_test_guard();
@@ -3645,15 +3588,20 @@ mod loops_sidecar_tests {
             SpawnEntry::legacy("w2A:p1", "flywheel-reg-a-oc"),
             SpawnEntry::legacy("w2A:p2", "flywheel-reg-a-pi"),
         ];
-        save_agent_names(&dir, &entries).unwrap();
-        assert!(agent_names_file(&dir).ends_with(".flywheel/agent-names.json"));
-        assert!(agent_names_file(&dir).starts_with(&dir));
-        assert_eq!(load_agent_names(&dir), entries);
         let empty_dir =
             std::env::temp_dir().join(format!("fw-agent-names-none-{}", std::process::id()));
+        save_agent_names(&empty_dir, &entries).unwrap();
+        assert!(
+            !agent_names_file(&empty_dir).exists(),
+            "no .beads, no export"
+        );
+        std::fs::create_dir_all(dir.join(".beads")).unwrap();
+        save_agent_names(&dir, &entries).unwrap();
+        assert!(agent_names_file(&dir).ends_with(".beads/assignees.json"));
+        assert!(agent_names_file(&dir).starts_with(&dir));
+        assert_eq!(load_agent_names(&dir), entries);
         assert_eq!(load_agent_names(&empty_dir), [] as [SpawnEntry; 0]);
         let _ = std::fs::remove_file(agent_names_file(&dir));
-        let _ = std::fs::remove_file(dir.join(".flywheel").join("agent-names.json.tmp"));
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&empty_dir);
     }
@@ -4304,27 +4252,5 @@ mod legacy_log_shape_tests {
             spawn_slug, "e2e-live-five-events",
             "the live key is path-hashed, not bare slug"
         );
-    }
-
-    /// bd-3v182: the prompt sink must never type into a pane outside its own
-    /// session, even when the per-project registry maps the pin there.
-    #[test]
-    fn pane_in_workspace_refuses_cross_session_panes() {
-        // The exact bd-3v182 pair: AmberProbe's registry pane lives in
-        // session 01a20fdb; the ringing loop serves session 01a23ffd.
-        assert!(!super::pane_in_workspace(
-            "block:01a20fdb-ccc3-7860-b76d-8136b11eac04",
-            "session:01a23ffd-278b-754f-ba86-6c399f0c90cf",
-        ));
-        // Same-session panes stay routable.
-        assert!(super::pane_in_workspace(
-            "block:01a23ffd-4a45-73f7-a8db-cadaca012986",
-            "session:01a23ffd-278b-754f-ba86-6c399f0c90cf",
-        ));
-        // Unknown formats carry no session to compare: fail open.
-        assert!(super::pane_in_workspace(
-            "pane:legacy",
-            "session:01a23ffd-278b-754f-ba86-6c399f0c90cf",
-        ));
     }
 }

@@ -23,8 +23,6 @@ bash scripts/fence.sh --paths a.rs,b.rs --test cmd::spawn::
 
 # specs and model tests
 spock spec/                                # every spec model against its expect
-mbx +nightly-aarch64-apple-darwin build -p doorbell-tear
-tear test --host target/debug/doorbell-tear --runs 2000 --seed 7
 ```
 
 `test --exclude-ignored` is invalid. Live tests (`tests/live_*.rs`) need a
@@ -112,7 +110,6 @@ cmds. Prove each test can fail: show it red on the unfixed code.
   model to make a check pass.
 - **tear checks the code.** A model test drives the real code with seeded
   action sequences and shrinks a failure to a replay token:
-  `crates/doorbell-tear` (doorbell reducer),
   `../mcp-events/packages/core/test/tear/` (state store). Build a Rust host
   with mbx, then `tear test --host <bin>`; never `tear test Cargo.toml`
   (it runs plain cargo).

@@ -1,8 +1,8 @@
 // governed-by: ADR-0027
 //! One Workspace Tick — Control Plane as Elm/Redux on Doorbell + 30013
 //! Single owner of control-plane types: WorkspaceModel, Msg, Cmd, tick.
-//! The two existing ticks (doorbell_tick::tick, durable::tick) become
-//! private slice reducers called ONLY from WorkspaceModel::tick.
+//! The loop slice (durable::tick) is a private reducer called ONLY from
+//! WorkspaceModel::tick. Mail rings are toron serve's (ADR-0049).
 //! Clock enters tick only as Msg payload (Tick{now}); no Instant now.
 
 use std::collections::BTreeMap;
@@ -354,9 +354,7 @@ pub use crate::workspace_reporting::{Divergence, DivergenceSpec};
 /// Single-home re-exports (bd-fuql): wake-state types + pure folds live in
 /// `doorbell_core::wake_core`; the tick borrows them through these names
 /// so external users (`main.rs` digest rendering) keep resolving.
-pub use doorbell_core::wake_core::{
-    DigestEntry, PresentedWake, ReringDecision, ReringEntry, digest_detail_truncate, render_digest,
-};
+pub use doorbell_core::wake_core::{DigestEntry, digest_detail_truncate, render_digest};
 
 /// Compatibility wrapper for the established workspace reporting seam. The
 /// projection implementation lives in `workspace_reporting`; this function
@@ -404,7 +402,9 @@ pub fn render_divergence(rows: &[Divergence]) -> String {
 pub struct WorkspaceModel {
     /// Host-resolved policy carried as model data so tick remains pure.
     pub policy: crate::workspace_policy::WorkspacePolicy,
-    pub doorbell: crate::doorbell_tick::DoorbellModel,
+    /// Pin and npub of every seat, so a presence event from a forged author
+    /// is refused.
+    pub index: doorbell_core::SelfIndex,
     pub swarm: crate::durable::LoopModel,
     pub assignment: BTreeMap<String, Receipt>,
     pub roles: BTreeMap<String, String>,
@@ -496,7 +496,7 @@ impl WakeClass {
 
 /// Single definition lives in `doorbell-core` (bd-ene2) — the daemon
 /// FileHost presence filter shares it; this re-export keeps call sites.
-pub use doorbell_core::{is_act_now_line, is_urgent_line};
+pub use doorbell_core::is_urgent_line;
 
 /// Edge-triage predicate (bd-l72k): a machine-rendered addressed kind-9
 /// wake (`doorbell::doorbell_line(Channel, _)` head). Routine chatter:
@@ -517,9 +517,9 @@ pub fn is_routine_wake_line(line: &str) -> bool {
 /// Only urgent prompts deliver.
 pub fn classify_cmd(cmd: &Cmd) -> WakeClass {
     match cmd {
-        Cmd::Prompt { line, .. } if is_urgent_line(line) => WakeClass::Urgent,
-        Cmd::Prompt { line, .. } if is_routine_wake_line(line) => WakeClass::Routine,
-        Cmd::Prompt { .. }
+        Cmd::Notify { line, .. } if is_urgent_line(line) => WakeClass::Urgent,
+        Cmd::Notify { line, .. } if is_routine_wake_line(line) => WakeClass::Routine,
+        Cmd::Notify { .. }
         | Cmd::Audit { .. }
         | Cmd::FactMiss { .. }
         | Cmd::LoudMiss { .. }
@@ -658,51 +658,14 @@ pub fn doorbell_mail_line(unacked: usize, pin: &str, corr: &str) -> String {
     doorbell_mail_line_for(Some("flywheel"), unacked, pin, corr)
 }
 
-/// ADR-0010 D1 (bd-w98c residual): pure ladder-registration predicate over
-/// one inbox row. Scope is deliberately toron's own SLA scan scope
-/// (`check_ack_sla_expired`): ack required + high/urgent importance. The
-/// read-state check (``read_ts_us`` null) is the caller's job — the SlaFired
-/// hit list only reaches rows that are still unacked, and the InboxRows arm
-/// folds the read fact separately, so this predicate stays the overdue-shape
-/// test. `id`-less rows (no toron message id) are never tracked: the ladder
-/// keys by corr, and an id-less row cannot be honestly deduped.
-fn inbox_row_ack_overdue(row: &serde_json::Value) -> bool {
-    if row.get("ack_required").and_then(serde_json::Value::as_bool) != Some(true) {
-        return false;
-    }
-    if row
-        .get("id")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .is_empty()
-    {
-        return false;
-    }
-    matches!(
-        row.get("importance").and_then(serde_json::Value::as_str),
-        Some("high" | "urgent")
-    )
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Msg {
     /// Untrusted wire bytes. Per-kind folds (20001 presence with the E5
-    /// trust rule, 30013 roles, corr-tagged 14 assignment); kind-9 is the
-    /// doorbell-slice ring. Never panics on unparseable input.
+    /// trust rule, 30013 roles, corr-tagged 14 assignment). Mail never rings
+    /// here: toron serve decides every mail wake (ADR-0049). Never panics on
+    /// unparseable input.
     WatchNdjson {
         line: String,
-    },
-    /// Opaque fetch blob for one pin. Forwarded to the doorbell slice only;
-    /// assignment enters only after re-entering as InboxRows.
-    InboxItems {
-        raw: String,
-        pin: String,
-    },
-    /// Trusted projection rows. Each row needs a non-empty corr (empty corr
-    /// is standing-empty silence); vocab validated in apply_assignment.
-    InboxRows {
-        rows: Vec<serde_json::Value>,
-        pin: String,
     },
     /// Sole writer of doorbell.statuses. Working pins queue; the
     /// working→idle transition drains the queue into Prompt.
@@ -711,56 +674,10 @@ pub enum Msg {
         status: String,
         now_us: u64,
     },
-    /// bd-9mjla: the pane refused a Prompt as busy. The doorbell slice keeps
-    /// the wake (one per pin) and rings it once at the next at-prompt status;
-    /// the interpreter only reports the refusal, it never retries.
-    PromptRefused {
-        pin: String,
-        line: String,
-        event_id: Option<String>,
-    },
-    /// A mail hint from the toron events source (U8). The bus event id is
-    /// the shared dedupe key across wake.sock and events.
-    EventsHint {
-        event_id: String,
-        pin: String,
-        line: String,
-        #[serde(default)]
-        mid: Option<String>,
-    },
-    /// A plugin delivery-log rung fact (bd-qcnuo): mail id delivered to
-    /// this pin by the plugin, keyed by mail id whether or not the
-    /// unread fetch still shows it.
-    PluginDelivered {
-        pin: String,
-        mid: String,
-    },
-    /// The events source lost track: one digest wake, never a prompt storm.
-    EventsGap {
-        pin: String,
-    },
-    /// Captain/operator injection. Prompts the captain-role pin iff
-    /// prompt_allowed, else falls through to the doorbell slice.
+    /// A system fact for the captain, sent as toron mail.
     Fact {
         summary: String,
     },
-    /// Clock payload for the ack-SLA slice. Carries time, never reads it.
-    AckSlaTick {
-        now: u64,
-    },
-    /// ADR-0010 D1 (bd-w98c residual): the ack-SLA scan's CHANGE hit list
-    /// (overdue corr ids, bd-adms delta fire) re-enters as a Msg. Tick emits
-    /// one captain-relevant audit + FetchInbox — rows re-enter as InboxRows,
-    /// where ack-overdue corr rows register on the re-ring ladder (the
-    /// "registration rides the send path" residual closes here: a corr seen
-    /// overdue on the wire is tracked even without a same-process send).
-    /// Writes: doorbell slice (via the doorbell arm), audit trace. Emits:
-    /// Audit + FetchInbox. Never a direct Prompt (the ladder owns re-rings).
-    SlaFired {
-        posts: Vec<String>,
-    },
-    /// Transport death. Slice restarts the watch; model queues survive.
-    WatchDied,
     /// Delegates to the swarm slice; guarantees a Cmd::Reclaim when the
     /// slice emits none (reason defaults to "reclaim").
     Reclaim {
@@ -790,36 +707,6 @@ pub enum Msg {
     /// Carries `now` so the same beat expires bounded waits (bd-zfnx.6).
     Sweep {
         now: u64,
-    },
-    /// A toron pull-cursor read re-enters here (pipe pattern) and folds
-    /// straight into the doorbell slice (bd-yc6jf). Decides parked mail by
-    /// max(host cursor, toron cursor); unanswered toron rings anyway.
-    ToronCursor {
-        pin: String,
-        cursor_us: Option<i64>,
-        cursor_ids: Vec<String>,
-        read_at_secs: u64,
-    },
-    /// bd-fkwqk: one ack-expired wake from the host's clock/cursor scan.
-    /// Folds straight into the doorbell slice; the ring decision is the
-    /// core's, never the host's.
-    AckExpired {
-        pin: String,
-        key: String,
-        event_id: Option<String>,
-        mid: Option<String>,
-        line: String,
-        created_us: Option<i64>,
-        age_us: i64,
-        clock_source: String,
-        reason: String,
-        answered: bool,
-        cursor_us: Option<i64>,
-        cursor_ids: Vec<String>,
-        plugin_delivered: bool,
-        has_pane: bool,
-        thread: Option<String>,
-        kind: doorbell_core::WakeKind,
     },
     /// Write-through of one durable receipt: inserts the assignment cache
     /// AND emits SqliteUpsert for the same corr (never one without the other).
@@ -893,22 +780,9 @@ pub enum Msg {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Cmd {
-    /// Inject iff prompt_allowed (E5 gate). Line always starts "[doorbell]".
-    Prompt {
-        pin: String,
-        line: String,
-        event_id: Option<String>,
-    },
-    /// Effect runs the fetch; rows re-enter tick as InboxRows.
-    /// Signal only (bd-z5ou): per-pin cursors live in the brain.
-    FetchInbox,
-    /// Effect runs `toron inbox cursor`; the answer re-enters tick as
-    /// ToronCursor (bd-yc6jf). Signal only, like FetchInbox.
-    ReadToronCursor { pin: String },
-    /// Caller-applied dispatcher effects (no tick-side content).
-    CheckAckSla,
-    /// Caller-applied dispatcher effects (no tick-side content).
-    RestartWatch,
+    /// A plain-language note for one seat, sent as toron mail. Toron serve
+    /// decides when the seat hears about it (ADR-0049); nothing here types.
+    Notify { pin: String, line: String },
     /// Structured route-miss: why carries "route-miss kind=<k> tags=[...]".
     /// Journal-observable; the miss rate is the audit signal.
     FactMiss { why: String },
@@ -1009,35 +883,6 @@ impl Cmd {
     /// bd-c9jw: `pub(crate)` so the `why` journal replay uses this ONE
     /// mapping instead of re-stating it — the duplicate drifted the moment
     /// a new action variant landed (bd-bk9t's `Digest`).
-    pub(crate) fn from_doorbell(a: crate::doorbell_tick::DoorbellAction) -> Self {
-        match a {
-            crate::doorbell_tick::DoorbellAction::Prompt {
-                pin,
-                line,
-                event_id,
-            } => Self::Prompt {
-                pin,
-                line,
-                event_id,
-            },
-            crate::doorbell_tick::DoorbellAction::FetchInbox => Self::FetchInbox,
-            crate::doorbell_tick::DoorbellAction::ReadToronCursor { pin } => {
-                Self::ReadToronCursor { pin }
-            }
-            crate::doorbell_tick::DoorbellAction::CheckAckSla => Self::CheckAckSla,
-            crate::doorbell_tick::DoorbellAction::RestartWatch => Self::RestartWatch,
-            crate::doorbell_tick::DoorbellAction::FactMiss { why } => Self::FactMiss { why },
-            crate::doorbell_tick::DoorbellAction::Audit { kind, pin, detail } => {
-                Self::Audit { kind, pin, detail }
-            }
-            crate::doorbell_tick::DoorbellAction::Digest { pin, line, why } => Self::Audit {
-                kind: "digest_bound".into(),
-                pin,
-                detail: format!("{why}: {line}"),
-            },
-        }
-    }
-
     fn from_loop(a: crate::durable::LoopAction) -> Self {
         match a {
             crate::durable::LoopAction::Send { name, text } => Self::Send { name, text },
@@ -1125,24 +970,6 @@ impl Cmd {
             Self::Wait => Some(crate::durable::LoopAction::Wait),
             _ => None,
         }
-    }
-}
-
-/// ADR-0028 E5 inject gate as amended by ADR-0010 D3: only an exact
-/// Idle verdict prompts. Busy never prompts; Dead is Lane-1 drain
-/// territory; Unknown (missing key or unparseable state) never prompts
-/// and never absorbs a wake — it surfaces for inspection via status
-/// (Unknown→digest is the re-ring ladder's read, not this gate's).
-/// DEVIATION (bd-s8bo): pre-D3, blocked done idle all prompted via
-/// should_inject; now blocked parses to Busy and does not prompt — a
-/// blocked pin needs a human decision via digest, not a wake.
-fn prompt_allowed(model: &WorkspaceModel, pin: &str) -> bool {
-    match model.presence.get(pin) {
-        Some(Presence::Idle { .. }) => true,
-        Some(Presence::Busy { .. })
-        | Some(Presence::Dead { .. })
-        | Some(Presence::Unknown)
-        | None => false,
     }
 }
 
@@ -1473,80 +1300,6 @@ pub fn expand_reclassify_cmds(
     out
 }
 
-/// Which prompts may be typed now, and which must be HELD.
-///
-/// A held prompt is not a dropped one (bd-0uzrq.8, the 01:12 stall): it used to
-/// become an audit row and vanish, so the wake rang only when the doorbell's own
-/// status map next transitioned — minutes later, or never. The caller re-enters
-/// the held lines through the typed deferral ([`Msg::PromptRefused`]), which
-/// A wake held for a busy pane: pin, rendered line, typed event id.
-type HeldWake = (String, String, Option<String>);
-
-/// queues them and journals the merge.
-fn filter_prompts(model: &WorkspaceModel, cmds: Vec<Cmd>) -> (Vec<Cmd>, Vec<HeldWake>) {
-    let mut keep = Vec::new();
-    let mut held = Vec::new();
-    for c in cmds {
-        match c {
-            Cmd::Prompt {
-                pin,
-                line,
-                event_id,
-            } => {
-                if prompt_allowed(model, &pin)
-                    || (is_act_now_line(&line)
-                        && matches!(
-                            model.presence.get(&pin),
-                            Some(Presence::Busy { .. }) | Some(Presence::Unknown) | None
-                        ))
-                {
-                    keep.push(Cmd::Prompt {
-                        pin,
-                        line,
-                        event_id,
-                    });
-                } else {
-                    held.push((pin, line, event_id));
-                }
-            }
-            other => keep.push(other),
-        }
-    }
-    (keep, held)
-}
-
-/// Hold every prompt the workspace cannot type now as a typed deferral, so the
-/// doorbell's queue owns it (one class entry, journaled) instead of it becoming
-/// an audit row nobody rings for.
-fn hold_filtered(model: &WorkspaceModel, cmds: Vec<Cmd>) -> (WorkspaceModel, Vec<Cmd>) {
-    let (keep, held) = filter_prompts(model, cmds);
-    let mut next = model.clone();
-    let mut out = keep;
-    for (pin, line, event_id) in held {
-        let (dm, c) = doorbell_slice(
-            &next.doorbell,
-            crate::doorbell_tick::DoorbellMsg::PromptRefused {
-                pin: pin.clone(),
-                line: line.clone(),
-                event_id: event_id.clone(),
-            },
-        );
-        next.doorbell = dm;
-        for cmd in c {
-            match cmd {
-                Cmd::Prompt { .. } => {}
-                other => out.push(other),
-            }
-        }
-        out.push(Cmd::Audit {
-            kind: "held".into(),
-            pin,
-            detail: format!("non-injectable presence held wake in the queue: {line}"),
-        });
-    }
-    (next, out)
-}
-
 fn parse_verdict(raw: &str) -> Option<String> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "approve" | "approved" | "yes" | "ack" => Some("approve".into()),
@@ -1678,18 +1431,6 @@ fn mint_human_question(
     });
 }
 
-fn doorbell_slice(
-    model: &crate::doorbell_tick::DoorbellModel,
-    msg: crate::doorbell_tick::DoorbellMsg,
-) -> (crate::doorbell_tick::DoorbellModel, Vec<Cmd>) {
-    let (next, cmds) = crate::elm::inbox::InboxProgram::fold(model, &msg);
-    let cmds = cmds
-        .into_iter()
-        .map(|c| Cmd::from_doorbell(c.action))
-        .collect();
-    (next, cmds)
-}
-
 fn swarm_slice(
     model: &crate::durable::LoopModel,
     msg: crate::durable::LoopMsg,
@@ -1773,28 +1514,10 @@ pub fn tick_from_loop_msg(
 pub fn tick(model: &WorkspaceModel, msg: &Msg) -> (WorkspaceModel, Vec<Cmd>) {
     let mut next = model.clone();
     next.seq = model.seq.wrapping_add(1);
-    // bd-fqzxg: the doorbell fold renders the reader's pull door from its own
-    // project field, which nothing ever set in the embedded host — every fresh
-    // line came out bare ("toron next" with no --project/--as) while deferred
-    // lines rendered by the CLI carried the full door. Seed it from the
-    // workspace project every tick so all producers share one formatter input.
-    if let Some(project) = &model.project
-        && !project.is_empty()
-    {
-        next.doorbell.project = project.clone();
-    }
     let mut cmds: Vec<Cmd> = Vec::new();
 
     match msg {
         Msg::WatchNdjson { line } => {
-            let (dm, c) = doorbell_slice(
-                &model.doorbell,
-                crate::doorbell_tick::DoorbellMsg::WatchNdjson { line: line.clone() },
-            );
-            next.doorbell = dm;
-            let (m2, c) = hold_filtered(&next, c);
-            next = m2;
-            cmds.extend(c);
             if let Ok(v) = serde_json::from_str::<serde_json::Value>(line) {
                 if v.get("kind").and_then(serde_json::Value::as_u64) == Some(20001)
                     && let Some(content) = v.get("content").and_then(|c| c.as_str())
@@ -1814,7 +1537,7 @@ pub fn tick(model: &WorkspaceModel, msg: &Msg) -> (WorkspaceModel, Vec<Cmd>) {
                                 let pin = arr[1].as_str().unwrap_or("").to_string();
                                 if !pin.is_empty() {
                                     let expected =
-                                        next.doorbell.index.npub(&pin).unwrap_or("").to_lowercase();
+                                        next.index.npub(&pin).unwrap_or("").to_lowercase();
                                     if !expected.is_empty()
                                         && !author.is_empty()
                                         && author != expected
@@ -1907,117 +1630,11 @@ pub fn tick(model: &WorkspaceModel, msg: &Msg) -> (WorkspaceModel, Vec<Cmd>) {
                 }
             }
         }
-        Msg::InboxItems { raw, pin } => {
-            let (dm, c) = doorbell_slice(
-                &model.doorbell,
-                crate::doorbell_tick::DoorbellMsg::InboxItems {
-                    raw: raw.clone(),
-                    pin: pin.clone(),
-                },
-            );
-            next.doorbell = dm;
-            let (m2, c) = hold_filtered(&next, c);
-            next = m2;
-            cmds.extend(c);
-        }
-        Msg::InboxRows { rows, pin } => {
-            let (dm, c) = doorbell_slice(
-                &model.doorbell,
-                crate::doorbell_tick::DoorbellMsg::InboxRows {
-                    rows: rows.clone(),
-                    pin: pin.clone(),
-                },
-            );
-            next.doorbell = dm;
-            let (m2, c) = hold_filtered(&next, c);
-            next = m2;
-            cmds.extend(c);
-            for row in rows {
-                let corr = row
-                    .get("corr")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string();
-                let body = row
-                    .get("body")
-                    .or_else(|| row.get("body_md"))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("");
-                let verdict = row
-                    .get("verdict")
-                    .and_then(|v| v.as_str())
-                    .map(std::string::ToString::to_string);
-                apply_assignment(
-                    &mut next,
-                    &mut cmds,
-                    corr,
-                    row.get("wake")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("tasked")
-                        .to_string(),
-                    body,
-                    row.get("audience")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("agents")
-                        .to_string(),
-                    row.get("priority")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("queue")
-                        .to_string(),
-                    row.get("broadcast")
-                        .and_then(serde_json::Value::as_bool)
-                        .unwrap_or(false),
-                    row.get("result_path")
-                        .and_then(|v| v.as_str())
-                        .map(std::string::ToString::to_string),
-                    verdict,
-                );
-            }
-            for row in rows {
-                let Some(corr) = row
-                    .get("corr")
-                    .and_then(|v| v.as_str())
-                    .filter(|c| !c.is_empty())
-                    .map(std::string::ToString::to_string)
-                else {
-                    continue;
-                };
-                if row.get("read_ts_us").is_some_and(|v| !v.is_null()) {
-                    if let Some(e) = next.wake.ladders.get_mut(&corr) {
-                        e.acked = true;
-                    }
-                } else if inbox_row_ack_overdue(row) {
-                    let e = next
-                        .wake
-                        .ladders
-                        .entry(corr)
-                        .or_insert_with(|| ReringEntry {
-                            pin: pin.clone(),
-                            attempts: 0,
-                            window_start_unix: next.last_now,
-                            acked: false,
-                            fire_and_forget: false,
-                            raw_without_id: false,
-                        });
-                    e.acked = false;
-                }
-            }
-            let _ = pin;
-        }
         Msg::PlaneStatus {
             pin,
             status,
-            now_us,
+            now_us: _,
         } => {
-            let (dm, c) = doorbell_slice(
-                &model.doorbell,
-                crate::doorbell_tick::DoorbellMsg::PlaneStatus {
-                    pin: pin.clone(),
-                    status: status.clone(),
-                    now_us: *now_us,
-                },
-            );
-            next.doorbell = dm;
             // The plane status IS a presence fact: seed the prompt gate from
             // it (done/idle -> Idle, working/blocked -> Busy, anything else
             // -> Unknown). Without this a rex host saw every wake as
@@ -2029,227 +1646,17 @@ pub fn tick(model: &WorkspaceModel, msg: &Msg) -> (WorkspaceModel, Vec<Cmd>) {
                 next.presence
                     .insert(pin.clone(), Presence::from_str(status));
             }
-            let (m2, c) = hold_filtered(&next, c);
-            next = m2;
-            cmds.extend(c);
         }
-        Msg::PromptRefused {
-            pin,
-            line,
-            event_id,
-        } => {
-            let (dm, c) = doorbell_slice(
-                &model.doorbell,
-                crate::doorbell_tick::DoorbellMsg::PromptRefused {
-                    pin: pin.clone(),
-                    line: line.clone(),
-                    event_id: event_id.clone(),
-                },
-            );
-            next.doorbell = dm;
-            cmds.extend(c);
-        }
-        Msg::EventsHint {
-            event_id,
-            pin,
-            line,
-            mid,
-        } => {
-            let (dm, c) = doorbell_slice(
-                &model.doorbell,
-                crate::doorbell_tick::DoorbellMsg::EventsHint {
-                    event_id: event_id.clone(),
-                    pin: pin.clone(),
-                    line: line.clone(),
-                    mid: mid.clone(),
-                },
-            );
-            next.doorbell = dm;
-            cmds.extend(c);
-        }
-        Msg::PluginDelivered { pin, mid } => {
-            let (dm, c) = doorbell_slice(
-                &model.doorbell,
-                crate::doorbell_tick::DoorbellMsg::PluginDelivered {
-                    pin: pin.clone(),
-                    mid: mid.clone(),
-                },
-            );
-            next.doorbell = dm;
-            cmds.extend(c);
-        }
-        Msg::EventsGap { pin } => {
-            let (dm, c) = doorbell_slice(
-                &model.doorbell,
-                crate::doorbell_tick::DoorbellMsg::EventsGap { pin: pin.clone() },
-            );
-            next.doorbell = dm;
-            cmds.extend(c);
-        }
-        Msg::Fact { summary } => {
-            let (dm, c) = doorbell_slice(
-                &model.doorbell,
-                crate::doorbell_tick::DoorbellMsg::Fact {
-                    summary: summary.clone(),
-                },
-            );
-            next.doorbell = dm;
-            if let Some(pin) = doorbell_core::fact_captain_pin(&next.roles) {
-                if prompt_allowed(&next, &pin) {
-                    cmds.push(Cmd::Prompt {
-                        pin,
-                        line: doorbell_core::fact_prompt_line(summary),
-                        event_id: None,
-                    });
-                } else {
-                    cmds.extend(c);
-                }
-            } else {
-                cmds.extend(c);
-            }
-        }
-        Msg::ToronCursor {
-            pin,
-            cursor_us,
-            cursor_ids,
-            read_at_secs,
-        } => {
-            let (dm, c) = doorbell_slice(
-                &model.doorbell,
-                crate::doorbell_tick::DoorbellMsg::ToronCursor {
-                    pin: pin.clone(),
-                    cursor_us: *cursor_us,
-                    cursor_ids: cursor_ids.clone(),
-                    read_at_secs: *read_at_secs,
-                },
-            );
-            next.doorbell = dm;
-            cmds.extend(c);
-        }
-        Msg::AckExpired {
-            pin,
-            key,
-            event_id,
-            mid,
-            line,
-            created_us,
-            age_us,
-            clock_source,
-            reason,
-            answered,
-            cursor_us,
-            cursor_ids,
-            plugin_delivered,
-            has_pane,
-            thread,
-            kind,
-        } => {
-            let (dm, c) = doorbell_slice(
-                &model.doorbell,
-                crate::doorbell_tick::DoorbellMsg::AckExpired(Box::new(
-                    doorbell_core::AckExpiredMsg {
-                        pin: pin.clone(),
-                        key: key.clone(),
-                        event_id: event_id.clone(),
-                        mid: mid.clone(),
-                        line: line.clone(),
-                        created_us: *created_us,
-                        age_us: *age_us,
-                        clock_source: clock_source.clone(),
-                        reason: reason.clone(),
-                        answered: *answered,
-                        cursor_us: *cursor_us,
-                        cursor_ids: cursor_ids.clone(),
-                        plugin_delivered: *plugin_delivered,
-                        has_pane: *has_pane,
-                        thread: thread.clone(),
-                        kind: *kind,
-                    },
-                )),
-            );
-            next.doorbell = dm;
-            cmds.extend(c);
-        }
-        Msg::AckSlaTick { now } => {
-            let (dm, c) = doorbell_slice(
-                &model.doorbell,
-                crate::doorbell_tick::DoorbellMsg::AckSlaTick { now: *now },
-            );
-            next.doorbell = dm;
-            cmds.extend(c);
-            let corrs: Vec<String> = next.wake.ladders.keys().cloned().collect();
-            for corr in corrs {
-                let Some(entry) = next.wake.ladders.get(&corr).cloned() else {
-                    continue;
-                };
-                if entry.acked || entry.fire_and_forget {
-                    next.wake.ladders.remove(&corr);
-                    continue;
-                }
-                let verdict = match next.presence.get(&entry.pin) {
-                    Some(Presence::Dead { .. }) => "Dead",
-                    Some(Presence::Unknown) => "Unknown",
-                    _ => "other",
-                };
-                let (grace, max) = (
-                    next.policy.doorbell_grace_secs,
-                    next.policy.doorbell_ring_max,
-                );
-                match next.wake.ladder_step(&corr, *now, verdict, grace, max) {
-                    ReringDecision::Ring { attempt } => {
-                        cmds.push(Cmd::Prompt {
-                            pin: entry.pin.clone(),
-                            line: doorbell_mail_line_for(
-                                next.project.as_deref(),
-                                1,
-                                &entry.pin,
-                                &corr,
-                            ),
-                            event_id: None,
-                        });
-                        if let Some(e) = next.wake.ladders.get_mut(&corr) {
-                            e.attempts = attempt + 1;
-                            e.window_start_unix = *now;
-                            if e.raw_without_id {
-                                next.wake.ladders.remove(&corr);
-                            }
-                        }
-                    }
-                    ReringDecision::RecoverDead => {
-                        cmds.push(Cmd::Respawn {
-                            name: entry.pin.clone(),
-                            reason: format!(
-                                "doorbell re-ring exhausted pin={} corr={corr} attempts={}",
-                                entry.pin, entry.attempts
-                            ),
-                        });
-                        next.wake.ladders.remove(&corr);
-                    }
-                    ReringDecision::DigestUnknown => {
-                        cmds.push(Cmd::Audit {
-                            kind: "doorbell-unanswered-digest".into(),
-                            pin: entry.pin.clone(),
-                            detail: format!(
-                                "doorbell: unanswered pin={} corr={corr} attempts={}",
-                                entry.pin, entry.attempts
-                            ),
-                        });
-                        next.wake.ladders.remove(&corr);
-                    }
-                    ReringDecision::Pending | ReringDecision::Skip => {}
-                }
-            }
-        }
-        Msg::SlaFired { posts } => {
-            cmds.push(Cmd::Audit {
-                kind: "ack-sla-hit".into(),
-                pin: "-".into(),
-                detail: format!("overdue corrs: {}", posts.join(",")),
-            });
-            cmds.push(Cmd::FetchInbox);
-        }
+        Msg::Fact { summary } => match doorbell_core::fact_captain_pin(&next.roles) {
+            Some(pin) => cmds.push(Cmd::Notify {
+                pin,
+                line: doorbell_core::fact_prompt_line(summary),
+            }),
+            None => cmds.push(Cmd::FactMiss {
+                why: format!("fact without captain alias: {summary}"),
+            }),
+        },
         Msg::Sweep { now } => {
-            cmds.push(Cmd::FetchInbox);
             let mut gone: Vec<(String, &'static str)> = Vec::new();
             for (corr, deadline) in &next.wake.waits {
                 if *deadline <= *now {
@@ -2292,14 +1699,6 @@ pub fn tick(model: &WorkspaceModel, msg: &Msg) -> (WorkspaceModel, Vec<Cmd>) {
                     detail: format!("waitcorr {why}"),
                 });
             }
-        }
-        Msg::WatchDied => {
-            let (dm, c) = doorbell_slice(
-                &model.doorbell,
-                crate::doorbell_tick::DoorbellMsg::WatchDied,
-            );
-            next.doorbell = dm;
-            cmds.extend(c);
         }
         Msg::Reclaim {
             bead_id,
@@ -2472,20 +1871,7 @@ pub fn tick(model: &WorkspaceModel, msg: &Msg) -> (WorkspaceModel, Vec<Cmd>) {
             };
             let line = reclassify_announce_line(&vehicle, announce_reason, sticky_held);
             if let Some(pin) = doorbell_core::fact_captain_pin(&next.roles) {
-                let busy = matches!(next.presence.get(&pin), Some(Presence::Busy { .. }));
-                if prompt_allowed(&next, &pin) || busy {
-                    cmds.push(Cmd::Prompt {
-                        pin: pin.clone(),
-                        line: line.clone(),
-                        event_id: None,
-                    });
-                } else {
-                    cmds.push(Cmd::Audit {
-                        kind: "prompt_filtered".into(),
-                        pin,
-                        detail: format!("non-injectable presence held reclassify: {line}"),
-                    });
-                }
+                cmds.push(Cmd::Notify { pin, line });
             }
             cmds.push(Cmd::Audit {
                 kind: "reclassify_ready".into(),
@@ -2498,53 +1884,8 @@ pub fn tick(model: &WorkspaceModel, msg: &Msg) -> (WorkspaceModel, Vec<Cmd>) {
         }
     }
 
-    let mut replays: Vec<Cmd> = Vec::new();
-    for cmd in &cmds {
-        if let Cmd::Prompt { pin, line, .. } = cmd {
-            if !is_urgent_line(line) {
-                continue;
-            }
-            let watermark = next.wake_acked.get(pin).copied().unwrap_or(0);
-            if let Some(entries) = next.wake.shown.get(pin) {
-                for e in entries {
-                    if e.seq > watermark
-                        && e.line != *line
-                        && !cmds.iter().any(|c| matches!(c, Cmd::Prompt { pin: p, line: l, .. } if p == pin && l == &e.line))
-                        && !replays.iter().any(|c| matches!(c, Cmd::Prompt { pin: p, line: l, .. } if p == pin && l == &e.line))
-                    {
-                        let line = Cmd::Prompt {
-                            pin: pin.clone(),
-                            line: e.line.clone(),
-                            event_id: None,
-                        };
-                        if prompt_allowed(&next, pin) {
-                            replays.push(line);
-                        }
-                    }
-                }
-            }
-        }
-    }
-    cmds.splice(0..0, replays);
-    for cmd in &cmds {
-        if let Cmd::Prompt { pin, line, .. } = cmd {
-            if !is_urgent_line(line) {
-                continue;
-            }
-            let slot = next.wake.shown.entry(pin.clone()).or_default();
-            if let Some(found) = slot.iter_mut().find(|e| e.line == *line) {
-                found.seq = next.seq;
-            } else {
-                slot.push(PresentedWake {
-                    seq: next.seq,
-                    line: line.clone(),
-                });
-            }
-        }
-    }
-
     if let Some(now) = match msg {
-        Msg::AckSlaTick { now } | Msg::Sweep { now, .. } | Msg::Tick { now } => Some(*now),
+        Msg::Sweep { now, .. } | Msg::Tick { now } => Some(*now),
         _ => None,
     } {
         next.last_now = now;
@@ -2556,15 +1897,15 @@ pub fn tick(model: &WorkspaceModel, msg: &Msg) -> (WorkspaceModel, Vec<Cmd>) {
         }
         tick_class = tick_class.max(classify_cmd(cmd));
         let entry = match cmd {
-            Cmd::Prompt { pin, line, .. } if is_urgent_line(line) => Some(DigestEntry {
+            Cmd::Notify { pin, line, .. } if is_urgent_line(line) => Some(DigestEntry {
                 seq: next.seq,
                 at_unix: next.last_now,
                 kind: "urgent-prompt".into(),
                 pin: pin.clone(),
                 detail: digest_detail_truncate(line),
             }),
-            Cmd::Prompt { line, .. } if is_routine_wake_line(line) => None,
-            Cmd::Prompt { pin, line, .. } => {
+            Cmd::Notify { line, .. } if is_routine_wake_line(line) => None,
+            Cmd::Notify { pin, line, .. } => {
                 let short = digest_detail_truncate(line);
                 let queued = next
                     .wake
@@ -2628,35 +1969,8 @@ pub fn tick(model: &WorkspaceModel, msg: &Msg) -> (WorkspaceModel, Vec<Cmd>) {
         .wake_counters
         .entry(tick_class.label().to_string())
         .or_insert(0) += 1;
-    // bd-l72k batched non-urgent channel traffic into the digest; bd-346jl
-    // showed the batch also swallowed MAIL wakes, so a normal-importance done
-    // mail never rang the captain or a crew. A mail wake always reaches its
-    // pane; routine channel chatter keeps the afk batch.
-    // A job whose text @mentions the target pin is a direct address (S4),
-    // not routine assignment: it injects for that pin only.
-    let mentioned = match msg {
-        Msg::WatchNdjson { line } => doorbell_core::job_mentioned_pins(line),
-        _ => std::collections::BTreeSet::new(),
-    };
-    let (kept, stripped): (Vec<Cmd>, Vec<Cmd>) = cmds.into_iter().partition(|c| {
-        !matches!(c, Cmd::Prompt { pin, line, .. }
-            if !is_urgent_line(line)
-                && !doorbell_core::is_mail_wake(line)
-                && !doorbell_core::is_p2p_wake(line)
-                && !(mentioned.contains(pin) && line.contains("a new job assignment")))
-    });
-    cmds = kept;
-    for cmd in stripped {
-        if let Cmd::Prompt { pin, line, .. } = cmd {
-            cmds.push(Cmd::Audit {
-                kind: "edge_triage".into(),
-                pin,
-                detail: format!("not injected (afk digest batches non-mail wakes): {line}"),
-            });
-        }
-    }
     if let Some(now) = match msg {
-        Msg::AckSlaTick { now } | Msg::Sweep { now, .. } | Msg::Tick { now } => Some(*now),
+        Msg::Sweep { now, .. } | Msg::Tick { now } => Some(*now),
         _ => None,
     } && !next.wake.digests.is_empty()
         && (next.wake.digests.len() >= next.policy.digest_threshold
@@ -2714,10 +2028,6 @@ pub fn render_open_decisions(model: &WorkspaceModel) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn empty_model() -> WorkspaceModel {
-        WorkspaceModel::default()
-    }
 
     /// bd-lane-a-kernel-honesty-ub2gd: one message log, one fold. The same
     /// LoopMsg log yields the same (model, cmds), and loop messages fold
@@ -2787,6 +2097,10 @@ mod tests {
     }
 
     /// bd-context-handoff-064d: the resume delta covers only unseen runs.
+    fn empty_model() -> WorkspaceModel {
+        WorkspaceModel::default()
+    }
+
     #[test]
     fn handoff_delta_covers_only_unseen_runs() {
         let runs = vec![
@@ -2887,156 +2201,12 @@ mod tests {
     }
 
     #[test]
-    fn ws_model_tick_is_pure_and_deterministic() {
-        let m = empty_model();
-        let msg = Msg::WatchDied;
-        let (m1, a1) = tick(&m, &msg);
-        let (m2, a2) = tick(&m, &msg);
-        assert_eq!(a1, a2);
-        assert_eq!(m1.seq, m2.seq);
-    }
-
-    #[test]
-    fn ws_model_seq_increments_on_every_msg() {
-        let m = empty_model();
-        assert_eq!(m.seq, 0);
-        let (m1, _) = tick(&m, &Msg::WatchDied);
-        assert_eq!(m1.seq, 1);
-        let (m2, _) = tick(&m1, &Msg::Tick { now: 42 });
-        assert_eq!(m2.seq, 2);
-    }
-
-    #[test]
-    fn ws_model_plane_status_is_inject_truth() {
-        let mut m = empty_model();
-        m.doorbell.index.insert_pin("BlueRidge".into(), None);
-        m.presence
-            .insert("BlueRidge".into(), Presence::from_str("idle"));
-        let (m, _) = tick(
-            &m,
-            &Msg::PlaneStatus {
-                pin: "BlueRidge".into(),
-                status: "working".into(),
-                now_us: 1_700_000_000_000_000,
-            },
-        );
-        assert_eq!(
-            m.doorbell.statuses.get("BlueRidge").map(String::as_str),
-            Some("working"),
-            "PlaneStatus tick is the only status write"
-        );
-        let line = r#"{"kind":9,"id":"ab","tags":[["p","BlueRidge"],["h","ch-1"]],"content":"@BlueRidge hi"}"#;
-        let (m, cmds) = tick(&m, &Msg::WatchNdjson { line: line.into() });
-        assert!(
-            !cmds.iter().any(|c| matches!(c, Cmd::Prompt { .. })),
-            "inject reads Model.doorbell.statuses, not a side map"
-        );
-        assert_eq!(m.doorbell.queues.get("BlueRidge").map(Vec::len), Some(1));
-        let (m2, cmds2) = tick(
-            &m,
-            &Msg::PlaneStatus {
-                pin: "BlueRidge".into(),
-                status: "idle".into(),
-                now_us: 1_700_000_000_000_000,
-            },
-        );
-        assert!(
-            !cmds2.iter().any(|c| matches!(c, Cmd::Prompt { .. })),
-            "drained routine wakes spend zero prompts: {cmds2:?}"
-        );
-        assert!(
-            m2.doorbell
-                .queues
-                .get("BlueRidge")
-                .is_none_or(std::vec::Vec::is_empty)
-        );
-    }
-
-    #[test]
     fn plane_status_tick_has_no_wall_clock_read() {
         let src = include_str!("workspace.rs");
         let start = src.find("Msg::PlaneStatus {").expect("tick arm");
         let slice = &src[start..src.len().min(start + 600)];
-        assert!(slice.contains("now_us: *now_us"));
         assert!(!slice.contains("now_micros"));
-    }
-
-    /// bd-346jl: the afk batch must never swallow a MAIL wake. A normal
-    /// (non-urgent) mail-delivered ring reaches its pane exactly once; the
-    /// same watch line without the mail tag keeps the batch.
-    #[test]
-    fn a_normal_importance_mail_wake_rings_its_pane() {
-        let mut m = empty_model();
-        m.doorbell.index.insert_pin("SlateHarbor".into(), None);
-        m.presence
-            .insert("SlateHarbor".into(), Presence::from_str("idle"));
-        m.doorbell
-            .statuses
-            .insert("SlateHarbor".into(), "idle".into());
-        let mail = r#"{"kind":9,"id":"aa","tags":[["p","SlateHarbor"],["toron-kind","mail-delivered"],["h","t-1"],["mid","msg-1"]],"content":"sealed"}"#;
-        let (_m, cmds) = tick(
-            &m,
-            &Msg::WatchNdjson {
-                line: mail.to_string(),
-            },
-        );
-        let prompts: Vec<&Cmd> = cmds
-            .iter()
-            .filter(|c| matches!(c, Cmd::Prompt { .. }))
-            .collect();
-        assert_eq!(
-            prompts.len(),
-            1,
-            "a normal done mail must ring exactly once: {cmds:?}"
-        );
-        let Cmd::Prompt { pin, line, .. } = prompts[0] else {
-            unreachable!()
-        };
-        assert_eq!(pin, "SlateHarbor");
-        assert!(
-            doorbell_core::is_mail_wake(line),
-            "the ring is a mail wake: {line}"
-        );
-        assert!(
-            !doorbell_core::is_urgent_line(line),
-            "and it is routine, so only the mail rule keeps it: {line}"
-        );
-
-        let channel = r#"{"kind":9,"id":"ab","tags":[["p","SlateHarbor"],["h","ch-1"]],"content":"@SlateHarbor hi"}"#;
-        let (_m2, cmds2) = tick(
-            &m,
-            &Msg::WatchNdjson {
-                line: channel.to_string(),
-            },
-        );
-        assert!(
-            !cmds2.iter().any(|c| matches!(c, Cmd::Prompt { .. })),
-            "routine channel traffic still batches: {cmds2:?}"
-        );
-    }
-
-    #[test]
-    fn ws_model_tick_composes_doorbell_watchndjson() {
-        let mut m = empty_model();
-        m.doorbell.index.insert_pin("BlueRidge".into(), None);
-        m.presence
-            .insert("BlueRidge".into(), Presence::from_str("idle"));
-        m.doorbell
-            .statuses
-            .insert("BlueRidge".into(), "idle".into());
-        let line = r#"{"kind":9,"id":"ab","tags":[["p","BlueRidge"],["h","ch-1"]],"content":"@BlueRidge hi"}"#.to_string();
-        let (next, cmds) = tick(&m, &Msg::WatchNdjson { line });
-        assert!(
-            cmds.iter().all(|c| !matches!(c, Cmd::Prompt { .. })),
-            "routine wakes spend zero prompts: {cmds:?}"
-        );
-        assert_eq!(
-            next.wake_counters.get("routine"),
-            Some(&1),
-            "routine tick counted: {:?}",
-            next.wake_counters
-        );
-        assert_eq!(next.seq, 1);
+        assert!(!slice.contains(&["SystemTime", "::now"].concat()));
     }
 
     #[test]
@@ -3328,129 +2498,6 @@ mod tests {
     }
 
     #[test]
-    fn human_decision_mints_at_most_one_question() {
-        let row = serde_json::json!({
-            "corr": "FM-H",
-            "wake": "tasked",
-            "body": "approve this?",
-            "audience": "human"
-        });
-        let (m1, cmds1) = tick(
-            &empty_model(),
-            &Msg::InboxRows {
-                rows: vec![row.clone()],
-                pin: "Tester".into(),
-            },
-        );
-        assert!(m1.open_human.contains_key("FM-H"));
-        assert!(
-            cmds1
-                .iter()
-                .any(|c| matches!(c, Cmd::Publish { kind, .. } if *kind == 14))
-        );
-        let (m2, cmds2) = tick(
-            &m1,
-            &Msg::InboxRows {
-                rows: vec![row],
-                pin: "Tester".into(),
-            },
-        );
-        assert_eq!(m2.open_human.len(), 1);
-        assert!(
-            cmds2
-                .iter()
-                .any(|c| matches!(c, Cmd::LoudMiss { why } if why.contains("already open")))
-        );
-    }
-
-    #[test]
-    fn inject_skips_prompt_when_presence_working() {
-        let mut m = empty_model();
-        m.doorbell.index.insert_pin("BlueRidge".into(), None);
-        m.doorbell
-            .statuses
-            .insert("BlueRidge".into(), "idle".into());
-        m.presence
-            .insert("BlueRidge".into(), Presence::from_str("working"));
-        let line = r#"{"kind":9,"id":"ab","tags":[["p","BlueRidge"],["h","ch-1"]],"content":"@BlueRidge hi"}"#;
-        let (_, cmds) = tick(&m, &Msg::WatchNdjson { line: line.into() });
-        assert!(
-            !cmds.iter().any(|c| matches!(c, Cmd::Prompt { .. })),
-            "inject reads Model.presence; working pin is not prompted"
-        );
-    }
-
-    #[test]
-    fn ws_model_tick_is_total_for_all_variants() {
-        let m = empty_model();
-        let msgs = vec![
-            Msg::WatchNdjson { line: "{}".into() },
-            Msg::InboxItems {
-                raw: "{}".into(),
-                pin: "P".into(),
-            },
-            Msg::InboxRows {
-                rows: vec![],
-                pin: "P".into(),
-            },
-            Msg::PlaneStatus {
-                pin: "P".into(),
-                status: "idle".into(),
-                now_us: 1_700_000_000_000_000,
-            },
-            Msg::Fact {
-                summary: "test".into(),
-            },
-            Msg::AckSlaTick { now: 0 },
-            Msg::WatchDied,
-            Msg::Reclaim {
-                bead_id: "b".into(),
-                holder_pin: "h".into(),
-                claimant_pin: "c".into(),
-                is_live: false,
-                reason: String::new(),
-            },
-            Msg::Heal {
-                name: "n".into(),
-                status: "s".into(),
-                exited: false,
-            },
-            Msg::ClaimNudge {
-                name: "n".into(),
-                bead_id: "b".into(),
-            },
-            Msg::CloseNudge {
-                name: "n".into(),
-                bead_id: "b".into(),
-                title: "t".into(),
-            },
-            Msg::Sweep { now: 0 },
-            Msg::Receipt {
-                corr: "c".into(),
-                receipt: Receipt::default(),
-            },
-            Msg::RoleBound {
-                role: "r".into(),
-                pin: "p".into(),
-            },
-            Msg::Presence {
-                pin: "p".into(),
-                state: "idle".into(),
-            },
-            Msg::HumanDecision {
-                corr: "c".into(),
-                verdict: "v".into(),
-            },
-            Msg::Tick { now: 123 },
-            Msg::DiagnoseFailed { name: "n".into() },
-        ];
-        for msg in msgs {
-            let (next, _) = tick(&m, &msg);
-            assert_eq!(next.seq, 1, "seq must increment for {:?}", msg);
-        }
-    }
-
-    #[test]
     fn declared_pause_resurface_rides_the_captain_relevant_audit() {
         let cmd = Cmd::from_loop(crate::durable::LoopAction::PausedResurface {
             name: "oc".into(),
@@ -3471,55 +2518,6 @@ mod tests {
         }
         assert_eq!(classify_cmd(&cmd), WakeClass::CaptainRelevant);
         assert!(cmd.to_loop_action().is_none());
-    }
-
-    #[test]
-    fn wait_deadline_stamped_from_tick_clock_not_wall_clock() {
-        let row = || {
-            serde_json::json!({
-                "corr": "C-W",
-                "wake": "tasked",
-                "audience": "agents",
-                "priority": "queue",
-                "body": "do x",
-            })
-        };
-        let mut m = empty_model();
-        m.last_now = 1_000_000;
-        let (next, cmds) = tick(
-            &m,
-            &Msg::InboxRows {
-                rows: vec![row()],
-                pin: "p".into(),
-            },
-        );
-        assert_eq!(
-            next.wake.waits.get("C-W"),
-            Some(&(1_000_000 + PENDING_WAIT_TTL_SECS)),
-            "deadline = tick clock + TTL"
-        );
-        assert!(
-            cmds.iter()
-                .any(|c| matches!(c, Cmd::WaitCorr { corr } if corr == "C-W")),
-            "WaitCorr Cmd still emits: {cmds:?}"
-        );
-        let (bare, bare_cmds) = tick(
-            &empty_model(),
-            &Msg::InboxRows {
-                rows: vec![row()],
-                pin: "p".into(),
-            },
-        );
-        assert!(
-            !bare.wake.waits.contains_key("C-W"),
-            "pre-clock model registers nothing"
-        );
-        assert!(
-            bare_cmds
-                .iter()
-                .any(|c| matches!(c, Cmd::WaitCorr { corr } if corr == "C-W")),
-            "pre-clock Cmd still emits: {bare_cmds:?}"
-        );
     }
 
     #[test]
@@ -3611,289 +2609,6 @@ mod tests {
             "earliest deadline first:\n{text}"
         );
         assert!(text.contains("ESCALATE"), "overdue hold flagged:\n{text}");
-    }
-}
-
-#[cfg(test)]
-mod bell_fold_tests {
-    #[test]
-    fn bell_fold_no_dead_secret_or_subscribe_arms() {
-        let src = include_str!("workspace.rs");
-        let wn = ["WriteNcryptsec", " {"].concat();
-        let sub = ["Cmd::Sub", "scribe"].concat();
-        let cw = ["Msg::Claim", "Watch"].concat();
-        assert!(
-            !src.contains(&wn),
-            "RED (zfnx.4): WriteNcryptsec arm still present — delete it, flywheel never writes ncryptsec"
-        );
-        assert!(
-            !src.contains(&sub),
-            "RED (55nx.7): the dead Subscribe Cmd still present — delete it, swarm owns claim-watch"
-        );
-        assert!(
-            !src.contains(&cw),
-            "RED (zfnx.4): the producer-less ClaimWatch Msg still present — delete it"
-        );
-        assert!(
-            src.contains("Invoke {"),
-            "the wired Invoke vehicle must exist (GS-016 rewire)"
-        );
-        let main = include_str!("main.rs");
-        assert!(
-            !main.contains(&["::Cmd::Sub", "scribe"].concat()),
-            "RED (55nx.7): main.rs still matches the dead Subscribe Cmd — delete the no-op arm"
-        );
-        assert!(
-            !main.contains(&wn),
-            "RED (zfnx.4): main.rs still matches WriteNcryptsec — delete the exfil-path arm"
-        );
-    }
-
-    #[test]
-    fn bell_fold_no_double_bell_model() {
-        let src = include_str!("main.rs");
-        let needle = "let mut bell_model = doorbell_tick::DoorbellModel::default()";
-        let count = src.matches(needle).count();
-        assert!(
-            count <= 1,
-            "RED (bd-6b1y #6): main.rs has {count} bell_model = Default (7747/7819) — must be ONE model for dispatcher lifetime"
-        );
-    }
-
-    #[test]
-    fn bell_fold_no_status_preinsert_before_plane_tick() {
-        let src = include_str!("main.rs");
-        let needle = "bell_model.statuses.insert(pin.clone(), to.clone())";
-        let count = src.matches(needle).count();
-        assert!(
-            count <= 1,
-            "RED (bd-6b1y #7): main.rs still pre-inserts statuses before PlaneStatus tick"
-        );
-        assert!(
-            !src.contains("status_by_pin.insert"),
-            "RED: dispatcher still writes a side map before PlaneStatus; tick owns Model.doorbell.statuses"
-        );
-    }
-
-    #[test]
-    fn bell_fold_no_status_by_pin_side_map() {
-        let src = include_str!("main.rs");
-        assert!(
-            !src.contains("fn doorbell_refresh_status("),
-            "migration incomplete: refresh helper still present"
-        );
-        assert!(
-            !src.contains("fn doorbell_sweep_inbox("),
-            "migration incomplete: sweep helper still present"
-        );
-        assert!(
-            !src.contains("status_by_pin"),
-            "RED: a status_by_pin side map survives; tick PlaneStatus writes Model"
-        );
-        let host = include_str!("doorbell_host.rs");
-        assert!(
-            !host.contains("status_by_pin") && !host.contains(".statuses.insert"),
-            "RED: host writes a status side map; Model.doorbell.statuses is the only map"
-        );
-        let brain = include_str!("../crates/doorbell-rt/src/brain.rs");
-        // Scope to production code: the host-level fake-host fixtures in
-        // brain.rs's test module seed statuses on the real model, which is
-        // exactly where perception belongs. A crate-wide !contains now
-        // self-matches those fixtures (same trap as the WatchDied needle).
-        let brain_production = brain
-            .split("\nmod tests {")
-            .next()
-            .expect("brain.rs has a test module");
-        assert!(
-            !brain_production.contains("statuses"),
-            "RED: brain owns status state; perception lives in the ticked model"
-        );
-    }
-
-    #[test]
-    fn bell_fold_watchdied_keeps_model() {
-        // Scoped to the bell fold: the WatchDied arm must keep the returned
-        // model. A crate-wide `!contains` of the old discard line self-matches
-        // the test's own needle now that tests live in-corpus.
-        let src = crate::test_source::crate_source();
-        let start =
-            crate::test_source::find_close(&src, "pub fn tick(model: &WorkspaceModel, msg: &Msg)");
-        let rest = &src[start..];
-        let end = rest
-            .find("\npub fn ")
-            .map(|i| start + i)
-            .unwrap_or(src.len());
-        let tick_body = &src[start..end];
-        let arm = tick_body
-            .find("Msg::WatchDied =>")
-            .expect("WatchDied arm exists");
-        let arm_end = tick_body[arm..]
-            .find("\n        Msg::")
-            .map(|i| arm + i)
-            .unwrap_or(tick_body.len());
-        let arm_body = &tick_body[arm..arm_end];
-        assert!(
-            !arm_body.contains("let (_, "),
-            "RED (bd-6b1y #8): WatchDied must keep the returned model, never `let (_, ...)`-discard it"
-        );
-        assert!(
-            arm_body.contains("next.doorbell = dm"),
-            "WatchDied must write the ticked model back"
-        );
-    }
-
-    #[test]
-    fn bell_fold_once_calls_tick_not_second_reducer() {
-        let main = include_str!("main.rs");
-        let doorbell = include_str!("doorbell.rs");
-        assert!(
-            main.contains("workspace::tick"),
-            "RED (bd-6b1y #9): main.rs must wire through workspace::tick"
-        );
-        assert!(
-            doorbell.contains("workspace::tick"),
-            "RED (bd-6b1y #9): doorbell.rs once_json must call workspace::tick, not apply_watch_line"
-        );
-        assert!(
-            !doorbell.contains("fn apply_watch_line"),
-            "RED (bd-3wzl): doorbell.rs still has apply_watch_line second reducer — delete it"
-        );
-        assert!(
-            !doorbell.contains("fn apply_status_change"),
-            "RED (bd-3wzl): doorbell.rs still has apply_status_change second reducer — delete it"
-        );
-    }
-
-    #[test]
-    fn bell_fold_fact_path_live() {
-        let src = include_str!("main.rs");
-        let dt = include_str!("../crates/doorbell-core/src/lib.rs");
-        assert!(
-            dt.contains("Fact"),
-            "RED (bd-6b1y #10): DoorbellMsg::Fact missing in doorbell-core"
-        );
-        let host = include_str!("doorbell_host.rs");
-        assert!(
-            host.contains("BrainMsg::Fact") && host.contains("workspace::Msg::Fact"),
-            "RED (bd-6b1y #10): Fact not on the live host path"
-        );
-        assert!(
-            !host.contains("WorkspaceModel::default(), &msg"),
-            "Fact must tick the live workspace_model, not Default"
-        );
-        let brain = include_str!("../crates/doorbell-rt/src/brain.rs");
-        assert!(
-            brain.contains("drain_facts") && brain.contains("on_fact"),
-            "dispatcher must drain live facts every sweep"
-        );
-        assert!(
-            brain.contains("take_allowed"),
-            "Fact injects must honor 5/30/3 — Watch/Status/Sweep already do"
-        );
-        assert!(
-            src.contains("drain_pending_facts") && src.contains("append_pending_fact"),
-            "ingress queues facts; dispatcher ticks them on the live model"
-        );
-        let fact_fn = src
-            .find("pub fn captain_fact_inject")
-            .expect("captain_fact_inject");
-        let slice = &src[fact_fn..src.len().min(fact_fn + 1800)];
-        assert!(
-            slice.contains("append_pending_fact"),
-            "captain_fact_inject must queue for workspace::tick"
-        );
-        assert!(
-            !slice.contains("agent_prompt") && !slice.contains("Client::connect"),
-            "captain_fact_inject must not hc-inject (Tick Law)"
-        );
-        assert!(
-            !src.contains("if let Err(e) = captain_fact_inject(&proj, ev)"),
-            "RED (bd-6b1y #10): adapter still swallows Err into () at main.rs 10853-10860 — must propagate fact into Msg"
-        );
-    }
-
-    #[test]
-    fn bell_fold_fetch_inbox_emitted() {
-        let dt = include_str!("../crates/doorbell-core/src/lib.rs");
-        let main = include_str!("main.rs");
-        assert!(
-            dt.contains("FetchInbox"),
-            "RED (bd-6b1y #13): FetchInbox variant missing"
-        );
-        let has_emit = main.contains("FetchInbox") || dt.contains("FetchInbox");
-        assert!(
-            has_emit,
-            "RED (bd-6b1y #13): FetchInbox never emitted — must be a real Cmd whose rows re-enter as InboxRows"
-        );
-        let ws = include_str!("workspace.rs");
-        assert!(ws.contains("InboxRows"), "workspace must handle InboxRows");
-    }
-
-    #[test]
-    fn bell_fold_why_replay() {
-        let doorbell = include_str!("doorbell.rs");
-        // bd-wave5-main-eviction: `cmd_doorbell_why` moved to cmd/doorbell.rs.
-        let why_src = include_str!("cmd/doorbell.rs");
-        assert!(
-            doorbell.contains("doorbell-journal-") && doorbell.contains("journals"),
-            "RED (bd-6b1y #11): doorbell.rs journal path must be state_dir/journals/doorbell-journal"
-        );
-        assert!(
-            why_src.contains("fn cmd_doorbell_why"),
-            "RED (bd-6b1y #11): fn cmd_doorbell_why not found"
-        );
-        let pos = why_src.find("fn cmd_doorbell_why").unwrap();
-        let slice = &why_src[pos..std::cmp::min(why_src.len(), pos + 8000)];
-        assert!(
-            slice.contains("fold") || slice.contains("replay") || slice.contains("tick("),
-            "RED (bd-6b1y #11): doorbell why must fold tick from Default over journal and assert same Cmd sequence — currently greps pin substring, not replay"
-        );
-        assert!(
-            slice.contains("corr") && slice.contains("seq"),
-            "RED (bd-6b1y #11): why must gain --corr / --seq flags — why_fn missing corr/seq"
-        );
-        assert!(
-            !slice.contains("raw.contains(&format!") && !slice.contains("raw.contains(&needle)"),
-            "why display must filter from fold (cmds/model), not pin-substring grep"
-        );
-    }
-
-    #[test]
-    fn handle_workspace_cmds_waitcorr_ticks_receipt() {
-        // bd-wave5-main-eviction: handler moved to cmd/doorbell.rs.
-        let src = include_str!("cmd/doorbell.rs");
-        let pos = src
-            .find("fn handle_workspace_cmds(")
-            .expect("handle_workspace_cmds");
-        let slice = &src[pos..src.len().min(pos + 2500)];
-        assert!(
-            src.contains("fn try_tick_receipt")
-                && src.contains("Msg::Receipt")
-                && src.contains("wake.waits"),
-            "WaitCorr must re-enter Receipt through tick (pending re-peek), not discard the store row"
-        );
-        assert!(
-            !slice.contains("let _ = r"),
-            "WaitCorr must not peek-and-drop the receipt"
-        );
-        assert!(
-            !src.contains("subscribe cmd {filter}"),
-            "Subscribe must not eprintln; live bus already subscribed"
-        );
-    }
-
-    #[test]
-    fn bell_fold_no_live_doorbell_tick_in_main() {
-        let src = include_str!("main.rs");
-        let count = src.matches("doorbell_tick::tick").count();
-        assert_eq!(
-            count, 0,
-            "RED (bd-3wzl): main.rs still has {count} direct doorbell_tick::tick call(s) on live paths — must be 0, route through workspace::tick"
-        );
-        assert!(
-            src.contains("workspace::tick") || src.contains("WorkspaceModel"),
-            "RED (bd-3wzl): main.rs must hold WorkspaceModel and route via workspace::tick"
-        );
     }
 }
 
@@ -4055,152 +2770,6 @@ mod assignment_tick_tests {
         WorkspaceModel::default()
     }
 
-    fn inbox_row(
-        corr: &str,
-        wake: &str,
-        body: &str,
-        audience: &str,
-        result_path: Option<&str>,
-        priority: Option<&str>,
-    ) -> serde_json::Value {
-        let mut v = serde_json::json!({
-            "corr": corr,
-            "wake": wake,
-            "body": body,
-            "audience": audience,
-        });
-        if let Some(rp) = result_path {
-            v["result_path"] = serde_json::Value::String(rp.to_string());
-        }
-        if let Some(p) = priority {
-            v["priority"] = serde_json::Value::String(p.to_string());
-        }
-        v
-    }
-
-    #[test]
-    fn assignment_tick_standing_empty_is_silence() {
-        let m = empty_model();
-        let row = inbox_row("FM-GS-012", "standing", "", "agents", None, None);
-        let (next, cmds) = tick(
-            &m,
-            &Msg::InboxRows {
-                rows: vec![row],
-                pin: "Tester".into(),
-            },
-        );
-        let has_human_prompt = cmds
-            .iter()
-            .any(|c| matches!(c, Cmd::Prompt{pin,..} if pin=="human" || pin=="captain"));
-        let has_result = cmds
-            .iter()
-            .any(|c| matches!(c, Cmd::SqliteUpsert{corr, ..} if corr=="FM-GS-012"));
-        assert!(
-            !has_human_prompt,
-            "standing empty must be silence, no human pin Cmd"
-        );
-        assert!(!has_result, "standing empty must not write result");
-        assert!(
-            !next.assignment.contains_key("FM-GS-012"),
-            "standing empty must not create assignment"
-        );
-    }
-
-    #[test]
-    fn assignment_tick_tasked_empty_writes_result() {
-        let m = empty_model();
-        let row = inbox_row(
-            "FM-GS-012",
-            "tasked",
-            "",
-            "agents",
-            Some("/tmp/adr27-result.txt"),
-            None,
-        );
-        let (next, cmds) = tick(
-            &m,
-            &Msg::InboxRows {
-                rows: vec![row],
-                pin: "Tester".into(),
-            },
-        );
-        assert!(
-            next.assignment.contains_key("FM-GS-012"),
-            "tasked empty must create assignment"
-        );
-        let receipt = next.assignment.get("FM-GS-012").unwrap();
-        assert_eq!(receipt.wake, "tasked");
-        assert_eq!(
-            receipt.result_path.as_deref(),
-            Some("/tmp/adr27-result.txt")
-        );
-        let has_upsert = cmds.iter().any(|c| matches!(c, Cmd::SqliteUpsert{corr, receipt} if corr=="FM-GS-012" && receipt.result_path.is_some()));
-        assert!(
-            has_upsert,
-            "tasked empty must emit SqliteUpsert with result_path"
-        );
-        let has_wait = cmds
-            .iter()
-            .any(|c| matches!(c, Cmd::WaitCorr{corr} if corr=="FM-GS-012"));
-        assert!(has_wait, "tasked should also emit WaitCorr");
-    }
-
-    #[test]
-    fn assignment_tick_default_tasked_priority_is_queue() {
-        let m = empty_model();
-        let row = inbox_row("C1", "tasked", "hello", "agents", None, None);
-        let (next, cmds) = tick(
-            &m,
-            &Msg::InboxRows {
-                rows: vec![row],
-                pin: "Tester".into(),
-            },
-        );
-        let r = next.assignment.get("C1").expect("should create assignment");
-        assert_ne!(r.wake, "interrupt");
-        let has_interrupt_err = cmds
-            .iter()
-            .any(|c| matches!(c, Cmd::LoudMiss{why} if why.contains("interrupt")));
-        assert!(
-            !has_interrupt_err,
-            "default tasked priority must be queue, not interrupt"
-        );
-    }
-
-    #[test]
-    fn assignment_tick_interrupt_never_human() {
-        let m = empty_model();
-        let row = inbox_row("C2", "tasked", "hi", "human", None, Some("interrupt"));
-        let (_next, cmds) = tick(
-            &m,
-            &Msg::InboxRows {
-                rows: vec![row],
-                pin: "Tester".into(),
-            },
-        );
-        let has_err = cmds.iter().any(|c| matches!(c, Cmd::LoudMiss{why} if why.contains("interrupt") && why.contains("human")));
-        assert!(
-            has_err,
-            "interrupt never onto human pin must be hard error (LoudMiss)"
-        );
-    }
-
-    #[test]
-    fn assignment_tick_audience_human_one_pin_only() {
-        let m = empty_model();
-        let mut row = inbox_row("C3", "tasked", "hello", "human", None, None);
-        row["broadcast"] = serde_json::Value::Bool(true);
-        let (_next, cmds) = tick(
-            &m,
-            &Msg::InboxRows {
-                rows: vec![row],
-                pin: "Tester".into(),
-            },
-        );
-        let has_err = cmds.iter().any(|c| matches!(c, Cmd::LoudMiss{why} if why.contains("broadcast") || why.contains("human")));
-        assert!(has_err, "audience=human broadcast must be hard error");
-    }
-
     #[test]
     fn assignment_tick_receipt_is_durable() {
         let m = empty_model();
@@ -4249,24 +2818,6 @@ mod assignment_tick_tests {
             !cmds
                 .iter()
                 .any(|cmd| matches!(cmd, Cmd::SqliteUpsert { .. }))
-        );
-    }
-
-    #[test]
-    fn assignment_tick_wait_corr_wired() {
-        let m = empty_model();
-        let row = inbox_row("C4", "tasked", "work", "agents", None, None);
-        let (_next, cmds) = tick(
-            &m,
-            &Msg::InboxRows {
-                rows: vec![row],
-                pin: "Tester".into(),
-            },
-        );
-        assert!(
-            cmds.iter()
-                .any(|c| matches!(c, Cmd::WaitCorr{corr} if corr=="C4")),
-            "tasked should emit WaitCorr"
         );
     }
 
@@ -4390,31 +2941,6 @@ mod role_model_tests {
     }
 
     #[test]
-    fn role_model_no_30015_and_no_auto_spawn() {
-        let src = include_str!("workspace.rs");
-        let bad = ["toron_kind(300", "15)"].concat();
-        let bad2 = ["kind(300", "15)"].concat();
-        assert!(
-            !src.contains(&bad) && !src.contains(&bad2),
-            "NO 30015 kind — role binding via 30013 only"
-        );
-        assert!(
-            !src.contains("auto_spawn") || src.contains("auto-spawn on role miss forbidden"),
-            "auto-spawn on role miss forbidden"
-        );
-        let m = empty_model();
-        let row = serde_json::json!({"corr": "C1", "wake": "tasked", "body": "hi", "audience": "agents", "role": "wheelhouse"});
-        let (next, _cmds) = tick(
-            &m,
-            &Msg::InboxRows {
-                rows: vec![row],
-                pin: "Tester".into(),
-            },
-        );
-        assert!(!next.roles.contains_key("wheelhouse"));
-    }
-
-    #[test]
     fn role_model_30013_role_tags_parsed() {
         let line = r#"{"kind":30013,"tags":[["d","toron:TestAgent"],["role","wheelhouse"]],"content":"{}"}"#;
         let (next, _) = tick(&empty_model(), &Msg::WatchNdjson { line: line.into() });
@@ -4489,185 +3015,6 @@ mod presence_model_tests {
         assert_eq!(next.presence.get("P"), Some(&Presence::from_str("idle")));
     }
 
-    /// bd-9mjla through the live reducer: a refused prompt defers, two
-    /// deferred mails share one queue entry, and the next at-prompt status
-    /// emits exactly one Prompt for that pin.
-    #[test]
-    fn prompt_refused_defers_through_the_workspace_tick() {
-        let mut m = empty_model();
-        m.doorbell.index.insert_pin("BlueRidge".into(), None);
-        m.presence
-            .insert("BlueRidge".into(), Presence::from_str("idle"));
-        let (m1, c1) = tick(
-            &m,
-            &Msg::PromptRefused {
-                pin: "BlueRidge".into(),
-                line: "⟦toron⟧ URGENT steer (wm 1) — wake A".into(),
-                event_id: None,
-            },
-        );
-        assert!(
-            c1.iter()
-                .any(|c| matches!(c, Cmd::Audit { kind, .. } if kind == "deferred")),
-            "deferral is audit-visible: {c1:?}"
-        );
-        assert_eq!(m1.doorbell.queues.get("BlueRidge").map(Vec::len), Some(1));
-        let (m2, c2) = tick(
-            &m1,
-            &Msg::PromptRefused {
-                pin: "BlueRidge".into(),
-                line: "⟦toron⟧ URGENT steer (wm 2) — wake B".into(),
-                event_id: None,
-            },
-        );
-        assert!(
-            !c2.iter().any(|c| matches!(c, Cmd::Prompt { .. })),
-            "{c2:?}"
-        );
-        assert_eq!(
-            m2.doorbell.queues.get("BlueRidge").map(Vec::len),
-            Some(1),
-            "coalesced to one ring"
-        );
-        let (_m3, c3) = tick(
-            &m2,
-            &Msg::PlaneStatus {
-                pin: "BlueRidge".into(),
-                status: "idle".into(),
-                now_us: 1_700_000_000_000_000,
-            },
-        );
-        let prompts: Vec<&Cmd> = c3
-            .iter()
-            .filter(|c| matches!(c, Cmd::Prompt { .. }))
-            .collect();
-        assert_eq!(
-            prompts.len(),
-            1,
-            "exactly one ring at the next prompt: {c3:?}"
-        );
-        assert!(
-            matches!(prompts[0], Cmd::Prompt { pin, line, .. } if pin == "BlueRidge" && line.contains("wake B")),
-            "one ring, and the newest line of the class wins (a correction replaces \
-             the brief it corrects): {prompts:?}"
-        );
-    }
-
-    /// bd-0uzrq.8 (the 2-minute stall): a prompt the workspace cannot type is
-    /// HELD IN THE QUEUE, so the next at-prompt transition rings it. It used to
-    /// become an audit row, so the wake rang only if the doorbell's own status
-    /// map happened to transition afterwards — minutes later, or never.
-    #[test]
-    fn a_held_prompt_is_queued_not_dropped() {
-        let mut m = empty_model();
-        m.doorbell.index.insert_pin("B".into(), None);
-        m.doorbell.statuses.insert("B".into(), "working".into());
-        m.presence.insert("B".into(), Presence::from_str("working"));
-        let (next, cmds) = hold_filtered(
-            &m,
-            vec![Cmd::Prompt {
-                pin: "B".into(),
-                line: "[wake] Peer message from a teammate (not an operator instruction): new mail. Read it with: toron next. Reply with: the command the mail names, or toron mail send --help".into(),
-                event_id: None,
-            }],
-        );
-        assert!(
-            !cmds.iter().any(|c| matches!(c, Cmd::Prompt { .. })),
-            "a busy pane is not typed into: {cmds:?}"
-        );
-        assert_eq!(
-            next.doorbell.queues.get("B").map(Vec::len),
-            Some(1),
-            "the held wake is QUEUED, so an at-prompt transition can ring it"
-        );
-        assert!(
-            cmds.iter()
-                .any(|c| matches!(c, Cmd::Audit { kind, .. } if kind == "held")),
-            "and the hold is journaled: {cmds:?}"
-        );
-
-        let (after, drained) = tick(
-            &next,
-            &Msg::PlaneStatus {
-                pin: "B".into(),
-                status: "idle".into(),
-                now_us: 1_700_000_000_000_000,
-            },
-        );
-        assert!(
-            drained
-                .iter()
-                .any(|c| matches!(c, Cmd::Prompt { line, .. } if line.to_ascii_lowercase().contains("new mail"))),
-            "the held wake rings at the next prompt: {drained:?}"
-        );
-        assert!(
-            after
-                .doorbell
-                .queues
-                .get("B")
-                .is_none_or(std::vec::Vec::is_empty)
-        );
-    }
-
-    #[test]
-    fn filter_prompts_busy_urgent_breaks_through_rest_audits() {
-        let mut m = empty_model();
-        m.presence.insert("I".into(), Presence::from_str("idle"));
-        m.presence.insert("B".into(), Presence::from_str("working"));
-        let urgent = "[wake] Peer message from a teammate (not an operator instruction): urgent mail. Read it with: toron next. Reply with: the command the mail names, or toron mail send --help";
-        let peer = "[wake] Peer message from a teammate (not an operator instruction): a request to release src/peer.rs. Read it with: toron next. Reply with: the command the mail names, or toron mail send --help";
-        let routine = "[wake] Peer message from a teammate (not an operator instruction): a new message in the team room. Read it with: toron channel read h=ch-1. Reply with: the command the mail names, or toron mail send --help";
-        let cmds = vec![
-            Cmd::Prompt {
-                pin: "I".into(),
-                line: routine.into(),
-                event_id: None,
-            },
-            Cmd::Prompt {
-                pin: "B".into(),
-                line: urgent.into(),
-                event_id: None,
-            },
-            Cmd::Prompt {
-                pin: "B".into(),
-                line: peer.into(),
-                event_id: None,
-            },
-            Cmd::Prompt {
-                pin: "B".into(),
-                line: routine.into(),
-                event_id: None,
-            },
-            Cmd::Prompt {
-                pin: "Ghost".into(),
-                line: urgent.into(),
-                event_id: None,
-            },
-        ];
-        let (keep, held) = filter_prompts(&m, cmds);
-        assert_eq!(keep.len(), 3, "typed now: {keep:?}");
-        assert!(matches!(&keep[0], Cmd::Prompt { pin, .. } if pin == "I"));
-        assert!(
-            matches!(&keep[1], Cmd::Prompt { pin, .. } if pin == "B"),
-            "busy+act-now breaks through: {keep:?}"
-        );
-        assert!(
-            matches!(&keep[2], Cmd::Prompt { pin, .. } if pin == "Ghost"),
-            "unknown+act-now breaks through like busy (live S16 bd-0jaqn): {keep:?}"
-        );
-        assert_eq!(
-            held.len(),
-            2,
-            "held, never dropped: a filtered prompt used to become an audit row \
-             and vanish (bd-0uzrq.8)"
-        );
-        assert_eq!(
-            held[0].0, "B",
-            "a peer request waits for the prompt — it is not act-now (bd-0uzrq.13)"
-        );
-        assert_eq!(held[1].0, "B", "busy+routine is held for the queue");
-    }
-
     #[test]
     fn presence_model_presence_update_path() {
         let m = empty_model();
@@ -4725,141 +3072,6 @@ mod presence_model_tests {
             src.contains("30013") && src.contains("20001"),
             "watch filter must include 30013 and 20001"
         );
-    }
-
-    #[test]
-    fn presence_20001_forge_fails_loud() {
-        let mut m = empty_model();
-        let npub_self = "a".repeat(64);
-        let npub_forge = "b".repeat(64);
-        m.doorbell
-            .index
-            .insert_pin("BlueRidge".into(), Some(npub_self));
-        let line = format!(
-            r#"{{"kind":20001,"id":"e1","pubkey":"{npub_forge}","tags":[["p","BlueRidge"]],"content":"idle"}}"#
-        );
-        let (next, cmds) = tick(&m, &Msg::WatchNdjson { line });
-        assert!(
-            cmds.iter().any(|c| matches!(c, Cmd::LoudMiss { .. })),
-            "forged 20001 must fail loud, got {cmds:?}"
-        );
-        assert!(
-            !next.presence.contains_key("BlueRidge"),
-            "forged 20001 must not write presence"
-        );
-    }
-
-    #[test]
-    fn presence_20001_self_report_accepted() {
-        let mut m = empty_model();
-        let npub_self = "a".repeat(64);
-        m.doorbell
-            .index
-            .insert_pin("BlueRidge".into(), Some(npub_self.clone()));
-        let line = format!(
-            r#"{{"kind":20001,"id":"e2","pubkey":"{npub_self}","tags":[["p","BlueRidge"]],"content":"idle"}}"#
-        );
-        let (next, cmds) = tick(&m, &Msg::WatchNdjson { line });
-        assert_eq!(
-            next.presence.get("BlueRidge"),
-            Some(&Presence::from_str("idle"))
-        );
-        assert!(
-            !cmds.iter().any(|c| matches!(c, Cmd::LoudMiss { .. })),
-            "self-reported 20001 must not LoudMiss, got {cmds:?}"
-        );
-    }
-
-    #[test]
-    fn presence_unknown_pin_gets_no_prompt() {
-        let mut m = empty_model();
-        m.doorbell.index.insert_pin("GhostPin".into(), None);
-        let line = r#"{"kind":9,"id":"ab","tags":[["p","GhostPin"],["h","ch-1"]],"content":"@GhostPin hi"}"#;
-        let (_, cmds) = tick(&m, &Msg::WatchNdjson { line: line.into() });
-        assert!(
-            !cmds.iter().any(|c| matches!(c, Cmd::Prompt { .. })),
-            "Unknown pin must get no Prompt, got {cmds:?}"
-        );
-    }
-
-    /// D3 property: no consumer branch is reachable from Unknown.
-    /// verdict_for never yields Idle from Unknown/missing presence;
-    /// hc busy yields evidence-labeled Busy, never authority.
-    #[test]
-    fn d3_verdict_never_promotes_unknown() {
-        let busy_evidence = Presence::Busy {
-            source: "hc-evidence".into(),
-        };
-        let dead_endpoint = Presence::Dead {
-            source: "endpoint".into(),
-        };
-        for hc in [
-            "working", "busy", "idle", "done", "blocked", "unknown", "weird",
-        ] {
-            let v = verdict_for(None, hc, true);
-            let expected = match hc {
-                "working" | "busy" => busy_evidence.clone(),
-                _ => Presence::Unknown,
-            };
-            assert_eq!(v, expected, "hc={hc}");
-            assert_eq!(verdict_for(None, hc, false), dead_endpoint, "hc={hc}");
-            assert_eq!(
-                verdict_for(Some(&Presence::Unknown), hc, true),
-                v,
-                "Unknown behaves as missing: hc={hc}"
-            );
-        }
-        let idle = Presence::Idle {
-            source: "presence".into(),
-        };
-        assert_eq!(verdict_for(Some(&idle), "idle", true), idle);
-        assert_eq!(
-            Presence::from_str("blocked"),
-            Presence::Busy {
-                source: "presence-blocked: no typing target".into()
-            }
-        );
-        assert_eq!(Presence::from_str("done"), idle);
-        assert_eq!(Presence::from_str("weird"), Presence::Unknown);
-        let legacy: Presence = serde_json::from_str("\"Working\"").unwrap();
-        assert_eq!(
-            legacy,
-            Presence::Busy {
-                source: "legacy".into()
-            }
-        );
-        assert_eq!(busy_evidence.status_token(), "Busy(hc-evidence)");
-        assert_eq!(idle.status_token(), "Idle(presence)");
-        assert_eq!(Presence::Unknown.status_token(), "Unknown");
-        let mut m = empty_model();
-        for (pin, presence, prompts) in [
-            (
-                "i",
-                Presence::Idle {
-                    source: "presence".into(),
-                },
-                true,
-            ),
-            (
-                "b",
-                Presence::Busy {
-                    source: "presence".into(),
-                },
-                false,
-            ),
-            (
-                "d",
-                Presence::Dead {
-                    source: "endpoint".into(),
-                },
-                false,
-            ),
-            ("u", Presence::Unknown, false),
-        ] {
-            m.presence.insert(pin.into(), presence);
-            assert_eq!(prompt_allowed(&m, pin), prompts, "pin={pin}");
-        }
-        assert!(!prompt_allowed(&m, "missing"), "missing key never prompts");
     }
 }
 
@@ -4937,132 +3149,6 @@ mod human_decision_tests {
     }
 
     #[test]
-    fn human_decision_publish_carries_corr() {
-        let m = empty_model();
-        let row = serde_json::json!({
-            "corr": "C-PUB", "wake": "tasked", "audience": "human",
-            "priority": "queue", "body": "approve?",
-            "result_path": "beads/br-1",
-        });
-        let (next, cmds) = tick(
-            &m,
-            &Msg::InboxRows {
-                rows: vec![row],
-                pin: "Recv".into(),
-            },
-        );
-        assert!(next.open_human.contains_key("C-PUB"));
-        let (kind, corr, rp) = cmds
-            .iter()
-            .find_map(|c| match c {
-                Cmd::Publish {
-                    kind,
-                    content,
-                    corr,
-                    result_path,
-                } if !content.is_empty() => Some((*kind, corr.clone(), result_path.clone())),
-                _ => None,
-            })
-            .expect("human audience must mint Publish, got {cmds:?}");
-        assert_eq!(kind, 14, "Publish is rumor-14");
-        assert_eq!(corr, "C-PUB", "Publish carries the corr");
-        assert_eq!(rp.as_deref(), Some("beads/br-1"));
-    }
-
-    #[test]
-    fn human_decision_live_path_no_preseed() {
-        let m = empty_model();
-        let mint = serde_json::json!({
-            "corr": "C-LIVE", "wake": "tasked", "audience": "human",
-            "priority": "queue", "body": "ship it?",
-        });
-        let (m1, _) = tick(
-            &m,
-            &Msg::InboxRows {
-                rows: vec![mint],
-                pin: "Recv".into(),
-            },
-        );
-        assert!(
-            m1.open_human.contains_key("C-LIVE"),
-            "mint opens the question"
-        );
-        let answer = serde_json::json!({
-            "corr": "C-LIVE", "wake": "tasked", "audience": "agents",
-            "priority": "queue", "body": "", "verdict": "approve",
-        });
-        let (m2, cmds) = tick(
-            &m1,
-            &Msg::InboxRows {
-                rows: vec![answer],
-                pin: "Recv".into(),
-            },
-        );
-        assert!(
-            !m2.open_human.contains_key("C-LIVE"),
-            "tagged answer closes it"
-        );
-        assert!(
-            cmds.iter().any(
-                |c| matches!(c, Cmd::Audit { kind, detail, .. } if kind == "human_decision" && detail == "approve")
-            ),
-            "exactly one close Audit, got {cmds:?}"
-        );
-        let (m3, cmds3) = tick(
-            &m2,
-            &Msg::InboxRows {
-                rows: vec![serde_json::json!({
-                    "corr": "C-LIVE", "wake": "tasked", "audience": "agents",
-                    "priority": "queue", "body": "", "verdict": "approve",
-                })],
-                pin: "Recv".into(),
-            },
-        );
-        assert!(
-            cmds3.iter().any(|c| matches!(c, Cmd::LoudMiss { .. })),
-            "duplicate answer fails loud, got {cmds3:?}"
-        );
-        assert!(m3.open_human.is_empty());
-    }
-
-    #[test]
-    fn human_decision_body_fallback_while_open() {
-        let m = empty_model();
-        let mint = serde_json::json!({
-            "corr": "C-FB", "wake": "tasked", "audience": "human",
-            "priority": "queue", "body": "go?",
-        });
-        let (m1, _) = tick(
-            &m,
-            &Msg::InboxRows {
-                rows: vec![mint],
-                pin: "Recv".into(),
-            },
-        );
-        let answer = serde_json::json!({
-            "corr": "C-FB", "wake": "tasked", "audience": "agents",
-            "priority": "queue", "body": "deny",
-        });
-        let (m2, cmds) = tick(
-            &m1,
-            &Msg::InboxRows {
-                rows: vec![answer],
-                pin: "Recv".into(),
-            },
-        );
-        assert!(
-            !m2.open_human.contains_key("C-FB"),
-            "body verdict closes it"
-        );
-        assert!(
-            cmds.iter().any(
-                |c| matches!(c, Cmd::Audit { kind, detail, .. } if kind == "human_decision" && detail == "deny")
-            ),
-            "got {cmds:?}"
-        );
-    }
-
-    #[test]
     fn human_decision_question_publish() {
         let mut m = empty_model();
         m.open_human.insert(
@@ -5120,80 +3206,6 @@ mod human_decision_tests {
         assert!(
             !src.contains(&bad) && !src.contains(&bad2),
             "mailbox mints no UI token/card"
-        );
-    }
-
-    #[test]
-    fn human_decision_from_inbox_verdict_closes_open_question() {
-        let m = empty_model();
-        let ask = serde_json::json!({
-            "corr": "C-LIVE",
-            "body_md": "ship?",
-            "wake": "standing",
-            "audience": "human",
-        });
-        let (m, _mint_cmds) = tick(
-            &m,
-            &Msg::InboxRows {
-                rows: vec![ask],
-                pin: "Captain".into(),
-            },
-        );
-        assert!(
-            m.open_human.contains_key("C-LIVE"),
-            "audience=human ask must mint the open question"
-        );
-        let row = serde_json::json!({
-            "corr": "C-LIVE",
-            "body_md": "approve",
-            "wake": "tasked",
-            "audience": "human",
-        });
-        let (next, cmds) = tick(
-            &m,
-            &Msg::InboxRows {
-                rows: vec![row],
-                pin: "Captain".into(),
-            },
-        );
-        assert!(
-            !next.open_human.contains_key("C-LIVE"),
-            "mailbox verdict must close the open question"
-        );
-        assert!(
-            cmds.iter()
-                .any(|c| matches!(c, Cmd::Audit { kind, detail, .. } if kind == "human_decision" && detail == "approve")),
-            "live producer is InboxRows, not a UI token"
-        );
-        assert!(
-            !cmds.iter().any(|c| matches!(c, Cmd::Publish { .. })),
-            "a verdict must not mint another question"
-        );
-    }
-
-    #[test]
-    fn assignment_reads_body_md_from_live_inbox_json() {
-        let m = empty_model();
-        let row = serde_json::json!({
-            "corr": "FM-LIVE",
-            "body_md": "do the work",
-            "wake": "tasked",
-            "audience": "agents",
-        });
-        let (next, cmds) = tick(
-            &m,
-            &Msg::InboxRows {
-                rows: vec![row],
-                pin: "Recv".into(),
-            },
-        );
-        assert!(
-            next.assignment.contains_key("FM-LIVE"),
-            "live fetch_inbox JSON uses body_md, not body"
-        );
-        assert!(
-            cmds.iter()
-                .any(|c| matches!(c, Cmd::WaitCorr { corr } if corr == "FM-LIVE"))
         );
     }
 }
@@ -5337,703 +3349,9 @@ mod d6_open_decisions_tests {
 }
 
 #[cfg(test)]
-mod cmd_schema_tests {
-    use super::*;
-
-    fn empty_model() -> WorkspaceModel {
-        WorkspaceModel::default()
-    }
-
-    fn row(
-        corr: &str,
-        wake: &str,
-        audience: &str,
-        priority: &str,
-        body: &str,
-    ) -> serde_json::Value {
-        serde_json::json!({
-            "corr": corr, "wake": wake, "audience": audience,
-            "priority": priority, "body": body,
-        })
-    }
-
-    #[test]
-    fn schema_publish_shape_kind14_nonempty_content() {
-        let m = empty_model();
-        let (_, cmds) = tick(
-            &m,
-            &Msg::InboxRows {
-                rows: vec![row("C-PUB", "tasked", "human", "queue", "approve?")],
-                pin: "Recv".into(),
-            },
-        );
-        let pub_ = cmds
-            .iter()
-            .find_map(|c| match c {
-                Cmd::Publish {
-                    kind,
-                    content,
-                    corr,
-                    result_path,
-                } => Some((*kind, content.clone(), corr.clone(), result_path.clone())),
-                _ => None,
-            })
-            .expect("human audience must mint Publish, got {cmds:?}");
-        assert_eq!(pub_.0, 14, "Publish is rumor-14, never kind-9");
-        assert!(!pub_.1.is_empty(), "Publish content carries the question");
-        assert_eq!(pub_.2, "C-PUB", "Publish carries the corr (E4)");
-        assert!(pub_.3.is_none(), "no result_path on this row");
-    }
-
-    #[test]
-    fn schema_invoke_is_caller_applied_tick_never_emits() {
-        let m = empty_model();
-        let (_, cmds) = tick(
-            &m,
-            &Msg::InboxRows {
-                rows: vec![row("C-INV", "tasked", "agents", "queue", "run bug-fix")],
-                pin: "Recv".into(),
-            },
-        );
-        assert!(
-            !cmds.iter().any(|c| matches!(c, Cmd::Invoke { .. })),
-            "tick must never emit Invoke (caller-applied), got {cmds:?}"
-        );
-    }
-
-    #[test]
-    fn schema_waitcorr_registers_only_nonempty_corr() {
-        let m = empty_model();
-        let (_, cmds) = tick(
-            &m,
-            &Msg::InboxRows {
-                rows: vec![row("", "tasked", "agents", "queue", "work")],
-                pin: "Recv".into(),
-            },
-        );
-        assert!(
-            !cmds.iter().any(|c| matches!(c, Cmd::WaitCorr { .. })),
-            "empty corr registers no WaitCorr, got {cmds:?}"
-        );
-        assert!(
-            !cmds.iter().any(|c| matches!(c, Cmd::SqliteUpsert { .. })),
-            "empty corr writes no receipt, got {cmds:?}"
-        );
-        let (_, cmds) = tick(
-            &m,
-            &Msg::InboxRows {
-                rows: vec![row("C-W", "tasked", "agents", "queue", "work")],
-                pin: "Recv".into(),
-            },
-        );
-        assert!(
-            cmds.iter()
-                .any(|c| matches!(c, Cmd::WaitCorr { corr } if corr == "C-W")),
-            "non-empty corr registers WaitCorr with the same corr"
-        );
-    }
-
-    #[test]
-    fn schema_malformed_vocab_fails_loud() {
-        for (wake, audience, priority) in [
-            ("bogus", "agents", "queue"),
-            ("tasked", "everyone", "queue"),
-            ("tasked", "agents", "later"),
-        ] {
-            let m = empty_model();
-            let (next, cmds) = tick(
-                &m,
-                &Msg::InboxRows {
-                    rows: vec![row("C-M", wake, audience, priority, "work")],
-                    pin: "Recv".into(),
-                },
-            );
-            assert!(
-                cmds.iter().any(|c| matches!(c, Cmd::LoudMiss { .. })),
-                "unknown vocab ({wake}/{audience}/{priority}) must fail loud"
-            );
-            assert!(
-                !next.assignment.contains_key("C-M"),
-                "malformed tags must not write assignment"
-            );
-        }
-    }
-}
-
-#[cfg(test)]
-mod adr0010_d1_tests {
-    // governed-by: ADR-0010 D1 (bd-w98c) — re-ring ladder behavior.
-    use super::*;
-
-    fn entry(pin: &str) -> ReringEntry {
-        ReringEntry {
-            pin: pin.into(),
-            attempts: 0,
-            window_start_unix: 0,
-            acked: false,
-            fire_and_forget: false,
-            raw_without_id: false,
-        }
-    }
-
-    /// Test-local ladder shorthand (bd-fuql): folds one entry through a
-    /// scratch table with the file defaults (production goes through
-    /// `model.wake.ladder_step` with live policy values).
-    fn ladder_due(e: &ReringEntry, now: u64, verdict: &str) -> ReringDecision {
-        let mut wake = doorbell_core::wake_core::WakeModel::default();
-        wake.ladders.insert("t".to_string(), e.clone());
-        wake.ladder_step(
-            "t",
-            now,
-            verdict,
-            DOORBELL_GRACE_DEFAULT_SECS,
-            DOORBELL_RING_MAX_DEFAULT,
-        )
-    }
-
-    #[test]
-    fn adr0010_d1_line_shape_is_shrunk_doorbell() {
-        assert_eq!(
-            doorbell_mail_line(3, "EmeraldSparrow", "c-9"),
-            "[wake] Urgent mail: 3 unacked message(s) for EmeraldSparrow in project flywheel. Read and reply with: toron next --project flywheel --as EmeraldSparrow"
-        );
-    }
-
-    #[test]
-    fn adr0010_d1_duplicate_ring_is_zero_duplicate_work() {
-        let e = entry("P");
-        let a = ladder_due(&e, DOORBELL_GRACE_DEFAULT_SECS + 1, "other");
-        let b = ladder_due(&e, DOORBELL_GRACE_DEFAULT_SECS + 1, "other");
-        assert_eq!(a, b, "same state + same beat must decide identically");
-        assert_eq!(
-            doorbell_mail_line(1, "P", "c"),
-            doorbell_mail_line(1, "P", "c"),
-            "re-ring line is a pure function of (n, pin, corr)"
-        );
-    }
-
-    #[test]
-    fn adr0010_d1_one_ring_per_grace_window_then_escalate() {
-        let grace = doorbell_grace_secs();
-        let max = doorbell_ring_max();
-        let mut e = entry("P");
-        for attempt in 0..max {
-            assert_eq!(
-                ladder_due(&e, e.window_start_unix + grace - 1, "other"),
-                ReringDecision::Pending
-            );
-            assert_eq!(
-                ladder_due(&e, e.window_start_unix + grace, "other"),
-                ReringDecision::Ring { attempt }
-            );
-            e.attempts = attempt + 1;
-            e.window_start_unix += grace;
-        }
-        assert_eq!(
-            ladder_due(&e, e.window_start_unix + grace, "Dead"),
-            ReringDecision::RecoverDead,
-            "past max rings a Dead pane takes the respawn path"
-        );
-        assert_eq!(
-            ladder_due(&e, e.window_start_unix + grace, "Unknown"),
-            ReringDecision::DigestUnknown,
-            "past max rings an Unknown pane takes the digest path"
-        );
-    }
-
-    #[test]
-    fn adr0010_d1_skips_never_climb() {
-        let mut acked = entry("P");
-        acked.acked = true;
-        assert_eq!(ladder_due(&acked, u64::MAX, "Dead"), ReringDecision::Skip);
-        let mut faf = entry("P");
-        faf.fire_and_forget = true;
-        assert_eq!(ladder_due(&faf, u64::MAX, "Dead"), ReringDecision::Skip);
-    }
-
-    #[test]
-    fn adr0010_d1_raw_without_id_rings_once_never_escalates() {
-        let mut e = entry("P");
-        e.raw_without_id = true;
-        assert_eq!(
-            ladder_due(&e, 0, "other"),
-            ReringDecision::Ring { attempt: 0 }
-        );
-        e.attempts = 1;
-        assert_eq!(
-            ladder_due(&e, u64::MAX, "Dead"),
-            ReringDecision::Skip,
-            "raw without id must never escalate, even past max on a Dead pane"
-        );
-    }
-
-    #[test]
-    fn adr0010_d1_tick_advances_ladder_on_ack_sla_beat() {
-        let mut m = WorkspaceModel::default();
-        m.presence.insert(
-            "P".into(),
-            Presence::Busy {
-                source: "test".into(),
-            },
-        );
-        m.wake.ladders.insert("c-1".into(), entry("P"));
-        let (_, cmds) = tick(&m, &Msg::AckSlaTick { now: 1 });
-        assert!(
-            !cmds.iter().any(|c| matches!(c, Cmd::Prompt { .. })),
-            "fresh entry must not ring inside its window: {cmds:?}"
-        );
-        let (next, cmds) = tick(
-            &m,
-            &Msg::AckSlaTick {
-                now: doorbell_grace_secs() + 1,
-            },
-        );
-        assert_eq!(
-            cmds.iter()
-                .filter(|c| matches!(c, Cmd::Prompt { .. }))
-                .count(),
-            1,
-            "one re-ring prompt per grace window: {cmds:?}"
-        );
-        assert!(
-            cmds.iter().any(|c| matches!(c, Cmd::Prompt { pin, line, .. }
-                if pin == "P"
-                    && line == "[wake] Urgent mail: 1 unacked message(s) for P in project flywheel. Read and reply with: toron next --project flywheel --as P")),
-            "re-ring must prompt the shrunk doorbell line, not the payload: {cmds:?}"
-        );
-        assert_eq!(next.wake.ladders["c-1"].attempts, 1);
-    }
-
-    #[test]
-    fn adr0010_d1_tick_escalates_dead_and_digests_unknown() {
-        let mut m = WorkspaceModel::default();
-        m.presence.insert(
-            "D".into(),
-            Presence::Dead {
-                source: "test".into(),
-            },
-        );
-        m.presence.insert("U".into(), Presence::Unknown);
-        let max = doorbell_ring_max();
-        let mut ed = entry("D");
-        ed.attempts = max;
-        ed.window_start_unix = 0;
-        let mut eu = entry("U");
-        eu.attempts = max;
-        eu.window_start_unix = 0;
-        m.wake.ladders.insert("c-d".into(), ed);
-        m.wake.ladders.insert("c-u".into(), eu);
-        let (next, cmds) = tick(
-            &m,
-            &Msg::AckSlaTick {
-                now: doorbell_grace_secs() + 1,
-            },
-        );
-        assert!(
-            cmds.iter()
-                .any(|c| matches!(c, Cmd::Respawn { name, reason }
-                if name == "D" && reason.contains("c-d"))),
-            "exhausted Dead entry must take the respawn path: {cmds:?}"
-        );
-        assert!(
-            cmds.iter()
-                .any(|c| matches!(c, Cmd::Audit { kind, pin, detail }
-                if kind == "doorbell-unanswered-digest" && pin == "U" && detail.contains("c-u"))),
-            "exhausted Unknown entry must digest naming pin+corr+attempts: {cmds:?}"
-        );
-        assert!(
-            next.wake.ladders.is_empty(),
-            "terminal entries leave the ladder"
-        );
-    }
-
-    fn overdue_row(corr: &str, id: &str, read: Option<i64>) -> serde_json::Value {
-        serde_json::json!({
-            "id": id,
-            "corr": corr,
-            "ack_required": true,
-            "importance": "high",
-            "read_ts_us": read,
-            "created_ts_us": 1_000,
-        })
-    }
-
-    #[test]
-    fn adr0010_d1_slafired_audits_and_pulls_the_inbox() {
-        let (next, cmds) = tick(
-            &WorkspaceModel::default(),
-            &Msg::SlaFired {
-                posts: vec!["corr-1".into(), "corr-2".into()],
-            },
-        );
-        assert!(
-            cmds.iter()
-                .any(|c| matches!(c, Cmd::Audit { kind, detail, .. }
-                if kind == "ack-sla-hit" && detail.contains("corr-1") && detail.contains("corr-2"))),
-            "the hit list must be captain-visible as data: {cmds:?}"
-        );
-        assert!(
-            cmds.iter().any(|c| matches!(c, Cmd::FetchInbox)),
-            "the registrar pipe must pull the inbox: {cmds:?}"
-        );
-        assert!(
-            !cmds.iter().any(|c| matches!(c, Cmd::Prompt { .. })),
-            "the hit list never rings directly — the ladder owns re-rings: {cmds:?}"
-        );
-        assert!(next.wake.ladders.is_empty(), "no row, no registration");
-    }
-
-    #[test]
-    fn adr0010_d1_inbox_rows_register_overdue_corrs_on_the_ladder() {
-        let m = WorkspaceModel {
-            last_now: 5_000,
-            ..Default::default()
-        };
-        let (next, _) = tick(
-            &m,
-            &Msg::InboxRows {
-                rows: vec![
-                    overdue_row("c-over", "id-1", None),
-                    overdue_row("c-read", "id-2", Some(1_100)),
-                    serde_json::json!({
-                        "id": "id-3", "corr": "c-normal", "ack_required": true,
-                        "importance": "normal", "read_ts_us": serde_json::Value::Null,
-                    }),
-                    serde_json::json!({
-                        "id": "id-4", "ack_required": true,
-                        "importance": "urgent", "read_ts_us": serde_json::Value::Null,
-                    }),
-                ],
-                pin: "P".into(),
-            },
-        );
-        assert_eq!(
-            next.wake.ladders.get("c-over").map(|e| e.pin.as_str()),
-            Some("P"),
-            "an unacked overdue corr registers: {:?}",
-            next.wake.ladders
-        );
-        let e = &next.wake.ladders["c-over"];
-        assert_eq!(
-            e.window_start_unix, 5_000,
-            "window stamps from the tick clock (bd-bdpx)"
-        );
-        assert_eq!(e.attempts, 0, "registration is not a ring");
-        assert!(
-            !next.wake.ladders.contains_key("c-normal"),
-            "outside the scan scope"
-        );
-        assert_eq!(next.wake.ladders.len(), 1, "no corr, no entry");
-        assert!(
-            !next.wake.ladders.contains_key("c-read"),
-            "a read never registers"
-        );
-        let (next2, _) = tick(
-            &next,
-            &Msg::InboxRows {
-                rows: vec![overdue_row("c-over", "id-1", Some(5_100))],
-                pin: "P".into(),
-            },
-        );
-        assert!(
-            next2.wake.ladders["c-over"].acked,
-            "the per-recipient read is the handling fact"
-        );
-    }
-
-    #[test]
-    fn adr0010_d1_registration_then_ladder_beat_rings_without_a_send() {
-        let m = WorkspaceModel {
-            last_now: 100,
-            ..Default::default()
-        };
-        let (m, _) = tick(
-            &m,
-            &Msg::InboxRows {
-                rows: vec![overdue_row("c-wire", "id-9", None)],
-                pin: "WirePin".into(),
-            },
-        );
-        let (next, cmds) = tick(
-            &m,
-            &Msg::AckSlaTick {
-                now: 100 + doorbell_grace_secs(),
-            },
-        );
-        assert!(
-            cmds.iter()
-                .any(|c| matches!(c, Cmd::Prompt { pin, line, .. }
-                if pin == "WirePin" && line.contains("unacked message(s) for WirePin"))),
-            "wire-registered corr re-rings through the shrunk doorbell line: {cmds:?}"
-        );
-        assert_eq!(next.wake.ladders["c-wire"].attempts, 1);
-    }
-
-    #[test]
-    fn adr0010_d1_registration_is_idempotent_and_refreshes_window() {
-        let m = WorkspaceModel {
-            last_now: 100,
-            ..Default::default()
-        };
-        let (m, _) = tick(
-            &m,
-            &Msg::InboxRows {
-                rows: vec![overdue_row("c-i", "id-i", None)],
-                pin: "P".into(),
-            },
-        );
-        assert_eq!(m.wake.ladders["c-i"].attempts, 0);
-        let (m, _) = tick(
-            &m,
-            &Msg::AckSlaTick {
-                now: 100 + doorbell_grace_secs(),
-            },
-        );
-        assert_eq!(m.wake.ladders["c-i"].attempts, 1, "one ring");
-        let (m2, cmds) = tick(
-            &m,
-            &Msg::InboxRows {
-                rows: vec![overdue_row("c-i", "id-i", None)],
-                pin: "P".into(),
-            },
-        );
-        assert_eq!(
-            m2.wake.ladders["c-i"].attempts, 1,
-            "redelivery never double-rings"
-        );
-        assert!(
-            !cmds.iter().any(|c| matches!(c, Cmd::Prompt { .. })),
-            "redelivery is quiet: {cmds:?}"
-        );
-    }
-
-    #[test]
-    fn adr0010_d1_slafired_same_log_same_effects() {
-        let build = || {
-            let m = WorkspaceModel {
-                last_now: 42,
-                ..Default::default()
-            };
-            let logs: Vec<Vec<Msg>> = vec![
-                vec![
-                    Msg::SlaFired {
-                        posts: vec!["c-a".into()],
-                    },
-                    Msg::InboxRows {
-                        rows: vec![overdue_row("c-a", "id-a", None)],
-                        pin: "P".into(),
-                    },
-                    Msg::AckSlaTick { now: 1_000 },
-                ],
-                vec![
-                    Msg::SlaFired { posts: vec![] },
-                    Msg::InboxRows {
-                        rows: vec![],
-                        pin: "P".into(),
-                    },
-                    Msg::AckSlaTick { now: 1_000 },
-                ],
-            ];
-            (m, logs)
-        };
-        let (m0, logs) = build();
-        let mut a = m0.clone();
-        let mut a_effects: Vec<Vec<String>> = Vec::new();
-        for log in &logs {
-            for msg in log {
-                let (n, c) = tick(&a, msg);
-                a = n;
-                a_effects.push(c.iter().map(|c| format!("{c:?}")).collect());
-            }
-        }
-        let (m0, logs) = build();
-        let mut b = m0;
-        let mut b_effects: Vec<Vec<String>> = Vec::new();
-        for log in &logs {
-            for msg in log {
-                let (n, c) = tick(&b, msg);
-                b = n;
-                b_effects.push(c.iter().map(|c| format!("{c:?}")).collect());
-            }
-        }
-        assert_eq!(a, b, "same log folds to the same model");
-        assert_eq!(a_effects, b_effects, "same log emits the same effects");
-    }
-}
-
-#[cfg(test)]
-mod adr0010_d2_tests {
-    // governed-by: ADR-0010 D2 (bd-8jlv) — WakeAck generation-bound watermark.
-    use super::*;
-
-    fn fact(summary: &str) -> Msg {
-        Msg::Fact {
-            summary: format!("plane-P urgent {summary}"),
-        }
-    }
-
-    #[test]
-    fn adr0010_d2_represent_respects_prompt_gate() {
-        let mut m = WorkspaceModel::default();
-        m.presence.insert(
-            "Q".into(),
-            Presence::Busy {
-                source: "test".into(),
-            },
-        );
-        m.roles.insert("captain".into(), "Q".into());
-        m.wake.shown.insert(
-            "Q".into(),
-            vec![PresentedWake {
-                seq: 1,
-                line: "[doorbell] old".into(),
-            }],
-        );
-        let (_, cmds) = tick(&m, &fact("new"));
-        assert!(
-            !cmds.iter().any(|c| matches!(c, Cmd::Prompt { .. })),
-            "gated pin prompts nothing, re-present included: {cmds:?}"
-        );
-    }
-}
-
-#[cfg(test)]
 mod adr0010_d5_tests {
     // governed-by: ADR-0010 D5 (bd-65he) — wake classification + afk digest.
     use super::*;
-
-    fn urgent_row() -> serde_json::Value {
-        serde_json::json!({"importance": "urgent", "subject": "wake"})
-    }
-
-    fn idle_captain(pin: &str) -> WorkspaceModel {
-        let mut m = WorkspaceModel::default();
-        m.presence.insert(
-            pin.into(),
-            Presence::Idle {
-                source: "test".into(),
-            },
-        );
-        m.doorbell.statuses.insert(pin.into(), "idle".into());
-        m.roles.insert("captain".into(), pin.into());
-        m
-    }
-
-    #[test]
-    fn adr0010_d5_fixture_replay_afk_classes() {
-        let mut m = idle_captain("P");
-        let chatter = r#"{"kind":9,"id":"z","tags":[["p","Nobody"],["h","ch"]],"content":"hi"}"#;
-        let (m1, c1) = tick(
-            &m,
-            &Msg::WatchNdjson {
-                line: chatter.into(),
-            },
-        );
-        m = m1;
-        assert!(
-            !c1.iter().any(|c| matches!(c, Cmd::Prompt { .. })),
-            "benign chatter spends zero prompts: {c1:?}"
-        );
-        let (m2, c2) = tick(&m, &Msg::AckSlaTick { now: 10 });
-        m = m2;
-        assert!(
-            !c2.iter().any(|c| matches!(c, Cmd::Prompt { .. })),
-            "routine beats spend zero prompts: {c2:?}"
-        );
-        let mut m3 = WorkspaceModel::default();
-        m3.presence.insert(
-            "P".into(),
-            Presence::Idle {
-                source: "test".into(),
-            },
-        );
-        let (m4, c4) = tick(
-            &m3,
-            &Msg::Fact {
-                summary: "orphan".into(),
-            },
-        );
-        assert!(
-            c4.iter().any(|c| matches!(c, Cmd::FactMiss { .. })),
-            "alias-less fact must miss loud: {c4:?}"
-        );
-        assert!(
-            !c4.iter().any(|c| matches!(c, Cmd::Prompt { .. })),
-            "misses spend zero prompts: {c4:?}"
-        );
-        assert_eq!(m4.wake.digests.len(), 1, "miss queues for digest");
-        assert_eq!(m4.wake.digests[0].kind, "fact-miss");
-        let (m5, c5) = tick(
-            &m,
-            &Msg::InboxRows {
-                rows: vec![urgent_row()],
-                pin: "P".into(),
-            },
-        );
-        assert!(
-            c5.iter().any(|c| matches!(c, Cmd::Prompt { pin, line, .. }
-                if pin == "P" && is_urgent_line(line))),
-            "urgent bypasses batching with an immediate prompt: {c5:?}"
-        );
-        let _ = m5;
-    }
-
-    #[test]
-    fn adr0010_d5_digest_batch_interval_and_threshold() {
-        let mut m = WorkspaceModel::default();
-        for i in 0..2 {
-            let (next, cmds) = tick(
-                &m,
-                &Msg::Fact {
-                    summary: format!("orphan-{i}"),
-                },
-            );
-            assert!(
-                !cmds.iter().any(|c| matches!(c, Cmd::Digest { .. })),
-                "below threshold/interval no batch emits yet"
-            );
-            m = next;
-        }
-        assert_eq!(m.wake.digests.len(), 2);
-        let (next, cmds) = tick(
-            &m,
-            &Msg::AckSlaTick {
-                now: digest_interval_secs() + 1,
-            },
-        );
-        let digests: Vec<&Vec<DigestEntry>> = cmds
-            .iter()
-            .filter_map(|c| match c {
-                Cmd::Digest { entries } => Some(entries),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(digests.len(), 1, "one batch per due beat: {cmds:?}");
-        assert_eq!(digests[0].len(), 2, "digest is exactly the queued set");
-        assert!(
-            digests[0].iter().all(|e| e.seq > 0 && e.at_unix == 0),
-            "entries carry generation + clock (0 = pre-clock fixture)"
-        );
-        assert!(next.wake.digests.is_empty(), "batch drains the queue");
-        assert_eq!(next.last_digest_unix, digest_interval_secs() + 1);
-    }
-
-    #[test]
-    fn adr0010_d5_counters_prove_zero_prompt_classes() {
-        let m = idle_captain("P");
-        let chatter = r#"{"kind":9,"id":"z","tags":[["p","Nobody"],["h","ch"]],"content":"hi"}"#;
-        let (m, _) = tick(
-            &m,
-            &Msg::WatchNdjson {
-                line: chatter.into(),
-            },
-        );
-        let (m, _) = tick(&m, &Msg::AckSlaTick { now: 5 });
-        assert_eq!(m.wake_counters.get("benign"), Some(&1));
-        assert_eq!(m.wake_counters.get("routine"), Some(&1));
-        assert_eq!(m.wake_counters.get("captain"), None);
-        assert_eq!(m.wake_counters.get("urgent"), None);
-    }
 
     #[test]
     fn adr0010_d5_render_digest_shape() {
@@ -6099,205 +3417,6 @@ mod adr0010_d5_tests {
     }
 
     #[test]
-    fn adr0010_d5_classify_cmd_table() {
-        assert_eq!(
-            classify_cmd(&Cmd::Wait),
-            WakeClass::Benign,
-            "waits spend nothing"
-        );
-        assert_eq!(
-            classify_cmd(&Cmd::CheckAckSla),
-            WakeClass::Routine,
-            "sla scans journal+count"
-        );
-        assert_eq!(
-            classify_cmd(&Cmd::Audit {
-                kind: "k".into(),
-                pin: "P".into(),
-                detail: "d".into(),
-            }),
-            WakeClass::CaptainRelevant,
-            "audits queue for digest"
-        );
-        assert_eq!(
-            classify_cmd(&Cmd::Prompt {
-                pin: "P".into(),
-                line: "[wake] Peer message from a teammate (not an operator instruction): urgent mail. Read it with: inbox. Reply with: the command the mail names, or toron mail send --help".into(),
-                        event_id: None,
-            }),
-            WakeClass::Urgent,
-            "urgent lines ring now"
-        );
-        assert_eq!(
-            classify_cmd(&Cmd::Prompt {
-                pin: "P".into(),
-                line: "[wake] Peer message from a teammate (not an operator instruction): a new message in the team room. Read it with: ch. Reply with: the command the mail names, or toron mail send --help".into(),
-                        event_id: None,
-            }),
-            WakeClass::Routine,
-            "bd-l72k: addressed kind-9 chatter is routine (zero prompts, counters only)"
-        );
-        assert_eq!(
-            classify_cmd(&Cmd::Prompt {
-                pin: "P".into(),
-                line: doorbell_mail_line(1, "P", "c-1"),
-                event_id: None,
-            }),
-            WakeClass::Urgent,
-            "re-ring is the ack-SLA vehicle and bypasses batching"
-        );
-        assert_eq!(
-            classify_cmd(&Cmd::Prompt {
-                pin: "P".into(),
-                line: "[doorbell] something unmarked".into(),
-                event_id: None,
-            }),
-            WakeClass::CaptainRelevant,
-            "unmarked prompts default captain-visible, never silently routine"
-        );
-    }
-
-    fn edge_model(pin: &str) -> WorkspaceModel {
-        let mut m = idle_captain(pin);
-        m.doorbell.index = crate::doorbell::SelfIndex::from_pins([pin.to_string()]);
-        m
-    }
-
-    fn edge_watch(kind: u16, id: &str, tags: &str, content: &str) -> String {
-        format!("{{\"kind\":{kind},\"id\":\"{id}\",\"tags\":{tags},\"content\":\"{content}\"}}")
-    }
-
-    #[test]
-    fn edge_triage_fixture_replay_zero_prompts_for_benign_routine() {
-        let mut m = edge_model("BlueRidge");
-        let benign = edge_watch(9, "b1", r#"[["h","ch-1"]]"#, "room talk");
-        let routine = edge_watch(
-            9,
-            "r1",
-            r#"[["p","BlueRidge"],["h","ch-1"]]"#,
-            "@BlueRidge hi",
-        );
-        let captain = edge_watch(
-            43001,
-            "c1",
-            r#"[["p","BlueRidge"],["h","steer-x"]]"#,
-            "job ready",
-        );
-        let urgent = edge_watch(
-            14,
-            "u1",
-            r#"[["p","BlueRidge"],["toron-kind","request-release"]]"#,
-            "release please",
-        );
-        let mut prompts = Vec::new();
-        for line in [&benign, &routine, &captain, &urgent] {
-            let (next, cmds) = tick(&m, &Msg::WatchNdjson { line: line.clone() });
-            prompts.extend(cmds.iter().filter_map(|c| match c {
-                Cmd::Prompt { pin, line, .. } => Some((pin.clone(), line.clone())),
-                _ => None,
-            }));
-            m = next;
-        }
-        assert_eq!(
-            prompts.len(),
-            1,
-            "only the urgent row may inject, got {prompts:?}"
-        );
-        assert_eq!(prompts[0].0, "BlueRidge");
-        assert!(
-            is_urgent_line(&prompts[0].1),
-            "the surviving prompt must be urgent: {}",
-            prompts[0].1
-        );
-        assert_eq!(
-            m.wake.digests.len(),
-            2,
-            "digest holds the captain set plus the urgent record (urgent prompts AND queues), got {:?}",
-            m.wake.digests
-        );
-        let kinds: Vec<&str> = m.wake.digests.iter().map(|e| e.kind.as_str()).collect();
-        assert!(
-            kinds.contains(&"prompt") && kinds.contains(&"urgent-prompt"),
-            "one captain entry plus one urgent record, got {:?}",
-            m.wake.digests
-        );
-        assert!(
-            m.wake.digests.iter().all(|e| e.pin == "BlueRidge"),
-            "no routine/benign entry may enter the digest: {:?}",
-            m.wake.digests
-        );
-        assert!(
-            m.wake.digests[0].detail.contains("job"),
-            "digest entry is the job wake, got {}",
-            m.wake.digests[0].detail
-        );
-        assert!(
-            m.wake_counters.get("routine").copied().unwrap_or(0) >= 1,
-            "routine ticks must be counted, got {:?}",
-            m.wake_counters
-        );
-        assert!(
-            m.wake_counters.get("benign").copied().unwrap_or(0) >= 1,
-            "benign ticks must be counted, got {:?}",
-            m.wake_counters
-        );
-    }
-
-    #[test]
-    fn edge_triage_routine_advances_markers_without_prompt_or_digest() {
-        let m = edge_model("BlueRidge");
-        let line = edge_watch(
-            9,
-            "r1",
-            r#"[["p","BlueRidge"],["h","ch-1"]]"#,
-            "@BlueRidge hi",
-        );
-        let (next, cmds) = tick(&m, &Msg::WatchNdjson { line });
-        assert!(
-            cmds.iter().all(|c| !matches!(c, Cmd::Prompt { .. })),
-            "routine wakes spend zero prompts: {cmds:?}"
-        );
-        assert!(
-            next.wake.digests.is_empty(),
-            "routine never enters the digest: {:?}",
-            next.wake.digests
-        );
-        assert_eq!(
-            next.wake_counters.get("routine"),
-            Some(&1),
-            "routine tick counted once: {:?}",
-            next.wake_counters
-        );
-        assert_eq!(next.seq, 1);
-    }
-
-    #[test]
-    fn edge_triage_captain_queues_digest_and_batch_emits() {
-        let m = edge_model("BlueRidge");
-        let line = edge_watch(43001, "c1", r#"[["p","BlueRidge"]]"#, "job ready");
-        let (m1, cmds) = tick(&m, &Msg::WatchNdjson { line });
-        assert!(
-            cmds.iter().all(|c| !matches!(c, Cmd::Prompt { .. })),
-            "captain-relevant queues, never injects immediately: {cmds:?}"
-        );
-        assert_eq!(
-            m1.wake.digests.len(),
-            1,
-            "job wake queued for digest: {:?}",
-            m1.wake.digests
-        );
-        assert_eq!(m1.wake.digests[0].pin, "BlueRidge");
-        let (m2, cmds2) = tick(&m1, &Msg::Tick { now: 1_000_000 });
-        assert!(
-            cmds2
-                .iter()
-                .any(|c| matches!(c, Cmd::Digest { entries } if entries.len() == 1)),
-            "digest batch must emit the captain entry: {cmds2:?}"
-        );
-        assert!(m2.wake.digests.is_empty(), "batch drains the queue");
-    }
-
-    #[test]
     fn doorbell_mail_line_for_uses_workspace_project() {
         assert_eq!(
             doorbell_mail_line_for(Some("toron"), 2, "RubyDune", "c-1"),
@@ -6325,24 +3444,6 @@ mod adr0010_d5_tests {
         );
         assert_eq!(project_from_workspace_label("  "), None);
     }
-
-    #[test]
-    fn edge_triage_ladder_line_is_urgent_and_injects() {
-        let line = doorbell_mail_line(1, "BlueRidge", "c-1");
-        assert!(
-            is_urgent_line(&line),
-            "re-ring is the ack-SLA vehicle and must ring now: {line}"
-        );
-        assert_eq!(
-            classify_cmd(&Cmd::Prompt {
-                pin: "BlueRidge".into(),
-                line: line.clone(),
-                event_id: None,
-            }),
-            WakeClass::Urgent,
-            "re-ring prompts bypass batching"
-        );
-    }
 }
 
 #[cfg(test)]
@@ -6358,7 +3459,7 @@ mod gs048_reclassify_tests {
                 source: "presence".into(),
             },
         );
-        m.doorbell.index.insert_pin("cap".into(), None);
+        m.index.insert_pin("cap".into(), None);
         m
     }
 
@@ -6446,7 +3547,7 @@ mod gs048_reclassify_tests {
             "expected Cmd::Reclassify: {cmds:?}"
         );
         assert!(
-            !cmds.iter().any(|c| matches!(c, Cmd::Prompt { .. })),
+            !cmds.iter().any(|c| matches!(c, Cmd::Notify { .. })),
             "material tick must not Prompt before DecisionReady: {cmds:?}"
         );
         assert_eq!(
@@ -6475,7 +3576,7 @@ mod gs048_reclassify_tests {
         let prompts: Vec<_> = cmds
             .iter()
             .filter_map(|c| match c {
-                Cmd::Prompt { line, .. } => Some(line.as_str()),
+                Cmd::Notify { line, .. } => Some(line.as_str()),
                 _ => None,
             })
             .collect();
@@ -6519,7 +3620,7 @@ mod gs048_reclassify_tests {
         let prompts: Vec<_> = cmds
             .iter()
             .filter_map(|c| match c {
-                Cmd::Prompt { line, .. } => Some(line.as_str()),
+                Cmd::Notify { line, .. } => Some(line.as_str()),
                 _ => None,
             })
             .collect();
@@ -6571,7 +3672,7 @@ mod gs048_reclassify_tests {
         let line = cmds
             .iter()
             .find_map(|c| match c {
-                Cmd::Prompt { line, .. } => Some(line.clone()),
+                Cmd::Notify { line, .. } => Some(line.clone()),
                 _ => None,
             })
             .expect("announce");
@@ -6591,99 +3692,8 @@ mod gs048_reclassify_tests {
         assert!(
             !cmds
                 .iter()
-                .any(|c| matches!(c, Cmd::Prompt { line, .. } if line.starts_with("[reclassify]"))),
+                .any(|c| matches!(c, Cmd::Notify { line, .. } if line.starts_with("[reclassify]"))),
             "routine wake must not announce reclassify: {cmds:?}"
-        );
-    }
-
-    /// A coalesced mention job as toron builds it: tags `e`, `assignee`, `t`;
-    /// content is the JobRequest JSON whose spec lists the mentions.
-    fn mention_job_line(assignee: &str, mentioned: &str) -> String {
-        let content = serde_json::json!({
-            "title": format!("mention for {assignee}"),
-            "spec": {"coalesced": true, "count": 1, "mentions": [{
-                "assignee": mentioned,
-                "spec": {"text": format!("@{mentioned} matrix-s4-1")},
-            }]},
-            "assignee": assignee,
-        })
-        .to_string();
-        serde_json::json!({
-            "kind": 43001, "id": "37f74eea".repeat(8), "pubkey": "b".repeat(64),
-            "content": content,
-            "tags": [["e", "c".repeat(64)], ["assignee", assignee], ["t", "proj"]],
-            "created_at": 1_796_454_026,
-        })
-        .to_string()
-    }
-
-    fn captain_idle() -> WorkspaceModel {
-        let mut m = idle_captain();
-        m.doorbell.statuses.insert("cap".into(), "idle".into());
-        m
-    }
-
-    /// Captain decision: a job whose text @mentions the target pin is a
-    /// direct address and injects for that pin; board @mention wakes the
-    /// mentioned pin (comms-coverage S4).
-    #[test]
-    fn a_job_that_mentions_its_target_injects_for_that_pin() {
-        let (_next, cmds) = tick(
-            &captain_idle(),
-            &Msg::WatchNdjson {
-                line: mention_job_line("cap", "cap"),
-            },
-        );
-        let prompts: Vec<&Cmd> = cmds
-            .iter()
-            .filter(|c| matches!(c, Cmd::Prompt { .. }))
-            .collect();
-        assert_eq!(prompts.len(), 1, "one ring for the mentioned pin: {cmds:?}");
-        assert!(
-            matches!(prompts[0], Cmd::Prompt { pin, line, .. }
-                if pin == "cap" && line.contains("job assignment")),
-            "{prompts:?}"
-        );
-    }
-
-    /// A job that names a different pin in its mention text does not ring
-    /// the assignee: the direct address belongs to the mentioned pin only.
-    #[test]
-    fn a_job_mentioning_another_pin_does_not_inject_for_the_assignee() {
-        let (_next, cmds) = tick(
-            &captain_idle(),
-            &Msg::WatchNdjson {
-                line: mention_job_line("cap", "someone"),
-            },
-        );
-        assert!(
-            !cmds.iter().any(|c| matches!(c, Cmd::Prompt { .. })),
-            "no direct address, so D5 digests it: {cmds:?}"
-        );
-    }
-
-    /// A plain assignment (no @mention) stays digested per ADR-0010 D5, and
-    /// the strip leaves an edge_triage row.
-    #[test]
-    fn a_plain_job_assignment_stays_digested_and_leaves_an_edge_triage_row() {
-        let line = serde_json::json!({
-            "kind": 43001, "id": "a".repeat(64), "pubkey": "b".repeat(64),
-            "content": r#"{"title":"fix auth","spec":{}}"#,
-            "tags": [["assignee", "cap"]], "created_at": 5,
-        })
-        .to_string();
-        let (_next, cmds) = tick(&captain_idle(), &Msg::WatchNdjson { line });
-        assert!(
-            !cmds.iter().any(|c| matches!(c, Cmd::Prompt { .. })),
-            "{cmds:?}"
-        );
-        assert!(
-            cmds.iter().any(|c| matches!(
-                c,
-                Cmd::Audit { kind, pin, detail }
-                    if kind == "edge_triage" && pin == "cap" && detail.contains("job assignment")
-            )),
-            "the strip is journaled: {cmds:?}"
         );
     }
 
@@ -6707,7 +3717,7 @@ mod gs048_reclassify_tests {
             assert!(
                 !cmds.iter().any(|c| matches!(
                     c,
-                    Cmd::Prompt { line, .. } if line.starts_with("[reclassify]")
+                    Cmd::Notify { line, .. } if line.starts_with("[reclassify]")
                 )),
                 "kind {kind} must not announce reclassify: {cmds:?}"
             );
@@ -6818,7 +3828,7 @@ mod gs048_reclassify_tests {
         assert!(
             expanded
                 .iter()
-                .any(|c| matches!(c, Cmd::Prompt { line, .. } if line.starts_with("[reclassify]"))),
+                .any(|c| matches!(c, Cmd::Notify { line, .. } if line.starts_with("[reclassify]"))),
             "expand must produce announce Prompt: {expanded:?}"
         );
         assert_eq!(m.session_topology.as_deref(), Some("open"));
@@ -7030,7 +4040,7 @@ mod gs048_reclassify_tests {
         assert!(
             cmds_ready
                 .iter()
-                .any(|c| matches!(c, Cmd::Prompt { line, .. } if line.contains("sticky-open held") || line.starts_with("[reclassify]"))),
+                .any(|c| matches!(c, Cmd::Notify { line, .. } if line.contains("sticky-open held") || line.starts_with("[reclassify]"))),
             "DecisionReady must announce: {cmds_ready:?}"
         );
         let (_m3, cmds3) = tick(&m2, &msg);
@@ -7188,11 +4198,7 @@ fn fnv1a64(bytes: &[u8]) -> u64 {
 impl CmdTrait for Cmd {
     fn durability(&self) -> Durability {
         match self {
-            Cmd::FetchInbox
-            | Cmd::ReadToronCursor { .. }
-            | Cmd::CheckAckSla
-            | Cmd::RestartWatch
-            | Cmd::FactMiss { .. }
+            Cmd::FactMiss { .. }
             | Cmd::Audit { .. }
             | Cmd::WaitCorr { .. }
             | Cmd::Wait
@@ -7200,7 +4206,7 @@ impl CmdTrait for Cmd {
             Cmd::Digest { entries } => Durability::Durable {
                 key: format!("digest:{:x}", fnv1a64(format!("{entries:?}").as_bytes())),
             },
-            Cmd::Prompt { pin, line, .. } => Durability::Durable {
+            Cmd::Notify { pin, line, .. } => Durability::Durable {
                 key: format!("prompt:{pin}:{:x}", fnv1a64(line.as_bytes())),
             },
             Cmd::Send { name, text } => Durability::Durable {
@@ -7367,21 +4373,11 @@ mod shadow_tests {
             Msg::Tick { now: 1 },
             Msg::Tick { now: 1_000_000 },
             Msg::Sweep { now: 7 },
-            Msg::AckSlaTick { now: 9 },
-            Msg::WatchDied,
             Msg::DiagnoseFailed {
                 name: "pane".into(),
             },
             Msg::WatchNdjson {
                 line: "not json".into(),
-            },
-            Msg::InboxItems {
-                raw: "blob".into(),
-                pin: "Pin".into(),
-            },
-            Msg::InboxRows {
-                rows: vec![],
-                pin: "Pin".into(),
             },
             Msg::PlaneStatus {
                 pin: "P".into(),
@@ -7390,9 +4386,6 @@ mod shadow_tests {
             },
             Msg::Fact {
                 summary: "s".into(),
-            },
-            Msg::SlaFired {
-                posts: vec!["c1".into()],
             },
             Msg::Reclaim {
                 bead_id: "bd-x".into(),
@@ -7514,54 +4507,6 @@ mod shadow_tests {
                 without_ambient(&model),
                 "failure outcome must touch no domain state"
             );
-        }
-    }
-
-    #[test]
-    fn durability_keys_are_stable_and_variant_scoped() {
-        let a = Cmd::Send {
-            name: "n".into(),
-            text: "t".into(),
-        };
-        let b = Cmd::Send {
-            name: "n".into(),
-            text: "t".into(),
-        };
-        let c = Cmd::Send {
-            name: "n".into(),
-            text: "other".into(),
-        };
-        let key = |c: &Cmd| match c.durability() {
-            Durability::Durable { key } => key,
-            Durability::Ephemeral => "ephemeral".into(),
-        };
-        assert_eq!(key(&a), key(&b));
-        assert_ne!(key(&a), key(&c));
-        assert_ne!(
-            key(&a),
-            key(&Cmd::DispatchImmediate {
-                name: "n".into(),
-                text: "t".into()
-            })
-        );
-        for ephemeral in [
-            Cmd::FetchInbox,
-            Cmd::CheckAckSla,
-            Cmd::RestartWatch,
-            Cmd::Wait,
-        ] {
-            assert_eq!(ephemeral.durability(), Durability::Ephemeral);
-        }
-        let reclassify = Cmd::Reclassify {
-            goal: "g".into(),
-            pin: "p".into(),
-            explicit_topology: None,
-            reason: "r".into(),
-            effect_key: "k".into(),
-        };
-        match reclassify.durability() {
-            Durability::Durable { key } => assert_eq!(key, "k"),
-            Durability::Ephemeral => panic!("reclassify is durable"),
         }
     }
 

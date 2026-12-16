@@ -17,9 +17,6 @@ use tokio::sync::mpsc;
 
 /// Canonical sweep beat both hosts run (1s `Sweep` Msg, never inside the fold).
 pub const SWEEP_SECS: u64 = 1;
-/// Canonical ack-SLA beat both hosts run (60s `AckSlaTick` Msg).
-pub const ACK_SLA_SECS: u64 = 60;
-
 /// The one loop shape both hosts run. Built only via
 /// [`RunnerConfig::standard`] so the two entry points cannot diverge.
 #[derive(Clone)]
@@ -28,8 +25,6 @@ pub struct RunnerConfig {
     pub workspace: String,
     /// Seconds between `Sweep` Msgs.
     pub sweep_secs: u64,
-    /// Seconds between `AckSlaTick` Msgs.
-    pub ack_sla_secs: u64,
     /// Daemon liveness probe; embedded passes none (it retires itself).
     pub liveness: Option<Arc<BrainLiveness>>,
     /// Unix-seconds clock read once per ticker fire, passed in the Msg.
@@ -42,7 +37,6 @@ impl RunnerConfig {
         Self {
             workspace: workspace.into(),
             sweep_secs: SWEEP_SECS,
-            ack_sla_secs: ACK_SLA_SECS,
             liveness: None,
             now: Arc::new(crate::lease::unix_now),
         }
@@ -64,7 +58,7 @@ impl RunnerConfig {
 /// Capacity of the status lane (bd-0uzrq.17). A status is edge-triggered, so
 /// eight is already generous: if the brain is eight statuses behind, the poll
 /// producer should park rather than pile up stale values.
-pub const STATUS_LANE_CAP: usize = 8;
+pub(crate) const STATUS_LANE_CAP: usize = 8;
 
 /// Phase 1 of the hosted loop: the bounded channel ([`crate::BRAIN_CAP`],
 /// slow producers park — backpressure is the queue, never a drop), the
@@ -86,7 +80,6 @@ pub struct HostRunner {
     status_rx: Option<mpsc::Receiver<BrainMsg>>,
     died_bell: Arc<DiedBell>,
     _sweep: SensorHandle,
-    _sla: SensorHandle,
     _beads: Option<SensorHandle>,
 }
 
@@ -105,18 +98,11 @@ impl HostRunner {
         config: RunnerConfig,
     ) -> Self {
         let sweep_now = config.now.clone();
-        let sla_now = config.now.clone();
         let sweep = crate::interval_ticker(
             "sweep",
             tx.clone(),
             Duration::from_secs(config.sweep_secs),
             move || BrainMsg::Sweep { now: sweep_now() },
-        );
-        let sla = crate::interval_ticker(
-            "ack-sla",
-            tx.clone(),
-            Duration::from_secs(config.ack_sla_secs),
-            move || BrainMsg::AckSlaTick { now: sla_now() },
         );
         let (status_tx, status_rx) = mpsc::channel(STATUS_LANE_CAP);
         Self {
@@ -127,7 +113,6 @@ impl HostRunner {
             status_rx: Some(status_rx),
             died_bell: DiedBell::new(),
             _sweep: sweep,
-            _sla: sla,
             _beads: None,
         }
     }
@@ -199,7 +184,7 @@ impl HostRunner {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Effect, MockHost, NoTextSink};
+    use crate::{MockHost, NoTextSink};
 
     /// Both entry points construct through `standard`: the shape is pinned
     /// here, so a drift in either call site fails this test, not production.
@@ -210,9 +195,7 @@ mod tests {
         assert_eq!(daemon.workspace, embedded.workspace);
         assert_eq!(daemon.sweep_secs, SWEEP_SECS);
         assert_eq!(embedded.sweep_secs, SWEEP_SECS);
-        assert_eq!(daemon.ack_sla_secs, ACK_SLA_SECS);
-        assert_eq!(embedded.ack_sla_secs, ACK_SLA_SECS);
-        assert_eq!((SWEEP_SECS, ACK_SLA_SECS), (1, 60));
+        assert_eq!(SWEEP_SECS, 1);
         assert!(daemon.liveness.is_some());
         assert!(embedded.liveness.is_none());
     }
@@ -227,7 +210,7 @@ mod tests {
             .expect("ticker fires")
             .expect("message");
         match msg {
-            BrainMsg::Sweep { now } | BrainMsg::AckSlaTick { now } => {
+            BrainMsg::Sweep { now } => {
                 assert_eq!(now, 1_700_000_000, "ticker time comes from the clock seam")
             }
             other => panic!("expected a timed ticker message, got {other:?}"),
@@ -237,11 +220,9 @@ mod tests {
     /// One tick per message: every Msg sent before the token fires is
     /// dispatched exactly once, then the Shutdown the runner queued on the
     /// token ends the loop (cancellation, no hang). The observable is the
-    /// journal: `on_ack_sla` journals every tick unconditionally, while
-    /// idle sweeps write no row. Three sent ticks plus the ack-sla ticker's
-    /// own immediate first beat (tokio intervals fire once at startup by
-    /// design) mean exactly four `AckSlaTick` rows: a lost message shows 3,
-    /// a double dispatch shows 5+.
+    /// journal: every `Degraded` writes one row, while idle sweeps write
+    /// none. Three sent faults mean exactly three `Degraded` rows: a lost
+    /// message shows 2, a double dispatch shows 4+.
     #[tokio::test]
     async fn runner_dispatches_each_message_once_then_exits_on_token() {
         let dir =
@@ -249,17 +230,15 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let runner = HostRunner::start(RunnerConfig::standard("runner-test"));
         let tx = runner.sender();
-        let mut host = MockHost::new(1);
-        for i in 0..3 {
-            host.script.push_back(vec![Effect::Prompt {
-                event_id: None,
-                pin: "p".into(),
-                line: format!("line-{i}"),
-            }]);
-        }
+        let host = MockHost::new(1);
         let sinks = SinkManager::new(tx.clone());
-        for now in [7u64, 8, 9] {
-            tx.send(BrainMsg::AckSlaTick { now }).await.unwrap();
+        for i in 0..3 {
+            tx.send(BrainMsg::Degraded {
+                source: "test".into(),
+                reason: format!("fault-{i}"),
+            })
+            .await
+            .unwrap();
         }
         let (fire, wait) = tokio::sync::oneshot::channel::<()>();
         tokio::spawn(async move {
@@ -281,12 +260,9 @@ mod tests {
         let ticks = raw
             .lines()
             .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
-            .filter(|v| v["msg"]["rt_kind"] == "AckSlaTick")
+            .filter(|v| v["msg"]["rt_kind"] == "Degraded")
             .count();
-        assert_eq!(
-            ticks, 4,
-            "3 sent ticks + 1 ticker immediate beat, journal:\n{raw}"
-        );
+        assert_eq!(ticks, 3, "3 sent faults, journal:\n{raw}");
     }
 
     /// Cancellation with nothing queued: an already-fired token still ends

@@ -8,7 +8,7 @@ use std::process::Command;
 use std::time::Duration;
 
 use crate::cmd::doorbell::doorbell_now_unix;
-use crate::cmd::mail::{mail_or_die, newest_urgent, wake_identity_pin, wake_urgent};
+use crate::cmd::mail::{mail_or_die, wake_identity_pin};
 use crate::cmd::send::mint_task_id;
 use crate::cmd::spawn::cmd_spawn;
 use crate::config::Config;
@@ -1985,114 +1985,6 @@ steps:
 "#,
         );
         headless_spawn_gate(&wf).expect("no spawn -> pass");
-    }
-}
-
-/// --- internal batch 2: inbox guards, loop-mail leaves (bd-wave5-main-eviction-d5hht) ---
-/// internal leaf: scan orchestrator inbox for `[xproj]` swarm requests.
-/// Soft-fail: missing mail → empty list. Output: `{ "items": [ XprojInboxItem ] }`.
-/// internal leaf: mail digest for ONE agent (loop-side wake signal).
-///
-/// The durable loop calls this per idle agent before dispatch; the digest is
-/// prepended to the next prompt so the agent wakes already knowing what peers
-/// asked it — without carrying a standing peer-poll template in its context
-/// (token-efficient: no per-agent self-poll loop; the orchestrator polls).
-///
-/// S8.1: the digest RESOLVES the wake identity (spawn-registry /
-/// agent-names pin, else the canonical name) and registers it idempotently
-/// BEFORE the fetch — the wake prompt's "fetch as X" then names an identity
-/// that exists. `mail_identity` rides alongside `agent` (the hc-name map
-/// key the loop uses).
-///
-/// S8.2: `urgent` counts only wake-filtered rows (read or already-executed
-/// assigns are excluded; duplicate assigns collapse).
-///
-/// Output: `{ "agent": <terminal name>, "mail_identity": <registered identity>,
-/// "recent": N, "urgent": N, "last_from": "...", "last_subject": "...",
-/// "thread_id": "..." }`.
-/// Soft-fail: mail down / unknown agent → zeroed digest, never an error.
-pub(crate) fn cmd_internal_mail_digest(cfg: &Config, project: &str, agent: &str) -> Result<()> {
-    let key_name = agent.trim().to_string();
-    let identity = {
-        let reg = state::load_spawn_registry(project);
-        wake_identity_pin(&reg, &key_name)
-    };
-    let zero = json!({
-        "agent": key_name, "mail_identity": identity, "unread": 0, "urgent": 0,
-        "last_from": null, "last_subject": null, "thread_id": null,
-    });
-    let mail = if let Ok(m) = backend::mail_backend(cfg) {
-        m
-    } else {
-        print_json(&zero);
-        return Ok(());
-    };
-    let key = project_dir_str(cfg, project)?;
-    if backend::run_mail(mail.ensure_project(&key)).is_err() {
-        print_json(&zero);
-        return Ok(());
-    }
-    let auto_profile = backend::AgentProfile {
-        name: identity.clone(),
-        program: Some("opencode".into()),
-        model: Some("opencode".into()),
-        persona: None,
-        task_description: Some("flywheel mail CLI actor".into()),
-    };
-    if let Err(e) = backend::run_mail(mail.register_agent(&key, &auto_profile)) {
-        eprintln!("flywheel: mail digest auto-register of {identity} failed (zeroing digest): {e}");
-    }
-    let v = if let Ok(v) = backend::run_mail(mail.inbox(&backend::InboxQuery {
-        project: key,
-        agent: identity.clone(),
-        unread_only: false,
-        urgent_only: false,
-        include_bodies: true,
-        limit: Some(10),
-        since_ts: None,
-        thread_id: None,
-    })) {
-        v
-    } else {
-        print_json(&zero);
-        return Ok(());
-    };
-    let v_json = serde_json::to_value(&v).unwrap_or_default();
-    let arr = v_json.as_array().cloned().unwrap_or_default();
-    let recent = arr.len();
-    let urgent_rows = wake_urgent(&arr);
-    let urgent = urgent_rows.len();
-    let last = arr.first();
-    let chosen = newest_urgent(&urgent_rows, last);
-    let last_from = last.and_then(|m| {
-        m.get("sender")
-            .or_else(|| m.get("from"))
-            .and_then(|f| f.as_str())
-    });
-    print_json(&json!({
-        "agent": key_name,
-        "mail_identity": identity,
-        "recent": recent,
-        "urgent": urgent,
-        "plane_s": plane_s_open_jobs_for(project, &identity),
-        "last_id": chosen.and_then(|m| {
-            m.get("id").or_else(|| m.get("message_id")).and_then(|i| i.as_str())
-        }),
-        "last_from": last_from,
-        "last_subject": chosen.and_then(|m| m.get("subject").and_then(|s| s.as_str())),
-        "thread_id": chosen.and_then(|m| m.get("thread_id").and_then(|t| t.as_str())),
-    }));
-    Ok(())
-}
-
-/// bd-pin-public-plane-s-easy.5: count OPEN kind-43001 jobs assigned to an
-/// agent (plane-S wake). Calls the existing `toron job list --state open
-/// --assignee <pin>` CLI; zero on any failure (best-effort — the loop
-/// retries next poll).
-fn plane_s_open_jobs_for(project: &str, identity: &str) -> usize {
-    match crate::mail::Mail::from_config(None) {
-        Ok(Some(m)) => m.open_jobs_for(project, identity).unwrap_or(0),
-        _ => 0,
     }
 }
 

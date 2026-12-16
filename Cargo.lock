@@ -874,25 +874,12 @@ version = "0.3.2"
 dependencies = [
  "bbtree",
  "chrono",
- "dirs",
  "doorbell-core",
- "hex",
  "libc",
  "serde",
  "serde_json",
- "sha1",
  "thiserror 1.0.69",
  "tokio",
-]
-
-[[package]]
-name = "doorbell-tear"
-version = "0.1.0"
-dependencies = [
- "doorbell-core",
- "serde",
- "serde_json",
- "tear-host",
 ]
 
 [[package]]
@@ -3288,26 +3275,6 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.119",
-]
-
-[[package]]
-name = "tear-host"
-version = "0.1.0"
-source = "git+https://github.com/anomalyco/tear?rev=e8c9fd336f85c892714818a180f191b2e4f6d444#e8c9fd336f85c892714818a180f191b2e4f6d444"
-dependencies = [
- "libc",
- "serde",
- "serde_json",
- "tear-protocol",
-]
-
-[[package]]
-name = "tear-protocol"
-version = "0.1.0"
-source = "git+https://github.com/anomalyco/tear?rev=e8c9fd336f85c892714818a180f191b2e4f6d444#e8c9fd336f85c892714818a180f191b2e4f6d444"
-dependencies = [
- "serde",
- "serde_json",
 ]
 
 [[package]]

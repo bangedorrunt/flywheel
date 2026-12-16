@@ -26,7 +26,7 @@ pub struct OwnerLease {
     pub process_start_unix: u64,
 }
 
-pub fn owner_file(state_dir: &Path, workspace: &str) -> PathBuf {
+pub(crate) fn owner_file(state_dir: &Path, workspace: &str) -> PathBuf {
     state_dir
         .join("doorbell")
         .join(format!("owner-{workspace}.json"))
@@ -184,7 +184,7 @@ fn read_lease_at(path: &Path) -> Option<OwnerLease> {
 /// remains a read fallback for the migration window. Reading only the unified
 /// shape made a live legacy lease invisible to the hourly audit prune, which
 /// then removed the audit log of a live, unhosted workspace.
-pub fn live_leases(state_dir: &Path, now_unix: u64) -> Vec<(String, OwnerLease)> {
+pub(crate) fn live_leases(state_dir: &Path, now_unix: u64) -> Vec<(String, OwnerLease)> {
     let mut found = std::collections::BTreeMap::new();
     let Ok(entries) = std::fs::read_dir(state_dir.join("doorbell")) else {
         return Vec::new();
@@ -219,7 +219,7 @@ fn read_owner_lease_at(path: &Path) -> Option<OwnerLease> {
 
 /// Injected observations for the pure staleness predicate: no clock, no
 /// spawn, no ambient reads inside the fold.
-pub struct LeaseInputs<'a> {
+pub(crate) struct LeaseInputs<'a> {
     pub current_boot: &'a str,
     pub pid_alive: bool,
     pub pid_start: Option<u64>,
@@ -227,7 +227,7 @@ pub struct LeaseInputs<'a> {
 
 /// Pure staleness: different boot or mismatched start is stale now; a live
 /// pid on the same boot still needs a fresh heartbeat.
-pub fn lease_stale_pure(lease: &OwnerLease, now_unix: u64, inputs: &LeaseInputs) -> bool {
+pub(crate) fn lease_stale_pure(lease: &OwnerLease, now_unix: u64, inputs: &LeaseInputs) -> bool {
     if lease.boot_id != inputs.current_boot {
         return true;
     }

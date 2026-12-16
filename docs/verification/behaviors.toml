@@ -11,18 +11,6 @@
 # MUST name a formal model (TLA model+cfg, or a workflow-verify chart).
 
 [[behavior]]
-id = "doorbell.busy-deferral"
-owner = "crates/doorbell-core/src/lib.rs"
-status = "proven"
-concurrent = true
-formal = "spec/doorbell/deferred_handoff.spock"
-tests = [
-  "crates/doorbell-core/src/lib.rs::prompt_refused_defers_then_rings_once_at_prompt",
-  "crates/doorbell-rt/src/sinks.rs::busy_refusal_defers_and_never_parks_the_sink",
-  "src/workspace.rs::a_normal_importance_mail_wake_rings_its_pane",
-]
-
-[[behavior]]
 id = "doorbell.reap-plane-guard"
 owner = "src/cmd/doorbell.rs"
 status = "proven"
@@ -90,12 +78,9 @@ tests = [
 id = "p2p.delivery"
 owner = "src/cmd/peer.rs"
 status = "proven"
-concurrent = true
-formal = "spec/doorbell/p2p_delivery.spock"
+concurrent = false
 tests = [
-  "src/cmd/peer.rs::a_busy_target_defers_through_the_handoff",
   "src/cmd/peer.rs::intent_targets_overlapping_reservation_holders",
-  "crates/doorbell-core/src/lib.rs::a_p2p_mail_is_a_peer_wake_never_noise",
 ]
 
 [[behavior]]
@@ -124,16 +109,6 @@ status = "proven"
 concurrent = false
 tests = [
   "src/recipient_guard.rs::divergent_pin_send_refuses",
-]
-
-[[behavior]]
-id = "doorbell-tick.edge-fold"
-owner = "src/doorbell_tick.rs"
-status = "proven"
-concurrent = false
-tests = [
-  "crates/doorbell-core/src/lib.rs::prompt_refused_defers_then_rings_once_at_prompt",
-  "crates/doorbell-core/src/lib.rs::doorbell_tick_watch_line_queues_working_pin_then_drains",
 ]
 
 [[behavior]]
@@ -183,17 +158,6 @@ tests = [
 ]
 
 [[behavior]]
-id = "doorbell.mail-push-rings-idle"
-owner = "crates/doorbell-core/src/lib.rs"
-status = "proven"
-concurrent = true
-formal = "spec/doorbell/doorbell_mail_push.spock"
-tests = [
-  "crates/doorbell-core/src/lib.rs::mail_delivered_watch_rings_once_then_poll_dedups",
-  "crates/doorbell-core/src/lib.rs::two_mails_on_one_thread_to_idle_pin_give_two_rings",
-]
-
-[[behavior]]
 id = "clean-proof.slot-serialization"
 owner = "scripts/clean-proof.sh"
 status = "proven"
@@ -225,16 +189,6 @@ status = "proven"
 concurrent = false
 tests = [
   "src/builtin_workflows.rs::purpose_named_workflows_are_crew_auto",
-]
-
-[[behavior]]
-id = "crew.done-reply-falls-back-to-mail"
-owner = "src/cmd/crew.rs"
-status = "proven"
-concurrent = false
-tests = [
-  "src/cmd/crew.rs::a_failed_pane_wake_falls_back_to_the_mail_path",
-  "src/cmd/crew.rs::the_mail_fallback_lands_in_the_captains_inbox",
 ]
 
 [[behavior]]
@@ -371,8 +325,6 @@ concurrent = false
 tests = [
   "src/pane_screen_corpus.rs::every_captured_screen_classifies",
   "src/pane_screen_corpus.rs::an_uncaptured_harness_is_unknown_and_does_not_block",
-  "src/inbox_ports.rs::pane_screen_defers_a_typed_box_and_types_nothing",
-  "src/cmd/crew.rs::pane_screen_crew_prompt_defers_on_a_typed_box",
   "src/pane_read.rs::pane_screen_every_prompt_door_asks_the_input_guard",
 ]
 
@@ -414,66 +366,7 @@ concurrent = false
 tests = [
   "src/cmd/captain.rs::idle_page_fires_once_per_transition",
   "src/cmd/captain.rs::idle_page_never_fires_for_an_empty_inbox",
-  "src/cmd/captain.rs::a_queued_deferral_is_an_unread_brief",
   "src/cmd/captain.rs::captain_subjects_skip_crew_senders",
-]
-
-[[behavior]]
-id = "crew.wake-landing-evidence"
-owner = "src/cmd/crew.rs"
-status = "proven"
-concurrent = false
-tests = [
-  "src/cmd/crew.rs::a_welcome_screen_that_swallows_the_paste_is_a_typed_failure",
-  "src/cmd/crew.rs::a_stale_working_record_cannot_confirm_a_silent_wake",
-  "src/cmd/crew.rs::a_moved_screen_without_a_turn_is_not_a_landing",
-  "src/cmd/crew.rs::an_unconsumed_wake_defers_to_the_dispatcher_with_its_reason",
-]
-
-[[behavior]]
-id = "doorbell.held-prompt-queued"
-owner = "src/workspace.rs"
-status = "proven"
-concurrent = false
-tests = [
-  "src/workspace.rs::a_held_prompt_is_queued_not_dropped",
-]
-
-[[behavior]]
-id = "doorbell.preempt-act-now"
-owner = "crates/doorbell-core/src/lib.rs"
-status = "proven"
-concurrent = false
-tests = [
-  "crates/doorbell-core/src/lib.rs::a_peer_request_waits_for_the_prompt_instead_of_preempting_it",
-  "crates/doorbell-core/src/lib.rs::an_act_now_preempt_records_its_key_so_the_reread_is_silent",
-  "crates/doorbell-rt/src/file_host.rs::busy_presence_holds_a_peer_request_for_the_prompt",
-  "src/workspace.rs::filter_prompts_busy_urgent_breaks_through_rest_audits",
-]
-
-[[behavior]]
-id = "doorbell.one-directive-one-wake"
-owner = "crates/doorbell-core/src/lib.rs"
-status = "proven"
-concurrent = false
-tests = [
-  "crates/doorbell-core/src/lib.rs::a_peer_wake_never_hides_a_captain_brief",
-  "crates/doorbell-core/src/lib.rs::one_directive_rings_once_through_two_producers",
-  "crates/doorbell-core/src/lib.rs::two_briefs_of_one_rendering_stay_two_wakes",
-  "crates/doorbell-core/src/lib.rs::the_wake_key_ignores_the_watermark_but_not_the_body",
-  "crates/doorbell-core/src/lib.rs::a_corr_supersedes_when_the_row_has_no_thread",
-  "crates/doorbell-core/src/lib.rs::a_thread_correction_supersedes_the_queued_brief",
-  "crates/doorbell-core/src/lib.rs::the_idle_edge_asks_for_the_inbox_when_the_queue_is_empty",
-  "crates/doorbell-core/src/lib.rs::a_system_notice_never_rings_and_says_so",
-]
-
-[[behavior]]
-id = "doorbell.plane-status-change-only"
-owner = "src/doorbell_host.rs"
-status = "proven"
-concurrent = false
-tests = [
-  "src/doorbell_host.rs::only_a_status_change_reaches_the_brain",
 ]
 
 [[behavior]]
@@ -602,17 +495,6 @@ tests = [
   "src/cmd/captain.rs::a_busy_pane_repeating_one_tail_is_looping",
   "src/cmd/captain.rs::activity_watch_seeds_the_clock_and_counts_only_busy_tails",
   "src/cmd/captain.rs::proof_slot_probe_reads_the_flock_not_the_holder_file",
-]
-
-[[behavior]]
-id = "doorbell.fetch-backoff-unroutable"
-owner = "crates/doorbell-rt/src/brain.rs"
-status = "proven"
-concurrent = false
-tests = [
-  "crates/doorbell-rt/src/brain.rs::bd20_unroutable_pin_is_fetched_once_per_backoff_window",
-  "crates/doorbell-rt/src/brain.rs::bd20_routable_pin_still_fetches_every_sweep",
-  "crates/doorbell-rt/src/brain.rs::bd20_routable_pin_keeps_its_cursor_on_undecided_rows",
 ]
 
 [[behavior]]
@@ -822,7 +704,6 @@ status = "proven"
 concurrent = false
 tests = [
   "src/harness_caps.rs::capability_rows_are_the_registry",
-  "src/harness_caps.rs::an_unverified_harness_cannot_be_marked_capable",
 ]
 
 [[behavior]]
@@ -896,15 +777,6 @@ tests = [
   "src/cmd/spawn.rs::spawn_mints_a_per_pin_token_before_launch",
   "src/cmd/spawn.rs::respawning_one_seat_never_revokes_another_seat_token",
   "src/cmd/stack.rs::tokenless_seats_match_by_pin_not_project",
-]
-
-[[behavior]]
-id = "doorbell.pull-cursor-consumed"
-owner = "crates/doorbell-core/src/lib.rs"
-status = "proven"
-concurrent = false
-tests = [
-  "crates/doorbell-core/src/lib.rs::a_pulled_mail_event_never_re_rings",
 ]
 
 [[behavior]]

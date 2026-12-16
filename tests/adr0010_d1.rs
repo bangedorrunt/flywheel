@@ -1,13 +1,9 @@
 // governed-by: ADR-0010 D1 (bd-w98c) — Wave A.1 gate.
-//! Doorbell payload is toron mail; re-ring ladder plus fire-and-forget skip.
-//!
-//! Test names: adr0010_d1_* — filtered by `mbx +nightly-aarch64-apple-darwin test adr0010_d1`.
-//! Behavior tests for the pure ladder core live in src/workspace.rs
-//! #[cfg(test)] mod (same filter); this file pins the source contract.
+//! Doorbell payload is toron mail. Re-rings are toron serve's (ADR-0049);
+//! this file pins the line, the knobs and the handler duty.
 
 const WORKSPACE: &str = include_str!("../src/workspace.rs");
 const TPL: &str = include_str!("../integrations/peer-aware.md.tpl");
-const DOORBELL: &str = include_str!("../src/doorbell.rs");
 
 /// main.rs plus the cmd/* bodies it was split into (the eviction moved
 /// cmd_send there; a source contract that used to grep main.rs must follow).
@@ -69,37 +65,6 @@ fn adr0010_d1_doorbell_line_ctor_present() {
     );
 }
 
-/// D1 fire-and-forget bind: `--fire-and-forget <delivery-id>` caller-supplied
-/// id; re-enqueue idempotent; acked corrs skip the ladder.
-#[test]
-fn adr0010_d1_fire_and_forget_id_bound_to_ladder() {
-    let main = main_plus_cmd();
-    assert!(
-        main.contains("delivery-id") || main.contains("delivery_id"),
-        "D1 (bd-w98c): --fire-and-forget must accept a caller-supplied <delivery-id>"
-    );
-    assert!(
-        WORKSPACE.contains("fire_and_forget") || WORKSPACE.contains("fire-and-forget"),
-        "D1 (bd-w98c): the ladder must skip fire-and-forget deliveries (never climbs)"
-    );
-}
-
-/// D1 grace-window ladder is the escalation path: AckSlaTick advances
-/// ladder entries (ring per window, Dead→respawn, Unknown→digest).
-#[test]
-fn adr0010_d1_flat_digest_replaced_by_ladder() {
-    assert!(
-        WORKSPACE.contains("ReringDecision::RecoverDead")
-            && WORKSPACE.contains("ReringDecision::DigestUnknown"),
-        "D1 (bd-w98c): workspace tick must escalate exhausted ladder entries (Dead→respawn, Unknown→digest)"
-    );
-    assert!(
-        WORKSPACE.contains("Msg::AckSlaTick") && WORKSPACE.contains("next.wake.ladder_step"),
-        "D1 (bd-w98c): the AckSlaTick beat must advance ladder entries in workspace::tick"
-    );
-    let _ = DOORBELL;
-}
-
 /// D1 handler duty: read with `toron next`, accept with `toron ack`; the
 /// task-id and BEAD line rules ride the prime.
 #[test]
@@ -115,14 +80,5 @@ fn adr0010_d1_template_ack_duty_present() {
     assert!(
         TPL.contains("The TASK-ID is routing only") && TPL.contains("BEAD line"),
         "D1 (bd-w98c): template must preserve the TASK-ID and BEAD line rules"
-    );
-}
-
-/// D1 raw rule: `--raw` without id rings once and does not escalate.
-#[test]
-fn adr0010_d1_raw_rings_once_no_escalate() {
-    assert!(
-        WORKSPACE.contains("raw") && WORKSPACE.contains("ReringDecision"),
-        "D1 (bd-w98c): ladder must model raw-without-id as ring-once, never escalate"
     );
 }

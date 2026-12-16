@@ -802,15 +802,6 @@ impl Mail {
         Ok(v["rows"].as_array().cloned().unwrap_or_default())
     }
 
-    /// Count OPEN kind-43001 jobs assigned to `assignee` (the fold
-    /// `toron job list --state open --assignee` reads).
-    pub fn open_jobs_for(&self, project_key: &str, assignee: &str) -> Result<usize> {
-        let v = crate::toron_http::admin(&json!({
-            "verb": "open_jobs", "project": project_key, "assignee": assignee,
-        }))?;
-        Ok(v["count"].as_u64().unwrap_or(0) as usize)
-    }
-
     /// `register_agent` (upsert on the agent's key).
     pub fn register_agent(
         &self,
@@ -3751,39 +3742,6 @@ mod mail_door_tests {
             "unregistered pin refuses the bind"
         );
         assert!(mail.clear_role_alias("rolepin-proj", "tester").is_ok());
-        unsafe { std::env::remove_var("TORON_DATA_DIR") };
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn open_jobs_for_counts_assigned_open_requests() {
-        use toron_core::nostr::{Keys, Timestamp};
-        use toron_workflow::jobs::{JobRequest, build_job_request};
-        let _g = crate::config::lock_env();
-        let root = temp_root("jobs");
-        let mail = temp_mail();
-        let assignee = format!("JobCountProbe-{}", std::process::id());
-        let keys = Keys::generate();
-        let payload = JobRequest {
-            title: "count me".into(),
-            spec: serde_json::json!({}),
-            assignee: Some(assignee.clone()),
-        };
-        let parent = toron_core::nostr::EventId::from_byte_array([0u8; 32]);
-        let ev =
-            build_job_request(&keys, parent, &payload, Timestamp::now()).expect("build request");
-        block_on(mailbox().bus().publish(ev)).expect("publish");
-        assert_eq!(
-            mail.open_jobs_for("jobs-proj", &assignee).expect("count"),
-            1,
-            "one open request for the assignee"
-        );
-        assert_eq!(
-            mail.open_jobs_for("jobs-proj", "NobodyElse")
-                .expect("count"),
-            0,
-            "nobody else has open jobs"
-        );
         unsafe { std::env::remove_var("TORON_DATA_DIR") };
         let _ = std::fs::remove_dir_all(&root);
     }

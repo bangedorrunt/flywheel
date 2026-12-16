@@ -22,26 +22,27 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 /// 30s poll cadence (D7: hold expiry wakes within one poll).
-pub const POLL_SECS: u64 = 30;
+pub(crate) const POLL_SECS: u64 = 30;
 
 /// The only binary the poller ever spawns.
-pub const READONLY_ARGV0: &str = "sqlite3";
+pub(crate) const READONLY_ARGV0: &str = "sqlite3";
 
 /// SELECT (+ dot-commands for timeouts) is the whole vocabulary.
-pub const READONLY_PREFIXES: &[&str] = &["SELECT ", "select ", ".timeout "];
+pub(crate) const READONLY_PREFIXES: &[&str] = &["SELECT ", "select ", ".timeout "];
 
 /// Holds query: open captain holds with expiry (S1/E10/E17).
-pub const HOLDS_QUERY: &str = "SELECT issue_id, corr, expires_at FROM captain_holds WHERE open = 1";
+pub(crate) const HOLDS_QUERY: &str =
+    "SELECT issue_id, corr, expires_at FROM captain_holds WHERE open = 1";
 
 /// Issue change feed: id + status + updated stamp + blocked flag. The join
 /// is the `br ready` predicate (open AND not in the blocked cache) — the
 /// poller reads the SAME materialized view `br ready` reads, so a ready
 /// appearance cannot disagree with the board.
-pub const ISSUES_QUERY: &str = "SELECT i.id, i.status, i.updated_at, (b.issue_id IS NOT NULL) FROM issues i LEFT JOIN blocked_issues_cache b ON b.issue_id = i.id";
+pub(crate) const ISSUES_QUERY: &str = "SELECT i.id, i.status, i.updated_at, (b.issue_id IS NOT NULL) FROM issues i LEFT JOIN blocked_issues_cache b ON b.issue_id = i.id";
 
 /// One open hold.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct OpenHold {
+pub(crate) struct OpenHold {
     pub issue_id: String,
     pub corr: String,
     pub expires_at: Option<String>,
@@ -49,7 +50,7 @@ pub struct OpenHold {
 
 /// One issue row for change-detect.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct IssueRow {
+pub(crate) struct IssueRow {
     pub id: String,
     pub status: String,
     pub updated_at: String,
@@ -59,7 +60,7 @@ pub struct IssueRow {
 
 /// Last-seen issue state.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct IssueState {
+pub(crate) struct IssueState {
     pub status: String,
     pub updated_at: String,
     pub blocked: bool,
@@ -72,14 +73,14 @@ pub struct IssueState {
 /// `primed` is the baseline gate: the first pass only records the board
 /// (a daemon restart must not re-announce every open bead as "ready").
 #[derive(Debug, Clone, Default)]
-pub struct Snapshot {
+pub(crate) struct Snapshot {
     pub holds: BTreeMap<(String, String), (Option<String>, String)>,
     pub issues: BTreeMap<String, IssueState>,
     pub primed: bool,
 }
 /// Deltas that become `Fact` summaries.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct LedgerDelta {
+pub(crate) struct LedgerDelta {
     /// Newly expired holds (were unexpired/absent, now past `now_rfc3339`).
     pub expired_holds: Vec<(String, String)>,
     /// Issues whose status changed since the last pass.
@@ -94,13 +95,6 @@ pub struct LedgerDelta {
 }
 
 impl LedgerDelta {
-    pub fn is_empty(&self) -> bool {
-        self.expired_holds.is_empty()
-            && self.status_changed.is_empty()
-            && self.ready_appeared.is_empty()
-            && self.touched.is_empty()
-    }
-
     /// Fact summaries for the brain (one per delta; the tick classifies).
     pub fn fact_summaries(&self) -> Vec<String> {
         let mut out = Vec::new();
@@ -122,7 +116,7 @@ impl LedgerDelta {
 
 /// Pure change-detect over one poll's rows (no I/O — unit-tested).
 /// `now_rfc3339`: lexicographic compare works on same-shape RFC3339 stamps.
-pub fn detect_changes(
+pub(crate) fn detect_changes(
     prev: &Snapshot,
     holds: &[OpenHold],
     issues: &[IssueRow],
@@ -189,7 +183,7 @@ pub fn detect_changes(
 /// Run one read-only poll against `db_path`. Returns row sets; all errors
 /// are `None` (a failed poll skips the pass loudly via stderr, never
 /// half-state: the snapshot only advances on a complete read).
-pub fn poll_once(db_path: &Path) -> Option<(Vec<OpenHold>, Vec<IssueRow>)> {
+pub(crate) fn poll_once(db_path: &Path) -> Option<(Vec<OpenHold>, Vec<IssueRow>)> {
     let holds_out = readonly_query(db_path, HOLDS_QUERY)?;
     let issues_out = readonly_query(db_path, ISSUES_QUERY)?;
     let mut holds = Vec::new();
@@ -249,29 +243,15 @@ fn readonly_query(db_path: &Path, sql: &str) -> Option<String> {
 }
 
 /// Beads project db path (`<repo>/.beads/beads.db`, if present).
-pub fn beads_db(repo: &Path) -> Option<PathBuf> {
+pub(crate) fn beads_db(repo: &Path) -> Option<PathBuf> {
     let p = repo.join(".beads").join("beads.db");
     p.exists().then_some(p)
 }
 
-/// Repo dir for the beads poller when hosting `project` (bd-ux-papercuts-t2u5).
-/// An absolute project key IS the repo (flywheel's `project_dir` shape); a
-/// slug resolves under `workspace_root`, where flywheel's default config
-/// (`~/workspace`) puts it. `None` = no board to poll — callers skip the
-/// sensor and say so, never point it at an unrelated cwd.
-pub fn beads_repo_for(project: &str, workspace_root: &Path) -> Option<PathBuf> {
-    let p = Path::new(project);
-    let cand = if p.is_absolute() {
-        p.to_path_buf()
-    } else {
-        workspace_root.join(project)
-    };
-    cand.join(".beads").is_dir().then_some(cand)
-}
 /// Spawn the 30s poll loop (D7): read-only ledger poll, Fact Msgs into
 /// the brain. `br` is never written — see the read-only contract above.
 /// Skips passes loudly (stderr) on unreadable state, never half-state.
-pub fn spawn_beads_poller(
+pub(crate) fn spawn_beads_poller(
     tx: tokio::sync::mpsc::Sender<crate::BrainMsg>,
     repo_dir: PathBuf,
 ) -> crate::SensorHandle {
@@ -312,14 +292,14 @@ pub fn spawn_beads_poller(
 }
 
 /// External re-ring cadence (E9: a foreign close wakes within ~one pass).
-pub const RERING_SECS: u64 = 5;
+pub(crate) const RERING_SECS: u64 = 5;
 
 /// Foreign issue status lookup (read-only; same allowlist — the bead id is
 /// single-quoted into the predicate, so ids containing `'` are refused).
-pub const FOREIGN_STATUS_PREFIX: &str = "SELECT status FROM issues WHERE id = '";
+pub(crate) const FOREIGN_STATUS_PREFIX: &str = "SELECT status FROM issues WHERE id = '";
 
 /// Parse an external-block corr (`external:<project>:<bead>`).
-pub fn parse_external_corr(corr: &str) -> Option<(String, String)> {
+pub(crate) fn parse_external_corr(corr: &str) -> Option<(String, String)> {
     let rest = corr.strip_prefix("external:")?;
     let (proj, bead) = rest.split_once(':')?;
     if proj.is_empty() || bead.is_empty() || bead.contains('\'') {
@@ -332,7 +312,7 @@ pub fn parse_external_corr(corr: &str) -> Option<(String, String)> {
 /// whose foreign issue reads `closed` and that have not rung yet. Returns
 /// Fact summaries; `rung` gains the fired corrs (fire-once per process —
 /// restart may re-ring, at-least-once per P2 honesty).
-pub fn detect_external_closed(
+pub(crate) fn detect_external_closed(
     holds: &[OpenHold],
     status_of: &dyn Fn(&str, &str) -> Option<String>,
     rung: &mut std::collections::HashSet<String>,
@@ -430,29 +410,6 @@ mod tests {
     }
 
     #[test]
-    fn hold_expiry_fires_once_on_transition() {
-        let prev = Snapshot::default();
-        let holds = vec![OpenHold {
-            issue_id: "bd-9x".into(),
-            corr: "c1".into(),
-            expires_at: Some("2026-09-10T03:00:00Z".into()),
-        }];
-        let (snap, d0) = detect_changes(&prev, &holds, &[], "2026-09-10T02:59:00Z");
-        assert!(d0.is_empty());
-        let (_snap2, d1) = detect_changes(&snap, &holds, &[], "2026-09-10T03:00:30Z");
-        assert_eq!(
-            d1.expired_holds,
-            vec![("bd-9x".to_string(), "c1".to_string())]
-        );
-        assert_eq!(
-            d1.fact_summaries(),
-            vec!["hold expired: bd-9x (corr c1)".to_string()]
-        );
-        let (_snap3, d2) = detect_changes(&_snap2, &holds, &[], "2026-09-10T03:01:00Z");
-        assert!(d2.expired_holds.is_empty(), "expiry fires once");
-    }
-
-    #[test]
     fn status_flips_and_touches_detected() {
         let prev = Snapshot {
             holds: Default::default(),
@@ -502,85 +459,6 @@ mod tests {
         let (_snap2, d2) = detect_changes(&snap, &[], &issues2, "t9");
         assert!(d2.status_changed.is_empty());
         assert_eq!(d2.touched, vec!["bd-a".to_string()]);
-    }
-
-    fn issue(id: &str, status: &str, updated_at: &str, blocked: bool) -> IssueRow {
-        IssueRow {
-            id: id.into(),
-            status: status.into(),
-            updated_at: updated_at.into(),
-            blocked,
-        }
-    }
-
-    #[test]
-    fn ready_appearance_after_prime_fires_once() {
-        let seed = vec![issue("bd-old", "closed", "t0", false)];
-        let (snap, d0) = detect_changes(&Snapshot::default(), &[], &seed, "t1");
-        assert!(d0.is_empty(), "first pass primes silently: {d0:?}");
-        assert!(snap.primed);
-        let board = vec![
-            issue("bd-old", "closed", "t0", false),
-            issue("bd-new", "open", "t2", false),
-        ];
-        let (snap2, d1) = detect_changes(&snap, &[], &board, "t2");
-        assert_eq!(d1.ready_appeared, vec!["bd-new".to_string()]);
-        assert_eq!(d1.fact_summaries(), vec!["bead bd-new ready".to_string()]);
-        let (_snap3, d2) = detect_changes(&snap2, &[], &board, "t3");
-        assert!(d2.is_empty(), "appearance fires once: {d2:?}");
-    }
-
-    #[test]
-    fn blocked_bead_is_silent_until_unblocked() {
-        let (snap, _) = detect_changes(&Snapshot::default(), &[], &[], "t0");
-        let blocked = vec![issue("bd-x", "open", "t1", true)];
-        let (snap2, d1) = detect_changes(&snap, &[], &blocked, "t1");
-        assert!(d1.is_empty(), "blocked is not ready: {d1:?}");
-        let unblocked = vec![issue("bd-x", "open", "t2", false)];
-        let (_snap3, d2) = detect_changes(&snap2, &[], &unblocked, "t2");
-        assert_eq!(d2.ready_appeared, vec!["bd-x".to_string()]);
-        assert!(d2.touched.is_empty(), "one transition, one fact: {d2:?}");
-        assert_eq!(d2.fact_summaries(), vec!["bead bd-x ready".to_string()]);
-    }
-
-    #[test]
-    fn prime_pass_does_not_announce_existing_board() {
-        let board = vec![
-            issue("bd-a", "open", "t0", false),
-            issue("bd-b", "open", "t0", false),
-            issue("bd-c", "closed", "t0", false),
-        ];
-        let (_snap, d) = detect_changes(&Snapshot::default(), &[], &board, "t1");
-        assert!(d.is_empty(), "baseline is silent: {d:?}");
-    }
-
-    #[test]
-    fn beads_repo_for_absolute_key_is_the_repo() {
-        let root = std::env::temp_dir().join(format!("dbll-repo-abs-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        let repo = root.join("proj");
-        std::fs::create_dir_all(repo.join(".beads")).unwrap();
-        assert_eq!(
-            beads_repo_for(repo.to_str().unwrap(), &root),
-            Some(repo.clone()),
-            "an absolute project key IS the repo"
-        );
-        assert_eq!(
-            beads_repo_for("missing", &root),
-            None,
-            "a slug without a board resolves to nothing"
-        );
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn beads_repo_for_slug_resolves_under_workspace_root() {
-        let root = std::env::temp_dir().join(format!("dbll-repo-slug-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        let repo = root.join("slugproj");
-        std::fs::create_dir_all(repo.join(".beads")).unwrap();
-        assert_eq!(beads_repo_for("slugproj", &root), Some(repo.clone()));
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

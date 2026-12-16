@@ -114,7 +114,6 @@ fn config_strict_startup_knobs_refuse_garbage() {
             "non-negative integer",
             "1000",
         ),
-        ("FLYWHEEL_INBOX_TICK_MS", "soon", "an integer > 0", "1000"),
     ];
     for (knob, garbage, accepted, valid) in table {
         config_strict_assert_refuses(knob, garbage, accepted);

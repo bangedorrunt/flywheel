@@ -49,9 +49,10 @@ pub fn standing_orders_md(root: &Path) -> PathBuf {
     dot_flywheel(root).join("standing-orders.md")
 }
 
-/// `<root>/.flywheel/agent-names.json` (project-local pane→name bindings).
+/// `<root>/.beads/assignees.json`: the seats' pane → name → pin rows,
+/// exported into beads' own directory for `br` to resolve assignees.
 pub fn agent_names_json(root: &Path) -> PathBuf {
-    dot_flywheel(root).join("agent-names.json")
+    root.join(".beads").join("assignees.json")
 }
 
 /// `<root>/.flywheel/judgment-packs/` (project tier; read by
@@ -123,11 +124,6 @@ pub const LAYOUT: &[LayoutEntry] = &[
         rel: "compose-allowlist.toml",
         kind: LayoutKind::File,
         owner: "operator-authored; stranded:main.rs load_compose_allowlist",
-    },
-    LayoutEntry {
-        rel: "agent-names.json",
-        kind: LayoutKind::File,
-        owner: "state::save_agent_names",
     },
     LayoutEntry {
         rel: "workflows/",
@@ -249,7 +245,6 @@ mod tests {
             "receipts/",
             "plans/",
             "compose-allowlist.toml",
-            "agent-names.json",
             "reports/",
             "wave/",
             "crons/",
@@ -275,7 +270,7 @@ mod tests {
         );
         assert_eq!(
             agent_names_json(root),
-            PathBuf::from("/proj/.flywheel/agent-names.json")
+            PathBuf::from("/proj/.beads/assignees.json")
         );
         assert_eq!(
             agent_state_dir(root),

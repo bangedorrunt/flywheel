@@ -244,116 +244,10 @@ pub fn diagnose_fleet(signals: &FleetHealthSignals) -> Vec<Diagnostic> {
     out
 }
 
-/// Journal value → tick Msg (workspace first, legacy doorbell second).
-/// Shared by the afk fold; same replay rule as `doorbell why`.
+/// Journal value → tick Msg. Shared by the afk fold; same replay rule as
+/// `doorbell why`.
 pub fn replay_msg(v: &serde_json::Value) -> Option<crate::workspace::Msg> {
-    use crate::workspace::Msg;
-    if let Ok(m) = serde_json::from_value::<Msg>(v.clone()) {
-        return Some(m);
-    }
-    if let Ok(dm) = serde_json::from_value::<crate::doorbell_tick::DoorbellMsg>(v.clone()) {
-        return Some(match dm {
-            crate::doorbell_tick::DoorbellMsg::EventsHint {
-                event_id,
-                pin,
-                line,
-                mid,
-            } => Msg::EventsHint {
-                event_id,
-                pin,
-                line,
-                mid,
-            },
-            crate::doorbell_tick::DoorbellMsg::EventsGap { pin } => Msg::EventsGap { pin },
-            crate::doorbell_tick::DoorbellMsg::PluginDelivered { pin, mid } => {
-                Msg::PluginDelivered { pin, mid }
-            }
-            crate::doorbell_tick::DoorbellMsg::WatchNdjson { line } => Msg::WatchNdjson { line },
-            // bd-cursor-reask: internal refold step; replay as the fresh
-            // watch it decided from (see cmd/doorbell.rs).
-            crate::doorbell_tick::DoorbellMsg::WatchDecideOnly { line } => {
-                Msg::WatchNdjson { line }
-            }
-            crate::doorbell_tick::DoorbellMsg::InboxItems { raw, pin } => {
-                Msg::InboxItems { raw, pin }
-            }
-            crate::doorbell_tick::DoorbellMsg::InboxRows { rows, pin } => {
-                Msg::InboxRows { rows, pin }
-            }
-            crate::doorbell_tick::DoorbellMsg::PlaneStatus {
-                pin,
-                status,
-                now_us,
-            } => Msg::PlaneStatus {
-                pin,
-                status,
-                now_us,
-            },
-            crate::doorbell_tick::DoorbellMsg::Sweep { .. } => return None,
-            crate::doorbell_tick::DoorbellMsg::PromptRefused {
-                pin,
-                line,
-                event_id,
-            } => Msg::PromptRefused {
-                pin,
-                line,
-                event_id,
-            },
-            crate::doorbell_tick::DoorbellMsg::Fact { summary } => Msg::Fact { summary },
-            crate::doorbell_tick::DoorbellMsg::ToronCursor {
-                pin,
-                cursor_us,
-                cursor_ids,
-                read_at_secs,
-            } => Msg::ToronCursor {
-                pin,
-                cursor_us,
-                cursor_ids,
-                read_at_secs,
-            },
-            crate::doorbell_tick::DoorbellMsg::AckExpired(payload) => {
-                let doorbell_core::AckExpiredMsg {
-                    pin,
-                    key,
-                    event_id,
-                    mid,
-                    line,
-                    created_us,
-                    age_us,
-                    clock_source,
-                    reason,
-                    answered,
-                    cursor_us,
-                    cursor_ids,
-                    plugin_delivered,
-                    has_pane,
-                    thread,
-                    kind,
-                } = *payload;
-                Msg::AckExpired {
-                    pin,
-                    key,
-                    event_id,
-                    mid,
-                    line,
-                    created_us,
-                    age_us,
-                    clock_source,
-                    reason,
-                    answered,
-                    cursor_us,
-                    cursor_ids,
-                    plugin_delivered,
-                    has_pane,
-                    thread,
-                    kind,
-                }
-            }
-            crate::doorbell_tick::DoorbellMsg::AckSlaTick { now } => Msg::AckSlaTick { now },
-            crate::doorbell_tick::DoorbellMsg::WatchDied => Msg::WatchDied,
-        });
-    }
-    None
+    serde_json::from_value(v.clone()).ok()
 }
 
 /// Fold the doorbell journal for one workspace label into a live model.
@@ -375,7 +269,7 @@ pub fn fold_model_for(
         };
         if let Some(pins) = entry.get("pins").and_then(|p| p.as_array()) {
             for pin in pins.iter().filter_map(|v| v.as_str()) {
-                model.doorbell.index.insert_pin(pin.to_string(), None);
+                model.index.insert_pin(pin.to_string(), None);
             }
         }
         let (next, _) = crate::workspace::tick(&model, &msg);

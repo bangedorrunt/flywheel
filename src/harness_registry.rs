@@ -55,19 +55,6 @@ pub const SLOT_CHEAP: &str = "cheap";
 pub const SLOT_STANDARD: &str = "standard";
 // "premium" had one row, grok, switched off 2026-12-15 (models::SLOT_PREMIUM stays).
 
-/// Fallback API wake door for a harness (used when primary MCP Events
-/// is absent or unacknowledged).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ApiDoor {
-    None,
-    Supported {
-        /// Test function name in `harness_caps.rs` or `pane_write.rs` proving this API door.
-        verified_by: &'static str,
-        /// Required prefix of a valid recorded session id.
-        session_prefix: &'static str,
-    },
-}
-
 /// Real plugin config shape for a harness's MCP Events client.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EventsPlugin {
@@ -157,8 +144,6 @@ pub struct HarnessSpec {
     pub session: SessionResume,
     /// The harness that replaces this one. A launch warns once.
     pub deprecated_for: Option<&'static str>,
-    /// Fallback API wake door when primary MCP Events is absent or unacked.
-    pub api: ApiDoor,
     /// Primary MCP Events client shape and live routing tier.
     pub events_client: EventsClient,
 }
@@ -226,10 +211,6 @@ pub const REGISTRY: &[HarnessSpec] = &[
         hc_target: Some("opencode"),
         phase_plan: (&["--agent", "plan"], false),
         phase_implement: (&["--agent", "build"], false),
-        api: ApiDoor::Supported {
-            verified_by: "opencode_wake_rides_the_session_api",
-            session_prefix: "ses",
-        },
         events_client: EventsClient::Plugin(EventsPlugin::OpencodeInline),
     },
     HarnessSpec {
@@ -247,7 +228,6 @@ pub const REGISTRY: &[HarnessSpec] = &[
         hc_target: Some("pi"),
         phase_plan: (&[], true),
         phase_implement: (&[], false),
-        api: ApiDoor::None,
         events_client: EventsClient::Plugin(EventsPlugin::PiExtension),
     },
     HarnessSpec {
@@ -265,7 +245,6 @@ pub const REGISTRY: &[HarnessSpec] = &[
         hc_target: Some("codex"),
         phase_plan: (&[], true),
         phase_implement: (&[], false),
-        api: ApiDoor::None,
         events_client: EventsClient::None,
     },
     HarnessSpec {
@@ -286,7 +265,6 @@ pub const REGISTRY: &[HarnessSpec] = &[
         hc_target: Some("claude"),
         phase_plan: (&[], true),
         phase_implement: (&[], false),
-        api: ApiDoor::None,
         events_client: EventsClient::Plugin(EventsPlugin::ClaudePlugin {
             plugin_rel_dir: CLAUDE_EVENTS_PLUGIN_REL,
         }),
@@ -308,10 +286,6 @@ pub const REGISTRY: &[HarnessSpec] = &[
         hc_target: Some("antigravity-cli"),
         phase_plan: (&["--mode", "plan"], false),
         phase_implement: (&[], false),
-        api: ApiDoor::Supported {
-            verified_by: "antigravity_wake_rides_the_agentapi",
-            session_prefix: "agy:",
-        },
         events_client: EventsClient::Plugin(EventsPlugin::AgyBridge),
     },
 ];
@@ -413,12 +387,6 @@ pub fn is_coupled(name: &str) -> bool {
     spec(name).is_some_and(|s| s.coupled)
 }
 
-/// Fallback API door for `name` (or `ApiDoor::None` when unknown).
-#[must_use]
-pub fn api_door(name: &str) -> ApiDoor {
-    spec(&canonical(name)).map_or(ApiDoor::None, |s| s.api)
-}
-
 /// Primary MCP Events client shape for `name` (or `EventsClient::None` when unknown).
 #[must_use]
 pub fn events_client(name: &str) -> EventsClient {
@@ -429,12 +397,6 @@ pub fn events_client(name: &str) -> EventsClient {
 #[must_use]
 pub fn has_events_door(name: &str) -> bool {
     events_client(name).has_events_door()
-}
-
-/// True when `name` runs an in-seat events client (recorded in `events_door_pins`).
-#[must_use]
-pub fn is_events_door_pin(name: &str) -> bool {
-    events_client(name).is_events_door_pin()
 }
 
 /// True when `name` uses the pi plugin's seat settings path.
@@ -896,89 +858,5 @@ mod tests {
                 spec.canonical
             );
         }
-    }
-
-    #[test]
-    fn door_table_pins_api_and_events_client_for_all_rows() {
-        let expected_events: Vec<(&str, bool, bool, bool, bool)> = vec![
-            // (canonical, has_events_door, is_events_door_pin, is_pi_style, has_plugin_dir)
-            ("opencode", true, true, false, false),
-            ("pi", true, true, true, false),
-            ("codex", false, false, false, false),
-            ("claude", true, true, false, true),
-            ("antigravity", true, true, false, false),
-        ];
-        for (name, door, pin, pi_style, plugin_dir) in expected_events {
-            assert_eq!(has_events_door(name), door, "{name}.has_events_door");
-            assert_eq!(is_events_door_pin(name), pin, "{name}.is_events_door_pin");
-            assert_eq!(
-                is_pi_style_events(name),
-                pi_style,
-                "{name}.is_pi_style_events"
-            );
-            let args = plugin_dir_args_with_data_home(name, "/data");
-            assert_eq!(
-                !args.is_empty(),
-                plugin_dir,
-                "{name}.plugin_dir_args: {args:?}"
-            );
-            if plugin_dir {
-                assert_eq!(
-                    args,
-                    vec!["--plugin-dir", "/data/mcp-events/claude/plugins/mcp-events"]
-                );
-            }
-        }
-        // Aliases resolve through canonical before checking doors.
-        assert!(has_events_door("oc"));
-        assert!(is_events_door_pin("oc"));
-        assert!(is_events_door_pin("agy"));
-        assert!(is_events_door_pin("antigravity-cli"));
-        assert_eq!(
-            plugin_dir_args_with_data_home("cc", "/data"),
-            vec!["--plugin-dir", "/data/mcp-events/claude/plugins/mcp-events"]
-        );
-        assert!(!has_events_door("unknown-harness"));
-        assert!(!is_events_door_pin("unknown-harness"));
-    }
-
-    #[test]
-    fn every_api_door_witness_is_a_real_test() {
-        let caps_src = include_str!("harness_caps.rs");
-        for spec in REGISTRY {
-            match spec.api {
-                ApiDoor::None => {}
-                ApiDoor::Supported {
-                    verified_by,
-                    session_prefix,
-                } => {
-                    assert!(
-                        caps_src.contains(&format!("fn {verified_by}(")),
-                        "{}: api witness {verified_by} not found",
-                        spec.canonical
-                    );
-                    assert!(
-                        !session_prefix.is_empty(),
-                        "{}: api session prefix must be non-empty",
-                        spec.canonical
-                    );
-                }
-            }
-        }
-        assert_eq!(
-            api_door("oc"),
-            ApiDoor::Supported {
-                verified_by: "opencode_wake_rides_the_session_api",
-                session_prefix: "ses",
-            }
-        );
-        assert_eq!(
-            api_door("agy"),
-            ApiDoor::Supported {
-                verified_by: "antigravity_wake_rides_the_agentapi",
-                session_prefix: "agy:",
-            }
-        );
-        assert_eq!(api_door("pi"), ApiDoor::None);
     }
 }

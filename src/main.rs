@@ -51,7 +51,6 @@ mod doorbell_owner_host;
 mod doorbell_owner_obs;
 mod doorbell_owner_store;
 mod doorbell_supervise;
-mod doorbell_tick;
 mod durable;
 mod envpin_hop;
 mod integration;
@@ -75,7 +74,6 @@ mod events_tokens;
 mod failure;
 mod fs_util;
 mod git_identity;
-mod harness_api;
 mod harness_caps;
 mod harness_registry;
 mod hc;
@@ -159,7 +157,6 @@ mod verdict;
 mod wake_liveness;
 mod wake_measure;
 mod wake_orders;
-mod wake_rung;
 mod work;
 mod work_unit;
 mod workflow_catalog;
@@ -210,15 +207,14 @@ use cmd::{
         cmd_internal_check_reply, cmd_internal_close_check, cmd_internal_compose_inbox,
         cmd_internal_context_inbox, cmd_internal_diagnose, cmd_internal_dispatch_guard,
         cmd_internal_inprogress, cmd_internal_kind, cmd_internal_loop_run_verify,
-        cmd_internal_mail_blocked, cmd_internal_mail_digest, cmd_internal_mail_done,
-        cmd_internal_mail_not_ready, cmd_internal_pin_stamp, cmd_internal_poll,
-        cmd_internal_poll_events, cmd_internal_read, cmd_internal_ready,
-        cmd_internal_reclaim_stranded, cmd_internal_release_bead_locks, cmd_internal_remind_reply,
-        cmd_internal_renew_leases, cmd_internal_reopen_bead, cmd_internal_reservation_board,
-        cmd_internal_respawn, cmd_internal_run_headless, cmd_internal_send,
-        cmd_internal_verify_dispatch, cmd_internal_wait_output, cmd_internal_xproj_inbox,
-        cmd_internal_xproj_spawn, cmd_subagent_guard, cmd_turn_guard, default_gate_budget,
-        format_send_failure,
+        cmd_internal_mail_blocked, cmd_internal_mail_done, cmd_internal_mail_not_ready,
+        cmd_internal_pin_stamp, cmd_internal_poll, cmd_internal_poll_events, cmd_internal_read,
+        cmd_internal_ready, cmd_internal_reclaim_stranded, cmd_internal_release_bead_locks,
+        cmd_internal_remind_reply, cmd_internal_renew_leases, cmd_internal_reopen_bead,
+        cmd_internal_reservation_board, cmd_internal_respawn, cmd_internal_run_headless,
+        cmd_internal_send, cmd_internal_verify_dispatch, cmd_internal_wait_output,
+        cmd_internal_xproj_inbox, cmd_internal_xproj_spawn, cmd_subagent_guard, cmd_turn_guard,
+        default_gate_budget, format_send_failure,
     },
     mail::{
         cmd_collab, cmd_ensemble, mail_as, mail_or_die, repo_evidence_verified,
@@ -2214,9 +2210,6 @@ enum Commands {
         #[arg(long, default_value = "30")]
         limit: u32,
     },
-    /// internal: mail digest for one agent (unread counts + last sender/subject)
-    #[command(name = "__mail-digest", hide = true)]
-    __MailDigest { project: String, agent: String },
     /// internal: newest message id + author from a thread BY a sender
     /// (bd-a7j reply verification — did the thread move after dispatch?)
     #[command(name = "__check-reply", hide = true)]
@@ -2282,15 +2275,6 @@ enum Commands {
         #[arg(long)]
         memory: Option<String>,
     },
-    /// internal: atomically claim a wake-rung marker in `dir` for `event_id`
-    /// without requiring Node `node:fs` in restricted plugin loaders.
-    #[command(name = "__claim-wake", hide = true)]
-    __ClaimWake {
-        #[arg(long)]
-        dir: PathBuf,
-        #[arg(long)]
-        event_id: String,
-    },
     /// internal: print the data-driven HarnessSpec events manifest for live/CI proofs.
     #[command(name = "__events-harness-specs", hide = true)]
     __EventsHarnessSpecs {
@@ -2320,18 +2304,6 @@ enum Commands {
         seat_dir: PathBuf,
         #[arg(long)]
         pin: String,
-    },
-    /// internal: wake one seat through its harness API (bd-f888z). Resolves the
-    /// pin's recorded session and calls the one dispatch seam; used by the live
-    /// API-wake test. Prints the route taken and the derived msg id.
-    #[command(name = "__wake-api", hide = true)]
-    __WakeApi {
-        project: String,
-        pin: String,
-        text: String,
-        seed: String,
-        #[arg(long)]
-        urgent: bool,
     },
     /// internal: the project's expected-reply entries (checkpointed leaf —
     /// collab may have written new ones while the loop runs)
@@ -4546,9 +4518,6 @@ fn main() {
         Some(Commands::__ComposeInbox { project, limit }) => {
             cmd_internal_compose_inbox(&cfg, project, *limit)
         }
-        Some(Commands::__MailDigest { project, agent }) => {
-            cmd_internal_mail_digest(&cfg, project, agent)
-        }
         Some(Commands::__SubagentGuard { tool, role }) => cmd_subagent_guard(tool, role.as_deref()),
         Some(Commands::__GateLearnings {
             root,
@@ -4561,14 +4530,6 @@ fn main() {
             wiki.as_deref(),
             memory.as_deref(),
         ),
-        Some(Commands::__ClaimWake { dir, event_id }) => {
-            if crate::wake_rung::claim_in_dir(dir, event_id) {
-                println!("claimed");
-            } else {
-                println!("duplicate");
-            }
-            Ok(())
-        }
         Some(Commands::__CheckReply {
             project,
             name,
@@ -4591,35 +4552,6 @@ fn main() {
             }
             Err(e) => Err(e),
         },
-        Some(Commands::__WakeApi {
-            project,
-            pin,
-            text,
-            seed,
-            urgent,
-        }) => {
-            let entry = state::load_spawn_registry(project)
-                .into_iter()
-                .find(|e| e.name.as_str() == pin.as_str() || e.mail_identity.as_deref() == Some(pin.as_str()));
-            let kind = entry.as_ref().and_then(|e| e.harness.clone()).unwrap_or_default();
-            let session = entry.and_then(|e| e.harness_session);
-            let session_for_json = session.clone();
-            let route = harness_caps::wake_route_for_probe(
-                &kind,
-                session.as_deref(),
-                harness_caps::installed_from_env(),
-            );
-            let msg = harness_api::msg_id(seed, pin);
-            // Report-only (bd-7dh54): this probe drives nothing — no
-            // shared-service CLI, no pane typing. It names the route a
-            // real wake would take and the seat's harness session.
-            let _ = (text, seed, urgent);
-            print_json(&json!({
-                "ok": true, "route": format!("{route:?}"), "msg_id": msg, "pin": pin,
-                "session": session_for_json
-            }));
-            Ok(())
-        }
         Some(Commands::__EventsHarnessSpecs { json }) => {
             let harnesses = crate::events_proof::harness_proof_specs();
             if *json {
@@ -6757,9 +6689,6 @@ mod spawn_boot_reliability_tests {
             "compose must default retire_orphans false + visible --retire-orphans + hidden --no-retire-orphans via overrides_with (GS-039/040 B2)"
         );
     }
-
-    /// GS-039: CoS-honest folds — real wake observation, open-mode authority,
-    /// solo compose sizing, name-bind fail-closed, no invent-green.
 
     #[test]
     fn gs040_compose_wf_name_includes_project_tag() {
@@ -12084,7 +12013,7 @@ fn cmd_reclassify(
                 source: "reclassify".into(),
             },
         );
-        ws_model.doorbell.index.insert_pin(pin, None);
+        ws_model.index.insert_pin(pin, None);
     }
     let reason = workspace::material_context_reason(objective).unwrap_or("operator-goal-change");
     let msg = workspace::material_context_msg(objective, reason);
@@ -12110,7 +12039,7 @@ fn cmd_reclassify(
         let _ = state::save_session_topology(project, topo);
     }
     for c in &expanded {
-        if let workspace::Cmd::Prompt { line, .. } = c
+        if let workspace::Cmd::Notify { line, .. } = c
             && line.starts_with("[reclassify]")
         {
             eprintln!("{line}");
@@ -13731,7 +13660,7 @@ fn cmd_recover(cfg: &Config, project: &str, include_captain: bool) -> Result<()>
             eprintln!("flywheel: recover registry save failed: {e:#}");
         }
         if let Err(e) = state::save_agent_names(&project_dir(cfg, project), &entries) {
-            eprintln!("flywheel: recover agent-names mirror save failed: {e:#}");
+            eprintln!("flywheel: recover beads assignee export failed: {e:#}");
         }
         if let Err(e) = state::publish_agent_bindings(project, &entries) {
             eprintln!("flywheel: recover shared agent bindings failed: {e:#}");
@@ -16877,7 +16806,7 @@ mod wake_identity_tests {
     }
 
     /// S9 (ADR-0018 D1a): the pin lands in the spawn registry AND the
-    /// project-local agent-names.json mirror; wake + debate/send resolve the
+    /// beads assignee export; wake + debate/send resolve the
     /// slug THROUGH the pin (the slug stays the technical pane handle).
     #[test]
     fn spawn_pin_flows_into_agent_names_and_resolves() {
@@ -16891,6 +16820,7 @@ mod wake_identity_tests {
             "DustySparrow",
         )];
         state::save_spawn_registry(project, &entries).expect("save registry");
+        std::fs::create_dir_all(std::path::Path::new(project).join(".beads")).expect("beads dir");
         state::save_agent_names(std::path::Path::new(project), &entries).expect("save names");
         let names = state::load_agent_names(std::path::Path::new(project));
         assert_eq!(names[0].mail_identity.as_deref(), Some("DustySparrow"));
@@ -17270,7 +17200,7 @@ mod wake_identity_tests {
     /// a DISTINCT registered pin per added pane (oc/oc2/oc3 — even when the
     /// seq counter reuses after a dead pane, distinct terminal names draw
     /// distinct pins), never the unroutable default ("bangedorrunt"), and
-    /// the project-local agent-names.json mirror (written by cmd_add) holds
+    /// the beads assignee export (written by cmd_add) holds
     /// every pin — so claims write the real identity, strand checks see
     /// live pins, and `flywheel mail whois` resolves.
     #[test]
@@ -17305,13 +17235,14 @@ mod wake_identity_tests {
         }
 
         let registry = state::load_spawn_registry(project);
+        std::fs::create_dir_all(dir.join(".beads")).expect("beads dir");
         state::save_agent_names(&dir, &registry).expect("save agent names");
         let names = state::load_agent_names(&dir);
         let mirrored: std::collections::HashSet<String> = names
             .iter()
             .filter_map(|e| e.mail_identity.clone())
             .collect();
-        assert_eq!(mirrored.len(), 3, "agent-names.json holds all 3 pins");
+        assert_eq!(mirrored.len(), 3, "the assignee export holds all 3 pins");
         assert!(
             mirrored.iter().all(|p| pins.contains(p)),
             "mirror pins match the registered pins"
@@ -18016,7 +17947,6 @@ fn cmd_loop_replay(project: &str) -> Result<()> {
     let mut model = crate::durable::LoopModel {
         queue: Vec::new(),
         per_bead_phase: Default::default(),
-        wake_suppression: Default::default(),
         done_mailed: Default::default(),
         event_cursor: None,
         escalation: Default::default(),
@@ -18592,7 +18522,6 @@ fn cmd_loop(
             &crate::durable::LoopModel {
                 queue: queue_items.clone(),
                 per_bead_phase: Default::default(),
-                wake_suppression: Default::default(),
                 done_mailed: Default::default(),
                 event_cursor: None,
                 escalation: Default::default(),
@@ -18616,8 +18545,6 @@ fn cmd_loop(
             },
             &d_states,
             nudge,
-            &HashMap::new(),
-            &std::collections::HashSet::new(),
         );
         if on_blocked == "stop" {
             let blocked: Vec<&str> = actions

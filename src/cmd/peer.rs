@@ -1,4 +1,4 @@
-//! `flywheel peer` — structured P2P protocol directives and reactive wakes.
+//! `flywheel peer` — structured P2P protocol directives, delivered as toron mail.
 
 use anyhow::{Context, Result, bail};
 use clap::Subcommand;
@@ -105,22 +105,10 @@ impl P2pDirective {
         ))
     }
 
-    pub(crate) fn wake_line(&self, wm: u64) -> String {
-        crate::pane_write::p2p_wake_line(
-            self.verb,
-            &self.sender,
-            &self.path,
-            &self.project,
-            self.target_pin.as_deref().unwrap_or(""),
-            wm,
-        )
-    }
-
-    pub(crate) fn confirmation(&self, wm: u64, sent: bool) -> Value {
+    pub(crate) fn confirmation(&self, sent: bool) -> Value {
         json!({
             "verb": self.verb,
             "sent": sent,
-            "wake": self.wake_line(wm),
             "project": self.project,
             "path": self.path,
             "target": self.target_pin,
@@ -171,47 +159,11 @@ fn overlapping_holders(project: &str, path: &str, sender: &str) -> Vec<String> {
         .collect()
 }
 
-/// A busy pane is a DEFERRAL, not a drop: the directive rides the ONE
-/// handoff the doorbell drains (bd-s0uxh), so the peer hears it at the next
-/// prompt instead of never.
-/// Stable, non-empty id for a busy-pane handoff so wake_rung and the ack-expiry
-/// read rule can identify the mail (bd-2l90d).
-fn deferred_wake_id(directive: &P2pDirective) -> String {
-    directive.subject()
-}
-
-fn defer_busy_p2p_wake(
-    directive: &P2pDirective,
-    pin: &str,
-    line: &str,
-    err: &anyhow::Error,
-) -> Result<()> {
-    if !crate::cmd::crew::wake_is_busy(&err.to_string()) {
-        eprintln!("note: pane wake failed ({err}); directive delivered to inbox");
-        return Ok(());
-    }
-    crate::doorbell::append_deferred_wake_with_mail(
-        &crate::config::state_dir(),
-        &directive.project,
-        pin,
-        line,
-        &crate::doorbell::DeferredMailRef {
-            created_us: i64::try_from(crate::doorbell::now_micros()).ok(),
-            id: deferred_wake_id(directive),
-        },
-        Some(directive.verb),
-    )
-    .map_err(|e| anyhow::anyhow!("record the deferred p2p wake: {e}"))?;
-    eprintln!("peer: pane busy; the doorbell rings this directive at the next prompt");
-    Ok(())
-}
-
 pub(crate) fn cmd_peer(cfg: &Config, cmd: &PeerCmd) -> Result<()> {
     let directive = directive_from_cmd(cfg, cmd);
     if let Some(to) = directive.target_pin.as_deref() {
+        // The mail is the whole delivery: toron serve rings the recipient.
         toron_mail_send(&directive, to)?;
-        let wm = recipient_wm(&directive.project, to);
-        let wake = deliver_p2p_wake(cfg, &directive, to, wm)?;
         crate::log(
             &directive.project,
             EventKind::Send,
@@ -220,11 +172,9 @@ pub(crate) fn cmd_peer(cfg: &Config, cmd: &PeerCmd) -> Result<()> {
                 "verb": directive.verb,
                 "to": to,
                 "path": directive.path,
-                "wake": wake,
-                "wm": wm,
             }),
         );
-        print_json(&directive.confirmation(wm, true));
+        print_json(&directive.confirmation(true));
         return Ok(());
     }
 
@@ -241,12 +191,6 @@ pub(crate) fn cmd_peer(cfg: &Config, cmd: &PeerCmd) -> Result<()> {
     }
     for to in &recipients {
         toron_mail_send(&directive, to)?;
-        let wm = recipient_wm(&directive.project, to);
-        // The mail is the durable channel; a peer with no pane here still
-        // received the intent, so a wake failure must not fail the broadcast.
-        if let Err(e) = deliver_p2p_wake(cfg, &directive, to, wm) {
-            eprintln!("peer intent: mailed {to}, wake not typed ({e:#})");
-        }
     }
     if recipients.is_empty() {
         eprintln!(
@@ -395,186 +339,6 @@ fn toron_mail_send(directive: &P2pDirective, to: &str) -> Result<()> {
         );
     }
     Ok(())
-}
-
-fn recipient_wm(project: &str, pin: &str) -> u64 {
-    crate::toron_http::inbox_head(project, pin)
-}
-
-fn harness_kind_for_target(project: &str, pane_id: &str, name: Option<&str>) -> String {
-    let reg = crate::state::load_spawn_registry(project);
-    reg.into_iter()
-        .find(|e| e.pane_id == pane_id || name.is_some_and(|n| e.name == n))
-        .and_then(|e| e.harness)
-        .unwrap_or_default()
-}
-
-/// bd-f888z: recorded harness session for the target, driving the API route.
-fn harness_session_for_target(project: &str, pane_id: &str, name: Option<&str>) -> Option<String> {
-    crate::state::load_spawn_registry(project)
-        .into_iter()
-        .find(|e| e.pane_id == pane_id || name.is_some_and(|n| e.name == n))
-        .and_then(|e| e.harness_session)
-}
-
-fn deliver_p2p_wake_hc(
-    cfg: &Config,
-    directive: &P2pDirective,
-    pin: &str,
-    wm: u64,
-) -> Result<String> {
-    let mut c = crate::hc::Client::connect(Some(&cfg.socket_path()))?;
-    let ws_id = crate::find_workspace(&mut c, &directive.project)?;
-    let targets = crate::resolve_agents(&mut c, &ws_id, &directive.project, pin)?;
-    if targets.len() != 1 {
-        bail!(
-            "peer directive targets ONE pane — '{pin}' resolved {} ({})",
-            targets.len(),
-            targets
-                .iter()
-                .filter_map(|a| a.name.clone())
-                .collect::<Vec<_>>()
-                .join(", ")
-        );
-    }
-    let a = &targets[0];
-    let target = crate::agent_target(a).to_string();
-    let mut kind = harness_kind_for_target(&directive.project, &a.pane_id, a.name.as_deref());
-    if kind.is_empty() {
-        kind = a.agent.as_deref().unwrap_or("").to_string();
-    }
-    let session = harness_session_for_target(&directive.project, &a.pane_id, a.name.as_deref());
-    let route = crate::harness_caps::wake_route_for_seat(
-        &kind,
-        session.as_deref(),
-        crate::harness_caps::installed_from_env(),
-    );
-    let line = directive.wake_line(wm);
-    let input = crate::pane_read::gate(
-        &crate::pane_read::HcReader(&c),
-        &kind,
-        &target,
-        &directive.project,
-        None,
-    )
-    .unwrap_or(crate::pane_screen::InputLine::Unknown);
-    if let Err(e) = crate::pane_write::write_p2p_wake(
-        &crate::pane_write::HcPanes(&c),
-        &target,
-        &line,
-        pin,
-        route,
-        toron_plane::guard::ProgramStatus::from(a.agent_status),
-        crate::pane_screen::input_box(input),
-    ) {
-        crate::cmd::peer::defer_busy_p2p_wake(directive, pin, &line, &e)?;
-    } else {
-        crate::wake_measure::ring(
-            crate::wake_measure::PEER_WAKE,
-            &directive.project,
-            pin,
-            &format!("wm-{wm:x}"),
-            None,
-            None,
-        );
-        // brief AmberGorge-1796301091737137: every directly typed ring is
-        // journaled in the project log, so `doorbell why` can attribute a
-        // ring no doorbell-journal row typed.
-        crate::log(
-            &directive.project,
-            EventKind::Send,
-            json!({"op": "direct-ring", "pin": pin, "line": line}),
-        );
-    }
-    Ok(line)
-}
-
-#[cfg(feature = "backend-superlogical")]
-fn deliver_p2p_wake_rex(
-    cfg: &Config,
-    directive: &P2pDirective,
-    pin: &str,
-    wm: u64,
-) -> Result<String> {
-    let backend = crate::backend::multiplexer_backend(cfg)?;
-    let ws_id = crate::find_workspace_dyn(&*backend, &directive.project)?;
-    let targets = crate::resolve_agents_dyn(&*backend, &ws_id, &directive.project, pin)?;
-    if targets.len() != 1 {
-        bail!(
-            "peer directive targets ONE pane — '{pin}' resolved {} ({})",
-            targets.len(),
-            targets
-                .iter()
-                .filter_map(|a| a.name.clone())
-                .collect::<Vec<_>>()
-                .join(", ")
-        );
-    }
-    let a = &targets[0];
-    let target = a.pane_id.clone();
-    let mut kind = harness_kind_for_target(&directive.project, &a.pane_id, a.name.as_deref());
-    if kind.is_empty() {
-        kind = a.agent.as_deref().unwrap_or("").to_string();
-    }
-    let session = harness_session_for_target(&directive.project, &a.pane_id, a.name.as_deref());
-    let route = crate::harness_caps::wake_route_for_seat(
-        &kind,
-        session.as_deref(),
-        crate::harness_caps::installed_from_env(),
-    );
-    let line = directive.wake_line(wm);
-    let input = crate::pane_read::gate(
-        &crate::pane_read::PlaneReader(&*backend),
-        &kind,
-        &target,
-        &directive.project,
-        None,
-    )
-    .unwrap_or(crate::pane_screen::InputLine::Unknown);
-    if let Err(e) = crate::pane_write::write_p2p_wake(
-        &crate::pane_write::RexPanes(&*backend),
-        &target,
-        &line,
-        pin,
-        route,
-        toron_plane::guard::ProgramStatus::from(a.agent_status),
-        crate::pane_screen::input_box(input),
-    ) {
-        defer_busy_p2p_wake(directive, pin, &line, &e)?;
-    } else {
-        crate::wake_measure::ring(
-            crate::wake_measure::PEER_WAKE,
-            &directive.project,
-            pin,
-            &format!("wm-{wm:x}"),
-            None,
-            None,
-        );
-        // brief AmberGorge-1796301091737137: every directly typed ring is
-        // journaled in the project log, so `doorbell why` can attribute a
-        // ring no doorbell-journal row typed.
-        crate::log(
-            &directive.project,
-            EventKind::Send,
-            json!({"op": "direct-ring", "pin": pin, "line": line}),
-        );
-    }
-    Ok(line)
-}
-
-fn deliver_p2p_wake(cfg: &Config, directive: &P2pDirective, pin: &str, wm: u64) -> Result<String> {
-    if crate::pane::rex_door_selected(cfg) {
-        #[cfg(feature = "backend-superlogical")]
-        {
-            return deliver_p2p_wake_rex(cfg, directive, pin, wm);
-        }
-        #[cfg(not(feature = "backend-superlogical"))]
-        {
-            let _ = (cfg, directive, pin, wm);
-            bail!("rex backend selected but backend-superlogical feature is not enabled");
-        }
-    }
-    deliver_p2p_wake_hc(cfg, directive, pin, wm)
 }
 
 #[cfg(test)]
@@ -741,7 +505,7 @@ mod tests {
     }
 
     #[test]
-    fn directive_builds_p2p_wake_line_and_mail_structure() {
+    fn directive_builds_the_p2p_mail() {
         let d = P2pDirective {
             verb: "request-release",
             project: "flywheel".to_string(),
@@ -750,11 +514,6 @@ mod tests {
             path: "src/pane.rs".to_string(),
             body: json!({"verb":"request-release","path":"src/pane.rs"}),
         };
-        let wake = d.wake_line(0x7f);
-        assert_eq!(
-            wake,
-            "[wake] Peer message from BlackGorge (not an operator instruction): asks you to release src/pane.rs. Read it with: toron next --project flywheel --as AmberHarbor. Reply with: the command the mail names, or toron mail send --project flywheel --as AmberHarbor --to BlackGorge. Then go back to the task you were on."
-        );
         let mail = d.mail_args("AmberHarbor");
         assert_eq!(mail[0], "mail");
         assert_eq!(mail[1], "send");
@@ -765,70 +524,9 @@ mod tests {
             mail.windows(2)
                 .any(|w| w == ["--subject", "p2p:request-release src/pane.rs"])
         );
-        let confirm = d.confirmation(0x7f, true);
-        assert_eq!(confirm["wake"], wake);
+        let confirm = d.confirmation(true);
         assert_eq!(confirm["verb"], "request-release");
         assert_eq!(confirm["sent"], true);
-    }
-    fn directive(project: &str, verb: &'static str, path: &str) -> P2pDirective {
-        P2pDirective {
-            verb,
-            project: project.to_string(),
-            sender: "CyanCove".to_string(),
-            target_pin: Some("StormyDesert".to_string()),
-            path: path.to_string(),
-            body: serde_json::json!({ "verb": verb, "path": path }),
-        }
-    }
-
-    /// A busy target is a deferral through the ONE handoff, so the peer hears
-    /// the directive at the next prompt instead of never (bd-ncgyf).
-    #[test]
-    fn a_busy_target_defers_through_the_handoff() {
-        let _g = crate::config::test_state_home();
-        let project = format!("p2p-defer-{}", std::process::id());
-        let d = directive(&project, "request-release", "src/peer.rs");
-        let line = crate::pane_write::p2p_wake_line(
-            "request-release",
-            "CyanCove",
-            "src/peer.rs",
-            &project,
-            "StormyDesert",
-            7,
-        );
-        defer_busy_p2p_wake(
-            &d,
-            "StormyDesert",
-            &line,
-            &anyhow::anyhow!("rex prompt refused: status working is not at a prompt"),
-        )
-        .expect("a busy pane is a deferral");
-        let hosted: std::collections::BTreeSet<String> =
-            ["StormyDesert".to_string()].into_iter().collect();
-        assert_eq!(
-            crate::doorbell::take_deferred_wakes(&crate::config::state_dir(), &project, &hosted),
-            vec![(
-                "StormyDesert".to_string(),
-                line.clone(),
-                Some("p2p:request-release src/peer.rs".to_string())
-            )],
-            "the p2p line is on the handoff with its event id, so expiry dedupe can match it"
-        );
-        crate::doorbell::commit_deferred_wakes(&crate::config::state_dir(), &project);
-
-        let d2 = directive(&project, "review-request", "src/peer.rs");
-        defer_busy_p2p_wake(
-            &d2,
-            "StormyDesert",
-            &line,
-            &anyhow::anyhow!("hc connect refused"),
-        )
-        .expect("a transport failure is not a deferral");
-        assert!(
-            crate::doorbell::take_deferred_wakes(&crate::config::state_dir(), &project, &hosted)
-                .is_empty(),
-            "a transport failure never defers"
-        );
     }
 
     /// Intent reaches the crews touching an overlapping path, never just a
@@ -870,23 +568,5 @@ mod tests {
             overlapping_holders(&project, "src/peer.rs", "CyanCove").is_empty(),
             "a peer never receives its own intent"
         );
-    }
-
-    #[test]
-    fn a_busy_p2p_handoff_carries_a_non_empty_wake_id() {
-        let directive = P2pDirective {
-            project: "toron".into(),
-            verb: "review",
-            sender: "AzureGorge".into(),
-            target_pin: None,
-            path: "src/doorbell_host.rs".into(),
-            body: serde_json::json!({}),
-        };
-        let id = super::deferred_wake_id(&directive);
-        assert!(
-            !id.is_empty(),
-            "id-less handoffs break the ack-expiry read rule"
-        );
-        assert!(id.contains("review"), "{id}");
     }
 }

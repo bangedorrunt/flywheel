@@ -22,61 +22,19 @@ pub enum BrainMsg {
     RoleBound { role: String, pin: String },
     /// Captain-bound fact drained live.
     Fact { summary: String },
-    /// 60s ack-SLA beat (30-min SLA needs no faster scan).
-    AckSlaTick { now: u64 },
-    /// Host-armed events-ack deadline: expires deferrals at the bound instead
-    /// of waiting for the next coarse sweep (bd-2l90d).
-    EventsAckDeadline { now_us: u64 },
-    /// Presence projection row (trusted internal edge).
-    Presence { pin: String, state: String },
-    /// Inbox rows fetched off-loop re-enter here (pipe pattern).
-    InboxFetched {
+    /// One pin's peeked inbox rows for the observe arms (forks, release
+    /// asks). Read-only: a peek never rings and never moves a read cursor.
+    Observed {
         pin: String,
         rows: Vec<serde_json::Value>,
     },
-    /// A plugin delivery-log rung fact re-enters here (bd-qcnuo): the
-    /// plugin delivered this mail id to this pin, whether or not the
-    /// unread inbox fetch still shows it. The core marks rung by mid.
-    PluginDelivered { pin: String, mid: String },
-    /// Ack-SLA scan results re-enter here (pipe pattern).
-    SlaFired { posts: Vec<String> },
-    /// A toron pull-cursor read re-enters here (pipe pattern): the pin's
-    /// committed cursor, or None when toron could not answer (bd-yc6jf).
-    ToronCursor {
-        pin: String,
-        cursor_us: Option<i64>,
-        /// Ids consumed at `cursor_us` (toron bd-686h).
-        cursor_ids: Vec<String>,
-        read_at_secs: u64,
-    },
+    /// Presence projection row (trusted internal edge).
+    Presence { pin: String, state: String },
     /// Fault-as-data: sensor/sink death, never fatal to the runtime.
     Degraded { source: String, reason: String },
     /// F5: delivery receipt — worker confirms adapter.send succeeded.
     /// Hear/deaf tracking keys off this, not enqueue.
-    /// `event_id` is the claimed wake the worker just typed, when the intent
-    /// carried one: the brain closes that owed intent on this receipt, so a
-    /// sweep never types the same wake a second time.
-    Delivered {
-        pin: String,
-        event_id: Option<String>,
-    },
-    /// bd-9mjla: the pane refused the prompt as busy; the reducer keeps the
-    /// wake (one per pin) and rings it once at the next at-prompt status.
-    PromptRefused {
-        pin: String,
-        line: String,
-        event_id: Option<String>,
-    },
-    /// A toron events mail hint for a no-door seat (bd-l5vb2). The bus event
-    /// id is the single dedupe key shared with wake.sock.
-    EventsHint {
-        event_id: String,
-        pin: String,
-        line: String,
-        mid: Option<String>,
-    },
-    /// The events source lost track: one digest wake, never a prompt storm.
-    EventsGap { pin: String },
+    Delivered { pin: String },
     /// Ask-verb query; reply travels the oneshot (see [`crate::api`]).
     Ask {
         kind: AskKind,
@@ -192,44 +150,6 @@ mod adv5_tests {
             other => panic!("expected Died under Full, got {other:?}"),
         }
         join.join().expect("deliver thread");
-    }
-
-    /// Stamp contract: on_event must not run when Watch enqueue fails.
-    #[tokio::test(flavor = "current_thread")]
-    async fn on_event_not_stamped_when_watch_send_fails() {
-        let dir = std::env::temp_dir().join(format!(
-            "dbrt-adv5-stamp-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let ws = "adv5-ws";
-        let (tx, mut rx) = tokio::sync::mpsc::channel::<BrainMsg>(1);
-        tx.try_send(BrainMsg::Watch("fill".into())).unwrap();
-
-        let mut stamps = crate::watchbeat::spawn_stamp_threads(dir.clone(), ws.into());
-        let line = "watch-line".to_string();
-        match tx.try_send(BrainMsg::Watch(line)) {
-            Ok(()) => panic!("expected Full"),
-            Err(_) => {
-                stamps.stop();
-            }
-        }
-        assert!(
-            crate::watchbeat::last_event_ms(&dir, ws).is_none(),
-            ".event must stay absent when Watch enqueue failed"
-        );
-
-        let tx_b = tx.clone();
-        let join = std::thread::spawn(move || deliver_died_blocking(&tx_b));
-        let _ = rx.recv().await;
-        assert!(matches!(rx.recv().await, Some(BrainMsg::Died)));
-        join.join().expect("deliver thread");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A full watch slot must not be required for the brain to see death.

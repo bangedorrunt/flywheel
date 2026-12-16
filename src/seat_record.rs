@@ -7,7 +7,7 @@
 //! pane it runs in, its harness, its incarnation, and when it was retired.
 //!
 //! This first cut writes the record alongside the older stores
-//! (`agent-names.json`, the spawn registry, toron's `agent_bindings`); those
+//! (the beads assignee export, the spawn registry, toron's `agent_bindings`); those
 //! stay the readers' source until later steps move readers here. Every write
 //! is best effort for the caller: a store that cannot open never blocks a
 //! spawn, it costs the seat its `FLYWHEEL_SEAT` line and a warning.

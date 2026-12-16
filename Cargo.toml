@@ -10,7 +10,6 @@ members = [
     "crates/doorbell-core",
     "crates/doorbell-rt",
     "crates/test-sandbox",
-    "crates/doorbell-tear",
 ]
 # default-members: the root package is implied, so without this a bare
 # `cargo test` at the root ran ONLY flywheel and the doorbell crates' tests

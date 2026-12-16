@@ -44,7 +44,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use crate::msg::BrainMsg;
 
@@ -55,7 +55,7 @@ const BACKPRESSURE_POLL: Duration = Duration::from_millis(2);
 /// How far back a consumer with no persisted cursor subscribes. Whole-retention
 /// replay is a second backfill path (and the replay that wedged the brain); the
 /// inbox sweep already backfills 24h.
-pub const COLD_START_LOOKBACK: Duration = Duration::from_secs(300);
+pub(crate) const COLD_START_LOOKBACK: Duration = Duration::from_secs(300);
 
 /// The cursor a consumer subscribes from: the last line the brain accepted, or
 /// — on a cold start — a bounded lookback from `now`. The event id is a
@@ -73,14 +73,14 @@ pub fn start_cursor(persisted: Option<String>, now_unix: u64) -> String {
 }
 
 /// Audit kind for a line that found the brain channel full (sampled rows).
-pub const AUDIT_WAKE_BRAIN_FULL: &str = crate::file_host::AUDIT_BRAIN_FULL;
+pub(crate) const AUDIT_WAKE_BRAIN_FULL: &str = crate::audit::AUDIT_BRAIN_FULL;
 /// Audit kind for a line that never reached the brain (sampled rows).
-pub const AUDIT_WAKE_BRAIN_DROPPED: &str = "wake_brain_dropped";
+pub(crate) const AUDIT_WAKE_BRAIN_DROPPED: &str = "wake_brain_dropped";
 /// Audit kind written for every non-presence line the forwarder hands the
 /// brain, so an accepted line the brain never journals is visible.
-pub const AUDIT_WAKE_LINE_FORWARDED: &str = "wake_line_forwarded";
+pub(crate) const AUDIT_WAKE_LINE_FORWARDED: &str = "wake_line_forwarded";
 /// Audit kind for the catch-up sweep an `events_lost` frame requests.
-pub const AUDIT_WAKE_GAP_CATCH_UP: &str = "wake_gap_catch_up";
+pub(crate) const AUDIT_WAKE_GAP_CATCH_UP: &str = "wake_gap_catch_up";
 /// Audit kind for a consumer re-armed from a recorded cursor.
 pub const AUDIT_WAKE_RESUMED: &str = "wake_resumed_from_cursor";
 
@@ -174,14 +174,6 @@ pub fn counters_for(workspace: &str) -> Arc<WakeBrainCounters> {
     g.entry(workspace.to_string()).or_default().clone()
 }
 
-/// The exact in-process snapshot for a workspace this process hosts, or
-/// `None` when nothing here ever forwarded for it.
-#[must_use]
-pub fn hosted_snapshot(workspace: &str) -> Option<WakeBrainSnapshot> {
-    let g = registry().lock().unwrap_or_else(|e| e.into_inner());
-    g.get(workspace).map(|c| c.snapshot())
-}
-
 /// On-disk snapshot: `<flywheel_state>/doorbell/<workspace>.wake-brain.json`.
 #[must_use]
 pub fn snapshot_path(flywheel_state: &Path, workspace: &str) -> PathBuf {
@@ -203,7 +195,7 @@ pub fn read_snapshot(flywheel_state: &Path, workspace: &str) -> Option<WakeBrain
 /// whole retention (measured 26h), the brain channel filled, lines were
 /// dropped, and the replacement resumed from the same origin again.
 #[must_use]
-pub fn cursor_path(flywheel_state: &Path, workspace: &str) -> PathBuf {
+pub(crate) fn cursor_path(flywheel_state: &Path, workspace: &str) -> PathBuf {
     flywheel_state
         .join("doorbell")
         .join(format!("{workspace}.wake-cursor"))
@@ -225,7 +217,7 @@ pub fn read_cursor(flywheel_state: &Path, workspace: &str) -> Option<String> {
 }
 
 /// Write the snapshot atomically (tmp + rename, 0600 like the audit rows).
-pub fn write_snapshot(path: &Path, snap: &WakeBrainSnapshot) -> std::io::Result<()> {
+pub(crate) fn write_snapshot(path: &Path, snap: &WakeBrainSnapshot) -> std::io::Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
@@ -246,7 +238,7 @@ pub fn write_snapshot(path: &Path, snap: &WakeBrainSnapshot) -> std::io::Result<
 /// when the line carries no 64-hex id. The sidecar refuses a malformed cursor
 /// outright, so no cursor (replay from origin) beats a wrong one.
 #[must_use]
-pub fn watch_line_cursor(line: &str) -> Option<String> {
+pub(crate) fn watch_line_cursor(line: &str) -> Option<String> {
     #[derive(serde::Deserialize)]
     struct Fields {
         id: String,
@@ -275,18 +267,14 @@ fn forwarded_meta(line: &str) -> Option<serde_json::Value> {
 /// Clock + park port, so the interpreter test drives the wait with a fake
 /// clock instead of real sleep.
 pub trait Park: Send + Sync {
-    fn now(&self) -> Instant;
     fn park(&self, d: Duration);
 }
 
 /// Production park: the monotonic clock and a thread sleep.
 #[derive(Debug, Default, Clone, Copy)]
-pub struct ThreadPark;
+pub(crate) struct ThreadPark;
 
 impl Park for ThreadPark {
-    fn now(&self) -> Instant {
-        Instant::now()
-    }
     fn park(&self, d: Duration) {
         std::thread::sleep(d);
     }
@@ -429,7 +417,7 @@ impl WatchForwarder {
             if !parked {
                 let prior = self.counters.wake_brain_full.fetch_add(1, Ordering::SeqCst);
                 self.counters.dirty.store(true, Ordering::SeqCst);
-                if crate::file_host::should_audit_count(prior as usize) {
+                if crate::audit::should_audit_count(prior as usize) {
                     self.audit_row(
                         AUDIT_WAKE_BRAIN_FULL,
                         "brain channel full; forwarder parked (backpressure), line not shed",
@@ -472,7 +460,7 @@ impl WatchForwarder {
             .last_drop_unix
             .store((self.unix_now)(), Ordering::SeqCst);
         self.counters.dirty.store(true, Ordering::SeqCst);
-        if report_death || crate::file_host::should_audit_count(prior as usize) {
+        if report_death || crate::audit::should_audit_count(prior as usize) {
             self.audit_row(
                 AUDIT_WAKE_BRAIN_DROPPED,
                 if closed {
@@ -654,7 +642,6 @@ mod tests {
     /// Fake clock: every park advances time by the park duration; an optional
     /// hook runs on each park (the "brain" making room, or not).
     struct FakePark {
-        t0: Instant,
         elapsed: Mutex<Duration>,
         parks: AtomicUsize,
         on_park: Box<dyn Fn(usize) + Send + Sync>,
@@ -663,7 +650,6 @@ mod tests {
     impl FakePark {
         fn new(on_park: impl Fn(usize) + Send + Sync + 'static) -> Arc<Self> {
             Arc::new(Self {
-                t0: Instant::now(),
                 elapsed: Mutex::new(Duration::ZERO),
                 parks: AtomicUsize::new(0),
                 on_park: Box::new(on_park),
@@ -672,9 +658,6 @@ mod tests {
     }
 
     impl Park for FakePark {
-        fn now(&self) -> Instant {
-            self.t0 + *self.elapsed.lock().unwrap()
-        }
         fn park(&self, d: Duration) {
             *self.elapsed.lock().unwrap() += d;
             let n = self.parks.fetch_add(1, Ordering::SeqCst);
@@ -862,18 +845,6 @@ mod tests {
         assert_eq!(on_disk, c.snapshot(), "episode end flushed the exact count");
         assert_eq!((on_disk.dropped, on_disk.forwarded), (1, 2));
         let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn registry_hands_out_one_counter_per_workspace() {
-        let a = counters_for("ws-registry-unique-a");
-        let b = counters_for("ws-registry-unique-a");
-        assert!(Arc::ptr_eq(&a, &b));
-        assert!(hosted_snapshot("ws-registry-never-hosted").is_none());
-        assert_eq!(
-            hosted_snapshot("ws-registry-unique-a"),
-            Some(WakeBrainSnapshot::default())
-        );
     }
 
     fn uuid_like() -> u64 {

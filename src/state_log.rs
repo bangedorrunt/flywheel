@@ -125,7 +125,6 @@ struct BoundaryWrapper<M> {
 mod tests {
     use super::*;
     use crate::workspace::{Presence, Question, Receipt, WorkspaceModel};
-    use std::collections::BTreeSet;
 
     /// A model with EVERY field set to something non-default, so a missing pin in
     /// this fixture is a real gap rather than a coincidence.
@@ -171,31 +170,8 @@ mod tests {
         );
         m.wake_acked.insert("BrashOtter".into(), 7);
         m.wake_counters.insert("routine".into(), 3);
-        m.doorbell.queues.insert(
-            "BrashOtter".into(),
-            vec![doorbell_core::QueuedWake::new(
-                doorbell_core::WakeKind::Digest,
-                "corr-1",
-                "corr-1",
-            )],
-        );
-        m.doorbell
-            .statuses
-            .insert("QuietMarmot".into(), "idle".into());
-        m.doorbell
-            .index
+        m.index
             .insert_pin("BrashOtter".into(), Some("d335c51c".into()));
-        m.doorbell.budgets.insert(
-            "BrashOtter".into(),
-            doorbell_core::PinBudget::new(30, 3, 1_700_000_000),
-        );
-        m.doorbell.unroutable.insert("GhostPin".into());
-        m.doorbell
-            .budgets
-            .get_mut("BrashOtter")
-            .expect("just inserted")
-            .prompts
-            .push(1_700_000_700);
         m.swarm.heal_states.clear();
         m
     }
@@ -260,34 +236,7 @@ mod tests {
         assert_eq!(back.wake_acked.get("BrashOtter"), Some(&7), "wake_acked");
         assert_eq!(back.wake_counters.get("routine"), Some(&3), "wake_counters");
         assert_eq!(
-            back.doorbell.queues.get("BrashOtter").map(Vec::len),
-            Some(1),
-            "doorbell.queues"
-        );
-        assert_eq!(
-            back.doorbell
-                .statuses
-                .get("QuietMarmot")
-                .map(String::as_str),
-            Some("idle"),
-            "statuses"
-        );
-        assert_eq!(
-            back.doorbell.unroutable,
-            BTreeSet::from(["GhostPin".to_string()]),
-            "unroutable"
-        );
-        assert_eq!(
-            back.doorbell
-                .budgets
-                .get("BrashOtter")
-                .expect("budget survives")
-                .prompts,
-            vec![1_700_000_700],
-            "budgets incl. its rolling prompt window"
-        );
-        assert_eq!(
-            back.doorbell.index.npub("BrashOtter"),
+            back.index.npub("BrashOtter"),
             Some("d335c51c"),
             "SelfIndex pin->npub survives; its fields are private so this is the observable"
         );

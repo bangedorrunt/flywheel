@@ -90,29 +90,4 @@ mod tests {
         assert!(policy.doorbell_grace_secs > 0);
         assert!(policy.doorbell_ring_max > 0);
     }
-
-    #[test]
-    fn policy_is_consumed_by_the_reducer_instead_of_process_state() {
-        let model = crate::workspace::WorkspaceModel {
-            policy: WorkspacePolicy {
-                digest_interval_secs: 10_000,
-                digest_threshold: 1,
-                ..WorkspacePolicy::default()
-            },
-            ..Default::default()
-        };
-        let (model, _) = crate::workspace::tick(
-            &model,
-            &crate::workspace::Msg::Fact {
-                summary: "policy-witness".into(),
-            },
-        );
-        let (_, cmds) =
-            crate::workspace::tick(&model, &crate::workspace::Msg::AckSlaTick { now: 1 });
-        assert!(
-            cmds.iter()
-                .any(|cmd| matches!(cmd, crate::workspace::Cmd::Digest { .. })),
-            "model policy must control digest threshold"
-        );
-    }
 }

@@ -94,28 +94,6 @@ fn sc_d1_kind9_at_pin_is_routine_without_prompt() {
     );
 }
 
-/// Live wire: kind-9 `p` is npub hex. Plain kind-9 triages to routine
-/// (bd-l72k), so npub resolution is proven through an urgent-tagged line —
-/// the SelfIndex npub lookup is identical either way.
-/// ADR-0010 D3: trusted presence via 20001 self-attest first.
-#[test]
-fn sc_d1_kind9_live_npub_p_tag_urgent_rings() {
-    let sandbox = TestSandbox::new();
-    let npub = "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798";
-    let presence = r#"{"kind":20001,"tags":[["p","BlueRidge"]],"content":"idle"}"#;
-    let kind9 = format!(
-        r#"{{"kind":9,"id":"ab","tags":[["p","{npub}"],["toron-kind","ack-sla-expired"],["h","steer-x"]],"content":"@BlueRidge hi"}}"#
-    );
-    let stdin = format!("{presence}\n{kind9}");
-    let stdout = run_doorbell_once(&sandbox, &stdin, &["BlueRidge=idle", "LilacChapel=idle"]);
-    assert!(
-        stdout.contains("[wake]"),
-        "urgent npub line must become a doorbell, got {stdout}"
-    );
-    assert!(stdout.contains("BlueRidge"), "got {stdout}");
-    assert!(!stdout.contains("LilacChapel"), "got {stdout}");
-}
-
 /// SC-D1 / SC-D3: working pin is queued, not injected (no interrupt).
 #[test]
 fn sc_d1_working_pin_is_not_injected() {
@@ -195,13 +173,11 @@ fn sc_d1_live_dispatcher_uses_apply_watch_line() {
         brain_journal.contains("append_journal"),
         "live path must journal ticks for `doorbell why`"
     );
-    // 2026-11-07 (bd-wave17): the no-text sink silently shed every wake
-    // (live: injects=0), so the ring never reached the pane. The embedded
-    // host now types the ring through the selected plane; the deliberate
-    // divergence is recorded in docs/known-divergences.md.
+    // ADR-0049: the host's own notes go out as toron mail; toron serve is
+    // the only wake source.
     assert!(
-        host.contains("PlanePromptSink::new("),
-        "the live sink must type the ring through the selected plane"
+        host.contains("ToronMailSink::new("),
+        "the live sink must send the host's notes as toron mail"
     );
     assert!(
         !host.contains("doorbell_rt::NoTextSink::new()"),

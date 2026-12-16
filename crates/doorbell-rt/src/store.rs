@@ -100,10 +100,10 @@ fn private_dir(dir: &std::path::Path) -> std::io::Result<()> {
 
 /// Total retention across active + generations (D4.3: same bound as the old
 /// head-trim, no silent loss within retention).
-pub const RETENTION_LINES: usize = 5000;
-pub const RETENTION_BYTES: u64 = 5 * 1024 * 1024;
+pub(crate) const RETENTION_LINES: usize = 5000;
+pub(crate) const RETENTION_BYTES: u64 = 5 * 1024 * 1024;
 /// Generations kept besides the active file.
-pub const RETENTION_GENS: usize = 4;
+pub(crate) const RETENTION_GENS: usize = 4;
 /// Rows kept in the active journal by one rotation.
 const KEEP_LINES: usize = 4000;
 
@@ -126,7 +126,7 @@ const KEEP_LINES: usize = 4000;
 /// unconditionally would merge those two distinct workspaces into one name and
 /// hand a dead workspace's protection to a live one, which is the same class of
 /// error pointed the other way.
-pub fn journal_workspace(name: &str) -> Option<&str> {
+pub(crate) fn journal_workspace(name: &str) -> Option<&str> {
     let rest = name.strip_prefix("doorbell-journal-")?;
     let rest = rest.strip_suffix(".jsonl")?;
     let ws = match rest.rsplit_once('.') {
@@ -1445,23 +1445,12 @@ impl SeqHoles {
             _ => 0,
         }
     }
-
-    /// Holes as a percentage of the span, to two decimals. `None` rather than
-    /// `0.0` when there is no span: a workspace with nothing sequenced is not a
-    /// healthy 0%, it is an unmeasured one, and those read identically otherwise.
-    pub fn holes_pct(&self) -> Option<f64> {
-        let span = self.span();
-        if span == 0 {
-            return None;
-        }
-        Some(((self.holes as f64 / span as f64) * 10_000.0).round() / 100.0)
-    }
 }
 
 /// bd-3uqz item E: the pure arithmetic behind `journal.holes_pct`. Counts DISTINCT
 /// seq values rather than rows, so a replayed write cannot inflate the denominator
 /// and hide real holes behind it.
-pub fn seq_holes(lines: &[&str]) -> SeqHoles {
+pub(crate) fn seq_holes(lines: &[&str]) -> SeqHoles {
     let mut out = SeqHoles {
         rows: lines.iter().filter(|l| !l.trim().is_empty()).count(),
         ..SeqHoles::default()
@@ -2586,44 +2575,6 @@ mod prune_tests {
         serde_json::json!({ "v": 1, "msg": "m", "seq": seq }).to_string()
     }
 
-    #[test]
-    fn a_dense_journal_has_no_holes_and_says_zero_percent() {
-        let lines: Vec<String> = (1..=100).map(|s| row(Some(s))).collect();
-        let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
-        let h = seq_holes(&refs);
-        assert_eq!((h.rows, h.distinct, h.holes), (100, 100, 0), "{h:?}");
-        assert_eq!(h.holes_pct(), Some(0.0));
-        assert_eq!(h.duplicates, 0);
-    }
-
-    /// The measured flywheel-chiebukuro shape was 4939 rows across a 12901 span.
-    /// A percentage is only meaningful if the ARITHMETIC is pinned, so this uses
-    /// a small exact case and asserts the numbers, not just the shape.
-    #[test]
-    fn a_burned_range_is_counted_against_the_span() {
-        let mut lines: Vec<String> = (1..=6).map(|s| row(Some(s))).collect();
-        lines.extend((16..=20).map(|s| row(Some(s))));
-        let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
-        let h = seq_holes(&refs);
-        assert_eq!(h.rows, 11, "{h:?}");
-        assert_eq!(h.span(), 20);
-        assert_eq!(h.holes, 9);
-        assert_eq!(h.holes_pct(), Some(45.0));
-    }
-
-    /// A DESIGNED retention drop must not read as a burn. `rotate` discards a
-    /// CONTIGUOUS range, so the oldest generation simply starts later and the span
-    /// stays dense. If this reported holes, every rotated workspace would look like
-    /// flywheel-chiebukuro and the field would be pure noise.
-    #[test]
-    fn a_contiguous_tail_drop_is_a_drop_not_a_hole() {
-        let lines: Vec<String> = (1001..=1100).map(|s| row(Some(s))).collect();
-        let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
-        let h = seq_holes(&refs);
-        assert_eq!(h.holes, 0, "a contiguous drop is not a hole: {h:?}");
-        assert_eq!(h.holes_pct(), Some(0.0));
-    }
-
     /// A replayed write and a burned number are DIFFERENT defects. Counting rows
     /// against a span lets a duplicate inflate the denominator and hide real
     /// holes, so distinct values are counted and the repeats are named.
@@ -2653,18 +2604,6 @@ mod prune_tests {
         assert_eq!(h.seq_rows, 10);
         assert_eq!(h.span(), 10);
         assert_eq!(h.holes, 0);
-    }
-
-    /// A window with nothing sequenced is UNMEASURED, not healthy. Returning 0.0
-    /// would put a clean bill of health on a journal the scan never read.
-    #[test]
-    fn an_unsequenced_window_reports_absent_rather_than_zero_percent() {
-        let lines: Vec<String> = vec![row(None), row(None)];
-        let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
-        let h = seq_holes(&refs);
-        assert_eq!(h.holes_pct(), None, "absent, not 0.0: {h:?}");
-        assert_eq!(h.span(), 0);
-        assert_eq!(seq_holes(&[]).holes_pct(), None);
     }
 
     /// bd-oa4u: the age prune's LIVENESS GUARD does not see a generation file.

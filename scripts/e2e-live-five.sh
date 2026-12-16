@@ -140,7 +140,6 @@ TESTS=(
     tests/live_doorbell_operator_guard.rs
     tests/live_event_poll_parity.rs
     tests/live_serialize_worktree.rs
-    tests/live_opencode_api_wake.rs
     tests/live_events_delivery.rs
     tests/live_events_restart.rs
     tests/live_events_lease.rs
@@ -148,7 +147,6 @@ TESTS=(
     tests/live_compose_join_dispatch.rs
     tests/live_pump_and_restart.rs
     tests/live_comms_matrix.rs
-    tests/live_events_ring_once.rs
     tests/live_opencode_events.rs
     tests/live_cross_pin_leak.rs
 )
@@ -511,18 +509,6 @@ for t in "${TESTS[@]}"; do
         export FLYWHEEL_LIVE_PIN="$SPAWNED_PIN"
         export FLYWHEEL_LIVE_BLOCK="$SPAWNED_PANE"
         export FLYWHEEL_LIVE_AS="$SPAWNED_PIN"
-    elif [ "$t" = "tests/live_opencode_api_wake.rs" ]; then
-        export FLYWHEEL_LIVE_SESSION="$SPAWNED_SESSION"
-        export FLYWHEEL_LIVE_PIN="$SPAWNED_PIN"
-        export FLYWHEEL_LIVE_BLOCK="$SPAWNED_PANE"
-        export FLYWHEEL_LIVE_AS="$SPAWNED_PIN"
-    elif [ "$t" = "tests/live_events_ring_once.rs" ]; then
-        export FLYWHEEL_LIVE_SESSION="$SPAWNED_SESSION"
-        export FLYWHEEL_LIVE_PIN="$SPAWNED_PIN"
-        export FLYWHEEL_LIVE_BLOCK="$SPAWNED_PANE"
-        export FLYWHEEL_LIVE_AS="$SPAWNED_PIN"
-        export FLYWHEEL_LIVE_WORKSPACE="$SPAWNED_SESSION"
-        export FLYWHEEL_LIVE_SEAT_PIN="$SPAWNED_PIN"
     else
         export FLYWHEEL_LIVE_SESSION="$SESSION_ID"
         export FLYWHEEL_LIVE_PIN="$PIN"

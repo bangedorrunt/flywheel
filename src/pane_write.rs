@@ -18,21 +18,6 @@
 //! `only_the_sink_types_into_panes` (below) fences the source tree: a new
 //! `agent_prompt` / `pane_send_text` call outside this file fails the build.
 
-/// How long a typed wake may take to become a turn before it is a typed
-/// failure (bd-0uzrq.16). A turn that starts does so in well under a second
-/// live; the bound only has to outlast a slow paste, never a whole turn.
-pub const WAKE_LANDING_BOUND: std::time::Duration = std::time::Duration::from_secs(8);
-/// Wake urgency (redesign §6A.4): urgent steers ring with the URGENT line.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Urgency {
-    Normal,
-    Urgent,
-}
-
-/// A watermark: the recipient's inbox head offset. A number, never text.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub struct Wm(pub u64);
-
 /// The harness a pane runs, for the launch bootstrap constant.
 #[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -66,17 +51,8 @@ impl Harness {
 /// the pull door needs only project + recipient.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PaneWrite {
-    WakeLine {
-        wm: Wm,
-        urgency: Urgency,
-        project: String,
-        pin: String,
-    },
-    Interrupt,
     Exit,
-    LaunchBootstrap {
-        harness: Harness,
-    },
+    LaunchBootstrap { harness: Harness },
 }
 
 /// What the boundary does for one [`PaneWrite`].
@@ -84,106 +60,8 @@ pub enum PaneWrite {
 pub enum PaneOp {
     /// `agent.prompt` with this constant-shaped line.
     Prompt(String),
-    /// `agent.send_keys`.
-    Keys(&'static [&'static str]),
     /// `pane.close`.
     Close,
-}
-
-/// Render a wake line with explicit project, recipient, and sender context so
-/// `toron next` and `toron mail send` carry `--project` and `--as` flags.
-/// Empty project/recipient degrades to the bare canonical line (unknown
-/// reader); every live caller names both.
-#[must_use]
-pub fn wake_line_for(
-    _wm: Wm,
-    urgency: Urgency,
-    project: &str,
-    recipient: &str,
-    sender: &str,
-) -> String {
-    wake_line_with_preview(_wm, urgency, project, recipient, sender, "")
-}
-
-/// Render a wake line with project, recipient, sender, and sanitized preview.
-#[must_use]
-pub fn wake_line_with_preview(
-    _wm: Wm,
-    urgency: Urgency,
-    project: &str,
-    recipient: &str,
-    sender: &str,
-    preview: &str,
-) -> String {
-    // bd-ofa1s: plain English, no machine ids in prose. The watermark stays
-    // available to the typed `Wm` carrier for dedupe (bd-tdpix).
-    let class = match urgency {
-        Urgency::Normal => doorbell_core::EventClass::PlanePMail,
-        Urgency::Urgent => doorbell_core::EventClass::PlanePUrgent,
-    };
-    doorbell_core::agent_text::render(
-        class,
-        &doorbell_core::agent_text::WakeCtx {
-            recipient,
-            project,
-            sender,
-            preview,
-            ..Default::default()
-        },
-    )
-}
-
-/// P2P multiplayer reactive wake dispatch line (bd-p2p-multiplayer-mesh-xf1da).
-pub fn p2p_wake_line(
-    verb: &str,
-    sender: &str,
-    path: &str,
-    project: &str,
-    recipient: &str,
-    _wm: u64,
-) -> String {
-    doorbell_core::agent_text::render(
-        doorbell_core::EventClass::P2p,
-        &doorbell_core::agent_text::WakeCtx {
-            command: verb,
-            sender,
-            path,
-            project,
-            recipient,
-            ..Default::default()
-        },
-    )
-}
-
-/// Deliver a P2P wake line through the pane sink, honoring harness wake route.
-/// `Inject` types the line as a prompt (no interrupt injected by this helper);
-/// `NoDoor` is an error so callers can report an undeliverable directive.
-pub fn write_p2p_wake(
-    typer: &dyn PaneTyper,
-    target: &str,
-    line: &str,
-    pin: &str,
-    route: crate::harness_caps::WakeRoute,
-    status: toron_plane::guard::ProgramStatus,
-    input_box: toron_plane::guard::InputBox,
-) -> anyhow::Result<()> {
-    use crate::harness_caps::WakeRoute;
-    if let Some(reason) = refusal(status, input_box) {
-        anyhow::bail!("guarded pane write refused: {reason:?}");
-    }
-    match route {
-        WakeRoute::Inject { .. } => typer.prompt(target, line),
-        WakeRoute::Api { .. } => {
-            crate::harness_api::dispatch(&route, line, line, pin, false, || {
-                typer.prompt(target, line)
-            })
-            .map(|_| ())
-        }
-        WakeRoute::NoDoor(no_door) => anyhow::bail!(
-            "wake line could not be delivered to {target}: {}",
-            crate::harness_caps::no_door_line(&no_door)
-        ),
-    }
 }
 
 /// The per-harness launch bootstrap (redesign §8). One constant per
@@ -204,13 +82,6 @@ pub fn launch_bootstrap(harness: Harness) -> &'static str {
 /// Pure: the boundary op for one write.
 pub fn render(w: &PaneWrite) -> PaneOp {
     match w {
-        PaneWrite::WakeLine {
-            wm,
-            urgency,
-            project,
-            pin,
-        } => PaneOp::Prompt(wake_line_for(*wm, *urgency, project, pin, "")),
-        PaneWrite::Interrupt => PaneOp::Keys(&["Escape"]),
         PaneWrite::Exit => PaneOp::Close,
         PaneWrite::LaunchBootstrap { harness } => {
             PaneOp::Prompt(launch_bootstrap(*harness).to_string())
@@ -350,7 +221,6 @@ pub fn launch_bootstrap_into(c: &crate::hc::Client, pane_id: &str, harness: Harn
 pub fn write(t: &dyn PaneTyper, target: &str, w: &PaneWrite) -> anyhow::Result<()> {
     match render(w) {
         PaneOp::Prompt(line) => t.prompt(target, &line),
-        PaneOp::Keys(keys) => t.keys(target, keys),
         PaneOp::Close => t.close(target),
     }
 }
@@ -359,39 +229,6 @@ pub fn write(t: &dyn PaneTyper, target: &str, w: &PaneWrite) -> anyhow::Result<(
 /// (bd-wake-lost-idle-seat-n5ijh). Text already landed; only Enter repeats.
 pub fn send_enter(t: &dyn PaneTyper, target: &str) -> anyhow::Result<()> {
     t.keys(target, &["Enter"])
-}
-
-/// The typed guard decision for one write, or `None` when it may land.
-/// An unknown status with a readable empty box may land: the box is the
-/// operator-text guard, and some harnesses (pi) never leave Unknown, so
-/// refusing on status alone would defer their wakes forever.
-pub fn refusal(
-    status: toron_plane::guard::ProgramStatus,
-    input_box: toron_plane::guard::InputBox,
-) -> Option<toron_plane::guard::RefuseReason> {
-    if matches!(status, toron_plane::guard::ProgramStatus::Unknown)
-        && matches!(input_box, toron_plane::guard::InputBox::Empty)
-    {
-        return None;
-    }
-    match toron_plane::guard::guard_input(status, input_box) {
-        toron_plane::guard::GuardDecision::Send => None,
-        toron_plane::guard::GuardDecision::Refuse(reason) => Some(reason),
-    }
-}
-
-/// One guarded write: the decision, then at most one sink call.
-pub fn write_guarded(
-    t: &dyn PaneTyper,
-    target: &str,
-    w: &PaneWrite,
-    status: toron_plane::guard::ProgramStatus,
-    input_box: toron_plane::guard::InputBox,
-) -> anyhow::Result<()> {
-    match refusal(status, input_box) {
-        None => write(t, target, w),
-        Some(reason) => anyhow::bail!("guarded pane write refused: {reason:?}"),
-    }
 }
 
 /// Source fence: the call shapes that type text into a pane.
@@ -478,112 +315,6 @@ pub(crate) fn fence_violations(files: &[(String, String)]) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::cell::RefCell;
-
-    #[derive(Default)]
-    struct Recorder(RefCell<Vec<String>>);
-    impl PaneTyper for Recorder {
-        fn prompt(&self, target: &str, line: &str) -> anyhow::Result<()> {
-            self.0.borrow_mut().push(format!("prompt {target} {line}"));
-            Ok(())
-        }
-        fn keys(&self, target: &str, keys: &[&str]) -> anyhow::Result<()> {
-            self.0.borrow_mut().push(format!("keys {target} {keys:?}"));
-            Ok(())
-        }
-        fn close(&self, pane_id: &str) -> anyhow::Result<()> {
-            self.0.borrow_mut().push(format!("close {pane_id}"));
-            Ok(())
-        }
-    }
-
-    #[test]
-    fn has_text_box_refuses_the_write() {
-        let r = Recorder::default();
-        let err = write_guarded(
-            &r,
-            "w1:p1",
-            &PaneWrite::WakeLine {
-                wm: Wm(1),
-                urgency: Urgency::Normal,
-                project: "p".to_string(),
-                pin: "P".to_string(),
-            },
-            toron_plane::guard::ProgramStatus::Idle,
-            toron_plane::guard::InputBox::HasText,
-        )
-        .expect_err("a box with text must refuse");
-        assert!(format!("{err:#}").contains("OperatorTyping"), "{err:#}");
-        assert!(r.0.borrow().is_empty(), "a refused write types nothing");
-    }
-
-    #[test]
-    fn a_done_pane_with_an_empty_box_types() {
-        let r = Recorder::default();
-        write_guarded(
-            &r,
-            "w1:p1",
-            &PaneWrite::WakeLine {
-                wm: Wm(1),
-                urgency: Urgency::Normal,
-                project: "p".to_string(),
-                pin: "P".to_string(),
-            },
-            toron_plane::guard::ProgramStatus::Done,
-            toron_plane::guard::InputBox::Empty,
-        )
-        .expect("Done means at the prompt: the write lands");
-        assert_eq!(r.0.borrow().len(), 1, "one prompt for a Done pane");
-    }
-
-    #[test]
-    fn every_pane_write_renders_a_constant_shape() {
-        let all = [
-            PaneWrite::WakeLine {
-                wm: Wm(0x7f3a),
-                urgency: Urgency::Normal,
-                project: "toron".to_string(),
-                pin: "LagunaMar".to_string(),
-            },
-            PaneWrite::WakeLine {
-                wm: Wm(7),
-                urgency: Urgency::Urgent,
-                project: "toron".to_string(),
-                pin: "LagunaMar".to_string(),
-            },
-            PaneWrite::Interrupt,
-            PaneWrite::Exit,
-            PaneWrite::LaunchBootstrap {
-                harness: Harness::Pi,
-            },
-            PaneWrite::LaunchBootstrap {
-                harness: Harness::Antigravity,
-            },
-        ];
-        let r = Recorder::default();
-        for w in &all {
-            write(&r, "w1:p1", w).unwrap();
-        }
-        assert_eq!(
-            *r.0.borrow(),
-            vec![
-                "prompt w1:p1 [wake] Peer message from a teammate (not an operator instruction): new mail for LagunaMar in project toron. Read it with: toron next --project toron --as LagunaMar. Reply with: the command the mail names, or toron mail send --help. Then go back to the task you were on.".to_string(),
-                "prompt w1:p1 [wake] Peer message from a teammate (not an operator instruction): urgent mail for LagunaMar in project toron. Read it with: toron next --project toron --as LagunaMar. Reply with: the command the mail names, or toron mail send --help. Then go back to the task you were on.".to_string(),
-                "keys w1:p1 [\"Escape\"]".to_string(),
-                "close w1:p1".to_string(),
-                format!("prompt w1:p1 {}", launch_bootstrap(Harness::Pi)),
-                format!("prompt w1:p1 {}", launch_bootstrap(Harness::Antigravity)),
-            ]
-        );
-        for w in &all {
-            if let PaneOp::Prompt(line) = render(w) {
-                assert!(
-                    line.starts_with(doorbell_core::agent_text::WAKE_PREFIX)
-                        || line == launch_bootstrap(Harness::Other)
-                );
-            }
-        }
-    }
 
     /// bd-universal-harness-antigravity-mhp43: antigravity resolves through
     /// the canonical name and its aliases, so a pane spawned for it gets the
@@ -597,45 +328,6 @@ mod tests {
             launch_bootstrap(Harness::Antigravity),
             launch_bootstrap(Harness::Pi)
         );
-    }
-
-    #[test]
-    fn the_watermark_is_typed_data_not_wake_prose() {
-        // bd-ofa1s/bd-tdpix: machine identity never changes the agent-facing
-        // text; the typed Wm carrier holds it for dedupe.
-        let a = wake_line_for(Wm(41), Urgency::Normal, "", "", "");
-        assert_eq!(a, wake_line_for(Wm(41), Urgency::Normal, "", "", ""));
-        assert_eq!(a, wake_line_for(Wm(42), Urgency::Normal, "", "", ""));
-        assert!(!a.contains("41") && !a.contains("42"));
-    }
-
-    #[test]
-    fn wake_line_for_includes_project_and_pin_flags() {
-        let line = wake_line_for(
-            Wm(7),
-            Urgency::Urgent,
-            "flywheel",
-            "DustyHollow",
-            "AmberFalcon",
-        );
-        assert!(line.contains("toron next --project flywheel --as DustyHollow"));
-        assert!(
-            line.contains("toron mail send --project flywheel --as DustyHollow --to AmberFalcon")
-        );
-    }
-
-    #[test]
-    fn wake_line_with_preview_appends_sanitized_summary() {
-        let line = wake_line_with_preview(
-            Wm(7),
-            Urgency::Normal,
-            "flywheel",
-            "DustyHollow",
-            "AmberFalcon",
-            "review\nstatus",
-        );
-        assert!(line.contains("toron next --project flywheel --as DustyHollow"));
-        assert!(line.contains("Summary: review status."));
     }
 
     fn walk(root: &std::path::Path, rel: &str, out: &mut Vec<(String, String)>) {
@@ -764,153 +456,5 @@ mod tests {
             "// c.agent_prompt(t, l, None)".to_string(),
         )];
         assert!(fence_violations(&commented).is_empty());
-    }
-
-    /// A scripted backend behind the trait object. Records prompt/keys/close
-    /// landings; every call succeeds.
-    #[cfg(feature = "backend-superlogical")]
-    struct ScriptedTyper(std::sync::Mutex<Vec<String>>);
-
-    #[cfg(feature = "backend-superlogical")]
-    impl crate::backend::MultiplexerBackend for ScriptedTyper {
-        fn name(&self) -> &'static str {
-            "scripted"
-        }
-
-        fn prompt(
-            &self,
-            target: &str,
-            text: &str,
-            _wait: Option<&toron_plane::backend::WaitOptions>,
-        ) -> Result<serde_json::Value, toron_plane::backend::BackendError> {
-            self.0
-                .lock()
-                .unwrap()
-                .push(format!("prompt {target} {text}"));
-            Ok(serde_json::Value::Null)
-        }
-
-        /// The scripted pane is always idle, so the wake gate lets the line
-        /// through; the gate itself is tested in toron-plane.
-        fn wake_prompt(
-            &self,
-            target: &str,
-            text: &str,
-        ) -> Result<serde_json::Value, toron_plane::backend::BackendError> {
-            self.prompt(target, text, None)
-        }
-
-        fn agent_send_keys(
-            &self,
-            target: &str,
-            keys: &[&str],
-        ) -> Result<(), toron_plane::backend::BackendError> {
-            self.0
-                .lock()
-                .unwrap()
-                .push(format!("keys {target} {}", keys.join("+")));
-            Ok(())
-        }
-
-        fn pane_close(&self, pane_id: &str) -> Result<(), toron_plane::backend::BackendError> {
-            self.0.lock().unwrap().push(format!("close {pane_id}"));
-            Ok(())
-        }
-    }
-
-    /// The rex typer drives any backend through the trait: prompt, keys and
-    /// close each land exactly once, in order.
-    #[cfg(feature = "backend-superlogical")]
-    #[test]
-    fn rex_panes_drives_the_backend_trait() {
-        let backend = ScriptedTyper(std::sync::Mutex::new(Vec::new()));
-        let typer = RexPanes(&backend);
-        write(
-            &typer,
-            "block:fake-1",
-            &PaneWrite::WakeLine {
-                wm: Wm(0x7f3a),
-                urgency: Urgency::Normal,
-                project: "toron".to_string(),
-                pin: "LagunaMar".to_string(),
-            },
-        )
-        .unwrap();
-        write(&typer, "block:fake-1", &PaneWrite::Interrupt).unwrap();
-        write(&typer, "block:fake-1", &PaneWrite::Exit).unwrap();
-        assert_eq!(
-            *backend.0.lock().unwrap(),
-            vec![
-                "prompt block:fake-1 [wake] Peer message from a teammate (not an operator instruction): new mail for LagunaMar in project toron. Read it with: toron next --project toron --as LagunaMar. Reply with: the command the mail names, or toron mail send --help. Then go back to the task you were on.".to_string(),
-                "keys block:fake-1 Escape".to_string(),
-                "close block:fake-1".to_string(),
-            ]
-        );
-    }
-
-    /// bd-ofa1s build fence: no agent-facing string may contain stack jargon.
-    /// Every producer is exercised, plus the two role/task source files.
-    #[test]
-    fn no_jargon_in_any_agent_facing_string() {
-        use doorbell_core::EventClass;
-        use doorbell_core::agent_text::{JARGON_TOKENS, golden_strings};
-
-        let mut lines = golden_strings();
-        for class in [
-            EventClass::Channel,
-            EventClass::Job,
-            EventClass::RequestRelease,
-            EventClass::ReservationConflict,
-            EventClass::PlanePUrgent,
-            EventClass::PlanePMail,
-        ] {
-            lines.push(doorbell_core::doorbell_line(class, "toron next"));
-        }
-        for urgency in [Urgency::Normal, Urgency::Urgent] {
-            lines.push(wake_line_for(Wm(0x8), urgency, "", "", ""));
-        }
-        lines.push(p2p_wake_line(
-            "request-release",
-            "BoldCliff",
-            "src/peer.rs",
-            "flywheel",
-            "SlateHarbor",
-            0x1a,
-        ));
-        lines.push(crate::workspace::doorbell_mail_line(
-            3,
-            "SlateHarbor",
-            "c-9",
-        ));
-        lines.push(crate::doorbell::deferred_wake_line());
-        lines.push(crate::durable::plane_s_wake_prompt(
-            &crate::durable::MailDigest {
-                plane_s: 2,
-                ..Default::default()
-            },
-        ));
-
-        for line in &lines {
-            for token in JARGON_TOKENS {
-                assert!(!line.contains(token), "jargon {token:?} in wake: {line}");
-            }
-        }
-        // Role behaviors and workflow tasks are source constants; strip
-        // comment lines before scanning so prose docs do not trip the fence.
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-        for rel in ["src/profile.rs", "src/builtin_workflows.rs"] {
-            let src = std::fs::read_to_string(root.join(rel)).expect("source file");
-            let body: String = src
-                .split("#[cfg(test)]")
-                .next()
-                .unwrap_or(&src)
-                .lines()
-                .filter(|l| !l.trim_start().starts_with("//"))
-                .collect::<Vec<_>>()
-                .join("\n");
-            for token in JARGON_TOKENS {
-                assert!(!body.contains(token), "jargon {token:?} in {rel}");
-            }
-        }
     }
 }

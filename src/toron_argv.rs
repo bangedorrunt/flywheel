@@ -192,18 +192,6 @@ pub fn mail_inbox(pin: &str, project: &str, since: &str) -> Vec<OsString> {
     ])
 }
 
-pub fn inbox_cursor(project: &str, pin: &str) -> Vec<OsString> {
-    argv(&[
-        "inbox",
-        "cursor",
-        "--project",
-        project,
-        "--as",
-        pin,
-        "--json",
-    ])
-}
-
 pub fn receipt_list() -> Vec<OsString> {
     argv(&["receipt", "list", "--json"])
 }

@@ -17,12 +17,12 @@ use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 /// Env override for socket discovery (same name as toron-cli slice B).
-pub const WAKE_SOCK_ENV: &str = "TORON_WAKE_SOCK";
+pub(crate) const WAKE_SOCK_ENV: &str = "TORON_WAKE_SOCK";
 /// Handshake ceiling: connect + subscribe write (mirrors slice B).
-pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+pub(crate) const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 /// Quiet ceiling: the daemon heartbeats every 15s, so silence past 90s is a
 /// deaf watcher, never a quiet bus (mirrors `WATCH_IDLE_EXIT_SECS`).
-pub const IDLE_TIMEOUT: Duration = Duration::from_secs(90);
+pub(crate) const IDLE_TIMEOUT: Duration = Duration::from_secs(90);
 
 /// Consumer outcome: a mapped watch line, or transport death (the brain's
 /// `on_died` restarts with backoff, same as the child EOF before).
@@ -43,25 +43,25 @@ pub enum WakeOutcome {
 }
 
 /// Loud-degradation audit kinds (never silent).
-pub const AUDIT_SOCK_ABSENT: &str = "wake_sock_absent";
-pub const AUDIT_SOCK_FRAME: &str = "wake_sock_frame";
+pub(crate) const AUDIT_SOCK_ABSENT: &str = "wake_sock_absent";
+pub(crate) const AUDIT_SOCK_FRAME: &str = "wake_sock_frame";
 /// bd-kz54: the stream ended — and WHICH way. EOF, a read error and
 /// deaf-silence are different faults and were one wildcard arm, so a restart
 /// loop over a quiet bus journaled nothing at all.
-pub const AUDIT_SOCK_IDLE: &str = "wake_sock_idle";
+pub(crate) const AUDIT_SOCK_IDLE: &str = "wake_sock_idle";
 /// bd-kz54: the subscribe handshake could not be written.
-pub const AUDIT_SOCK_HANDSHAKE: &str = "wake_sock_handshake";
+pub(crate) const AUDIT_SOCK_HANDSHAKE: &str = "wake_sock_handshake";
 /// A resync the sidecar asked for. The ONLY exit that reconnects instead of
 /// ending, so it is the only one whose rate the brain's restart backoff never
 /// bounds — and until now the only one that wrote no row at all.
-pub const AUDIT_SOCK_SHED: &str = "wake_sock_shed";
+pub(crate) const AUDIT_SOCK_SHED: &str = "wake_sock_shed";
 /// The sidecar answered our synthetic cold-start cursor with an `unknown`
 /// gap. Nothing was lost: the cursor was never a stored event.
-pub const AUDIT_SOCK_COLD_START_GAP: &str = "wake_sock_cold_start_gap";
+pub(crate) const AUDIT_SOCK_COLD_START_GAP: &str = "wake_sock_cold_start_gap";
 /// toron#17: the sidecar said events were lost (cap eviction) between our
 /// cursor and what it still stores. One row per frame, never sampled: a gap
 /// is rare and every one is a loss an operator must be able to find.
-pub const AUDIT_SOCK_EVENTS_LOST: &str = "wake_sock_events_lost";
+pub(crate) const AUDIT_SOCK_EVENTS_LOST: &str = "wake_sock_events_lost";
 
 /// Floor between resync reconnects. A shed is lossless and non-fatal by design,
 /// so it does not end the consumer and does not reach the backoff that every
@@ -70,12 +70,12 @@ pub const AUDIT_SOCK_EVENTS_LOST: &str = "wake_sock_events_lost";
 /// slow. Cheap on the healthy path (a shed after hours of streaming pays 500ms
 /// once) and it bounds the worst case at 2 resyncs/second instead of
 /// socket-speed.
-pub const RESYNC_FLOOR: Duration = Duration::from_millis(500);
+pub(crate) const RESYNC_FLOOR: Duration = Duration::from_millis(500);
 
 /// bd-68q2: the process is out of file descriptors — reconnecting is futile
 /// until they drop, and auditing it as "sidecar absent" restarts into a wall
 /// while hiding the real fault (the 234-fd EMFILE that killed wake.sock).
-pub const AUDIT_SOCK_EMFILE: &str = "wake_sock_emfile";
+pub(crate) const AUDIT_SOCK_EMFILE: &str = "wake_sock_emfile";
 
 /// True when a connect error means WE are out of fds (EMFILE) or the system
 /// is (ENFILE) — either way the wall is on our side of the socket.
@@ -89,7 +89,7 @@ pub(crate) fn is_fd_exhaustion(e: &std::io::Error) -> bool {
 /// Process fd census. Honestly absent (None), never zero, where unreadable.
 /// Used in EMFILE/still-failing rows and /health next to the restart rate —
 /// the two numbers that together say "restart storm" vs "fd wall".
-pub fn open_fd_count() -> Option<usize> {
+pub(crate) fn open_fd_count() -> Option<usize> {
     #[cfg(target_os = "linux")]
     let n = std::fs::read_dir("/proc/self/fd").ok().map(|rd| rd.count());
     #[cfg(target_os = "macos")]
@@ -131,12 +131,12 @@ fn macos_fd_count() -> Option<usize> {
 /// bd-gdfe: a consumer that ended without its terminal outcome (worker
 /// panic or abort) journals this instead of dying silently — the gap that
 /// left hosted workspaces wake-blind with no backoff explanation.
-pub const AUDIT_WAKE_DROPPED: &str = "wake_consumer_dropped";
+pub(crate) const AUDIT_WAKE_DROPPED: &str = "wake_consumer_dropped";
 
 /// Pure discovery core: explicit override wins, else the daemon state dir.
 /// (Mirrors toron-cli `discover_from`: `XDG_STATE_HOME/toron`, else
 /// `~/.local/state/toron`, plus `wake.sock`.)
-pub fn discover_from(override_path: Option<String>, xdg_state: Option<String>) -> PathBuf {
+pub(crate) fn discover_from(override_path: Option<String>, xdg_state: Option<String>) -> PathBuf {
     if let Some(p) = override_path
         && !p.is_empty()
     {
@@ -168,7 +168,7 @@ pub fn parse_kinds(spec: &str) -> Vec<u16> {
 /// The printed line for a socket event — the SAME `serde_json::json!`
 /// construction as toron-cli `format_watch_line`, so consumers cannot tell
 /// the transport apart (mapping byte-identical by construction + golden test).
-pub fn format_watch_line(
+pub(crate) fn format_watch_line(
     kind: u16,
     id: &str,
     pubkey: &str,
@@ -191,7 +191,7 @@ pub fn format_watch_line(
 /// `{kind, id, pubkey, content, tags, created_at}` (same as slice B's
 /// `SockEvent`, which the daemon fills from the bus event).
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq)]
-pub struct SockEvent {
+pub(crate) struct SockEvent {
     pub kind: u16,
     pub id: String,
     pub pubkey: String,
@@ -206,7 +206,7 @@ pub struct SockEvent {
 /// reconnect cursor (caller loops). Unknown shapes are the caller's loud
 /// audit, never a crash.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum FrameAction {
+pub(crate) enum FrameAction {
     Watch(String),
     Heartbeat,
     Eose,
@@ -218,7 +218,7 @@ pub enum FrameAction {
     },
 }
 
-pub fn frame_action(line: &str) -> Result<FrameAction, String> {
+pub(crate) fn frame_action(line: &str) -> Result<FrameAction, String> {
     let v: serde_json::Value = serde_json::from_str(line).map_err(|e| format!("bad frame: {e}"))?;
     if let Some(b) = v.get("event") {
         let ev: SockEvent =

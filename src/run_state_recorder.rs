@@ -501,18 +501,11 @@ mod recorder_tests {
     async fn oversized_model_is_refused_and_does_not_advance_the_counter() {
         let (r, _d) = recorder("toobig").await;
         let mut model = WorkspaceModel::default();
-        model.doorbell.queues.insert(
-            "pin".into(),
-            (0..120_000)
-                .map(|i| {
-                    doorbell_core::QueuedWake::new(
-                        doorbell_core::WakeKind::Digest,
-                        format!("k{i}"),
-                        format!("corr-{i:08}"),
-                    )
-                })
-                .collect(),
-        );
+        for i in 0..120_000 {
+            model
+                .index
+                .insert_pin(format!("pin-{i:08}"), Some(format!("{i:064x}")));
+        }
 
         let err = r.record(&model, &[]).await.expect_err("must refuse");
         assert!(

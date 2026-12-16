@@ -91,7 +91,6 @@ fn rows() -> Vec<Row> {
             "mail inbox",
             toron_argv::mail_inbox(PIN, PROJECT, "2026-01-01T00:00:00Z"),
         ),
-        row("inbox cursor", toron_argv::inbox_cursor(PROJECT, PIN)),
         row("receipt list", toron_argv::receipt_list()),
         row("mail whois", toron_argv::mail_whois(PROJECT, PIN)),
         row(

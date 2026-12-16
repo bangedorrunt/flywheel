@@ -89,9 +89,6 @@ pub struct HarnessCaps {
     pub inject: Capability,
     /// Escape before the urgent line.
     pub interrupt: Capability,
-    /// Delivering a wake through the harness's own server API (opencode v2
-    /// `session.prompt`), not by typing into a TUI pane (bd-f888z).
-    pub api: Capability,
     /// Delivering a steer without injecting it (the hook door).
     pub steer: Capability,
     /// Re-typing into a live pane after a stop.
@@ -120,7 +117,6 @@ impl HarnessCaps {
         }
         for (name, cap) in [
             ("inject", self.inject),
-            ("api", self.api),
             ("interrupt", self.interrupt),
             ("steer", self.steer),
             ("resume", self.resume),
@@ -166,12 +162,6 @@ fn hc_pane_caps(harness: &'static str) -> HarnessCaps {
         hook: None,
         verified_by: None,
         inject: Capability::supported(SINK_WITNESS),
-        api: match crate::harness_registry::api_door(harness) {
-            crate::harness_registry::ApiDoor::Supported { verified_by, .. } => {
-                Capability::supported(verified_by)
-            }
-            crate::harness_registry::ApiDoor::None => Capability::unsupported(Fallback::Explicit),
-        },
         interrupt: Capability::supported(SINK_SHAPE_WITNESS),
         steer: Capability::unsupported(Fallback::Mail),
         resume: Capability::supported(SINK_WITNESS),
@@ -210,7 +200,6 @@ const fn fake_caps() -> HarnessCaps {
         hook: Some("pre_tool_use"),
         verified_by: Some(FAKE_WITNESS),
         inject: Capability::supported(FAKE_WITNESS),
-        api: Capability::unsupported(Fallback::Explicit),
         interrupt: Capability::supported(FAKE_WITNESS),
         steer: Capability::supported(FAKE_WITNESS),
         resume: Capability::supported(FAKE_WITNESS),
@@ -228,17 +217,6 @@ const fn fake_caps() -> HarnessCaps {
 /// exit code (`$?` captured once, `$code` read).
 pub fn hook_script() -> &'static str {
     "#!/bin/sh\n# Urgent gate. Steer text is discarded and never typed.\ntoron next --urgent --peek >/dev/null 2>&1\ncode=$?\nif [ $code -eq 0 ]; then\necho urgent steer pending: run toron next >&2\nexit 2\nfi\nif [ $code -eq 1 ]; then\nexit 0\nfi\necho toron next degraded: run toron next to diagnose >&2\nexit 2\n"
-}
-
-/// What an urgent wake types. A capable harness with the block installed
-/// keeps the urgent line and skips Interrupt. Anything else is today's
-/// Interrupt plus the line. The doorbell still rings either way.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum WakePick {
-    /// Hook denies the next tool call. Do not type Interrupt.
-    Hook,
-    /// Not capable, or the block is not installed. Interrupt plus the line.
-    Interrupt,
 }
 
 /// `hook` and `verified_by` both set. An unverified row is not capable.
@@ -280,164 +258,11 @@ pub fn screen_shows_ready(kind: &str, tail: &str) -> bool {
     ready_screen_marker(kind).is_some_and(|m| tail.contains(m))
 }
 
-/// Interrupt unless this harness is capable and the hook block is installed.
-pub fn interrupt_for(kind: &str, installed: bool) -> bool {
-    !matches!(
-        if capable(kind) && installed {
-            WakePick::Hook
-        } else {
-            WakePick::Interrupt
-        },
-        WakePick::Hook
-    )
-}
-
-/// Why a harness has no injection door, and what carries the message instead.
-/// Every field is static: no kind word, pin, or payload is interpolated.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct NoDoor {
-    /// Canonical harness word, or `unknown` for a kind with no row.
-    pub harness: &'static str,
-    /// The mechanism that has no door.
-    pub capability: &'static str,
-    /// What the caller does instead.
-    pub fallback: Fallback,
-    /// One line naming the fix.
-    pub reason: &'static str,
-}
-
-/// What a wake does for a harness. Pure; the caller owns the pane sink.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum WakeRoute {
-    /// Type the wake line. `interrupt` types Escape before it.
-    Inject { interrupt: bool },
-    /// Deliver through the harness's own server API into this session (bd-f888z).
-    /// The caller must not type: `prompt(session, text, delivery, msg_id)`.
-    Api { session: String },
-    /// No injection door. The caller must not type: the fallback is the
-    /// channel, and the wake is reported as skipped rather than as a no-op.
-    NoDoor(NoDoor),
-}
-
-/// The one place a wake asks whether this harness can be poked.
-///
-/// A recorded row answers for itself. An UNRECORDED kind (no row: a legacy
-/// registry entry with no harness field, or a kind nobody mapped yet) is
-/// still an hc pane, and the sink types into any pane it manages — the kind
-/// only picks the launch bootstrap. So the unrecorded default is today's
-/// behavior, [`WakeRoute::Inject`], never a silent refusal: bd-9tkm. A row
-/// that records `inject` unsupported is the only producer of
-/// [`WakeRoute::NoDoor`], and it names the fallback.
-#[cfg(test)]
-pub fn wake_route(kind: &str, hook_installed: bool) -> WakeRoute {
-    wake_route_for(kind, None, hook_installed)
-}
-
-/// A recorded harness session is a verified API door only when its shape
-/// matches the harness that produced it (bd-f888z opencode `ses…`, bd-64qoy
-/// antigravity `agy:<conversation>`). A bogus value cannot hijack the route.
-pub fn api_session_valid(kind: &str, session: Option<&str>) -> bool {
-    let crate::harness_registry::ApiDoor::Supported { session_prefix, .. } =
-        crate::harness_registry::api_door(kind)
-    else {
-        return false;
-    };
-    session.is_some_and(|s| {
-        let s = s.trim();
-        s.starts_with(session_prefix) && s.len() > session_prefix.len()
-    })
-}
-
-/// The API-aware route decision (bd-f888z, bd-64qoy). A harness with a
-/// verified `api` door AND a well-shaped recorded session wakes through its
-/// server API; otherwise the existing Inject/NoDoor decision stands.
-pub fn wake_route_for(kind: &str, session: Option<&str>, hook_installed: bool) -> WakeRoute {
-    let r = row(kind);
-    let api_ok = r.is_some_and(|row| row.api.supported) && api_session_valid(kind, session);
-    if api_ok {
-        return WakeRoute::Api {
-            session: session.expect("checked").trim().to_string(),
-        };
-    }
-    route_for(r, kind, hook_installed)
-}
-
-/// The route for a real seat. A harness that runs its own server cannot be
-/// reached through the shared-service CLI: the CLI resolves the background
-/// service, boots a second runtime for the directory, and the seat's TUI never
-/// sees the turn. Those seats take the pane door instead.
-pub fn wake_route_for_seat(kind: &str, session: Option<&str>, hook_installed: bool) -> WakeRoute {
-    if crate::harness_registry::standalone_arg(kind).is_some() {
-        return route_for(row(kind), kind, hook_installed);
-    }
-    wake_route_for(kind, session, hook_installed)
-}
-
-/// The route the `__wake-api` probe reports and drives. It must be the
-/// seat's route: a probe that rides the shared-service API for a standalone
-/// seat proves a turn on the wrong server (bd-wake-lost-idle-seat-n5ijh
-/// gate #5).
-pub fn wake_route_for_probe(kind: &str, session: Option<&str>, hook_installed: bool) -> WakeRoute {
-    wake_route_for_seat(kind, session, hook_installed)
-}
-
-/// The policy for one row, or for no row (see [`wake_route`]). Split out so a
-/// test can drive a refusing row without shipping one.
-pub fn route_for(row: Option<HarnessCaps>, kind: &str, hook_installed: bool) -> WakeRoute {
-    match row {
-        Some(r) if r.inject.supported => WakeRoute::Inject {
-            interrupt: interrupt_for(kind, hook_installed),
-        },
-        Some(r) => WakeRoute::NoDoor(no_door(
-            r.harness,
-            "inject",
-            r.inject.fallback,
-            "this harness has no injection door: wake it through the fallback",
-        )),
-        None => WakeRoute::Inject { interrupt: true },
-    }
-}
-
-const fn no_door(
-    harness: &'static str,
-    capability: &'static str,
-    fallback: Fallback,
-    reason: &'static str,
-) -> NoDoor {
-    NoDoor {
-        harness,
-        capability,
-        fallback,
-        reason,
-    }
-}
-
-/// One line for a human or a log. Names the harness, the mechanism, the
-/// fallback, and the fix — never a payload.
-pub fn no_door_line(no_door: &NoDoor) -> String {
-    let fallback = match no_door.fallback {
-        Fallback::Mail => "mail",
-        Fallback::Explicit => "nothing (refuse loudly)",
-    };
-    format!(
-        "no {} door for harness {}: fall back to {fallback} ({})",
-        no_door.capability, no_door.harness, no_door.reason
-    )
-}
-
 /// True when `path` contains the marked block.
 pub fn hook_installed(path: &std::path::Path) -> bool {
     std::fs::read_to_string(path)
         .map(|text| text.contains(HOOK_START) && text.contains(HOOK_END))
         .unwrap_or(false)
-}
-
-/// The fixture and an operator override name the file here. Unset means
-/// no hook file, so every pane keeps Interrupt.
-pub fn installed_from_env() -> bool {
-    std::env::var("FLYWHEEL_SUPERVISOR_HOOK_FILE")
-        .ok()
-        .is_some_and(|p| hook_installed(std::path::Path::new(&p)))
 }
 
 /// What launch does with the hook file.
@@ -584,156 +409,6 @@ pub fn hook_report(installed: bool) -> &'static str {
 mod tests {
     use super::*;
 
-    #[test]
-    fn an_unverified_harness_cannot_be_marked_capable() {
-        let good = row("opencode").expect("opencode row");
-        let bad = HarnessCaps {
-            harness: "opencode",
-            hook: Some("echo hi"),
-            verified_by: None,
-            ..good
-        };
-        assert!(bad.check().is_err(), "hook without a verifier");
-        let unproven = HarnessCaps {
-            inject: Capability {
-                supported: true,
-                verified_by: None,
-                fallback: Fallback::Explicit,
-            },
-            ..good
-        };
-        assert!(
-            unproven.check().is_err(),
-            "a capability is claimed with no witness"
-        );
-        let fallback_missing = HarnessCaps {
-            mcp: Capability {
-                supported: true,
-                verified_by: Some(SINK_WITNESS),
-                fallback: Fallback::Mail,
-            },
-            ..good
-        };
-        assert!(
-            fallback_missing.check().is_err(),
-            "a supported capability names no fallback"
-        );
-        let src = include_str!("harness_caps.rs");
-        let sink = include_str!("pane_write.rs");
-        for row in rows().into_iter().chain(std::iter::once(fake_caps())) {
-            row.check().unwrap_or_else(|e| panic!("{e}"));
-            for cap in [row.inject, row.api, row.interrupt, row.steer, row.resume] {
-                if let Some(witness) = cap.verified_by {
-                    assert!(
-                        src.contains(&format!("fn {witness}("))
-                            || sink.contains(&format!("fn {witness}(")),
-                        "{witness} is not a test in harness_caps.rs or pane_write.rs"
-                    );
-                }
-            }
-            match row.harness {
-                // Every registry harness is an hc pane with no verified hook.
-                _ if row.harness != "fake" => {
-                    assert!(row.hook.is_none() && row.verified_by.is_none());
-                    assert!(
-                        row.inject.supported,
-                        "{} is an hc pane and must stay injectable",
-                        row.harness
-                    );
-                }
-                _ => {
-                    assert_eq!(row.hook, Some("pre_tool_use"));
-                    let v = row.verified_by.expect("fake names its fixture");
-                    assert!(
-                        src.contains(&format!("fn {v}(")),
-                        "{v} is not a test in this file"
-                    );
-                }
-            }
-        }
-        assert!(!capable("opencode"));
-        assert!(!capable("oc"));
-        assert!(capable("fake"));
-        assert!(interrupt_for("opencode", true));
-        assert!(interrupt_for("fake", false), "no block, so interrupt stays");
-        assert!(!interrupt_for("fake", true));
-    }
-
-    /// bd-harness-caps-6r1x + bd-9tkm: a row that records no injection door
-    /// gets a typed no-door naming the fallback and the pane sink types
-    /// nothing; an unrecorded kind is still an hc pane and still injects.
-    /// Witness for opencode's `api` capability (bd-f888z): the API route is
-    /// chosen ONLY with a valid session, and other harnesses never get it.
-    #[test]
-    fn opencode_wake_rides_the_session_api() {
-        assert_eq!(
-            wake_route_for("opencode", Some("ses-abc123"), false),
-            WakeRoute::Api {
-                session: "ses-abc123".into()
-            }
-        );
-        assert_eq!(
-            wake_route_for("oc", Some("ses-xyz"), false),
-            WakeRoute::Api {
-                session: "ses-xyz".into()
-            }
-        );
-        // No recorded session -> Inject (never a silent NoDoor).
-        assert_eq!(
-            wake_route_for("opencode", None, false),
-            WakeRoute::Inject { interrupt: true }
-        );
-        // A bogus session cannot hijack the route.
-        assert_eq!(
-            wake_route_for("opencode", Some("pane-1"), false),
-            WakeRoute::Inject { interrupt: true }
-        );
-        // A harness without the api door never routes to the API.
-        assert_eq!(
-            wake_route_for("pi", Some("ses-abc"), false),
-            WakeRoute::Inject { interrupt: true }
-        );
-    }
-
-    /// bd-wake-lost-idle-seat-n5ijh: an opencode seat runs its own private
-    /// server, so `opencode api` cannot reach it; the shared service would
-    /// boot a second runtime and the seat would stay silent.
-    #[test]
-    fn a_standalone_seat_never_routes_to_the_shared_api() {
-        assert_eq!(
-            wake_route_for_seat("opencode", Some("ses-abc123"), false),
-            WakeRoute::Inject { interrupt: true }
-        );
-        assert_eq!(
-            wake_route_for_seat("oc", Some("ses-abc123"), false),
-            WakeRoute::Inject { interrupt: true }
-        );
-        // A harness that does not own a server keeps its API door.
-        assert_eq!(
-            wake_route_for_seat("agy", Some("agy:conv-1"), false),
-            WakeRoute::Api {
-                session: "agy:conv-1".into()
-            }
-        );
-    }
-
-    /// bd-wake-lost-idle-seat-n5ijh gate #5: the probe must not report an
-    /// API route for a standalone seat — the CLI would land on the shared
-    /// service, which runs the turn headless while the seat stays idle.
-    #[test]
-    fn the_wake_api_probe_takes_the_seat_route() {
-        assert_eq!(
-            wake_route_for_probe("opencode", Some("ses-abc123"), false),
-            WakeRoute::Inject { interrupt: true }
-        );
-        assert_eq!(
-            wake_route_for_probe("agy", Some("agy:conv-1"), false),
-            WakeRoute::Api {
-                session: "agy:conv-1".into()
-            }
-        );
-    }
-
     /// bd-el5j9/bd-xswbw: agy's ready prompt carries a marker; a login wall
     /// does not. Both screens are real rex captures, not hand-written.
     #[test]
@@ -770,106 +445,6 @@ mod tests {
         assert!(
             !super::screen_shows_ready("agy", ""),
             "an empty capture never reads as ready"
-        );
-    }
-
-    /// bd-64qoy: antigravity gets an API door only with a captured
-    /// `agy:<conversation-id>`; an opencode-shaped session cannot hijack it.
-    #[test]
-    fn antigravity_wake_rides_the_agentapi() {
-        assert_eq!(
-            wake_route_for("agy", Some("agy:conv-42"), false),
-            WakeRoute::Api {
-                session: "agy:conv-42".into()
-            }
-        );
-        assert_eq!(
-            wake_route_for("antigravity", Some("ses-forged"), false),
-            WakeRoute::Inject { interrupt: true }
-        );
-        assert_eq!(
-            wake_route_for("antigravity", None, false),
-            WakeRoute::Inject { interrupt: true }
-        );
-        assert!(!api_session_valid("antigravity", Some("agy:")));
-        assert!(api_session_valid("antigravity", Some("agy:c1")));
-    }
-
-    #[test]
-    fn wake_falls_back_when_harness_cannot_inject() {
-        assert_eq!(
-            wake_route("opencode", false),
-            WakeRoute::Inject { interrupt: true }
-        );
-        assert_eq!(wake_route("oc", false), wake_route("opencode", false));
-        for (alias, canonical) in [
-            ("oc", "opencode"),
-            ("cc", "claude"),
-            ("claude-code", "claude"),
-            ("cx", "codex"),
-        ] {
-            assert_eq!(
-                row(alias).map(|r| r.harness),
-                Some(canonical),
-                "{alias} must resolve to the {canonical} row"
-            );
-        }
-        assert_eq!(
-            wake_route("fake", true),
-            WakeRoute::Inject { interrupt: false },
-            "the verified hook door keeps the ring and skips Interrupt"
-        );
-
-        for unrecorded in ["", "widget", "future-harness"] {
-            assert_eq!(
-                wake_route(unrecorded, false),
-                WakeRoute::Inject { interrupt: true },
-                "{unrecorded:?} is an hc pane, not a refusal"
-            );
-        }
-
-        let refusing = HarnessCaps {
-            inject: Capability::unsupported(Fallback::Mail),
-            ..row("opencode").expect("opencode row")
-        };
-        let WakeRoute::NoDoor(no_door) = route_for(Some(refusing), "opencode", false) else {
-            panic!("a row that records no door must not be typed into");
-        };
-        assert_eq!(no_door.harness, "opencode");
-        assert_eq!(no_door.capability, "inject");
-        assert_eq!(no_door.fallback, Fallback::Mail, "mail is the channel");
-        assert!(
-            no_door_line(&no_door).contains("fall back to mail"),
-            "the line names the fallback: {}",
-            no_door_line(&no_door)
-        );
-
-        let pane = WakeRec::default();
-        let line = crate::pane_write::wake_line_for(
-            crate::pane_write::Wm(7),
-            crate::pane_write::Urgency::Normal,
-            "",
-            "",
-            "",
-        );
-        let done = crate::inbox_ports::ring_wake(
-            &pane,
-            "w1:opencode",
-            7,
-            "",
-            "",
-            &line,
-            toron_core::wake::Urgency::Urgent,
-            route_for(Some(refusing), "opencode", false),
-            crate::pane_screen::InputLine::Empty,
-            toron_plane::guard::ProgramStatus::Idle,
-        )
-        .expect("a no-door route is not a sink failure");
-        assert_eq!(done, crate::inbox_ports::RingDone::NoDoor(no_door));
-        assert!(
-            pane.lines().is_empty(),
-            "nothing reaches a pane that records no door: {:?}",
-            pane.lines()
         );
     }
 
@@ -955,124 +530,6 @@ mod tests {
         )
     }
 
-    /// Fake harness: tool steps run the installed hook. An urgent peek
-    /// denies once with the constant reason and types no Interrupt and no
-    /// payload. `toron next` clears it. A non-capable kind still interrupts.
-    #[test]
-    fn fake_harness_denies_once_and_types_no_interrupt() {
-        let dir = tempfile::tempdir().unwrap();
-        let stub = dir.path().join("toron");
-        std::fs::write(
-            &stub,
-            "#!/bin/sh\nif [ \"$*\" = \"next --urgent --peek\" ]; then\n  if [ -f pending ]; then echo SECRET_DELTA_goal; exit 0; fi\n  exit 1\nfi\nif [ \"$*\" = \"next\" ]; then rm -f pending; exit 0; fi\nexit 1\n",
-        )
-        .unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mut p = std::fs::metadata(&stub).unwrap().permissions();
-            p.set_mode(0o755);
-            std::fs::set_permissions(&stub, p).unwrap();
-        }
-        let hooks = dir.path().join("hooks");
-        std::fs::write(&hooks, "# operator hook: keep me\n").unwrap();
-        assert_eq!(
-            plan_launch_hook("fake", Some(&hooks), true),
-            LaunchHook::Installed
-        );
-
-        let (code, stdout, stderr) = run_hook(dir.path());
-        assert_eq!(code, 0, "no pending steer allows the tool: {stderr}");
-        assert!(stdout.is_empty());
-        let mut scroll = String::from("tool\n");
-
-        std::fs::write(dir.path().join("pending"), "steer body\n").unwrap();
-        let (code, stdout, stderr) = run_hook(dir.path());
-        assert_eq!(code, 2, "{stderr}");
-        assert_eq!(stderr.trim(), HOOK_REASON);
-        assert!(
-            !stdout.contains("SECRET") && !stderr.contains("SECRET"),
-            "payload leaked: {stdout:?} {stderr:?}"
-        );
-        scroll.push_str("denied\n");
-        assert!(!scroll.contains("Interrupt"));
-        assert!(!scroll.contains("Escape"));
-
-        let cleared = std::process::Command::new(dir.path().join("toron"))
-            .arg("next")
-            .current_dir(dir.path())
-            .env_remove("TORON_MCP_URL")
-            .status()
-            .unwrap();
-        assert!(cleared.success());
-        let (code, _, _) = run_hook(dir.path());
-        assert_eq!(code, 0, "after toron next the next tool proceeds");
-        scroll.push_str("tool\n");
-        assert_eq!(scroll.matches("denied").count(), 1);
-
-        let pane = inbox_wake_recorder();
-        crate::inbox_ports::ring_wake(
-            &pane,
-            "w1:fake",
-            7,
-            "",
-            "",
-            &crate::pane_write::wake_line_for(
-                crate::pane_write::Wm(7),
-                crate::pane_write::Urgency::Normal,
-                "",
-                "",
-                "",
-            ),
-            toron_core::wake::Urgency::Urgent,
-            wake_route("fake", true),
-            crate::pane_screen::InputLine::Empty,
-            toron_plane::guard::ProgramStatus::Idle,
-        )
-        .unwrap();
-        crate::inbox_ports::ring_wake(
-            &pane,
-            "w1:pi",
-            7,
-            "",
-            "",
-            &crate::pane_write::wake_line_for(
-                crate::pane_write::Wm(7),
-                crate::pane_write::Urgency::Normal,
-                "",
-                "",
-                "",
-            ),
-            toron_core::wake::Urgency::Urgent,
-            wake_route("pi", true),
-            crate::pane_screen::InputLine::Empty,
-            toron_plane::guard::ProgramStatus::Idle,
-        )
-        .unwrap();
-        let writes = pane.lines();
-        let fake: Vec<_> = writes.iter().filter(|w| w.starts_with("w1:fake")).collect();
-        let pi: Vec<_> = writes.iter().filter(|w| w.starts_with("w1:pi")).collect();
-        assert!(
-            fake.iter().all(|w| !w.contains("keys")),
-            "capable hook types no Interrupt: {fake:?}"
-        );
-        assert!(
-            fake.iter()
-                .any(|w| w.to_ascii_lowercase().contains("urgent mail")),
-            "the ring stays: {fake:?}"
-        );
-        assert_eq!(
-            pi.iter().filter(|w| w.contains("keys")).count(),
-            1,
-            "a non-capable harness still interrupts once: {pi:?}"
-        );
-        assert!(uninstall_at(&hooks).is_ok());
-        assert_eq!(
-            std::fs::read_to_string(&hooks).unwrap(),
-            "# operator hook: keep me\n"
-        );
-    }
-
     /// Exit 4 (ingest degraded) must deny, never read as "no urgent": a
     /// degraded mail read that allows the tool lets the agent proceed on a
     /// lie. Only exit 1 allows; 0 denies urgent, 4/anything else denies
@@ -1119,40 +576,6 @@ mod tests {
                 stderr.contains("toron next"),
                 "degraded reason names toron next: {stderr:?}"
             );
-        }
-    }
-
-    fn inbox_wake_recorder() -> WakeRec {
-        WakeRec::default()
-    }
-
-    #[derive(Default)]
-    struct WakeRec(std::sync::Mutex<Vec<String>>);
-
-    impl WakeRec {
-        fn lines(&self) -> Vec<String> {
-            self.0.lock().unwrap().clone()
-        }
-    }
-
-    impl crate::pane_write::PaneTyper for WakeRec {
-        fn prompt(&self, target: &str, line: &str) -> anyhow::Result<()> {
-            self.0
-                .lock()
-                .unwrap()
-                .push(format!("{target} prompt {line}"));
-            Ok(())
-        }
-        fn keys(&self, target: &str, keys: &[&str]) -> anyhow::Result<()> {
-            self.0
-                .lock()
-                .unwrap()
-                .push(format!("{target} keys {}", keys.join("+")));
-            Ok(())
-        }
-        fn close(&self, target: &str) -> anyhow::Result<()> {
-            self.0.lock().unwrap().push(format!("{target} close"));
-            Ok(())
         }
     }
 

@@ -13,8 +13,6 @@ use crate::{backend, durable, state, verdict};
 #[cfg(test)]
 use serde_json::{Value, json};
 #[cfg(test)]
-use std::collections::HashMap;
-#[cfg(test)]
 use std::collections::HashSet;
 
 /// Subcommands of `flywheel loop` (bd-fw-stale-loop-processes-gac
@@ -1503,7 +1501,6 @@ esac
             &crate::durable::LoopModel {
                 queue: q.clone(),
                 per_bead_phase: Default::default(),
-                wake_suppression: Default::default(),
                 done_mailed: Default::default(),
                 event_cursor: None,
                 escalation: Default::default(),
@@ -1527,8 +1524,6 @@ esac
             },
             &states,
             None,
-            &HashMap::new(),
-            &std::collections::HashSet::new(),
         );
         match &actions[0] {
             durable::LoopAction::Send { name, text } => {
@@ -1543,7 +1538,6 @@ esac
             &crate::durable::LoopModel {
                 queue: q2.clone(),
                 per_bead_phase: Default::default(),
-                wake_suppression: Default::default(),
                 done_mailed: Default::default(),
                 event_cursor: None,
                 escalation: Default::default(),
@@ -1567,8 +1561,6 @@ esac
             },
             &states,
             Some("continue"),
-            &HashMap::new(),
-            &std::collections::HashSet::new(),
         );
         assert!(
             matches!(actions[0], durable::LoopAction::Nudge { .. }),
@@ -1584,7 +1576,6 @@ esac
             &crate::durable::LoopModel {
                 queue: q.clone(),
                 per_bead_phase: Default::default(),
-                wake_suppression: Default::default(),
                 done_mailed: Default::default(),
                 event_cursor: None,
                 escalation: Default::default(),
@@ -1608,8 +1599,6 @@ esac
             },
             &states,
             None,
-            &HashMap::new(),
-            &std::collections::HashSet::new(),
         );
         match &actions[0] {
             durable::LoopAction::Send { text, .. } => {
@@ -1624,7 +1613,6 @@ esac
             &crate::durable::LoopModel {
                 queue: q.clone(),
                 per_bead_phase: Default::default(),
-                wake_suppression: Default::default(),
                 done_mailed: Default::default(),
                 event_cursor: None,
                 escalation: Default::default(),
@@ -1648,8 +1636,6 @@ esac
             },
             &states,
             None,
-            &HashMap::new(),
-            &std::collections::HashSet::new(),
         );
         match &actions[0] {
             durable::LoopAction::Send { text, .. } => assert_eq!(text, "t1"),

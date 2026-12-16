@@ -5011,60 +5011,6 @@ mod tests {
 
     const NPUB: &str = "abababababababababababababababababababababababababababababababab";
 
-    fn built(
-        s: &SteerSend,
-        delta: Option<&crate::steer_delta::Delta>,
-    ) -> toron_core::envelope::Envelope {
-        steer_envelope("proj", NPUB, 0, NPUB, s, delta).unwrap()
-    }
-
-    #[test]
-    fn append_steer_redirect_is_steer_v1_urgent_with_delta_and_resume_is_normal() {
-        let delta = crate::steer_delta::parse(
-            br#"{"goal":"port the parser to the new AST","acceptance":"cargo test"}"#,
-        )
-        .unwrap();
-        let redirect = built(&send(SteerOp::Redirect, Some(&delta.sha)), Some(&delta));
-        assert_eq!(redirect.contract.name, "steer");
-        assert_eq!(redirect.contract.major, 1);
-        assert_eq!(redirect.body["priority"], "urgent");
-        assert_eq!(redirect.body["op"], "redirect");
-        assert_eq!(redirect.body["sup_epoch"], 2);
-        assert!(redirect.body.get("ack_by").is_none());
-        let obj = redirect.body["delta"].as_object().expect("delta object");
-        assert_eq!(obj["goal"], "port the parser to the new AST");
-        let canonical = serde_json::to_string(&redirect.body["delta"]).unwrap();
-        assert_eq!(
-            crate::steer_delta::sha_hex(canonical.as_bytes()),
-            delta.sha,
-            "body delta hashes to the sha the log stores"
-        );
-        let mut none = send(SteerOp::Redirect, Some(&delta.sha));
-        none.sup_epoch = 0;
-        assert_eq!(built(&none, Some(&delta)).body["sup_epoch"], 0);
-
-        let resume = built(&send(SteerOp::Resume, None), None);
-        assert_eq!(resume.contract.name, "steer");
-        assert_eq!(resume.contract.major, 1);
-        assert_eq!(resume.body["priority"], "normal");
-        assert_eq!(resume.body["op"], "resume");
-        assert!(resume.body.get("delta").is_none(), "resume omits delta");
-
-        let pause = steer_v1(&send(SteerOp::Pause, None), Some(&delta));
-        assert_eq!(pause.priority, "urgent");
-        assert!(pause.delta.is_none());
-        let rendered = serde_json::to_string(&redirect.body).unwrap();
-        assert!(rendered.contains("port the parser"));
-        let wake = crate::pane_write::wake_line_for(
-            crate::pane_write::Wm(7),
-            crate::pane_write::Urgency::Urgent,
-            "",
-            "",
-            "",
-        );
-        assert!(!wake.contains("port the parser") && !wake.contains(&delta.sha));
-    }
-
     #[test]
     fn escalate_v1_requires_a_reason_and_an_empty_evidence_list_stays_empty() {
         let ok = escalate_v1("proj", "restart_intensity", &[]).unwrap();

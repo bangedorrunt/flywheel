@@ -3,13 +3,9 @@
 //! Non-live companion to `tests/live_events_delivery.rs`: proves the data-driven
 //! `HarnessSpec` manifest, dry-run spawn plans for target harnesses, strict
 //! per-plugin positive delivery record verification (`agy` status.json,
-//! `opencode`/`claude`/`pi` plugin state), and the three doorbell-core proof
-//! phases (silent during ack window, `toron next` prevents fallback ring,
-//! client kill falls back within `EVENTS_ACK_BOUND_US` + sweep).
+//! `opencode`/`claude`/`pi` plugin state). The ack window and fallback ring
+//! are toron serve's (ADR-0049) and proven in toron's wake tests.
 
-use doorbell_core::{
-    DoorbellAction, DoorbellModel, DoorbellMsg, EVENTS_ACK_BOUND_US, SelfIndex, tick,
-};
 use flywheel_test_sandbox::TestSandbox;
 
 fn flywheel_bin() -> &'static str {
@@ -512,73 +508,4 @@ fn delivery_replay_counting_uses_the_kill_point_and_a_delivery_log() {
     assert!(!ok, "a missing mail must fail");
     let (ok, _) = verify(&["m1", "m2", "m2", "m2", "m3"]);
     assert!(!ok, "more than one repeat must fail");
-}
-
-#[test]
-fn doorbell_core_models_ack_silence_toron_next_no_ring_and_kill_fallback() {
-    let npub = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
-    let mut index = SelfIndex::default();
-    index.insert_pin("SeatA".into(), Some(npub.into()));
-    let mut model = DoorbellModel {
-        index,
-        project: "e2e-proof".into(),
-        statuses: [("SeatA".into(), "idle".into())].into(),
-        ..Default::default()
-    };
-    model.events_door_pins.insert("SeatA".into());
-
-    let t0 = 1_700_000_000_000_000i64;
-    let mail1 = format!(
-        r#"{{"kind":9,"id":"ev-pos-1","pubkey":"senderpk","created_at":1700000000,"tags":[["p","{npub}"],["t","e2e-proof"],["h","t1"],["toron-kind","mail-delivered"],["thread","t1"],["importance","normal"],["from","Capt"],["mid","mid-pos-1"]],"content":"mail1"}}"#
-    );
-
-    // Phase 1: within EVENTS_ACK_BOUND_US -> zero Prompt emitted
-    let (deferred, a1) = tick(&model, &DoorbellMsg::WatchNdjson { line: mail1 });
-    assert!(
-        a1.iter()
-            .all(|a| !matches!(a, DoorbellAction::Prompt { .. }))
-    );
-
-    // Phase 2: plugin delivered and agent ran toron next -> Sweep + ToronCursor past mail -> NO ring
-    let past_1 = (t0 as u64) + EVENTS_ACK_BOUND_US + 1;
-    let (parked, _) = tick(&deferred, &DoorbellMsg::Sweep { now_us: past_1 });
-    // Same-second mail stays unread until bd-686h gives toron a message id, so
-    // a confirmed read cursor must land in a later second.
-    let read_cursor = t0 + 2_000_000;
-    let (after_read, a2) = tick(
-        &parked,
-        &DoorbellMsg::ToronCursor {
-            pin: "SeatA".into(),
-            cursor_us: Some(read_cursor),
-            cursor_ids: Vec::new(),
-            read_at_secs: past_1 / 1_000_000,
-        },
-    );
-    assert!(
-        a2.iter()
-            .all(|a| !matches!(a, DoorbellAction::Prompt { .. }))
-    );
-
-    // Phase 3: connected client killed; second mail unread -> Sweep past bound types Prompt
-    let t1 = t0 + 40_000_000;
-    let mail2 = format!(
-        r#"{{"kind":9,"id":"ev-fb-2","pubkey":"senderpk","created_at":1700000040,"tags":[["p","{npub}"],["t","e2e-proof"],["h","t2"],["toron-kind","mail-delivered"],["thread","t2"],["importance","normal"],["from","Capt"],["mid","mid-fb-2"]],"content":"mail2"}}"#
-    );
-    let (deferred2, _) = tick(&after_read, &DoorbellMsg::WatchNdjson { line: mail2 });
-    let past_2 = (t1 as u64) + EVENTS_ACK_BOUND_US + 1;
-    let (parked2, _) = tick(&deferred2, &DoorbellMsg::Sweep { now_us: past_2 });
-    let (_, a3) = tick(
-        &parked2,
-        &DoorbellMsg::ToronCursor {
-            pin: "SeatA".into(),
-            cursor_us: Some(t0),
-            cursor_ids: Vec::new(),
-            read_at_secs: past_2 / 1_000_000,
-        },
-    );
-    assert!(
-        a3.iter()
-            .any(|a| matches!(a, DoorbellAction::Prompt { pin, .. } if pin == "SeatA")),
-        "killed client with unread mail must trigger fallback Prompt: {a3:?}"
-    );
 }

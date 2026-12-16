@@ -45,7 +45,7 @@ pub enum PipeHealth {
 /// Quiet requires a heartbeat inside the ceiling; deaf is silence past the
 /// ceiling after a known observation. Never-stamped (both `None`) is
 /// [`PipeHealth::NeverStamped`] — not Deaf.
-pub fn classify(
+pub(crate) fn classify(
     now_ms: u64,
     last_event_ms: Option<u64>,
     last_heartbeat_ms: Option<u64>,
@@ -108,7 +108,7 @@ pub fn to_json(h: PipeHealth) -> serde_json::Value {
 /// Deaf/NeverStamped must win over Live when any hosted workspace is bad —
 /// mirrors how `watch.last_event_age_s` aggregates across all hosted (min age),
 /// but for class we take the **worst** pipe rather than primary-only.
-pub fn pipe_severity(h: PipeHealth) -> u8 {
+pub(crate) fn pipe_severity(h: PipeHealth) -> u8 {
     match h {
         PipeHealth::NeverStamped => 3,
         PipeHealth::Deaf { .. } => 2,
@@ -118,7 +118,7 @@ pub fn pipe_severity(h: PipeHealth) -> u8 {
 }
 
 /// Return the worse of two pipe healths per [`pipe_severity`].
-pub fn worse_pipe(a: PipeHealth, b: PipeHealth) -> PipeHealth {
+pub(crate) fn worse_pipe(a: PipeHealth, b: PipeHealth) -> PipeHealth {
     if pipe_severity(a) >= pipe_severity(b) {
         a
     } else {
@@ -190,7 +190,7 @@ pub fn order_hosted_alive_first(alive: Vec<String>, other: Vec<String>) -> Vec<S
 
 /// Like [`order_hosted_alive_first`], but compare via `sort_key` (e.g. workspace
 /// slug extracted from `project/workspace`). Tie-break on the full string.
-pub fn order_hosted_alive_first_by<F>(
+pub(crate) fn order_hosted_alive_first_by<F>(
     mut alive: Vec<String>,
     mut other: Vec<String>,
     sort_key: F,

@@ -303,7 +303,6 @@ pub fn transition(
 pub struct LoopModel {
     pub queue: Vec<String>,
     pub per_bead_phase: std::collections::BTreeMap<String, LoopPhase>,
-    pub wake_suppression: std::collections::HashSet<String>,
     pub done_mailed: std::collections::HashSet<String>,
     pub event_cursor: Option<crate::state::EventCursor>,
     pub escalation: std::collections::BTreeMap<String, crate::state::EscalationState>,
@@ -532,15 +531,6 @@ impl LoopModel {
             slot.context_suppressed = false;
             let _ = slot.state();
         }
-    }
-
-    /// Names whose wakes are suppressed (derived, never a second owner).
-    pub fn wake_suppressed(&self) -> std::collections::HashSet<String> {
-        self.agent_slots
-            .iter()
-            .filter(|(_, slot)| slot.context_suppressed)
-            .map(|(name, _)| name.clone())
-            .collect()
     }
 }
 
@@ -1902,45 +1892,6 @@ pub struct DiagnoseArgs {
     pub project: String,
     pub name: String,
     pub reason: String,
-}
-
-/// Mail digest for one agent (loop-side wake signal, fed by `__mail-digest`).
-///
-/// Honest fields: toron's projection has NO read-state (`unread_only` is a
-/// documented no-op — "fresh on first read"), so the digest reports the
-/// RECENT inbox window plus URGENT (importance high|urgent) — both real
-/// message attributes. `urgent` is the wake trigger.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
-pub struct MailDigest {
-    /// the hc agent name — the loop's digest-map key (plan_actions looks
-    /// digests up by the agent state name)
-    pub agent: String,
-    /// S8.1: the REGISTERED mail identity this agent fetches as (the
-    /// spawn-registry / agent-names pin, else the canonical name). The wake
-    /// prompt's "fetch as X" / "reply --as X" use THIS name — never a
-    /// not-yet-registered alias (debrief D1/D2).
-    #[serde(default)]
-    pub mail_identity: Option<String>,
-    #[serde(default)]
-    pub recent: usize,
-    #[serde(default)]
-    pub urgent: usize,
-    /// bd-pin-public-plane-s-easy.5: plane-S wake signals — open kind-43001
-    /// jobs assigned to this agent (or channel mentions). Same wake path as
-    /// urgent mail: an idle agent with crew-visible work gets woken.
-    #[serde(default)]
-    pub plane_s: usize,
-    /// id of the most recent urgent message (the wake dedup key: the loop
-    /// wakes an agent ONCE per message id, so a still-unreplied urgent
-    /// message does not re-prompt every iteration).
-    #[serde(default)]
-    pub last_id: Option<String>,
-    #[serde(default)]
-    pub last_from: Option<String>,
-    #[serde(default)]
-    pub last_subject: Option<String>,
-    #[serde(default)]
-    pub thread_id: Option<String>,
 }
 
 /// Args for the xproj-spawn leaf (cross-project swarm receive, full branch).
@@ -4409,17 +4360,7 @@ fn emit_lease_lapsed(
 /// lifecycle confidently — a prompt could land in a half-dead session and be
 /// silently lost. Unknown agents get `Wait` and never consume the queue.
 ///
-/// `digests` (per-agent mail digests from the `__mail-digest` leaf) shape two
-/// behaviors — the loop-side wake signal that replaces per-agent peer-poll
-/// templates (token-efficient: agents hold NO standing polling instructions;
-/// the orchestrator polls once per iteration):
-///   - a dispatched prompt is prefixed with a compact mail line when the
-///     agent has recent mail (`[mail] 2 recent (1 urgent) (last: X re: Y)`)
-///     so the agent wakes already knowing a peer asked it something;
-///   - an idle agent with URGENT mail and an empty queue gets a wake
-///     prompt instead of silent `Wait` — it is asked to check + reply, then
-///     await work. Urgent mail IS work. (toron has no read-state: "recent"
-///     is the inbox projection window; "urgent" is importance high|urgent.)
+/// Mail never rides a dispatch: toron serve is the only wake source (ADR-0049).
 ///
 /// `DispatchImmediate` is the event-path twin of `Send` (bd-event-dispatch):
 /// same `__send` leaf, same FIFO pop, marked so the loop can track
@@ -4497,94 +4438,6 @@ pub fn context_limit_target(from: &str, states: &[AgentState]) -> Option<String>
         .find(|s| s.mail_identity.as_deref() == Some(from))
         .or_else(|| states.iter().find(|s| s.name == from))
         .map(|s| s.name.clone())
-}
-
-/// One-line mail digest prefix for a prompt, when the agent has recent mail.
-/// Uses `recent` (the honest toron projection window) and cites the last
-/// MESSAGE ID + subject — bd-kryk: the id is the replyable handle; a sender
-/// npub in this slot made reply-by-id fail and read like phantom mail.
-fn digest_prefix(d: &MailDigest) -> Option<String> {
-    if d.recent == 0 {
-        return None;
-    }
-    let mut line = format!("[mail] {} recent", d.recent);
-    if d.urgent > 0 {
-        line.push_str(&format!(" ({} urgent)", d.urgent));
-    }
-    if let (Some(id), Some(s)) = (&d.last_id, &d.last_subject) {
-        line.push_str(&format!(" (id {id} re: {s})"));
-    } else if let Some(id) = &d.last_id {
-        line.push_str(&format!(" (id {id})"));
-    }
-    Some(line)
-}
-
-/// Wake prompt for an idle agent with urgent mail and an empty queue.
-/// Concrete + actionable: names the sender/thread and gives BOTH surfaces
-/// (toron MCP `reply_message` or `flywheel mail reply --message-id`) — a
-/// vague "check your inbox" prompt gets acknowledged in-chat and never
-/// produces the actual mail reply (e2e-verified).
-///
-/// S8.1: the fetch/reply identity is `mail_identity` (the identity the
-/// digest registered) — the wake must not instruct "fetch as" a name that
-/// is not registered (debrief D1/D2).
-fn urgent_wake_prompt(d: &MailDigest) -> String {
-    let identity = d.mail_identity.as_deref().unwrap_or(d.agent.as_str());
-    let cite_thread = citable_wake_id(d.thread_id.as_deref());
-    let cite_id = citable_wake_id(d.last_id.as_deref());
-    let mut line = format!(
-        "MAIL WAKE: {} urgent message(s) in your inbox — a peer needs you. \
-         Fetch with `flywheel mail inbox <project> --as {identity} --urgent`, then \
-         REPLY to the most recent urgent one with `flywheel mail reply <project> --message-id <id> --body '<answer>' --as {identity}` \
-         (or toron `reply_message` with the same thread_id). Your reply IS the work — do not just acknowledge in chat.",
-        d.urgent,
-    );
-    if let (Some(t), true) = (&d.thread_id, cite_thread) {
-        line.push_str(&format!(" Latest urgent thread: {t}"));
-    }
-    if let (Some(id), true) = (&d.last_id, cite_id) {
-        line.push_str(&format!(" Most recent urgent: id {id}"));
-        if let Some(s) = &d.last_subject
-            && !s.is_empty()
-        {
-            line.push_str(&format!(" re: {s}"));
-        }
-    }
-    line
-}
-
-/// bd-wake-id-contract-1jz1 clause 1: a wake-citable id is a RESOLVABLE
-/// mail-surface handle — a non-empty hex event id (toron ids are content-
-/// addressed hex, 8+ chars). Reservation paths, thread labels, npubs, or
-/// placeholder strings in an id slot are phantom handles: the banner drops
-/// them rather than sending the agent hunting for a message that does not
-/// exist.
-pub fn citable_wake_id(id: Option<&str>) -> bool {
-    match id {
-        Some(id) => {
-            let id = id.trim();
-            !id.is_empty() && id.len() >= 8 && id.chars().all(|c| c.is_ascii_hexdigit())
-        }
-        None => false,
-    }
-}
-
-/// Wake prompt for an idle agent with plane-S work (open jobs / channel
-/// mentions) and an empty queue. Concrete + actionable: names the surfaces
-/// (toron `job list` / `channel read` / `watch`) — a vague "check your
-/// channels" prompt gets acknowledged in-chat and never produces the actual
-/// job claim (bd-pin-public-plane-s-easy.5).
-pub(crate) fn plane_s_wake_prompt(d: &MailDigest) -> String {
-    let identity = d.mail_identity.as_deref().unwrap_or(d.agent.as_str());
-    format!(
-        "{} New work on the team room: {} open job(s)/mention(s) — a teammate posted work for you. \
-         Claim with `toron job list --project <project> --state open --as {identity}` then \
-         `toron job claim <job-id> --project <project> --as {identity}`; read the room with \
-         `toron channel read <channel> --project <project> --as {identity}`. Watch for new work: \
-         `toron watch --once --project <project> --as {identity}`.",
-        doorbell_core::agent_text::WAKE_PREFIX,
-        d.plane_s,
-    )
 }
 
 /// Why a watched bead is waiting (ADR-0019 Spec 3.4). An overlap wait is
@@ -5045,17 +4898,8 @@ pub fn plan_actions(
     model: &LoopModel,
     states: &[AgentState],
     nudge: Option<&str>,
-    digests: &HashMap<String, MailDigest>,
-    wake_suppressed: &std::collections::HashSet<String>,
 ) -> Vec<LoopAction> {
-    plan_actions_with_live_owned(
-        model,
-        states,
-        nudge,
-        digests,
-        wake_suppressed,
-        &HashMap::new(),
-    )
+    plan_actions_with_live_owned(model, states, nudge, &HashMap::new())
 }
 
 /// bd-bf39z: `plan_actions` with the resume candidate set narrowed —
@@ -5068,8 +4912,6 @@ pub fn plan_actions_with_live_owned(
     model: &LoopModel,
     states: &[AgentState],
     nudge: Option<&str>,
-    digests: &HashMap<String, MailDigest>,
-    wake_suppressed: &std::collections::HashSet<String>,
     live_owned: &HashMap<String, String>,
 ) -> Vec<LoopAction> {
     let mut actions = Vec::new();
@@ -5091,14 +4933,7 @@ pub fn plan_actions_with_live_owned(
                     });
                 if let Some(j) = take {
                     let text = pending.remove(j);
-                    let base = text.replace("{AGENT_NAME}", &pin);
-                    let text = match digests.get(&s.name) {
-                        Some(d) => match digest_prefix(d) {
-                            Some(p) => format!("{p}\n{base}"),
-                            None => base,
-                        },
-                        None => base,
-                    };
+                    let text = text.replace("{AGENT_NAME}", &pin);
                     if let Some(bead_id) = bead_id_from_prompt(&text) {
                         actions.push(LoopAction::PinStamp {
                             bead_id: bead_id.to_string(),
@@ -5120,19 +4955,6 @@ pub fn plan_actions_with_live_owned(
                             text: format!("[nudge-mail] {}", nudge.unwrap_or("proceed")),
                         });
                     }
-                } else if let Some(d) = digests.get(&s.name)
-                    && (d.urgent > 0 || d.plane_s > 0)
-                    && !wake_suppressed.contains(&s.name)
-                {
-                    let text = if d.plane_s > 0 {
-                        plane_s_wake_prompt(d)
-                    } else {
-                        urgent_wake_prompt(d)
-                    };
-                    actions.push(LoopAction::Send {
-                        name: s.name.clone(),
-                        text,
-                    });
                 } else {
                     actions.push(LoopAction::Wait);
                 }
@@ -8035,7 +7857,6 @@ async fn swarm_loop(
 
         let mut blocked_names: Vec<String> = Vec::new();
         let mut actions: Vec<LoopAction> = Vec::new();
-        let wake_suppressed: std::collections::HashSet<String> = swarm.wake_suppressed();
         {
             let renew_extend = lease_renew_seconds(params.interval_secs);
             let board = reservation_board_live_with_holder(&params.project).await;
@@ -8142,7 +7963,6 @@ async fn swarm_loop(
             .flatten();
         swarm.queue = queue.clone();
         swarm.per_bead_phase = per_bead_phase.clone();
-        swarm.wake_suppression = wake_suppressed.clone();
         swarm.event_cursor = active.as_ref().and_then(|a| a.event_cursor.clone());
         swarm.escalation = active
             .as_ref()
@@ -10156,8 +9976,6 @@ mod tests {
             },
             states,
             nudge,
-            &HashMap::new(),
-            &std::collections::HashSet::new(),
         )
     }
 
@@ -11529,7 +11347,6 @@ mod tests {
             &LoopModel {
                 queue: queue.clone(),
                 per_bead_phase: Default::default(),
-                wake_suppression: Default::default(),
                 done_mailed: Default::default(),
                 event_cursor: None,
                 escalation: Default::default(),
@@ -11553,8 +11370,6 @@ mod tests {
             },
             &states,
             None,
-            &HashMap::new(),
-            &std::collections::HashSet::new(),
         );
         match &actions[0] {
             LoopAction::PinStamp { .. } => {}
@@ -11583,7 +11398,6 @@ mod tests {
             &LoopModel {
                 queue: queue.clone(),
                 per_bead_phase: Default::default(),
-                wake_suppression: Default::default(),
                 done_mailed: Default::default(),
                 event_cursor: None,
                 escalation: Default::default(),
@@ -11607,8 +11421,6 @@ mod tests {
             },
             &states,
             None,
-            &HashMap::new(),
-            &std::collections::HashSet::new(),
         );
         match &actions[1] {
             LoopAction::Send { name, text } => {
@@ -11635,7 +11447,6 @@ mod tests {
             &LoopModel {
                 queue: queue.clone(),
                 per_bead_phase: Default::default(),
-                wake_suppression: Default::default(),
                 done_mailed: Default::default(),
                 event_cursor: None,
                 escalation: Default::default(),
@@ -11659,8 +11470,6 @@ mod tests {
             },
             &states,
             None,
-            &HashMap::new(),
-            &std::collections::HashSet::new(),
         );
         match &actions[0] {
             LoopAction::Send { text, .. } => assert_eq!(text, "t1"),
@@ -11770,7 +11579,6 @@ mod tests {
             &LoopModel {
                 queue: queue.clone(),
                 per_bead_phase: Default::default(),
-                wake_suppression: Default::default(),
                 done_mailed: Default::default(),
                 event_cursor: None,
                 escalation: Default::default(),
@@ -11794,8 +11602,6 @@ mod tests {
             },
             &states,
             None,
-            &HashMap::new(),
-            &std::collections::HashSet::new(),
         );
         assert!(actions.len() >= 2, "stamp + send: {actions:?}");
         assert!(
@@ -11816,7 +11622,6 @@ mod tests {
             &LoopModel {
                 queue: queue.clone(),
                 per_bead_phase: Default::default(),
-                wake_suppression: Default::default(),
                 done_mailed: Default::default(),
                 event_cursor: None,
                 escalation: Default::default(),
@@ -11840,8 +11645,6 @@ mod tests {
             },
             &states,
             None,
-            &HashMap::new(),
-            &std::collections::HashSet::new(),
         );
         assert!(
             matches!(&actions[0], LoopAction::PinStamp { pin, .. } if pin == "flywheel-proj-oc"),
@@ -11854,7 +11657,6 @@ mod tests {
             &LoopModel {
                 queue: plain_queue.clone(),
                 per_bead_phase: Default::default(),
-                wake_suppression: Default::default(),
                 done_mailed: Default::default(),
                 event_cursor: None,
                 escalation: Default::default(),
@@ -11878,8 +11680,6 @@ mod tests {
             },
             &states_plain,
             None,
-            &HashMap::new(),
-            &std::collections::HashSet::new(),
         );
         assert!(
             plain_actions
@@ -11907,7 +11707,6 @@ mod tests {
             &LoopModel {
                 queue: queue.clone(),
                 per_bead_phase: Default::default(),
-                wake_suppression: Default::default(),
                 done_mailed: Default::default(),
                 event_cursor: None,
                 escalation: Default::default(),
@@ -11931,8 +11730,6 @@ mod tests {
             },
             &states,
             None,
-            &HashMap::new(),
-            &std::collections::HashSet::new(),
         );
         let LoopAction::Send { name, text } = actions
             .iter()
@@ -11948,167 +11745,6 @@ mod tests {
         );
     }
 
-    fn digest(recent: usize, urgent: usize, from: &str, subj: &str) -> MailDigest {
-        MailDigest {
-            agent: "flywheel-proj-oc".into(),
-            mail_identity: None,
-            recent,
-            urgent,
-            plane_s: 0,
-            last_id: (urgent > 0)
-                .then(|| format!("{:012x}", from.bytes().map(usize::from).sum::<usize>())),
-            last_from: (!from.is_empty()).then(|| from.to_string()),
-            last_subject: (!subj.is_empty()).then(|| subj.to_string()),
-            thread_id: None,
-        }
-    }
-
-    fn digest_map(d: MailDigest) -> HashMap<String, MailDigest> {
-        let mut m = HashMap::new();
-        m.insert(d.agent.clone(), d);
-        m
-    }
-
-    #[test]
-    fn plan_actions_prepends_mail_digest_to_dispatched_prompt() {
-        let queue = vec!["do the work".to_string()];
-        let states = vec![st("flywheel-proj-oc", "idle")];
-        let d = digest_map(digest(2, 1, "PinkGorge", "[bd-1] need input"));
-        let actions = plan_actions(
-            &LoopModel {
-                queue: queue.clone(),
-                per_bead_phase: Default::default(),
-                wake_suppression: Default::default(),
-                done_mailed: Default::default(),
-                event_cursor: None,
-                escalation: Default::default(),
-                respawn: Default::default(),
-                mail_health: Default::default(),
-                mail_degraded: false,
-                heal_states: Default::default(),
-
-                heal_grace: Default::default(),
-
-                heal_threshold: Default::default(),
-
-                heal_budget: Default::default(),
-
-                pending_events: Default::default(),
-                states: Default::default(),
-                dispatch_pending: Default::default(),
-                drain_pending: Default::default(),
-                bead_slots: Default::default(),
-                agent_slots: Default::default(),
-            },
-            &states,
-            None,
-            &d,
-            &std::collections::HashSet::new(),
-        );
-        match &actions[0] {
-            LoopAction::Send { text, .. } => {
-                assert!(
-                    text.starts_with("[mail] 2 recent (1 urgent) (id 000000000386 re: [bd-1] need input)\ndo the work"),
-                    "digest must prefix the prompt with the MESSAGE id, not the sender: {text}"
-                );
-            }
-            other => panic!("expected Send, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn plan_actions_skips_digest_prefix_when_no_mail() {
-        let queue = vec!["do the work".to_string()];
-        let states = vec![st("flywheel-proj-oc", "idle")];
-        let d = digest_map(digest(0, 0, "", ""));
-        let actions = plan_actions(
-            &LoopModel {
-                queue: queue.clone(),
-                per_bead_phase: Default::default(),
-                wake_suppression: Default::default(),
-                done_mailed: Default::default(),
-                event_cursor: None,
-                escalation: Default::default(),
-                respawn: Default::default(),
-                mail_health: Default::default(),
-                mail_degraded: false,
-                heal_states: Default::default(),
-
-                heal_grace: Default::default(),
-
-                heal_threshold: Default::default(),
-
-                heal_budget: Default::default(),
-
-                pending_events: Default::default(),
-                states: Default::default(),
-                dispatch_pending: Default::default(),
-                drain_pending: Default::default(),
-                bead_slots: Default::default(),
-                agent_slots: Default::default(),
-            },
-            &states,
-            None,
-            &d,
-            &std::collections::HashSet::new(),
-        );
-        match &actions[0] {
-            LoopAction::Send { text, .. } => assert_eq!(text, "do the work"),
-            other => panic!("expected Send, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn plan_actions_wakes_idle_agent_on_urgent_mail_with_empty_queue() {
-        let queue: Vec<String> = Vec::new();
-        let states = vec![st("flywheel-proj-oc", "idle")];
-        let d = digest_map(digest(1, 1, "PinkGorge", "[bd-1] help needed"));
-        let actions = plan_actions(
-            &LoopModel {
-                queue: queue.clone(),
-                per_bead_phase: Default::default(),
-                wake_suppression: Default::default(),
-                done_mailed: Default::default(),
-                event_cursor: None,
-                escalation: Default::default(),
-                respawn: Default::default(),
-                mail_health: Default::default(),
-                mail_degraded: false,
-                heal_states: Default::default(),
-
-                heal_grace: Default::default(),
-
-                heal_threshold: Default::default(),
-
-                heal_budget: Default::default(),
-
-                pending_events: Default::default(),
-                states: Default::default(),
-                dispatch_pending: Default::default(),
-                drain_pending: Default::default(),
-                bead_slots: Default::default(),
-                agent_slots: Default::default(),
-            },
-            &states,
-            None,
-            &d,
-            &std::collections::HashSet::new(),
-        );
-        match &actions[0] {
-            LoopAction::Send { text, .. } => {
-                assert!(
-                    text.contains("MAIL WAKE: 1 urgent"),
-                    "wake prompt must say urgent: {text}"
-                );
-                assert!(
-                    text.contains("id 000000000386 re: [bd-1] help needed"),
-                    "wake must cite the replyable message id, not the sender npub (bd-kryk): {text}"
-                );
-            }
-            other => panic!("expected wake Send, got {other:?}"),
-        }
-    }
-
     /// GS-030 slice 1 (one wake, bd-gs030-one-wake-k8m3): the live loop must
     /// not run the digest leaf — the doorbell is the single wake producer
     /// (WatchNdjson ring + InboxRows urgent/high Prompt). A re-added live
@@ -12122,332 +11758,6 @@ mod tests {
             !src.contains("\n                poll_mail_digests,"),
             "live loop must not ctx.run the digest leaf: the doorbell owns wake"
         );
-    }
-
-    /// GS-030 slice 1: with the live empty digest map, an idle agent with an
-    /// empty queue Waits — no loop-side MAIL WAKE exists. Urgent wake arrives
-    /// via the doorbell (InboxRows Prompt for idle pins), never the loop.
-    #[test]
-    fn plan_actions_one_wake_empty_digests_wait() {
-        let queue: Vec<String> = Vec::new();
-        let states = vec![st("flywheel-proj-oc", "idle")];
-        let empty: HashMap<String, MailDigest> = HashMap::new();
-        let actions = plan_actions(
-            &LoopModel {
-                queue: queue.clone(),
-                per_bead_phase: Default::default(),
-                wake_suppression: Default::default(),
-                done_mailed: Default::default(),
-                event_cursor: None,
-                escalation: Default::default(),
-                respawn: Default::default(),
-                mail_health: Default::default(),
-                mail_degraded: false,
-                heal_states: Default::default(),
-
-                heal_grace: Default::default(),
-
-                heal_threshold: Default::default(),
-
-                heal_budget: Default::default(),
-
-                pending_events: Default::default(),
-                states: Default::default(),
-                dispatch_pending: Default::default(),
-                drain_pending: Default::default(),
-                bead_slots: Default::default(),
-                agent_slots: Default::default(),
-            },
-            &states,
-            None,
-            &empty,
-            &std::collections::HashSet::new(),
-        );
-        assert!(
-            actions.iter().all(|a| matches!(a, LoopAction::Wait)),
-            "live empty digests must Wait (doorbell owns wake), got {actions:?}"
-        );
-    }
-
-    /// bd-context-limit-honor-luqg: a pane being respawned for a saturation
-    /// signal is wake-suppressed — no MAIL WAKE banner can land on the same
-    /// saturated session between the signal and the fresh boot.
-    #[test]
-    fn plan_actions_never_wakes_a_context_respawned_pane() {
-        let queue: Vec<String> = Vec::new();
-        let states = vec![st("flywheel-toron-oc3", "idle")];
-        let d = digest_map(digest(1, 1, "PinkGorge", "[bd-1] help needed"));
-        let suppressed: std::collections::HashSet<String> =
-            ["flywheel-toron-oc3".to_string()].into();
-        let actions = plan_actions(
-            &LoopModel {
-                queue: queue.clone(),
-                per_bead_phase: Default::default(),
-                wake_suppression: Default::default(),
-                done_mailed: Default::default(),
-                event_cursor: None,
-                escalation: Default::default(),
-                respawn: Default::default(),
-                mail_health: Default::default(),
-                mail_degraded: false,
-                heal_states: Default::default(),
-
-                heal_grace: Default::default(),
-
-                heal_threshold: Default::default(),
-
-                heal_budget: Default::default(),
-
-                pending_events: Default::default(),
-                states: Default::default(),
-                dispatch_pending: Default::default(),
-                drain_pending: Default::default(),
-                bead_slots: Default::default(),
-                agent_slots: Default::default(),
-            },
-            &states,
-            None,
-            &d,
-            &suppressed,
-        );
-        assert!(
-            actions.iter().all(|a| matches!(a, LoopAction::Wait)),
-            "suppressed saturated pane must Wait, got {actions:?}"
-        );
-    }
-
-    /// bd-wake-id-contract-1jz1 clause 1: unresolvable handles in the id /
-    /// thread slots are DROPPED from the citation — the banner never sends
-    /// the agent hunting a phantom handle.
-    #[test]
-    fn wake_banner_drops_unresolvable_ids() {
-        let d = digest(1, 1, "PinkGorge", "[request-release] crates/toron-cli/**");
-        let mut bad = d;
-        bad.last_id = Some("reservation-30078".into());
-        bad.thread_id = Some("thread-9844e931".into());
-        let prompt = urgent_wake_prompt(&bad);
-        assert!(!prompt.contains("Most recent urgent:"), "{prompt}");
-        assert!(!prompt.contains("Latest urgent thread:"), "{prompt}");
-        assert!(
-            prompt.starts_with("MAIL WAKE:"),
-            "the wake itself still fires: {prompt}"
-        );
-    }
-
-    #[test]
-    fn wake_banner_keeps_resolvable_hex_ids() {
-        let mut d = digest(1, 1, "PinkGorge", "[bd-1] need input");
-        d.last_id = Some("994d117d53db".into());
-        d.thread_id = Some("a1b2c3d4e5f60718".into());
-        let prompt = urgent_wake_prompt(&d);
-        assert!(
-            prompt.contains("Most recent urgent: id 994d117d53db"),
-            "{prompt}"
-        );
-        assert!(
-            prompt.contains("Latest urgent thread: a1b2c3d4e5f60718"),
-            "{prompt}"
-        );
-    }
-
-    #[test]
-    fn citable_wake_id_table() {
-        assert!(citable_wake_id(Some("994d117d53db")));
-        assert!(citable_wake_id(Some("A1B2C3D4")));
-        assert!(!citable_wake_id(Some("reservation-30078")));
-        assert!(!citable_wake_id(Some("short")));
-        assert!(!citable_wake_id(Some("")));
-        assert!(!citable_wake_id(None));
-    }
-
-    /// bd-kryk regression: the wake banner cites the MESSAGE id — a sender
-    /// npub in that slot made reply-by-id fail and manufactured phantom mail.
-    #[test]
-    fn kryk_wake_banner_cites_message_id_not_sender() {
-        let d = MailDigest {
-            agent: "a".into(),
-            mail_identity: Some("TealDune".into()),
-            recent: 3,
-            urgent: 1,
-            plane_s: 0,
-            last_id: Some("994d117d53db".into()),
-            last_from: Some(
-                "994d117d53db3b639f387f3686652cb6018325c403d633b933f6d19bf8c71d89".into(),
-            ),
-            last_subject: None,
-            thread_id: None,
-        };
-        let prompt = urgent_wake_prompt(&d);
-        assert!(
-            prompt.contains("id 994d117d53db"),
-            "banner must carry the message id: {prompt}"
-        );
-        assert!(
-            !prompt.contains("re: \n") && !prompt.contains("() re:"),
-            "empty subject renders no dangling re:"
-        );
-        let prefix = digest_prefix(&d).expect("recent>0 has a prefix");
-        assert!(prefix.contains("(id 994d117d53db)"), "{prefix}");
-        assert!(!prefix.contains("last:"), "sender-based rendering is gone");
-    }
-
-    /// bd-pin-public-plane-s-easy.5: an idle agent with OPEN plane-S work
-    /// (kind-43001 jobs) and an empty queue is woken with the plane-S prompt
-    /// — crew work is work, not only urgent private mail.
-    #[test]
-    fn plan_actions_wakes_idle_agent_on_open_plane_s_job() {
-        let queue: Vec<String> = Vec::new();
-        let states = vec![st("flywheel-proj-oc", "idle")];
-        let mut d = digest(0, 0, "", "");
-        d.plane_s = 2;
-        let actions = plan_actions(
-            &LoopModel {
-                queue: queue.clone(),
-                per_bead_phase: Default::default(),
-                wake_suppression: Default::default(),
-                done_mailed: Default::default(),
-                event_cursor: None,
-                escalation: Default::default(),
-                respawn: Default::default(),
-                mail_health: Default::default(),
-                mail_degraded: false,
-                heal_states: Default::default(),
-
-                heal_grace: Default::default(),
-
-                heal_threshold: Default::default(),
-
-                heal_budget: Default::default(),
-
-                pending_events: Default::default(),
-                states: Default::default(),
-                dispatch_pending: Default::default(),
-                drain_pending: Default::default(),
-                bead_slots: Default::default(),
-                agent_slots: Default::default(),
-            },
-            &states,
-            None,
-            &digest_map(d),
-            &std::collections::HashSet::new(),
-        );
-        match &actions[0] {
-            LoopAction::Send { text, .. } => {
-                assert!(
-                    text.contains("[wake] New work on the team room: 2 open job(s)"),
-                    "wake prompt must say plane-S: {text}"
-                );
-                assert!(
-                    text.contains("toron job claim"),
-                    "wake must name the claim command: {text}"
-                );
-            }
-            other => panic!("expected plane-S wake Send, got {other:?}"),
-        }
-    }
-
-    /// S8.1: the wake prompt instructs fetch/reply as the REGISTERED mail
-    /// identity (mail_identity), never the hc name when they differ.
-    #[test]
-    fn urgent_wake_prompt_fetches_as_registered_identity() {
-        let mut d = digest(1, 1, "CoralFinch", "[assign] x");
-        d.mail_identity = Some("YellowCastle".into());
-        let text = urgent_wake_prompt(&d);
-        assert!(
-            text.contains("--as YellowCastle --urgent"),
-            "fetch as the registered identity: {text}"
-        );
-        assert!(
-            text.contains("--as YellowCastle`"),
-            "reply as the registered identity: {text}"
-        );
-        assert!(
-            !text.contains("--as flywheel-proj-oc"),
-            "never fetch as the unregistered terminal name: {text}"
-        );
-        let plain = urgent_wake_prompt(&digest(1, 1, "CoralFinch", "[assign] x"));
-        assert!(plain.contains("--as flywheel-proj-oc --urgent"), "{plain}");
-    }
-
-    #[test]
-    fn plan_actions_waits_when_idle_with_no_mail_and_no_queue() {
-        let queue: Vec<String> = Vec::new();
-        let states = vec![st("flywheel-proj-oc", "idle")];
-        let d = digest_map(digest(0, 0, "", ""));
-        let actions = plan_actions(
-            &LoopModel {
-                queue: queue.clone(),
-                per_bead_phase: Default::default(),
-                wake_suppression: Default::default(),
-                done_mailed: Default::default(),
-                event_cursor: None,
-                escalation: Default::default(),
-                respawn: Default::default(),
-                mail_health: Default::default(),
-                mail_degraded: false,
-                heal_states: Default::default(),
-
-                heal_grace: Default::default(),
-
-                heal_threshold: Default::default(),
-
-                heal_budget: Default::default(),
-
-                pending_events: Default::default(),
-                states: Default::default(),
-                dispatch_pending: Default::default(),
-                drain_pending: Default::default(),
-                bead_slots: Default::default(),
-                agent_slots: Default::default(),
-            },
-            &states,
-            None,
-            &d,
-            &std::collections::HashSet::new(),
-        );
-        assert_eq!(actions[0], LoopAction::Wait);
-    }
-
-    #[test]
-    fn plan_actions_nudge_wins_over_urgent_wake_when_nudge_present() {
-        let queue: Vec<String> = Vec::new();
-        let states = vec![st("flywheel-proj-oc", "idle")];
-        let d = digest_map(digest(3, 2, "PinkGorge", "[bd-1] urgent"));
-        let actions = plan_actions(
-            &LoopModel {
-                queue: queue.clone(),
-                per_bead_phase: Default::default(),
-                wake_suppression: Default::default(),
-                done_mailed: Default::default(),
-                event_cursor: None,
-                escalation: Default::default(),
-                respawn: Default::default(),
-                mail_health: Default::default(),
-                mail_degraded: false,
-                heal_states: Default::default(),
-
-                heal_grace: Default::default(),
-
-                heal_threshold: Default::default(),
-
-                heal_budget: Default::default(),
-
-                pending_events: Default::default(),
-                states: Default::default(),
-                dispatch_pending: Default::default(),
-                drain_pending: Default::default(),
-                bead_slots: Default::default(),
-                agent_slots: Default::default(),
-            },
-            &states,
-            Some("proceed"),
-            &d,
-            &std::collections::HashSet::new(),
-        );
-        match &actions[0] {
-            LoopAction::Nudge { .. } => {}
-            other => panic!("expected Nudge (orchestrator direction wins), got {other:?}"),
-        }
     }
 
     #[test]
@@ -12481,30 +11791,6 @@ mod tests {
     }
 
     #[test]
-    fn plan_actions_nudge_cap_fourth_is_mail_only() {
-        let queue: Vec<String> = Vec::new();
-        let mut s = st("flywheel-proj-oc", "idle");
-        s.nudge_streak = 3;
-        let d = digest_map(digest(0, 0, "", ""));
-        let actions = plan_actions(
-            &LoopModel {
-                queue: queue.clone(),
-                ..Default::default()
-            },
-            &[s],
-            Some("proceed"),
-            &d,
-            &std::collections::HashSet::new(),
-        );
-        match &actions[0] {
-            LoopAction::Send { text, .. } => {
-                assert!(text.contains("[nudge-mail]"), "{text}");
-            }
-            other => panic!("expected mail-only Send past nudge cap, got {other:?}"),
-        }
-    }
-
-    #[test]
     fn rot_restart_emits_respawn() {
         let ev = crate::rot::RotEvents {
             bytes: 9000,
@@ -12524,137 +11810,6 @@ mod tests {
         assert!(
             matches!(&actions[0], LoopAction::Respawn { name, reason } if name == "a" && reason == "rot"),
             "{actions:?}"
-        );
-    }
-
-    #[test]
-    fn plan_actions_suppresses_wake_for_already_woken_agent() {
-        let queue: Vec<String> = Vec::new();
-        let states = vec![st("flywheel-proj-oc", "idle")];
-        let d = digest_map(digest(1, 1, "PinkGorge", "[bd-1] help"));
-        let mut suppressed = std::collections::HashSet::new();
-        suppressed.insert("flywheel-proj-oc".to_string());
-        let actions = plan_actions(
-            &LoopModel {
-                queue: queue.clone(),
-                per_bead_phase: Default::default(),
-                wake_suppression: Default::default(),
-                done_mailed: Default::default(),
-                event_cursor: None,
-                escalation: Default::default(),
-                respawn: Default::default(),
-                mail_health: Default::default(),
-                mail_degraded: false,
-                heal_states: Default::default(),
-
-                heal_grace: Default::default(),
-
-                heal_threshold: Default::default(),
-
-                heal_budget: Default::default(),
-
-                pending_events: Default::default(),
-                states: Default::default(),
-                dispatch_pending: Default::default(),
-                drain_pending: Default::default(),
-                bead_slots: Default::default(),
-                agent_slots: Default::default(),
-            },
-            &states,
-            None,
-            &d,
-            &suppressed,
-        );
-        assert_eq!(
-            actions[0],
-            LoopAction::Wait,
-            "already-woken agent must wait"
-        );
-    }
-
-    #[test]
-    fn plan_actions_unsuppressed_wake_still_fires_for_new_urgent_id() {
-        let queue: Vec<String> = Vec::new();
-        let states = vec![st("flywheel-proj-oc", "idle")];
-        let d = digest_map(digest(1, 1, "PinkGorge", "[bd-1] new help"));
-        let actions = plan_actions(
-            &LoopModel {
-                queue: queue.clone(),
-                per_bead_phase: Default::default(),
-                wake_suppression: Default::default(),
-                done_mailed: Default::default(),
-                event_cursor: None,
-                escalation: Default::default(),
-                respawn: Default::default(),
-                mail_health: Default::default(),
-                mail_degraded: false,
-                heal_states: Default::default(),
-
-                heal_grace: Default::default(),
-
-                heal_threshold: Default::default(),
-
-                heal_budget: Default::default(),
-
-                pending_events: Default::default(),
-                states: Default::default(),
-                dispatch_pending: Default::default(),
-                drain_pending: Default::default(),
-                bead_slots: Default::default(),
-                agent_slots: Default::default(),
-            },
-            &states,
-            None,
-            &d,
-            &std::collections::HashSet::new(),
-        );
-        match &actions[0] {
-            LoopAction::Send { text, .. } => assert!(text.starts_with("MAIL WAKE:")),
-            other => panic!("expected wake Send, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn plan_actions_working_agent_ignores_mail_digest() {
-        let queue = vec!["do the work".to_string()];
-        let states = vec![st("flywheel-proj-oc", "working")];
-        let d = digest_map(digest(5, 1, "PinkGorge", "[bd-1] input"));
-        let actions = plan_actions(
-            &LoopModel {
-                queue: queue.clone(),
-                per_bead_phase: Default::default(),
-                wake_suppression: Default::default(),
-                done_mailed: Default::default(),
-                event_cursor: None,
-                escalation: Default::default(),
-                respawn: Default::default(),
-                mail_health: Default::default(),
-                mail_degraded: false,
-                heal_states: Default::default(),
-
-                heal_grace: Default::default(),
-
-                heal_threshold: Default::default(),
-
-                heal_budget: Default::default(),
-
-                pending_events: Default::default(),
-                states: Default::default(),
-                dispatch_pending: Default::default(),
-                drain_pending: Default::default(),
-                bead_slots: Default::default(),
-                agent_slots: Default::default(),
-            },
-            &states,
-            None,
-            &d,
-            &std::collections::HashSet::new(),
-        );
-        assert_eq!(actions[0], LoopAction::Wait);
-        assert_eq!(
-            queue.len(),
-            1,
-            "queue must not be consumed by a working agent"
         );
     }
 
@@ -14207,8 +13362,6 @@ mod tests {
             },
             &states,
             None,
-            &HashMap::new(),
-            &std::collections::HashSet::new(),
             &live_owned,
         );
         let sent: Vec<&str> = actions
@@ -17128,7 +16281,6 @@ mod tick_replay_tests {
         LoopModel {
             queue: vec![],
             per_bead_phase: Default::default(),
-            wake_suppression: Default::default(),
             done_mailed: Default::default(),
             event_cursor: None,
             escalation: Default::default(),
@@ -17254,7 +16406,6 @@ mod tick_replay_tests {
         let mut model = LoopModel {
             queue: vec!["task1".to_string(), "task2".to_string()],
             per_bead_phase: Default::default(),
-            wake_suppression: Default::default(),
             done_mailed: Default::default(),
             event_cursor: None,
             escalation: Default::default(),
@@ -17293,7 +16444,6 @@ mod tick_replay_tests {
         let mut model2 = LoopModel {
             queue: vec!["task1".to_string(), "task2".to_string()],
             per_bead_phase: Default::default(),
-            wake_suppression: Default::default(),
             done_mailed: Default::default(),
             event_cursor: None,
             escalation: Default::default(),
@@ -17319,74 +16469,6 @@ mod tick_replay_tests {
         }
         assert_eq!(actions_log, actions_log2);
         assert_eq!(model, model2);
-    }
-
-    /// bd-loop-slots: per-bead control is owned by LoopModel, survives a
-    /// JSON round-trip, and resume keeps the durable counters while dropping
-    /// only the transient wake suppression.
-    #[test]
-    fn loop_slots_round_trip_and_resume_clears_only_transient_state() {
-        let mut model = LoopModel::default();
-        assert_eq!(model.bump_close_grace("bd-a"), 1);
-        assert_eq!(model.bump_close_grace("bd-a"), 2);
-        assert!(model.mark_verifier_dispatched("bd-a"));
-        assert!(!model.mark_verifier_dispatched("bd-a"));
-        model.bead_slot("bd-a").watch = Some(ClaimWatch {
-            agent: "coder".into(),
-            unclaimed_polls: 2,
-            close_nudged: true,
-            close_polls: 1,
-            wait_reason: Some(WaitReason::LiveLease),
-        });
-        model.suppress_context_limit("coder");
-
-        let encoded = serde_json::to_string(&model).expect("encode slots");
-        let decoded: LoopModel = serde_json::from_str(&encoded).expect("decode slots");
-        assert_eq!(decoded, model);
-        assert_eq!(decoded.bead_slots["bd-a"].close_grace_ticks, 2);
-        assert!(decoded.bead_slots["bd-a"].verifier_dispatched);
-        assert_eq!(
-            decoded.bead_slots["bd-a"]
-                .watch
-                .as_ref()
-                .map(|w| w.unclaimed_polls),
-            Some(2)
-        );
-
-        let mut resumed = LoopModel::default();
-        seed_swarm_resume(
-            &mut resumed,
-            &std::collections::BTreeMap::new(),
-            &std::collections::HashSet::new(),
-            &std::collections::BTreeMap::new(),
-            &decoded.bead_slots,
-            &decoded.agent_slots,
-        );
-        assert_eq!(resumed.bead_slots["bd-a"].close_grace_ticks, 2);
-        assert!(resumed.bead_slots["bd-a"].verifier_dispatched);
-        assert!(resumed.bead_slots["bd-a"].watch.is_some());
-        assert_eq!(resumed.agent_slots["coder"].incarnation, 1);
-        assert!(
-            resumed.wake_suppressed().is_empty(),
-            "a fresh process must ring the fresh pane's mail"
-        );
-    }
-
-    /// bd-ctx-suppressed: suppression is derived from the AgentSlot and clears
-    /// once the fresh incarnation is up, so mail rings again.
-    #[test]
-    fn context_limit_suppression_belongs_to_one_generation() {
-        let mut model = LoopModel::default();
-        model.suppress_context_limit("coder");
-        assert!(model.wake_suppressed().contains("coder"));
-        assert_eq!(model.agent_slots["coder"].incarnation, 1);
-
-        model.clear_context_limit("coder");
-        assert!(model.wake_suppressed().is_empty(), "fresh pane rings again");
-        assert_eq!(model.agent_slots["coder"].incarnation, 1);
-
-        model.suppress_context_limit("coder");
-        assert_eq!(model.agent_slots["coder"].incarnation, 2);
     }
 
     /// bd-loop-slots replay witness: a model carrying drain, heal, and
@@ -17462,7 +16544,6 @@ mod tick_replay_tests {
         let model = LoopModel {
             queue: vec!["q1".to_string()],
             per_bead_phase: Default::default(),
-            wake_suppression: Default::default(),
             done_mailed: Default::default(),
             event_cursor: None,
             escalation: Default::default(),
@@ -17492,7 +16573,6 @@ mod tick_replay_tests {
         let model = LoopModel {
             queue: vec!["a".to_string(), "b".to_string()],
             per_bead_phase: Default::default(),
-            wake_suppression: Default::default(),
             done_mailed: Default::default(),
             event_cursor: None,
             escalation: Default::default(),
@@ -17528,7 +16608,6 @@ mod tick_replay_tests {
         let model = LoopModel {
             queue: vec![brief_text.clone()],
             per_bead_phase: Default::default(),
-            wake_suppression: Default::default(),
             done_mailed: Default::default(),
             event_cursor: None,
             escalation: Default::default(),
@@ -17599,7 +16678,6 @@ mod loop_invoke_vehicle_tests {
             per_bead_phase: [("bd-1".to_string(), LoopPhase::Dispatched)]
                 .into_iter()
                 .collect(),
-            wake_suppression: Default::default(),
             done_mailed: Default::default(),
             event_cursor: None,
             escalation: Default::default(),
@@ -17630,7 +16708,6 @@ mod loop_invoke_vehicle_tests {
             per_bead_phase: [("bd-1".to_string(), LoopPhase::Verify)]
                 .into_iter()
                 .collect(),
-            wake_suppression: Default::default(),
             done_mailed: Default::default(),
             event_cursor: None,
             escalation: Default::default(),
@@ -17671,7 +16748,6 @@ mod loop_invoke_vehicle_tests {
             per_bead_phase: [("bd-1".to_string(), LoopPhase::ClaimWatch)]
                 .into_iter()
                 .collect(),
-            wake_suppression: Default::default(),
             done_mailed: Default::default(),
             event_cursor: None,
             escalation: Default::default(),
@@ -17737,7 +16813,6 @@ mod loop_invoke_vehicle_tests {
         let model = LoopModel {
             queue: vec!["task for bd-2".to_string()],
             per_bead_phase: Default::default(),
-            wake_suppression: Default::default(),
             done_mailed: Default::default(),
             event_cursor: None,
             escalation: Default::default(),
@@ -17773,7 +16848,6 @@ mod loop_invoke_vehicle_tests {
         let model = LoopModel {
             queue: vec!["q".to_string()],
             per_bead_phase: Default::default(),
-            wake_suppression: Default::default(),
             done_mailed: Default::default(),
             event_cursor: None,
             escalation: Default::default(),

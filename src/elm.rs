@@ -17,15 +17,11 @@
 
 pub mod brief_statechart;
 pub mod captain_watch_statechart;
-pub mod events_read_fallback_statechart;
-pub mod inbox;
 pub mod leaf;
 pub mod lease_dirty_statechart;
-pub mod mail_queue_statechart;
 pub mod plan_statechart;
 pub mod result_mail_statechart;
 pub mod seat_statechart;
-pub mod wake_claim_statechart;
 pub mod work_unit_statechart;
 
 use crate::decide::{Snapshot, decide};

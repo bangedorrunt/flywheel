@@ -62,15 +62,6 @@ pub fn send(project: &str, sender: &str, to: &[&str], subject: &str, body: &str)
     }))
 }
 
-/// The head of `pin`'s inbox log in `project`, or 0 when toron serve cannot
-/// say (the wake line then names no watermark).
-pub fn inbox_head(project: &str, pin: &str) -> u64 {
-    admin(&serde_json::json!({"verb": "head", "project": project, "who": pin}))
-        .ok()
-        .and_then(|v| v["head"].as_u64())
-        .unwrap_or(0)
-}
-
 /// POST `body` to `path` and return the status with the JSON reply. A 4xx or
 /// 5xx with a JSON body is an answer, not an error; only an unreachable or
 /// non-JSON daemon is.

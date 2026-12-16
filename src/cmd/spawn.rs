@@ -552,7 +552,7 @@ pub(crate) fn cmd_add_rex(
     }
     let registry = state::load_spawn_registry(project);
     if let Err(e) = state::save_agent_names(&dir, &registry) {
-        eprintln!("flywheel: cannot save .flywheel/agent-names.json: {e:#}");
+        eprintln!("flywheel: cannot save the beads assignee export: {e:#}");
     }
     if let Err(e) = state::publish_agent_bindings(project, &registry) {
         eprintln!("flywheel: cannot publish shared agent bindings: {e:#}");
@@ -946,7 +946,7 @@ pub(crate) fn cmd_add(cfg: &Config, project: &str, opts: AddOpts) -> Result<()> 
     }
     let registry = state::load_spawn_registry(project);
     if let Err(e) = state::save_agent_names(&dir, &registry) {
-        eprintln!("flywheel: cannot save .flywheel/agent-names.json: {e:#}");
+        eprintln!("flywheel: cannot save the beads assignee export: {e:#}");
     }
     if let Err(e) = state::publish_agent_bindings(project, &registry) {
         eprintln!("flywheel: cannot publish shared agent bindings: {e:#}");
@@ -3476,7 +3476,7 @@ projects available: {}",
         eprintln!("flywheel: cannot save spawn registry: {e:#}");
     }
     if let Err(e) = state::save_agent_names(&dir, &registry) {
-        eprintln!("flywheel: cannot save .flywheel/agent-names.json: {e:#}");
+        eprintln!("flywheel: cannot save the beads assignee export: {e:#}");
     }
     if let Err(e) = state::publish_agent_bindings(project, &registry) {
         eprintln!("flywheel: cannot publish shared agent bindings: {e:#}");
@@ -4447,7 +4447,7 @@ pub(crate) fn cmd_spawn_rex(
         eprintln!("flywheel: cannot save spawn registry: {e:#}");
     }
     if let Err(e) = state::save_agent_names(&dir, &registry) {
-        eprintln!("flywheel: cannot save .flywheel/agent-names.json: {e:#}");
+        eprintln!("flywheel: cannot save the beads assignee export: {e:#}");
     }
     if let Err(e) = state::publish_agent_bindings(project, &registry) {
         eprintln!("flywheel: cannot publish shared agent bindings: {e:#}");
@@ -6374,7 +6374,7 @@ mod workspace_origin_tests {
         );
         assert!(
             add_body.contains("state::save_agent_names(&dir, &registry)"),
-            "cmd_add must write the project-local agent-names.json mirror (bd-add-missing-mail-identity-16le)"
+            "cmd_add must write the beads assignee export (bd-add-missing-mail-identity-16le)"
         );
     }
 

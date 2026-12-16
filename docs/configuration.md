@@ -121,8 +121,9 @@ session; renamed `weekly-review-sunday`).
 ### Project tier: `<repo>/.flywheel/`
 
 `stages.toml` (dispatch stages ride CLI sends), `standing-orders.md`
-(authored ceremony), `workflows/` + `crons/` (shadow globals by name),
-`agent-names.json` (spawn-registry mirror — volatile, do not hand-edit).
+(authored ceremony), `workflows/` + `crons/` (shadow globals by name).
+The seats' pane → name → pin rows are exported to `<repo>/.beads/assignees.json`
+for `br` (volatile, do not hand-edit; written only when `.beads/` exists).
 
 ### Toron side
 

@@ -2176,13 +2176,10 @@ fn cmd_workflow_verify(name: Option<&str>, export_tla: bool, json_out: bool) -> 
     use crate::cmd::build_break_statechart::build_build_break_machine;
     use crate::elm::brief_statechart::build_brief_machine;
     use crate::elm::captain_watch_statechart::build_captain_watch_machine;
-    use crate::elm::events_read_fallback_statechart::build_events_read_fallback_machine;
     use crate::elm::lease_dirty_statechart::build_dirty_lease_machine;
-    use crate::elm::mail_queue_statechart::build_mail_queue_machine;
     use crate::elm::plan_statechart::build_plan_machine;
     use crate::elm::result_mail_statechart::build_result_mail_machine;
     use crate::elm::seat_statechart::build_seat_machine;
-    use crate::elm::wake_claim_statechart::build_wake_claim_machine;
     use crate::elm::work_unit_statechart::build_work_unit_machine;
 
     fn verify_seat(export_tla: bool) -> WorkflowVerifyChartReport {
@@ -2290,48 +2287,6 @@ fn cmd_workflow_verify(name: Option<&str>, export_tla: bool, json_out: bool) -> 
         )
     }
 
-    fn verify_wake_claim(export_tla: bool) -> WorkflowVerifyChartReport {
-        use toron_core::kernel::StateNodeType;
-        let machine = build_wake_claim_machine();
-        let topology = machine.topology();
-        let is_final = |state: &_| {
-            topology
-                .nodes
-                .get(state)
-                .is_some_and(|node| node.node_type == StateNodeType::Final)
-        };
-        chart_report(
-            "WakeClaim",
-            &topology,
-            "a terminal state",
-            is_final,
-            export_tla.then(|| machine.to_tla_named("WakeClaim")),
-            None,
-            &ChartFindings::default(),
-        )
-    }
-
-    fn verify_events_read_fallback(export_tla: bool) -> WorkflowVerifyChartReport {
-        use toron_core::kernel::StateNodeType;
-        let machine = build_events_read_fallback_machine();
-        let topology = machine.topology();
-        let is_final = |state: &_| {
-            topology
-                .nodes
-                .get(state)
-                .is_some_and(|node| node.node_type == StateNodeType::Final)
-        };
-        chart_report(
-            "EventsReadFallback",
-            &topology,
-            "a terminal state",
-            is_final,
-            export_tla.then(|| machine.to_tla_named("EventsReadFallback")),
-            None,
-            &ChartFindings::default(),
-        )
-    }
-
     fn verify_captain_watch(export_tla: bool) -> WorkflowVerifyChartReport {
         use toron_core::kernel::StateNodeType;
         let machine = build_captain_watch_machine();
@@ -2348,27 +2303,6 @@ fn cmd_workflow_verify(name: Option<&str>, export_tla: bool, json_out: bool) -> 
             "a final state",
             is_final,
             export_tla.then(|| machine.to_tla_named("CaptainWatch")),
-            None,
-            &ChartFindings::default(),
-        )
-    }
-
-    fn verify_mail_queue(export_tla: bool) -> WorkflowVerifyChartReport {
-        use toron_core::kernel::StateNodeType;
-        let machine = build_mail_queue_machine();
-        let topology = machine.topology();
-        let is_final = |state: &_| {
-            topology
-                .nodes
-                .get(state)
-                .is_some_and(|node| node.node_type == StateNodeType::Final)
-        };
-        chart_report(
-            "MailQueue",
-            &topology,
-            "a final state",
-            is_final,
-            export_tla.then(|| machine.to_tla_named("MailQueue")),
             None,
             &ChartFindings::default(),
         )
@@ -2444,14 +2378,6 @@ fn cmd_workflow_verify(name: Option<&str>, export_tla: bool, json_out: bool) -> 
     if want_all
         || matches!(
             want.as_str(),
-            "mailqueue" | "mail-queue" | "mail-queue-statechart"
-        )
-    {
-        reports.push(verify_mail_queue(export_tla));
-    }
-    if want_all
-        || matches!(
-            want.as_str(),
             "buildbreak" | "build-break" | "build-break-statechart"
         )
     {
@@ -2464,22 +2390,6 @@ fn cmd_workflow_verify(name: Option<&str>, export_tla: bool, json_out: bool) -> 
         )
     {
         reports.push(verify_result_mail(export_tla));
-    }
-    if want_all
-        || matches!(
-            want.as_str(),
-            "wakeclaim" | "wake-claim" | "wake-claim-statechart"
-        )
-    {
-        reports.push(verify_wake_claim(export_tla));
-    }
-    if want_all
-        || matches!(
-            want.as_str(),
-            "eventsreadfallback" | "events-read-fallback" | "events-read-fallback-statechart"
-        )
-    {
-        reports.push(verify_events_read_fallback(export_tla));
     }
     if want_all
         || matches!(

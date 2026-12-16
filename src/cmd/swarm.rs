@@ -183,7 +183,7 @@ pub(crate) struct SeatRow {
 /// design (role-resolved above), so a fresh project's first seat,
 /// auto-pinned captain at spawn, never lists here until an alias
 /// names someone else. Spawn itself records every row synchronously
-/// before exit (registry + agent-names both hold all seats); callers
+/// before exit (the registry and the beads assignee export hold all seats); callers
 /// that need the whole fleet read robot-status, which includes the
 /// captain agent.
 pub(crate) fn seat_rows(
@@ -649,7 +649,7 @@ pub(crate) fn retire_with(
         crate::doorbell::retire_project_dispatchers(&crate::config::state_dir(), project)?;
     }
     crate::state::forget_resumable(project, pins)?;
-    // The project-local agent-names.json copy (read by beads) drops the
+    // The beads assignee export drops the
     // retired seats too, so no reader sees them as idle.
     let project_dir = crate::project_dir(cfg, project);
     let mut mirror = crate::state::load_agent_names(&project_dir);

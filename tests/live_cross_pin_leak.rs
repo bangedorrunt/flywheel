@@ -73,20 +73,6 @@ fn program_status_busy(session: &str, block: &str) -> bool {
     body.contains("busy") || body.contains("working") || body.contains("running")
 }
 
-fn session_messages(harness_session: &str) -> String {
-    let Ok(out) = Command::new("opencode")
-        .args([
-            "api",
-            "GET",
-            &format!("/api/session/{harness_session}/message?limit=50"),
-        ])
-        .output()
-    else {
-        return String::new();
-    };
-    String::from_utf8_lossy(&out.stdout).to_string()
-}
-
 #[test]
 #[ignore = "needs a live opencode seat from e2e-live-five and FLYWHEEL_LIVE_E2E=1"]
 fn mail_to_one_seat_never_reaches_another_after_relaunch() {
@@ -289,34 +275,6 @@ fn mail_to_one_seat_never_reaches_another_after_relaunch() {
         }
     }
 
-    // Negative session check only (gate #17): the delivery-log check
-    // above is the leak proof. Whether the seat's model then reads
-    // each mail into its session depends on the model, so the
-    // positive own-marker loop cannot gate; foreign markers must
-    // never appear either way.
-    for (pin, _own, other) in [
-        (&pin_a, &markers_a, &markers_b),
-        (&pin_b, &markers_b, &markers_a),
-    ] {
-        let probe = live_env_cmd(bin)
-            .args(["__wake-api", &project, pin, "probe", "ith5e-probe"])
-            .output()
-            .expect("__wake-api probe");
-        run_ok(&probe, "__wake-api probe");
-        let probe_doc: serde_json::Value =
-            serde_json::from_slice(&probe.stdout).expect("probe JSON");
-        let session = probe_doc["session"]
-            .as_str()
-            .unwrap_or_else(|| panic!("probe named no session for {pin}: {probe_doc}"))
-            .to_string();
-        let messages = session_messages(&session);
-        for marker in other.iter() {
-            assert!(
-                !messages.contains(marker.as_str()),
-                "{pin}: foreign marker {marker} in session {session}"
-            );
-        }
-    }
     assert!(
         saw_busy.load(Ordering::SeqCst),
         "neither seat ever went busy by plane status"

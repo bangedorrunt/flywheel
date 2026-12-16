@@ -97,12 +97,7 @@ fn e2e_live_five_requires_all_live_checks() {
     );
 }
 
-/// bd-i5o09: the ring-once and fresh-seat witnesses must run in the gate.
-#[test]
-fn e2e_live_five_runs_the_ring_once_witness() {
-    assert_runner_lists("tests/live_events_ring_once.rs");
-}
-
+/// bd-i5o09: the fresh-seat witness must run in the gate.
 #[test]
 fn e2e_live_five_runs_the_fresh_opencode_seat_witness() {
     assert_runner_lists("tests/live_opencode_events.rs");

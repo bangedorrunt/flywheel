@@ -133,8 +133,6 @@ fn adr0027_s1_workspace_model_exists() {
     let content = read_file(&ws);
     for needle in [
         "struct WorkspaceModel",
-        "pub doorbell:",
-        "DoorbellModel",
         "assignment",
         "roles: BTreeMap",
         "presence: BTreeMap",
@@ -156,8 +154,8 @@ fn adr0027_s1_workspace_model_exists() {
         "RED (bd-7fat): tick must not call Instant::now() — clock enters as Msg::Tick{{now}}"
     );
     assert!(
-        content.contains("doorbell_tick::tick") || content.contains("durable::tick"),
-        "RED (bd-7fat): workspace tick should compose doorbell_tick::tick / durable::tick as private slice reducers"
+        content.contains("durable::tick"),
+        "RED (bd-7fat): workspace tick should compose durable::tick as its private slice reducer"
     );
 }
 
@@ -562,11 +560,9 @@ fn adr0027_s1_guard_every_live_event_constructs_msg() {
 #[test]
 fn adr0027_s1_guard_heal_reclaim_fact_fetch_folded() {
     let durable = flywheel_manifest_dir().join("src/durable.rs");
-    let doorbell_tick = flywheel_manifest_dir().join("src/doorbell_tick.rs");
     let main_rs = flywheel_manifest_dir().join("src/main.rs");
     let state = flywheel_manifest_dir().join("src/state.rs");
     let d = read_file(&durable);
-    let dt = read_file(&doorbell_tick);
     let main = read_file(&main_rs);
     // The live dispatcher moved to cmd/*; positives search the crate.
     let m = support::crate_source();
@@ -581,14 +577,8 @@ fn adr0027_s1_guard_heal_reclaim_fact_fetch_folded() {
         "RED (bd-gs8b #14): state.rs ActiveLoop missing heal_states — move onto ActiveLoop (crash-safe), then apply_diagnose_outcome is a Msg result into tick, not loop-local mutate at 7472"
     );
     assert!(
-        dt.contains("FetchInbox") || m.contains("FetchInbox") || d.contains("FetchInbox"),
+        m.contains("FetchInbox"),
         "RED (bd-6b1y #13): FetchInbox never emitted — must be a real Cmd whose rows re-enter as InboxRows"
-    );
-    let doorbell_core = flywheel_manifest_dir().join("crates/doorbell-core/src/lib.rs");
-    let core = read_file(&doorbell_core);
-    assert!(
-        core.contains("Fact") && m.contains("Fact"),
-        "RED (bd-6b1y #10): DoorbellMsg::Fact not on live path — captain_fact_inject + adapter must not swallow Err"
     );
     assert!(
         !main.contains("swallows") && !main.contains("Err(())") || !main.contains("10853"),

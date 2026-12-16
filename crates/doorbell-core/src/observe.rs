@@ -126,7 +126,7 @@ pub const BLOCKED_AFTER_SECS: u64 = 600;
 
 /// One lease period: a `request-release` unanswered this long is an
 /// escalation. An EXPIRED lease is not — it frees itself.
-pub const RELEASE_WAIT_SECS: u64 = 180;
+pub(crate) const RELEASE_WAIT_SECS: u64 = 180;
 
 impl ObserveEscalation {
     /// Arm (a): a bead whose assigned pane stayed `blocked` past the window.

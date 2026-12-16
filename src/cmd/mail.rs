@@ -1407,8 +1407,8 @@ pub(crate) fn mail_key_present(
     crate::import_source_key(data_dir, slug, name)
 }
 
-/// S8.1: the wake identity for an hc agent name. The spawn-registry /
-/// agent-names pin (pane → name → mail identity) wins; otherwise the
+/// S8.1: the wake identity for an hc agent name. The spawn-registry
+/// pin (pane → name → mail identity) wins; otherwise the
 /// canonical name itself — the identity flywheel registers at spawn and the
 /// wake backstop registers idempotently BEFORE instructing fetch. Never the
 /// legacy adjective+noun hash: a wake must name an identity that exists (or

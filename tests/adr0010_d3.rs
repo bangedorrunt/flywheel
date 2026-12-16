@@ -27,15 +27,7 @@ fn adr0010_d3_presence_is_sourced_verdict_enum() {
 }
 
 #[test]
-fn adr0010_d3_no_consumer_branch_reachable_from_unknown() {
-    assert!(
-        WORKSPACE.contains("Some(Presence::Idle { .. }) => true"),
-        "prompt gate must prompt only on exact Idle"
-    );
-    assert!(
-        WORKSPACE.contains("| None => false"),
-        "prompt gate must refuse Unknown/missing outright, never fall back to hc"
-    );
+fn adr0010_d3_unknown_is_never_promoted_to_idle() {
     assert!(
         WORKSPACE.contains("fn verdict_for"),
         "verdict_for(presence, plane_status, endpoint_alive) must exist"
