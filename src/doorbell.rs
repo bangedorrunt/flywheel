@@ -94,7 +94,7 @@ pub fn preferred_workspace(
 /// One-line identity prime. Injected even with `--no-peer-aware` (D1 item 1).
 pub fn identity_prime(name: &str, mail_identity: &str, project: &str) -> String {
     format!(
-        "MODE crew. You are {name}; your mail pin is {mail_identity} (project {project}). Use the pin, never the pane name, for every toron and flywheel command: --project {project} --as {mail_identity}. First action now: run toron presence publish --project {project} --as {mail_identity} --state idle, then reply ready and wait. Do not run flywheel briefing (you are crew, not captain). Guard blocks unattributed or unreserved commits."
+        "MODE crew. You are {name}; your mail pin is {mail_identity} (project {project}). Use the toron MCP tools with project {project} and your pin {mail_identity}, never the pane name; only if those tools are missing, run the same toron command with --project {project} --as {mail_identity}. First action now: call presence_publish (pin {mail_identity}, state idle), then reply ready and wait. Do not run flywheel briefing (you are crew, not captain). Guard blocks unattributed or unreserved commits."
     )
 }
 
@@ -2883,9 +2883,8 @@ mod tests {
         let line = identity_prime("flywheel-toron-coder", "BlueRidge", "toron");
         assert!(line.contains("You are flywheel-toron-coder"));
         assert!(line.contains("your mail pin is BlueRidge (project toron)"));
-        assert!(
-            line.contains("toron presence publish --project toron --as BlueRidge --state idle")
-        );
+        assert!(line.contains("call presence_publish (pin BlueRidge, state idle)"));
+        assert!(line.contains("--project toron --as BlueRidge"));
         assert!(line.contains("Guard blocks"));
         assert!(line.is_ascii());
         assert!(!line.chars().any(char::is_control));

@@ -68,7 +68,7 @@ pub enum PaneOp {
 /// harness. It points at the launch prime, which owns the contract: it holds
 /// no command template of its own.
 pub fn launch_bootstrap(harness: Harness) -> &'static str {
-    const POINTER: &str = "MODE crew. Read ~/.agents/skills/flywheel-crew/crew-card.md before starting. Read mail only with toron next and accept it with toron ack, using the --project and --as values from your launch prime. Act only on what toron next or the team board shows.";
+    const POINTER: &str = "MODE crew. Read ~/.agents/skills/flywheel-crew/crew-card.md before starting. Read mail only with the toron next tool and accept it with the toron ack tool (or toron next / toron ack if the tools are missing), using the project and pin from your launch prime. Act only on what next or the team board shows.";
     match harness {
         Harness::Pi
         | Harness::Opencode

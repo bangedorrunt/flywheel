@@ -65,17 +65,17 @@ fn adr0010_d1_doorbell_line_ctor_present() {
     );
 }
 
-/// D1 handler duty: read with `toron next`, accept with `toron ack`; the
-/// task-id and BEAD line rules ride the prime.
+/// D1 handler duty: read with the toron `next` tool, accept with `ack`
+/// (the CLI as the fallback); the task-id and BEAD line rules ride the prime.
 #[test]
 fn adr0010_d1_template_ack_duty_present() {
     assert!(
-        TPL.contains("toron next --project {project} --as {mail_identity}"),
-        "D1 (bd-w98c): template must teach the toron next pull on a wake"
+        TPL.contains("Call next.") && TPL.contains("--project {project} --as {mail_identity}"),
+        "D1 (bd-w98c): template must teach the next pull on a wake"
     );
     assert!(
-        TPL.contains("toron ack <msg_key> accept"),
-        "D1 (bd-w98c): template must teach toron ack (ack is the handling fact)"
+        TPL.contains("accept it with ack"),
+        "D1 (bd-w98c): template must teach ack (ack is the handling fact)"
     );
     assert!(
         TPL.contains("The TASK-ID is routing only") && TPL.contains("BEAD line"),

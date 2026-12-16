@@ -2650,7 +2650,7 @@ PRINCIPLES each line `<principle-name> — <the decision it changed>`; names onl
 {peers}
 STANDING {project}/.flywheel/standing-orders.md + ~/.config/flywheel/standing-orders.md (lifecycle: claim → reserve → announce → execute → verify → close → sync → commit) — BY PATH ONLY.
 DIRT POLICY dirt outside source/, tests/, benches/, Cargo.toml, Cargo.lock, and pinned toolchains blocks a receipt; .beads/, .flywheel/, and editor artifacts never do (note + proceed); anything else dirty: post-and-stop.
-CONTRACTS renew your own file reservations: `toron reserve renew --project {project} --as {AGENT_NAME}` (the orchestrator cannot renew on your behalf). Read mail: `toron next --project {project} --as {AGENT_NAME}`. ack_required=true: act, then `toron ack <msg_key> accept --project {project} --as {AGENT_NAME}` (the orchestrator cannot ack on your behalf). Above ~80% context: write {"context_pct": <pct>, "ts": "<now RFC3339>"} to .flywheel/agent-state/{AGENT_NAME}.json (best-effort), finish + sync this bead, reply exactly CONTEXT_LIMIT."#;
+CONTRACTS use the toron MCP tools as {AGENT_NAME} in {project} (no tools: the same toron command with --project {project} --as {AGENT_NAME}). Renew your own file reservations with renew_file_reservations (the orchestrator cannot renew on your behalf). Read mail with next. ack_required=true: act, then ack it (accept=true); it cannot ack on your behalf. Above ~80% context: write {"context_pct": <pct>, "ts": "<now RFC3339>"} to .flywheel/agent-state/{AGENT_NAME}.json (best-effort), finish + sync this bead, reply exactly CONTEXT_LIMIT."#;
 
 /// The pointer brief template: `{verb}` / `{id}` / `{project}` filled by
 /// [`pointer_brief`]. Keep the first line the `GOAL ` form and keep the
@@ -11143,12 +11143,17 @@ mod tests {
                 p.contains("ack_required=true"),
                 "prompt must mention ack_required: {p}"
             );
+            for token in [
+                "then ack it (accept=true)",
+                "--project flywheel --as {AGENT_NAME}",
+            ] {
+                assert!(
+                    p.contains(token),
+                    "prompt must require the toron ack tool: {p}"
+                );
+            }
             assert!(
-                p.contains("toron ack <msg_key> accept --project flywheel --as {AGENT_NAME}"),
-                "prompt must require toron ack: {p}"
-            );
-            assert!(
-                !p.contains("acknowledge_message") && !p.contains("renew_file_reservations"),
+                !p.contains("acknowledge_message"),
                 "prompt must not name retired mail tools: {p}"
             );
             assert!(

@@ -257,10 +257,11 @@ fn sc_d1_peer_prime_names_identity_project_and_first_command() {
         "{mail_identity}",
         "{project}",
         "{name}",
-        "toron presence publish --project {project} --as {mail_identity} --state idle",
+        "call presence_publish with state idle",
+        "--project {project} --as {mail_identity}",
         "[wake]",
-        "toron next --project {project} --as {mail_identity}",
-        "toron ack <msg_key> accept",
+        "Call next.",
+        "accept it with ack",
         "Do not invent work",
     ] {
         assert!(tpl.contains(needle), "prime must carry {needle}");

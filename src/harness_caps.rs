@@ -14,7 +14,7 @@
 /// `concat!` cannot fold a const), so this copy exists for the tests that
 /// assert the script carries it.
 #[cfg(test)]
-pub const HOOK_REASON: &str = "urgent steer pending: run toron next";
+pub const HOOK_REASON: &str = "urgent steer pending: call the toron next tool or run toron next";
 
 const HOOK_START: &str = "# flywheel-supervisor-hook start";
 const HOOK_END: &str = "# flywheel-supervisor-hook end";
@@ -216,7 +216,7 @@ const fn fake_caps() -> HarnessCaps {
 /// the pane. No field is interpolated; the only expansions are the peek
 /// exit code (`$?` captured once, `$code` read).
 pub fn hook_script() -> &'static str {
-    "#!/bin/sh\n# Urgent gate. Steer text is discarded and never typed.\ntoron next --urgent --peek >/dev/null 2>&1\ncode=$?\nif [ $code -eq 0 ]; then\necho urgent steer pending: run toron next >&2\nexit 2\nfi\nif [ $code -eq 1 ]; then\nexit 0\nfi\necho toron next degraded: run toron next to diagnose >&2\nexit 2\n"
+    "#!/bin/sh\n# Urgent gate. Steer text is discarded and never typed.\ntoron next --urgent --peek >/dev/null 2>&1\ncode=$?\nif [ $code -eq 0 ]; then\necho urgent steer pending: call the toron next tool or run toron next >&2\nexit 2\nfi\nif [ $code -eq 1 ]; then\nexit 0\nfi\necho toron next degraded: run toron next to diagnose >&2\nexit 2\n"
 }
 
 /// `hook` and `verified_by` both set. An unverified row is not capable.

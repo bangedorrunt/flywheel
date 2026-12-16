@@ -107,7 +107,7 @@ pub(crate) fn cmd_debate(
 /// How a debater reads its turn and accepts it when done.
 fn turn_ack_line(project: &str, pin: &str) -> String {
     format!(
-        "Read it with toron next and accept it with toron ack <msg_key> accept --project {project} --as {pin} when your turn is done."
+        "Read it with the toron next tool and accept it with the ack tool when your turn is done (no tools: toron ack <msg_key> accept --project {project} --as {pin})."
     )
 }
 

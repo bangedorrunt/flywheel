@@ -93,7 +93,12 @@ fn pull(ctx: &WakeCtx<'_>) -> String {
         } else {
             base.to_string()
         };
-    format!("Read it with: {full}")
+    // ADR-0050 (toron): the MCP tool first, the CLI as the fallback.
+    if base.starts_with("toron next") {
+        format!("Read it with the toron next tool (no MCP: {full})")
+    } else {
+        format!("Read it with: {full}")
+    }
 }
 
 /// Render every wake class in plain, actionable English. One match, one
@@ -218,7 +223,7 @@ pub fn coordination_notice(
         format!("toron next --project {project} --as {holder}")
     };
     format!(
-        "{holder}: {requester} could not commit {list}{scope} because you hold a file reservation on it. Please release it or reply to their message. Read it with: {read}"
+        "{holder}: {requester} could not commit {list}{scope} because you hold a file reservation on it. Please release it or reply to their message. Read it with the toron next tool (no MCP: {read})"
     )
 }
 

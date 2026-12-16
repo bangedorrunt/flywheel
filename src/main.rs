@@ -10164,13 +10164,15 @@ mod peer_encoding_tests {
             "the prime stays short: {} words",
             rendered.split_whitespace().count()
         );
-        for command in [
-            "toron presence publish --project toron --as DustySparrow --state idle",
-            "toron next --project toron --as DustySparrow",
-            "toron ack <msg_key> accept --project toron --as DustySparrow",
-            "toron reserve acquire --project toron --as DustySparrow",
+        for call in [
+            "toron MCP tools with project toron and your pin DustySparrow",
+            "--project toron --as DustySparrow",
+            "call presence_publish with state idle",
+            "Call next.",
+            "accept it with ack",
+            "file_reservation_paths",
         ] {
-            assert!(rendered.contains(command), "missing {command}: {rendered}");
+            assert!(rendered.contains(call), "missing {call}: {rendered}");
         }
         assert!(
             rendered.contains("You are flywheel-toron-oc4"),
@@ -22449,8 +22451,8 @@ mod integration_tests {
     }
 
     /// Slash commands, dispatch headers and briefs name mail with one
-    /// vocabulary (`toron next` to read, `toron ack` to accept) and carry
-    /// no internal ids.
+    /// vocabulary (the toron `next` tool to read, `ack` to accept, the CLI
+    /// only as the fallback) and carry no internal ids.
     #[test]
     fn seat_facing_text_has_one_mail_vocabulary_and_no_internal_ids() {
         let mut texts: Vec<(String, String)> = vec![
@@ -22510,7 +22512,6 @@ mod integration_tests {
                 "inbox --since",
                 "acknowledge_message",
                 "mark_message_read",
-                "renew_file_reservations",
                 "grok",
             ] {
                 assert!(
