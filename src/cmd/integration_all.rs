@@ -71,7 +71,7 @@ pub(crate) const TARGETS: &[Target] = &[
         name: "claude",
         cli: "claude",
         config_dir: ".claude",
-        prompts: Some(("skills", ".agents/skills")),
+        prompts: Some(("claude", ".claude/skills")),
         mcp: false,
         hooks: false,
     },
@@ -1036,6 +1036,74 @@ mod tests {
         );
     }
 
+    /// Each harness's prompts dir is spelled in three places (this table,
+    /// `prompts_dir`, and the legacy installer); they must agree, or one entry
+    /// point writes where the harness never looks (claude once got
+    /// ~/.agents/skills, which Claude Code does not read).
+    #[test]
+    fn target_prompt_dirs_agree_with_prompts_dir() {
+        let _g = crate::config::lock_env();
+        let home = std::env::temp_dir().join(format!("fw-target-dirs-{}", std::process::id()));
+        unsafe { std::env::set_var("HOME", &home) };
+        for t in TARGETS {
+            let Some((kind, rel)) = t.prompts else {
+                continue;
+            };
+            assert_eq!(
+                crate::prompts_dir(kind),
+                Some(home.join(rel)),
+                "{}: TARGETS and prompts_dir disagree",
+                t.name
+            );
+            if let Some(legacy) = crate::cmd::integration::prompt_dir_for(t.name) {
+                assert_eq!(legacy, rel, "{}: legacy installer disagrees", t.name);
+            }
+        }
+        unsafe { std::env::remove_var("HOME") };
+    }
+
+    /// The claude copies are real Claude Code skills: one `<name>/SKILL.md`
+    /// per mode whose frontmatter `name` matches the dir (that is the slash
+    /// command), user-only invocation, and a description.
+    #[test]
+    fn claude_mode_skills_are_valid_claude_code_skills() {
+        let root = std::env::temp_dir().join(format!("fw-claude-skills-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let report = crate::install_prompts_in("claude", &root, "ts").unwrap();
+        assert_eq!(report.written.len(), 3, "{:?}", report.written);
+        for mode in ["open-mode", "swarm-mode", "loop-mode"] {
+            let body = std::fs::read_to_string(root.join(mode).join("SKILL.md")).unwrap();
+            let fm = body
+                .strip_prefix("---\n")
+                .and_then(|rest| rest.split_once("\n---\n"))
+                .map(|(fm, _)| fm)
+                .unwrap_or_else(|| panic!("{mode}: no frontmatter"));
+            assert!(
+                fm.lines().any(|l| l == format!("name: {mode}")),
+                "{mode}: {fm}"
+            );
+            assert!(
+                fm.lines().any(|l| l == "disable-model-invocation: true"),
+                "{mode}: {fm}"
+            );
+            assert!(
+                fm.lines().any(|l| l.starts_with("description: \"")),
+                "{mode}: {fm}"
+            );
+        }
+        assert_eq!(
+            crate::prompt_install_status_in("claude", &root),
+            InstallStatus::Current
+        );
+        std::fs::write(root.join("open-mode/SKILL.md"), "outdated").unwrap();
+        assert_eq!(
+            crate::prompt_install_status_in("claude", &root),
+            InstallStatus::Stale,
+            "an edited template must show the claude copy as stale"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn absent_harness_is_skipped_and_nothing_is_written() {
         let (root, env) = fixture("absent");
@@ -1079,6 +1147,13 @@ mod tests {
                 .is_file()
         );
         assert!(root.join(".agents/skills/swarm-mode/SKILL.md").is_file());
+        for mode in ["open-mode", "swarm-mode", "loop-mode"] {
+            assert!(
+                root.join(format!(".claude/skills/{mode}/SKILL.md"))
+                    .is_file(),
+                "claude reads only ~/.claude/skills: /{mode} must land there"
+            );
+        }
         assert!(root.join(".omp/agent/prompts/loop-mode.md").is_file());
         assert!(root.join(".prime/agent/commands/open-mode.md").is_file());
         assert!(

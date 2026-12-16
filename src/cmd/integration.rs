@@ -128,12 +128,24 @@ fn agy_hooks(p: &IntegrationPaths) -> PathBuf {
 const PROMPT_TARGETS: &[(&str, &str)] = &[
     ("opencode", ".config/opencode/commands"),
     ("pi", ".pi/agent/prompts"),
+    ("claude", ".claude/skills"),
     ("skills", ".agents/skills"),
 ];
 
+/// The home-relative prompts dir this installer uses for `kind`, if any.
+#[cfg(test)]
+pub(crate) fn prompt_dir_for(kind: &str) -> Option<&'static str> {
+    PROMPT_TARGETS
+        .iter()
+        .find(|(k, _)| *k == kind)
+        .map(|(_, sub)| *sub)
+}
+
 fn prompt_target(kind: &str, p: &IntegrationPaths) -> Option<(&'static str, PathBuf)> {
+    let claude = crate::harness_registry::canonical(kind) == "claude";
     let canonical = match kind {
         "oc" => "opencode",
+        _ if claude => "claude",
         other => other,
     };
     PROMPT_TARGETS
@@ -296,10 +308,6 @@ fn apply_integration(
     paths: &IntegrationPaths,
 ) -> Result<()> {
     for kind in harnesses {
-        if crate::harness_registry::canonical(kind) == "claude" {
-            println!("claude: plugin delivered per seat by --plugin-dir (no config edit)");
-            continue;
-        }
         if let Some((prompt_kind, dir)) = prompt_target(kind, paths) {
             match &cmd {
                 IntegrationCmd::Install { .. } => {
@@ -535,6 +543,7 @@ mod tests {
             ".config/opencode",
             ".pi/agent",
             ".agents",
+            ".claude",
         ] {
             std::fs::create_dir_all(home.join(dir)).unwrap();
         }

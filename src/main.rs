@@ -1694,14 +1694,14 @@ enum Commands {
     /// Generate orchestration slash commands for an agent kind.
     /// Writes {open,swarm,loop,peer-aware}-mode.md into the tool's prompts dir
     /// and removes leftover /beads-* and /workflow-* files (catalog + br own
-    /// those verbs). Kinds: opencode|pi|omp|pa (shorts oc|pi accepted);
-    /// omit to list kinds. Re-run after a flywheel rebuild to refresh.
+    /// those verbs). Kinds: opencode|pi|omp|pa|claude|skills (short oc
+    /// accepted); omit to list kinds. Re-run after a flywheel rebuild to refresh.
     Integration {
         /// bd-mdpfr operator-run hook installer subcommand; omit for the
         /// legacy slash-command generator.
         #[command(subcommand)]
         cmd: Option<crate::cmd::integration::IntegrationCmd>,
-        /// agent kind: opencode|pi|omp|pa (shorts oc|pi accepted);
+        /// agent kind: opencode|pi|omp|pa|claude|skills (short oc accepted);
         /// omit to list kinds
         kind: Option<String>,
         /// write the orchestration slash files into this directory instead of
@@ -18876,6 +18876,9 @@ pub fn prompts_dir(kind: &str) -> Option<std::path::PathBuf> {
         "pi" => home.join(".pi/agent/prompts"),
         "omp" => home.join(".omp/agent/prompts"),
         "pa" => home.join(".prime/agent/commands"),
+        // Claude Code reads personal skills only from ~/.claude/skills, never
+        // ~/.agents/skills, so /open-mode et al. go there for claude.
+        "claude" => home.join(".claude/skills"),
         k if is_skill_prompt_kind(k) => home.join(".agents/skills"),
         _ => return None,
     })
@@ -19032,6 +19035,7 @@ fn cmd_integration(kind: Option<&str>, out: Option<&Path>) -> Result<()> {
             ("pi", ""),
             ("omp", ""),
             ("pa", ""),
+            ("claude", ""),
             ("skills", ""),
         ] {
             let dir = prompts_dir(k)
@@ -22668,7 +22672,7 @@ mod integration_tests {
             ("pi", ".pi/agent/prompts"),
             ("omp", ".omp/agent/prompts"),
             ("skills", ".agents/skills"),
-            ("claude", ".agents/skills"),
+            ("claude", ".claude/skills"),
             ("agy", ".agents/skills"),
             ("codex", ".agents/skills"),
         ] {
