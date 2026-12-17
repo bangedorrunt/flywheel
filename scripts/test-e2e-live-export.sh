@@ -45,12 +45,14 @@ grep -Fq 'committed value' "$export_dir/flywheel/src/lib.rs" \
 pass "the export carries the commit, not the dirty tree"
 
 # The receipt must name that sha, and the tests must run from the export.
-src="$(cat "$ROOT/scripts/e2e-live-five.sh")"
-printf '%s\n' "$src" | grep -Fq '"sha":"%s"' \
+# grep reads the file itself: `printf | grep -q` under pipefail fails when
+# grep exits early and printf takes SIGPIPE.
+src="$ROOT/scripts/e2e-live-five.sh"
+grep -Fq '"sha":"%s"' "$src" \
   || fail "the receipt does not name the proven sha"
-printf '%s\n' "$src" | grep -Fq 'PROVEN_SHA' \
+grep -Fq 'PROVEN_SHA' "$src" \
   || fail "the receipt does not carry the proven sha value"
-printf '%s\n' "$src" | grep -Fq 'cd "$TEST_REPO" && "$CARGO_BIN" test' \
+grep -Fq 'cd "$TEST_REPO" && "$CARGO_BIN" test' "$src" \
   || fail "the live suites do not run from the clean export"
 pass "the receipt names the sha and the suites run from the export"
 

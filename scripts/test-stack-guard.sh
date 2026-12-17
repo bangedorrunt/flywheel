@@ -82,19 +82,19 @@ install_case() { # label, PATH, extra env..., args...
 install_case "crew pin" "$TMP/fakeshim:$TMP/bin:/usr/bin:/bin" \
   AGENT_NAME=CrewPin FLYWHEEL_PANE=1
 [ "$LAST_RC" -eq 2 ] || fail "case1: expected rc 2, got $LAST_RC"
-printf '%s\n' "$LAST_OUT" | grep -Fq "captain-only" || fail "case1: no refusal named: $LAST_OUT"
+grep -Fq "captain-only" <<<"$LAST_OUT" || fail "case1: no refusal named: $LAST_OUT"
 [ ! -s "$TMP/cargo.log" ] || fail "case1: cargo ran despite the refusal"
 
 # 2. A crew pane that unset its pin: still refused.
 install_case "crew pane, no pin" "$TMP/fakeshim:$TMP/bin:/usr/bin:/bin" \
   FLYWHEEL_PANE=1
 [ "$LAST_RC" -eq 2 ] || fail "case2: expected rc 2, got $LAST_RC"
-printf '%s\n' "$LAST_OUT" | grep -Fq "captain-only" || fail "case2: no refusal named: $LAST_OUT"
+grep -Fq "captain-only" <<<"$LAST_OUT" || fail "case2: no refusal named: $LAST_OUT"
 
 # 3. No flywheel binary to prove identity: fail closed.
 install_case "no binary" "$TMP/fakeshim:/usr/bin:/bin" AGENT_NAME=CrewPin
 [ "$LAST_RC" -eq 2 ] || fail "case3: expected rc 2, got $LAST_RC"
-printf '%s\n' "$LAST_OUT" | grep -Fq "no flywheel binary" || fail "case3: missing fail-closed message: $LAST_OUT"
+grep -Fq "no flywheel binary" <<<"$LAST_OUT" || fail "case3: missing fail-closed message: $LAST_OUT"
 
 # 4. A binary too old to know the verb: fail closed (its refusal is not a pass).
 mkdir -p "$TMP/oldbin"

@@ -42,9 +42,9 @@ async fn beta_test() {}
 fn helper() {}
 RS
 FNS="$(changed_test_fns "$TMP/fns/a.rs")"
-printf '%s\n' "$FNS" | grep -qx 'alpha_test' || fail "#[test] fn must be selected"
-printf '%s\n' "$FNS" | grep -qx 'beta_test' || fail "#[tokio::test] fn must be selected"
-printf '%s\n' "$FNS" | grep -qx 'helper' \
+grep -qx 'alpha_test' <<<"$FNS" || fail "#[test] fn must be selected"
+grep -qx 'beta_test' <<<"$FNS" || fail "#[tokio::test] fn must be selected"
+grep -qx 'helper' <<<"$FNS" \
   && fail "plain fns must not be selected" || true
 pass "changed_test_fns extracts test fns only"
 

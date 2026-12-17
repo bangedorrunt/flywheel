@@ -62,7 +62,7 @@ set +e
 before="$(status)"; before_rc=$?
 set -e
 [ "$before_rc" -ne 0 ] || fail "invalid plist must make status --check fail: $before"
-printf '%s\n' "$before" | grep -q 'invalid plist' || fail "status must name the plist: $before"
+grep -q 'invalid plist' <<<"$before" || fail "status must name the plist: $before"
 pass "status --check reports an invalid side plist"
 
 set +e

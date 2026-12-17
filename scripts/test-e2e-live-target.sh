@@ -43,8 +43,8 @@ if check "$TMP/dangling"; then
 fi
 lines="$(printf '%s\n' "$OUT" | grep -c . || true)"
 [ "$lines" -eq 1 ] || fail "expected exactly one diagnosis line, got $lines: $OUT"
-printf '%s\n' "$OUT" | grep -q 'dangling symlink' || fail "diagnosis must say dangling: $OUT"
-printf '%s\n' "$OUT" | grep -qF "$TMP/gone-cache" || fail "diagnosis must name the destination: $OUT"
+grep -q 'dangling symlink' <<<"$OUT" || fail "diagnosis must say dangling: $OUT"
+grep -qF "$TMP/gone-cache" <<<"$OUT" || fail "diagnosis must name the destination: $OUT"
 pass "a dangling target link is reported once with its destination"
 
 echo "ok"
