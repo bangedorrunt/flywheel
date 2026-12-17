@@ -8,8 +8,9 @@
 //! - toron socket → [`DeliveryEvent`]s folded by the real
 //!   [`toron_core::delivery::DeliveryFsm`].
 //!
-//! The decider is the real `workspace::tick` fold (via `once_json`), and
-//! assertions read projections (the injects output), not call counts.
+//! The doorbell's `workspace::tick` fold (via `once_json`) must stay silent on
+//! mail (toron serve decides wakes, ADR-0049); assertions read projections
+//! (the injects output), not call counts.
 //! Redaction is structural: the redacted frame keeps id/kind/tags with a
 //! scrubbed body, and the ring still routes on the surviving tags.
 
@@ -143,24 +144,14 @@ fn replay_transcript_drives_real_host() {
     assert_eq!(seeds, vec!["BlueRidge=idle", "LilacChapel=working"]);
     assert_eq!(watch.len(), 6, "six watch wire lines, got {watch:?}");
 
+    // ADR-0049: toron serve is the only wake decider, so the doorbell no
+    // longer rings for mail, the urgent ack-sla lines included.
     let injects = run_doorbell_once(&seeds, &watch);
-    let rows = injects.as_array().expect("injects array");
-    let pins: Vec<&str> = rows
-        .iter()
-        .map(|r| r["pin"].as_str().expect("inject pin"))
-        .collect();
     assert_eq!(
-        pins,
-        vec!["BlueRidge", "BlueRidge"],
-        "only the idle addressed pin prompts, once per urgent ring, got {injects}"
+        injects.as_array().map(Vec::len),
+        Some(0),
+        "the doorbell must not prompt a pin for mail, got {injects}"
     );
-    for r in rows {
-        let line = r["line"].as_str().unwrap_or_default();
-        assert!(
-            line.starts_with(doorbell_core::agent_text::WAKE_PREFIX) && line.contains("toron next"),
-            "urgent ring must render a wake line that names the pull command, got {r}"
-        );
-    }
 
     let redacted: serde_json::Value = serde_json::from_str(&watch[5]).expect("redacted line");
     assert_eq!(redacted["id"], "r9");

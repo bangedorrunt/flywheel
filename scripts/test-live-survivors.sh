@@ -28,7 +28,10 @@ mkdir -p "$TMP/bin" "$TMP/$marker"
 printf '#!/usr/bin/env bash\nprintf "123\t0\tdev.flywheel.doorbell.%s\\n" "%s"\n' "$marker" "$marker" >"$TMP/bin/launchctl"
 printf '#!/usr/bin/env bash\nprintf "LABEL ID\\nflywheel-%s-1 abc\\n" "%s"\n' "$marker" "$marker" >"$TMP/bin/rex"
 chmod +x "$TMP/bin/launchctl" "$TMP/bin/rex"
-if out="$(PATH="$TMP/bin:$PATH" bash "$SURV" "$marker" 2>&1)"; then fail "fake unit and session not reported"; fi
+# Both fakes are named outright, so a sandboxed caller (deny shims, no rex)
+# still reaches them and nothing else.
+if out="$(PATH="$TMP/bin:$PATH" FLYWHEEL_LAUNCHCTL="$TMP/bin/launchctl" FLYWHEEL_TEST_SANDBOX= \
+    bash "$SURV" "$marker" 2>&1)"; then fail "fake unit and session not reported"; fi
 case "$out" in *"launchd:"*) ;; *) fail "no launchd line: $out" ;; esac
 case "$out" in *"rex session:"*) ;; *) fail "no rex session line: $out" ;; esac
 

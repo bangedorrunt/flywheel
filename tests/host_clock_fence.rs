@@ -54,52 +54,16 @@ const WRAPPERS: &[&str] = &[
 /// A stale count fails the fence just like a missing one.
 const ALLOW: &[(&str, &str, usize, &str)] = &[
     (
-        "crates/doorbell-rt/src/file_host.rs",
-        "std::time::Instant::now",
-        2,
-        "file_host.rs:204/208 run_cli lock-wait deadline (OUT)",
-    ),
-    (
-        "crates/doorbell-rt/src/file_host.rs",
-        "SystemTime::now",
-        2,
-        "file_host.rs:443 ensure_daemon_gen, :1084 now_unix edge stamp (OUT)",
-    ),
-    (
-        "crates/doorbell-rt/src/file_host.rs",
-        "now_unix(",
-        3,
-        "file_host.rs:1088 with_now_unix builder + :1099 system_now_unix source + :1941 now_unix helper (OUT); the 4 live callers read self.now_unix() (injected, not hits) since c8f09a3b froze the clock",
-    ),
-    (
-        "crates/doorbell-rt/src/file_host.rs",
-        "Utc::now",
-        1,
-        "file_host.rs:1568 append_audit_row human audit stamp (OUT)",
-    ),
-    (
         "crates/doorbell-rt/src/watchbeat.rs",
         "unix_now(",
         1,
         "watchbeat.rs:47 stamp_file heartbeat stamp (OUT)",
     ),
     (
-        "crates/doorbell-rt/src/watchbeat.rs",
-        "Instant::now",
-        1,
-        "watchbeat.rs:120 touch_event_throttled latency throttle (OUT)",
-    ),
-    (
         "crates/doorbell-rt/src/host.rs",
         "now_unix(",
         2,
         "host.rs:66/:294 Host::now_unix trait + impl declarations (OUT)",
-    ),
-    (
-        "crates/doorbell-rt/src/wake_brain.rs",
-        "Instant::now",
-        1,
-        "wake_brain.rs:268 Park clock source declaration (OUT)",
     ),
     (
         "crates/doorbell-rt/src/store.rs",
@@ -188,8 +152,8 @@ const ALLOW: &[(&str, &str, usize, &str)] = &[
     (
         "src/doorbell_host.rs",
         "Utc::now",
-        3,
-        "doorbell_host.rs:1731 scan_ack_sla, :1923/:1937 fetch_inbox_cli — pending lane A, bd-y5dvc.8 follow-up",
+        2,
+        "doorbell_host.rs:1691/:1705 fetch_inbox_via_cli audit stamps — pending lane A, bd-y5dvc.8 follow-up",
     ),
     (
         "src/doorbell.rs",
@@ -206,8 +170,8 @@ const ALLOW: &[(&str, &str, usize, &str)] = &[
     (
         "src/doorbell.rs",
         "SystemTime::now",
-        3,
-        "doorbell.rs:475 unix_now helper, :1211 journal_already_pulled, :1864 now_micros helper (OUT)",
+        2,
+        "doorbell.rs:721 unix_now helper, :1727 now_micros helper (OUT)",
     ),
     (
         "src/doorbell.rs",
@@ -462,17 +426,24 @@ fn production_hosts_use_injected_clocks() {
 
 #[test]
 fn allowlist_counts_are_exact() {
+    let mut drift = Vec::new();
     for (file, needle, expected, _) in ALLOW {
-        let src = std::fs::read_to_string(repo_root().join(file)).expect("allowlisted file exists");
+        let src = std::fs::read_to_string(repo_root().join(file)).unwrap_or_default();
         let actual = shipped(&src)
             .iter()
             .filter(|(_, line)| needle_hit(line, needle))
             .count();
-        assert_eq!(
-            actual, *expected,
-            "allowlist count drift: {file} {needle}: expected {expected}, found {actual}"
-        );
+        if actual != *expected {
+            drift.push(format!(
+                "{file} {needle}: expected {expected}, found {actual}"
+            ));
+        }
     }
+    assert!(
+        drift.is_empty(),
+        "allowlist count drift:\n{}",
+        drift.join("\n")
+    );
 }
 
 #[test]

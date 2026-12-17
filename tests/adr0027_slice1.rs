@@ -254,7 +254,6 @@ fn receipt(scratch: &Scratch, toron: &str, corr: &str) -> serde_json::Value {
     })
 }
 
-#[ignore = "needs the sibling toron debug build (mbx +nightly-aarch64-apple-darwin build -p toron-cli in ~/workspace/toron)"]
 #[test]
 fn adr0027_s1_tasked_mail_corr_survives_walker_death() {
     let toron = toron_bin();

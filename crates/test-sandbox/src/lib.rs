@@ -125,6 +125,53 @@ impl TestSandbox {
         cmd
     }
 
+    /// Start `toron serve` (found on the inherited PATH) over `data_dir`, on a
+    /// free loopback port, and wait until it answers.
+    #[must_use]
+    pub fn serve_toron(&self, data_dir: &Path) -> ToronServe {
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .and_then(|l| l.local_addr())
+            .map(|a| a.port())
+            .expect("free port");
+        let key = self.root().join("toron/operator.key");
+        let made = self
+            .command("toron")
+            .env("PATH", self.path_env())
+            .args(["key", "generate", "--quiet", "--out"])
+            .arg(&key)
+            .output()
+            .expect("run toron key generate (toron must be on PATH)");
+        assert!(
+            made.status.success(),
+            "toron key generate: {}",
+            String::from_utf8_lossy(&made.stderr)
+        );
+        let child = self
+            .command("toron")
+            .env("PATH", self.path_env())
+            .env("TORON_MCP_DATA_DIR", data_dir)
+            .env("TORON_OPERATOR_KEY", &key)
+            .env("RUST_LOG", "error")
+            .args(["serve", "--mcp-http", &format!("127.0.0.1:{port}")])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn toron serve");
+        let serve = ToronServe {
+            child,
+            url: format!("http://127.0.0.1:{port}/mcp"),
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while std::net::TcpStream::connect(("127.0.0.1", port)).is_err() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "toron serve did not listen on :{port}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        serve
+    }
+
     /// Swap the process env for an in-process test; restored on drop.
     #[must_use]
     pub fn scope(&self) -> SandboxScope {
@@ -178,6 +225,21 @@ impl Drop for TestSandbox {
             "a sandboxed test reached the real supervisor (deny-shim log: {log}); \
              the live launchctl/systemctl must never run from a test"
         );
+    }
+}
+
+/// A `toron serve` inside the sandbox: the store flywheel's mail goes
+/// through (toron serve is the only writer of its store). Killed on drop.
+pub struct ToronServe {
+    child: std::process::Child,
+    /// The MCP address to hand children as `TORON_MCP_URL`.
+    pub url: String,
+}
+
+impl Drop for ToronServe {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
     }
 }
 

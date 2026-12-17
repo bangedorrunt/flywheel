@@ -16,9 +16,7 @@ use toron_core::mailbox::send_tags::Wake;
 use toron_core::mailbox::{Corr, Receipt};
 
 const MESSAGING: &str = include_str!("../../toron/crates/toron-core/src/mailbox/messaging.rs");
-mod support;
 
-static MAIN: std::sync::LazyLock<String> = std::sync::LazyLock::new(support::crate_source);
 const CMD_MAIL: &str = include_str!("../src/cmd/mail.rs");
 
 async fn test_store(tag: &str) -> (ReceiptStore, tempfile::TempDir) {
@@ -173,10 +171,18 @@ fn adr0010_d8_bookkeeping_failure_records_degraded() {
 
 #[test]
 fn adr0010_d8_upsert_workspace_receipt_maps_degraded() {
+    // flywheel forwards the workspace receipt's state to serve's
+    // `receipt_upsert` verb, which parses it with `ReceiptState::parse`.
+    let doorbell = include_str!("../src/cmd/doorbell.rs");
+    let upsert = &doorbell[doorbell
+        .find("fn upsert_workspace_receipt(")
+        .expect("upsert_workspace_receipt exists")..];
+    let upsert = &upsert[..upsert.find("\n}\n").expect("fn end")];
     assert!(
-        MAIN.contains("\"degraded\" => toron_core::mailbox::receipts::ReceiptState::Degraded"),
-        "D8: upsert_workspace_receipt must map the degraded state (silent drop = the failure D8 forbids)"
+        upsert.contains("\"degraded\"") && upsert.contains("\"receipt_upsert\""),
+        "D8: upsert_workspace_receipt must forward the degraded state (silent drop = the failure D8 forbids)"
     );
+    assert_eq!(ReceiptState::parse("degraded"), Ok(ReceiptState::Degraded));
 }
 
 #[test]

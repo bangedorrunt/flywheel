@@ -6,8 +6,8 @@
 //! commands the durable loop's close-detect tick invokes (`__close-check`,
 //! `__reopen-bead` — durable.rs `close_check` / `reopen_bead` delegate to
 //! exactly these leaves via `run_leaf_cmd`) against a hermetic scratch
-//! project (temp dir + `.beads` init + embedded in-process toron mailbox
-//! isolated via `TORON_MCP_DATA_DIR`). No hc, no swarm — but no mocks:
+//! project (temp dir + `.beads` init + toron mailbox
+//! in a sandboxed `toron serve`). No hc, no swarm — but no mocks:
 //! real binary, real br, real git, real mailbox.
 //!
 //! Scenarios (the loop's tick is: close-check → reopen-or-keep):
@@ -33,7 +33,7 @@
 use std::path::{Path, PathBuf};
 use std::process::Output;
 
-use flywheel_test_sandbox::TestSandbox;
+use flywheel_test_sandbox::{TestSandbox, ToronServe};
 
 fn flywheel() -> &'static str {
     env!("CARGO_BIN_EXE_flywheel")
@@ -43,6 +43,7 @@ fn flywheel() -> &'static str {
 /// (the close-detect leaves take the project dir as the project key; the
 /// repo's tmp-hygiene gate requires absolute scratch paths).
 struct Scratch {
+    toron: ToronServe,
     sandbox: TestSandbox,
     dir: PathBuf,
     mailbox: PathBuf,
@@ -53,10 +54,13 @@ impl Scratch {
     fn new(_tag: &str) -> Self {
         let sandbox = TestSandbox::new();
         let base = sandbox.root().to_path_buf();
+        let mailbox = base.join("mailbox");
+        let toron = sandbox.serve_toron(&mailbox);
         let s = Self {
+            toron,
             sandbox,
             dir: base.join("proj"),
-            mailbox: base.join("mailbox"),
+            mailbox,
             cfg: base.join("cfg/flywheel"),
         };
         std::fs::create_dir_all(&s.dir).unwrap();
@@ -77,6 +81,7 @@ impl Scratch {
                 self.cfg.parent().unwrap().to_str().unwrap(),
             ),
             ("TORON_MCP_DATA_DIR", self.mailbox.to_str().unwrap()),
+            ("TORON_MCP_URL", self.toron.url.as_str()),
             ("FLYWHEEL_MAIL_NAME", "e2e-planner"),
             ("FLYWHEEL_BACKEND", "hc"),
         ]

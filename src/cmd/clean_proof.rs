@@ -285,7 +285,7 @@ fn ci_receipt_marks_skipped_jobs_failed_when_build_fails() {
     let out = Command::new("python3")
         .arg(script)
         .arg(parts.path())
-        .arg("success,failure,skipped,skipped")
+        .arg("success,failure,skipped,skipped,skipped")
         .arg("abc123")
         .arg("false")
         .output()

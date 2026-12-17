@@ -1,8 +1,8 @@
 //! E2E: serialize-on-overlap + linked-worktree preflight (bd-zord).
 //!
 //! ADR-0019 §7 Wave-1 checkboxes 8-10, driven against the REAL binary + real
-//! `br` + real `git` + a hermetic embedded in-process toron mailbox
-//! (isolated via `TORON_MCP_DATA_DIR`, same pattern as e2e_verdict_reopen):
+//! `br` + real `git` + a hermetic toron mailbox
+//! (in a sandboxed `toron serve`, same pattern as e2e_verdict_reopen):
 //!
 //! - Scenario A (Spec 3.4/3.5): the loop's serialize-on-overlap DATA path —
 //!   reserve an always-serialize path (`.beads/**` / `Cargo.lock`) with
@@ -28,7 +28,7 @@
 use std::path::{Path, PathBuf};
 use std::process::Output;
 
-use flywheel_test_sandbox::TestSandbox;
+use flywheel_test_sandbox::{TestSandbox, ToronServe};
 
 fn flywheel() -> &'static str {
     env!("CARGO_BIN_EXE_flywheel")
@@ -114,6 +114,7 @@ fn overlaps_always_serialize(path: &str) -> bool {
 /// (the reservation board leaf takes the project dir as the project key; the
 /// repo's tmp-hygiene gate requires absolute scratch paths).
 struct Scratch {
+    toron: ToronServe,
     sandbox: TestSandbox,
     dir: PathBuf,
     mailbox: PathBuf,
@@ -124,10 +125,13 @@ impl Scratch {
     fn new(_tag: &str) -> Self {
         let sandbox = TestSandbox::new();
         let base = sandbox.root().to_path_buf();
+        let mailbox = base.join("mailbox");
+        let toron = sandbox.serve_toron(&mailbox);
         let s = Self {
+            toron,
             sandbox,
             dir: base.join("proj"),
-            mailbox: base.join("mailbox"),
+            mailbox,
             cfg: base.join("cfg/flywheel"),
         };
         std::fs::create_dir_all(&s.dir).unwrap();
@@ -148,6 +152,7 @@ impl Scratch {
                 self.cfg.parent().unwrap().to_str().unwrap(),
             ),
             ("TORON_MCP_DATA_DIR", self.mailbox.to_str().unwrap()),
+            ("TORON_MCP_URL", self.toron.url.as_str()),
             ("FLYWHEEL_MAIL_NAME", "e2e-zord"),
             ("FLYWHEEL_BACKEND", "hc"),
         ]

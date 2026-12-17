@@ -26,6 +26,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       toron_rev: ${{ steps.revs.outputs.toron }}
+      mcp_events_rev: ${{ steps.revs.outputs.mcp_events }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -38,6 +39,9 @@ jobs:
           toron="$(awk '/^\[\[sibling\]\]/{n=""} /^path = /{n=$3} /^rev = /{if(n=="\"../toron\""){gsub(/"/,"",$3); print $3}}' proof.toml)"
           [ -n "$toron" ] || { echo "proof.toml toron rev missing" >&2; exit 1; }
           echo "toron=$toron" >> "$GITHUB_OUTPUT"
+          mcp_events="$(awk '/^\[\[sibling\]\]/{n=""} /^path = /{n=$3} /^rev = /{if(n=="\"../mcp-events\""){gsub(/"/,"",$3); print $3}}' proof.toml)"
+          [ -n "$mcp_events" ] || { echo "proof.toml mcp-events rev missing" >&2; exit 1; }
+          echo "mcp_events=$mcp_events" >> "$GITHUB_OUTPUT"
   build:
     needs: prepare
     runs-on: ubuntu-latest
@@ -94,6 +98,49 @@ jobs:
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with: { name: 'proof-test-${{ matrix.shard }}', path: 'flywheel/target/nextest/**/*.xml' }
 
+  # tests/*.rs (each starts its own sandboxed toron serve where it needs mail),
+  # the shell witnesses and the coverage ledger (tests/script_witnesses.rs),
+  # and the doorbell + sandbox crates. Live tests stay #[ignore]d.
+  integration:
+    needs: [prepare, build]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { path: flywheel, fetch-depth: 0 }
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { repository: bangedorrunt/toron, path: toron, ref: '${{ needs.prepare.outputs.toron_rev }}', token: '${{ secrets.CI_TORON_TOKEN }}' }
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { repository: bangedorrunt/mcp-events, path: mcp-events, ref: '${{ needs.prepare.outputs.mcp_events_rev }}', fetch-depth: 0 }
+      - name: Checkout beads (br CLI, GS-025)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { repository: bangedorrunt/beads, path: beads }
+      - uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772
+        with: { toolchain: nightly }
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with: { workspaces: 'flywheel\ntoron' }
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with: { node-version: 24 }
+      - name: Install sqlite3
+        run: sudo apt-get install -y --no-install-recommends sqlite3
+      - name: Configure git identity for tests that commit
+        run: |
+          git config --global user.name "flywheel-ci"
+          git config --global user.email "flywheel-ci@users.noreply.github.com"
+      - name: Build br + toron CLIs onto PATH
+        run: |
+          cargo build -p beads --bin br --manifest-path beads/Cargo.toml
+          cargo build -p toron-cli --bin toron --manifest-path toron/Cargo.toml
+          echo "$GITHUB_WORKSPACE/beads/target/debug" >> "$GITHUB_PATH"
+          echo "$GITHUB_WORKSPACE/toron/target/debug" >> "$GITHUB_PATH"
+      - uses: taiki-e/install-action@0e09747a63ae497bf945b3dcaf38fef0050d0109 # v2.62.0
+        with: { tool: cargo-nextest }
+      - name: Integration tests
+        working-directory: flywheel
+        run: cargo nextest run --no-fail-fast -p flywheel --test '*'
+      - name: Workspace crate tests
+        working-directory: flywheel
+        run: cargo nextest run --no-fail-fast -p doorbell-core -p doorbell-rt -p flywheel-test-sandbox
+
   lints:
     needs: [prepare, build]
     runs-on: ubuntu-latest
@@ -134,7 +181,7 @@ jobs:
           cargo test -p flywheel --bin flywheel no_jargon_in_any_agent_facing_string
 
   receipt:
-    needs: [prepare, build, tests, lints]
+    needs: [prepare, build, tests, integration, lints]
     if: ${{ always() }}
     runs-on: ubuntu-latest
     steps:
@@ -145,7 +192,7 @@ jobs:
       - name: Merge fragments into the clean-proof receipt shape
         working-directory: flywheel
         env:
-          RESULTS: '${{ needs.prepare.result }},${{ needs.build.result }},${{ needs.tests.result }},${{ needs.lints.result }}'
+          RESULTS: '${{ needs.prepare.result }},${{ needs.build.result }},${{ needs.tests.result }},${{ needs.integration.result }},${{ needs.lints.result }}'
         run: |
           python3 scripts/merge-proof-receipt.py /tmp/proof-parts "$RESULTS" "$GITHUB_SHA" > proof-receipt.json
           cat proof-receipt.json

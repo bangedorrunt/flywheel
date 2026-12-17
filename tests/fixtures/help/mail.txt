@@ -10,7 +10,7 @@ Commands:
   search        FTS5 search over the project's indexed messages
   summarize     summarize a thread (participants, key points, action items)
   whois         resolve an agent's profile (npub, program, model, task)
-  register      register/refresh an agent identity (upsert). One operator is one identity (bd-register-portability-3c2b): a name is REQUIRED — bind an existing key with --from-project/--adopt-unnamed instead of minting
+  register      register/refresh an agent identity (upsert). One operator is one identity (bd-register-portability-3c2b): a name is REQUIRED — reuse the key the pin holds in another project with --from-project
   renew         renew this identity's file reservations (extend the TTL)
   force-unlock  operator force-release of a stale reservation (hc-down / abandoned)
   slot          build slots: acquire/renew/release the advisory 'cargo' slot

@@ -5,8 +5,8 @@
 //! loop-runnable band the LOOP is the verifier. This suite drives the real
 //! close-detect tick leaf (`__loop-run-verify` — the executor the durable
 //! `loop_run_verify` function dispatches via `run_leaf_cmd`) against a
-//! hermetic scratch project (temp dir + `.beads` + embedded in-process toron
-//! mailbox isolated via `TORON_MCP_DATA_DIR`). Real binary, real br, real
+//! hermetic scratch project (temp dir + `.beads` + toron mailbox
+//! in a sandboxed `toron serve`). Real binary, real br, real
 //! git — no mocks.
 //!
 //! Scenarios:
@@ -32,7 +32,7 @@
 use std::path::{Path, PathBuf};
 use std::process::Output;
 
-use flywheel_test_sandbox::TestSandbox;
+use flywheel_test_sandbox::{TestSandbox, ToronServe};
 
 fn flywheel() -> &'static str {
     env!("CARGO_BIN_EXE_flywheel")
@@ -41,6 +41,7 @@ fn flywheel() -> &'static str {
 /// Scratch project dir + isolated mailbox + isolated config (same hermetic
 /// harness as e2e_verdict_reopen.rs — see there for the rationale).
 struct Scratch {
+    toron: ToronServe,
     sandbox: TestSandbox,
     dir: PathBuf,
     mailbox: PathBuf,
@@ -51,10 +52,13 @@ impl Scratch {
     fn new(_tag: &str) -> Self {
         let sandbox = TestSandbox::new();
         let base = sandbox.root().to_path_buf();
+        let mailbox = base.join("mailbox");
+        let toron = sandbox.serve_toron(&mailbox);
         let s = Self {
+            toron,
             sandbox,
             dir: base.join("proj"),
-            mailbox: base.join("mailbox"),
+            mailbox,
             cfg: base.join("cfg/flywheel"),
         };
         std::fs::create_dir_all(&s.dir).unwrap();
@@ -74,6 +78,7 @@ impl Scratch {
                 self.cfg.parent().unwrap().to_str().unwrap(),
             ),
             ("TORON_MCP_DATA_DIR", self.mailbox.to_str().unwrap()),
+            ("TORON_MCP_URL", self.toron.url.as_str()),
             ("FLYWHEEL_MAIL_NAME", "e2e-planner"),
             ("FLYWHEEL_BACKEND", "hc"),
         ]
