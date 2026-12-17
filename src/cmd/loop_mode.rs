@@ -12,8 +12,6 @@ use crate::hc::AgentStatus;
 use crate::{backend, durable, state, verdict};
 #[cfg(test)]
 use serde_json::{Value, json};
-#[cfg(test)]
-use std::collections::HashSet;
 
 /// Subcommands of `flywheel loop` (bd-fw-stale-loop-processes-gac
 /// restructure): `run` (default), `status`, `list`, `prune`.
@@ -575,32 +573,9 @@ mod loop_tests {
     use crate::cmd::send::bare_short_group_matches;
     use crate::cmd::status::progress_waves;
     use crate::{
-        WantToken, agent_name_n, agent_ordinal, doorbell_uncovered_panes, free_spawn_ordinal,
-        kill_key, name_matches_want, resolve_send_targets_dyn, slugify_label, spawn_agent_profile,
-        watch_name_for_pane,
+        WantToken, agent_name_n, agent_ordinal, free_spawn_ordinal, kill_key, name_matches_want,
+        resolve_send_targets_dyn, slugify_label, spawn_agent_profile, watch_name_for_pane,
     };
-
-    /// bd-8hv0: the sweep must re-subscribe only panes the push
-    /// spine does not already cover; empty ids never count as new.
-    #[test]
-    fn doorbell_delta_covers_only_uncovered_panes() {
-        let covered: HashSet<String> = ["w1:p1".to_string()].into_iter().collect();
-        let ids = vec![
-            "w1:p1".to_string(),
-            String::new(),
-            "w2:p9".to_string(),
-            "w3:p1".to_string(),
-        ];
-        assert_eq!(
-            doorbell_uncovered_panes(&covered, &ids),
-            vec!["w2:p9".to_string(), "w3:p1".to_string()]
-        );
-        let all: HashSet<String> = ids.into_iter().filter(|p| !p.is_empty()).collect();
-        assert_eq!(
-            doorbell_uncovered_panes(&all, &["w1:p1".to_string()]),
-            [] as [String; 0]
-        );
-    }
 
     fn st(name: &str, s: AgentStatus) -> durable::AgentState {
         durable::AgentState {

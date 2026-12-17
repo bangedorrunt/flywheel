@@ -170,22 +170,6 @@ fn adr0010_d8_bookkeeping_failure_records_degraded() {
 }
 
 #[test]
-fn adr0010_d8_upsert_workspace_receipt_maps_degraded() {
-    // flywheel forwards the workspace receipt's state to serve's
-    // `receipt_upsert` verb, which parses it with `ReceiptState::parse`.
-    let doorbell = include_str!("../src/cmd/doorbell.rs");
-    let upsert = &doorbell[doorbell
-        .find("fn upsert_workspace_receipt(")
-        .expect("upsert_workspace_receipt exists")..];
-    let upsert = &upsert[..upsert.find("\n}\n").expect("fn end")];
-    assert!(
-        upsert.contains("\"degraded\"") && upsert.contains("\"receipt_upsert\""),
-        "D8: upsert_workspace_receipt must forward the degraded state (silent drop = the failure D8 forbids)"
-    );
-    assert_eq!(ReceiptState::parse("degraded"), Ok(ReceiptState::Degraded));
-}
-
-#[test]
 fn adr0010_d8_mail_resend_command_refuses_duplicate_shaped_states() {
     assert!(
         CMD_MAIL.contains("Resend {"),

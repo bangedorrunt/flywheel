@@ -508,34 +508,6 @@ pub fn sweep_project(project: &str, now_us: u64, exec_allowed: bool) -> Result<u
     )
 }
 
-/// The repeating sweep (host thread, daemon loop). Keeps one [`LivePort`]
-/// across sweeps; see there for what is cached.
-pub struct Sweeper {
-    project: String,
-    root: PathBuf,
-    pub port: LivePort,
-}
-
-impl Sweeper {
-    pub fn new(project: &str) -> Self {
-        Self {
-            project: project.to_string(),
-            root: root(),
-            port: LivePort::new(project),
-        }
-    }
-
-    pub fn sweep(&mut self, now_us: u64, exec_allowed: bool) -> Result<usize, String> {
-        sweep_at(
-            &self.root,
-            &self.project,
-            now_us,
-            exec_allowed,
-            &mut self.port,
-        )
-    }
-}
-
 /// Host thread gate. Same rule as the CLI.
 pub fn host_enabled(cfg: &crate::config::Config) -> bool {
     let env = std::env::var("FLYWHEEL_TIMER").ok();
@@ -545,29 +517,6 @@ pub fn host_enabled(cfg: &crate::config::Config) -> bool {
 /// `FLYWHEEL_ALLOW_EXEC=0` suppresses the ring. Read at the thread boundary.
 pub fn exec_allowed() -> bool {
     std::env::var("FLYWHEEL_ALLOW_EXEC").ok().as_deref() != Some("0")
-}
-
-/// 1s sweep beside the beads poller. Not a reducer. A repeating error is
-/// printed once until the text changes.
-pub fn spawn_sweep(project: &str) {
-    let project = project.to_string();
-    let _ = std::thread::Builder::new()
-        .name("timer-sweep".into())
-        .spawn(move || {
-            let mut last = String::new();
-            let mut sweeper = Sweeper::new(&project);
-            loop {
-                std::thread::sleep(std::time::Duration::from_secs(1));
-                match sweeper.sweep(now_us(), exec_allowed()) {
-                    Ok(_) => last.clear(),
-                    Err(e) if e == last => {}
-                    Err(e) => {
-                        eprintln!("timer sweep {project}: {e}");
-                        last = e;
-                    }
-                }
-            }
-        });
 }
 
 #[derive(clap::Subcommand, Debug)]

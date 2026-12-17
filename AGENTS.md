@@ -1,7 +1,8 @@
 # flywheel
 
 Fleet orchestration over a terminal multiplexer: session door, topology
-classify, durable loops, workflow compose, and the doorbell. Work tracking is
+classify, durable loops and workflow compose. Wakes and captain notes come
+from `toron serve`. Work tracking is
 `br`; mail and reservations are `toron`. One-way dep:
 **flywheel -> toron-workflow -> toron-core**.
 
@@ -49,7 +50,7 @@ scratch target dirs).
 ## Live stack
 
 Only the captain/operator runs `scripts/stack.sh install` or bounces `toron
-daemon`, `doorbell`, `daemon` (`start`/`stop`/`restart`/`upgrade`/`recover`/`retire`).
+daemon`, `daemon` (`start`/`stop`/`restart`/`upgrade`/`recover`/`retire`).
 Everyone else puts the need in mail.
 
 ## Pane plane
@@ -86,7 +87,7 @@ Only `tests/live_*.rs` (`#[ignore]`, `FLYWHEEL_LIVE_E2E`) is exempt.
 - **One path per change.** Seat edits -> `swarm apply`; retiring a pin -> `retire`.
 - **Beads.** `-d`, `--verify` (P<=2 also `--principle`); close via `ship land`;
   agents use `br --json` / `--robot-*`.
-- **Agent-facing text** lives in `crates/doorbell-core/src/agent_text.rs`
+- **Agent-facing text** lives in `src/crew_core/agent_text.rs`
   (jargon lint enforced).
 - **TDD. No script-based code edits. No file deletion without permission.**
   Cite principles (`flywheel principles list`).
@@ -126,10 +127,10 @@ cmds. Prove each test can fail: show it red on the unfixed code.
   action or assertion, shown failing on the bug, then gets fixed.
 - **A model is only as true as its inputs.** Copy fixtures from a recorded
   real wire line or journal, never a guessed one (toron's `ts_ms` tag holds
-  microseconds, not ms). A live run's doorbell journal goes through
+  microseconds, not ms). A live run's effect journal goes through
   `spock trace`.
-- Named filters miss integration tests: a change to doorbell code also runs
-  `doorbell_host::` and every `tests/doorbell_*.rs`.
+- Named filters miss integration tests: a change to wake code also runs
+  every `tests/*wake*.rs`.
 - Crews run the specs and models their change touches; the captain runs all
   of them in clean-proof. Every model lives in `spec/` and runs through
   `scripts/verify-spock.sh`; the TLA+ models and everystate are retired

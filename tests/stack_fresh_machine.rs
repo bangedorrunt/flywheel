@@ -10,7 +10,6 @@ use flywheel_test_sandbox::TestSandbox;
 const LABELS: &[&str] = &[
     "dev.flywheel.daemon",
     "dev.flywheel.cron",
-    "dev.flywheel.doorbell.demo",
     "com.toron.serve",
     "com.toron.logrotate",
 ];
@@ -43,9 +42,6 @@ case "$1" in
     case "$*" in
       *{bad}) if [ -f "$mark" ]; then printf 'state = running\n'; else printf 'state = spawn failed\n'; fi ;;
       *com.toron.logrotate) printf 'state = idle\n' ;;
-      # The owner unit was never installed on a fresh machine: print fails
-      # like real launchctl for a missing unit (not "running").
-      *dev.flywheel.doorbell-owner*) exit 1 ;;
       *) printf 'state = running\n' ;;
     esac ;;
 esac
@@ -100,7 +96,7 @@ fn set_holder(sandbox: &TestSandbox, name: &str) {
     );
 }
 
-fn seed_seat(sandbox: &TestSandbox, with_doorbell: bool) {
+fn seed_seat(sandbox: &TestSandbox) {
     let state = sandbox.root().join("state/flywheel");
     std::fs::create_dir_all(state.join("agents")).expect("agents dir");
     std::fs::create_dir_all(state.join("events-tokens")).expect("tokens dir");
@@ -124,18 +120,6 @@ fn seed_seat(sandbox: &TestSandbox, with_doorbell: bool) {
         "probe-token",
     )
     .expect("event token");
-    std::fs::create_dir_all(state.join("doorbell")).expect("doorbell dir");
-    let pid = if with_doorbell {
-        std::process::id()
-    } else {
-        999999
-    };
-    let state_row = serde_json::json!({"pid": pid, "project": "session:live-1"});
-    std::fs::write(
-        state.join("doorbell/session:live-1.state.json"),
-        state_row.to_string(),
-    )
-    .expect("doorbell state");
 }
 
 fn doctor(sandbox: &TestSandbox, addr: &str, fix: bool) -> std::process::Output {
@@ -158,7 +142,7 @@ fn doctor(sandbox: &TestSandbox, addr: &str, fix: bool) -> std::process::Output 
 #[test]
 fn stack_doctor_probes_every_job_on_a_fresh_machine() {
     let (sandbox, addr) = fixture(false);
-    seed_seat(&sandbox, true);
+    seed_seat(&sandbox);
     let out = doctor(&sandbox, &addr, false);
     let text = format!(
         "{}{}",
@@ -172,15 +156,7 @@ fn stack_doctor_probes_every_job_on_a_fresh_machine() {
     let v: serde_json::Value = serde_json::from_slice(&out.stdout).expect("doctor json");
     assert_eq!(v["kind"], "flywheel-stack-doctor.v1");
     assert_eq!(v["ok"], true);
-    for name in [
-        "binaries",
-        "jobs",
-        "toron",
-        "doorbell",
-        "events",
-        "wake",
-        "daemon_port",
-    ] {
+    for name in ["binaries", "jobs", "toron", "events", "daemon_port"] {
         assert_eq!(
             v["probes"]
                 .as_array()
@@ -279,33 +255,6 @@ fn doctor_names_a_foreign_holder_of_the_daemon_port() {
 }
 
 #[test]
-fn doctor_fails_when_the_doorbell_dispatcher_is_down() {
-    let (sandbox, addr) = fixture(false);
-    seed_seat(&sandbox, false);
-    let out = doctor(&sandbox, &addr, false);
-    assert!(
-        !out.status.success(),
-        "a down dispatcher must fail doctor: {}",
-        String::from_utf8_lossy(&out.stdout)
-    );
-    let v: serde_json::Value = serde_json::from_slice(&out.stdout).expect("doctor json");
-    let doorbell = v["probes"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|p| p["name"] == "doorbell")
-        .expect("doorbell probe");
-    assert_eq!(doorbell["ok"], false);
-    assert!(
-        doorbell["detail"]
-            .as_str()
-            .unwrap()
-            .contains("session:live-1=down"),
-        "{doorbell}"
-    );
-}
-
-#[test]
 fn doctor_fails_loudly_when_a_probe_fails() {
     let (sandbox, addr) = fixture(true);
     let out = doctor(&sandbox, &addr, false);
@@ -320,7 +269,7 @@ fn doctor_fails_loudly_when_a_probe_fails() {
 #[test]
 fn interval_jobs_and_dead_sessions_do_not_fail_doctor() {
     let (sandbox, addr) = fixture(false);
-    seed_seat(&sandbox, true);
+    seed_seat(&sandbox);
     let out = doctor(&sandbox, &addr, false);
     let text = format!(
         "{}{}",

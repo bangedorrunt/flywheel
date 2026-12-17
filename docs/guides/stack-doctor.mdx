@@ -16,18 +16,13 @@ An install finishes by running `flywheel stack doctor`. If any probe fails, the 
 | `binaries` | `flywheel` and `toron` are installed and answer `--version` | `flywheel stack install --operator` |
 | `jobs` | each job is loaded; interval jobs may be idle, others must be `running`; a spawn failure or nonzero last exit fails | `flywheel stack doctor --fix` |
 | `toron` | the effective toron address accepts a TCP connection | install, then check the toron daemon log |
-| `doorbell-owner` | the owner unit is loaded and its lease heartbeat is under 90 s old; a switched-off owner passes; per-project doorbell units still loaded give a WARN | `flywheel doorbell own --install` |
-| `doorbell` | each **live** session's dispatcher has a live pid; dead sessions get a WARN, not a FAIL | `flywheel doorbell start <project>` |
 | `events` | every **live** events-door seat has an events token; dead sessions get a WARN | install (mints missing tokens) |
-| `wake` | a probe wake is actually queued for the doctor pin | install, then check the doorbell dispatcher |
 | `daemon_port` | the serve port (default 8787, override `FLYWHEEL_SERVE_PORT`) is held by our flywheel process | stop the named conflicting process, then install |
 
 ## What a failure means
 
 - **`jobs … spawn failed`**: launchd is still holding the old binary's signature. `doctor --fix` boots the job out and bootstraps it from its plist, then re-probes. A stale signature leaves the stack down while `stack status --check` says ok, so the doctor probes the job itself.
-- **`doorbell-owner … lease stale`**: the owner unit is not running its loop. The cron watchdog restarts it within a minute; if it stays stale, run `flywheel doorbell own --install`.
-- **`doorbell … absent`**: no live dispatcher for a seated project; wakes will not reach that pane. Start the dispatcher or run install.
-- **`events … tokenless seats`**: an events-door harness has no minted token, so it falls back to the doorbell. Install again.
+- **`events … tokenless seats`**: an events-door harness has no minted token, so it falls back to a typed prompt. Install again.
 - **`toron … refused`**: the daemon is down or the address is wrong. Check `toron stack show` (`toron_url`) and the daemon log.
 - **`daemon_port … held by <other>`**: another program owns the serve port, so `flywheel serve` dies in a loop while generic status still looks ok. Doctor names the process; stop it and reinstall.
 

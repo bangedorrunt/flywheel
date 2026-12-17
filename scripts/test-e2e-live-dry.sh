@@ -91,7 +91,7 @@ out="$(HOME="$TMP/home" XDG_CONFIG_HOME="$TMP/xdg/config" XDG_DATA_HOME="$TMP/xd
     bash "$ROOT/scripts/e2e-live.sh" --five --dry-run 2>&1)" || fail "dry run must exit 0: $out"
 
 for needle in "dry-session" "tests/live_adr0027_toron_flags.rs" "tests/live_collab_patterns.rs" \
-    "tests/live_doorbell_operator_guard.rs" "tests/live_event_poll_parity.rs" \
+    "tests/live_event_poll_parity.rs" \
     "tests/live_serialize_worktree.rs" "FLYWHEEL_LIVE_E2E=1" "receipt:"; do
     case "$out" in
         *"$needle"*) ;;
@@ -133,9 +133,9 @@ only_env=(HOME="$TMP/home" XDG_CONFIG_HOME="$TMP/xdg/config" XDG_DATA_HOME="$TMP
     E2E_DRY_SHIM_LOG="$TMP/shims.log" PATH="$TMP/bin:$PATH"
     FLYWHEEL_LIVE_PROJECT="e2e-live-x" FLYWHEEL_LIVE_SESSION="dry-only-session")
 only_out="$(env "${only_env[@]}" bash "$ROOT/scripts/e2e-live-five.sh" --dry-run \
-    --only tests/live_comms_matrix.rs --only tests/live_events_delivery.rs 2>&1)" \
+    --only tests/live_cross_pin_leak.rs --only tests/live_opencode_events.rs 2>&1)" \
     || fail "the --only dry run must exit 0: $only_out"
-for needle in "tests/live_comms_matrix.rs" "tests/live_events_delivery.rs"; do
+for needle in "tests/live_cross_pin_leak.rs" "tests/live_opencode_events.rs"; do
     case "$only_out" in
         *"$needle"*) ;;
         *) fail "--only must keep $needle: $only_out" ;;
@@ -159,16 +159,10 @@ pass "--only refuses a suite the gate does not run"
 guard_witness
 
 
-# bd-833ya: seed the throwaway project's registration and supervisor unit, so
-# cleanup is witnessed to remove both on a run that tears down its session.
-if [ "$(uname -s)" = Darwin ]; then
-    unit_file="$TMP/home/Library/LaunchAgents/dev.flywheel.doorbell.e2e-live-five.plist"
-else
-    unit_file="$TMP/home/.config/systemd/user/flywheel-doorbell-e2e-live-five.service"
-fi
-mkdir -p "$TMP/xdg/state/flywheel/agents" "$(dirname "$unit_file")"
+# bd-833ya: seed the throwaway project's registration, so cleanup is
+# witnessed to remove it on a run that tears down its session.
+mkdir -p "$TMP/xdg/state/flywheel/agents"
 printf '[]\n' >"$TMP/xdg/state/flywheel/agents/e2e-live-five.json"
-printf '<plist/>\n' >"$unit_file"
 
 # --selftest drives the create + parse + teardown against the fake rex, so the
 # session.create JSON parse is witnessed without a live server.
@@ -194,21 +188,10 @@ grep -q "flywheel kill e2e-live-five --force --force-working --reap-crews" "$TMP
     || fail "the throwaway project must not survive the run"
 pass "cleanup deregisters the throwaway project"
 
-if [ "$(uname -s)" = Darwin ]; then
-    supervisor_stop='launchctl bootout gui/.*/dev.flywheel.doorbell.e2e-live-five'
-else
-    supervisor_stop='systemctl --user disable --now flywheel-doorbell-e2e-live-five.service'
-fi
-grep -q "$supervisor_stop" "$TMP/shims.log" \
-    || fail "cleanup must boot out the throwaway supervisor: $(cat "$TMP/shims.log")"
-[ ! -e "$unit_file" ] \
-    || fail "the throwaway supervisor unit must be removed"
-pass "cleanup boots out and removes the throwaway doorbell unit"
-
 mkdir -p "$TMP/bin-survivor"
 cat >"$TMP/bin-survivor/launchctl" <<'SH'
 #!/usr/bin/env bash
-[ "$1" = list ] && echo "123 0 dev.flywheel.doorbell.e2e-live-five-${FLYWHEEL_RUN_ID:-self}"
+[ "$1" = list ] && echo "123 0 dev.flywheel.seat.e2e-live-five-${FLYWHEEL_RUN_ID:-self}"
 exit 0
 SH
 chmod +x "$TMP/bin-survivor/launchctl"
@@ -221,7 +204,7 @@ if surv_out="$(HOME="$TMP/home" XDG_CONFIG_HOME="$TMP/xdg/config" XDG_DATA_HOME=
     fail "a unit still loaded after teardown must fail the run: $surv_out"
 fi
 case "$surv_out" in
-    *"survivors after teardown"*"dev.flywheel.doorbell.e2e-live-five"*) ;;
+    *"survivors after teardown"*"dev.flywheel.seat.e2e-live-five"*) ;;
     *) fail "the survivor check must name the leftover unit: $surv_out" ;;
 esac
 pass "a unit that outlives teardown fails the run"

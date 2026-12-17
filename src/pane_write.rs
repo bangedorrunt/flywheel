@@ -253,8 +253,6 @@ pub(crate) const PANE_TEXT_CALLS: &[&str] = &[
 /// cmd/mail.rs. Counts follow the code; the total never grows.
 #[cfg(test)]
 pub(crate) const LEGACY_PANE_TEXT_SITES: &[(&str, usize)] = &[
-    // Shrink-only: the doorbell door no longer types into panes (0).
-    ("src/cmd/doorbell.rs", 0),
     ("src/cmd/mail.rs", 0),
     ("src/cmd/send.rs", 1),
     ("src/main.rs", 6),
@@ -419,16 +417,10 @@ mod tests {
             "call(\"pane.send_input\", json!({}));",
             "call(\"agent.prompt\", json!({}));",
         ] {
-            let files = vec![(
-                "src/doorbell_host.rs".to_string(),
-                format!("fn f() {{ {bad} }}"),
-            )];
+            let files = vec![("src/wake.rs".to_string(), format!("fn f() {{ {bad} }}"))];
             assert_eq!(fence_violations(&files).len(), 1, "{bad}");
         }
-        let ok = vec![(
-            "src/doorbell_host.rs".to_string(),
-            "// pane.send_text\n".to_string(),
-        )];
+        let ok = vec![("src/wake.rs".to_string(), "// pane.send_text\n".to_string())];
         assert!(fence_violations(&ok).is_empty());
     }
 

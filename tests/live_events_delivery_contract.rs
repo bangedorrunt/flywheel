@@ -62,16 +62,6 @@ fn assert_runner_lists(test: &str) {
 }
 
 #[test]
-fn live_events_delivery_is_gated_and_every_test_is_ignored() {
-    assert_gated_and_ignored("tests/live_events_delivery.rs");
-}
-
-#[test]
-fn e2e_live_five_runs_the_events_delivery_witness() {
-    assert_runner_lists("tests/live_events_delivery.rs");
-}
-
-#[test]
 fn live_pump_and_restart_is_gated_and_every_test_is_ignored() {
     assert_gated_and_ignored("tests/live_pump_and_restart.rs");
 }
@@ -110,17 +100,7 @@ fn e2e_live_five_runs_the_cross_pin_leak_witness() {
     assert_gated_and_ignored("tests/live_cross_pin_leak.rs");
 }
 
-#[test]
-fn live_comms_matrix_is_gated_and_every_test_is_ignored() {
-    assert_gated_and_ignored("tests/live_comms_matrix.rs");
-}
-
-#[test]
-fn e2e_live_five_runs_the_comms_matrix_witness() {
-    assert_runner_lists("tests/live_comms_matrix.rs");
-}
-
-/// bd-dhx1s: the seat plugin state and the doorbell journals both live under
+/// bd-dhx1s: the seat plugin state lives under
 /// the flywheel state dir. A default pointing at the toron dir makes every
 /// seat_dir/journal lookup miss (delivery opencode_inline leg).
 #[test]

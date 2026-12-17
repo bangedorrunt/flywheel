@@ -15,7 +15,7 @@ Authoring: [docs/workflow-authoring.md](../workflow-authoring.md).
 | steer | `flywheel steer "<target>" [--direct] [--project p]` |
 | open mode | one agent in this pane. Skill `flywheel-open`. `loop-mode run` may walk beads here. It does not spawn a crew |
 | swarm mode | a crew. Skill `flywheel-captain` for the captain, `flywheel-crew` for each crew agent. The captain asks for the squad when a person is here |
-| doorbell | plane D, not spawn-owned: flywheel owns the doorbell; the toron daemon does not. Spawn records a subscription and defers to a healthy host (starting a down one when `[doorbell]` is configured), and an embedded mode is the WARNING fallback. `flywheel kill` closes the workspace but never touches the host — `flywheel doorbell stop` does, and records the deliberate stop. Shared by loop-mode and swarm-mode when enabled. |
+| wakes | toron serve decides every wake and mails the captain notes (blocked seats, reservation conflicts, forks, human questions). Seats take wakes from the events stream; flywheel types a fallback prompt only into an idle pane with an empty input line. |
 
 ## Functional effect-kernel discipline
 
@@ -43,7 +43,7 @@ All orchestration paths still obey one Elm boundary: external observations becom
 
 ## Mid-session reclassify
 
-Doorbell wakes ≠ classify. On **material** context (AUTHORITATIVE objective change, explicit topology ask, new work-unit class, classifier miss, stage-chain exhaustion then continued asks): re-run `decide --json` + `workflow list --brief` + `stage list`, announce `vehicle: …` or `none: raw`. Sticky-open airtight: preserve open unless loop/swarm/join is explicit; catalog miss must not invent-flip open→none; hold loop against swarm without explicit; sticky-held open clears invent workflow/argv (no invent `wave-swarm` headless under open). Tick Law: `Msg::MaterialContext` → `Cmd::Reclassify` (effect runs decide; its journal `effect_key` stays stable across retries) → `Msg::DecisionReady` announce. CLI: `flywheel reclassify "<goal>"` ticks MaterialContext (sticky-open) then prints briefing. Non-material Channel/Job wakes stay Prompt pull-hints only. Elm deepen: `workflow evaluate` is evaluate-without-commit; ActionStage on phase-bearing failures; sensor→Msg vocabulary in the doorbell guide (docs only).
+Wakes ≠ classify. On **material** context (AUTHORITATIVE objective change, explicit topology ask, new work-unit class, classifier miss, stage-chain exhaustion then continued asks): re-run `decide --json` + `workflow list --brief` + `stage list`, announce `vehicle: …` or `none: raw`. Sticky-open airtight: preserve open unless loop/swarm/join is explicit; catalog miss must not invent-flip open→none; hold loop against swarm without explicit; sticky-held open clears invent workflow/argv (no invent `wave-swarm` headless under open). Tick Law: `Msg::MaterialContext` → `Cmd::Reclassify` (effect runs decide; its journal `effect_key` stays stable across retries) → `Msg::DecisionReady` announce. CLI: `flywheel reclassify "<goal>"` ticks MaterialContext (sticky-open) then prints briefing. Non-material Channel/Job wakes stay Prompt pull-hints only. Elm deepen: `workflow evaluate` is evaluate-without-commit; ActionStage on phase-bearing failures.
 
 
 ## Operating topologies
@@ -192,7 +192,7 @@ flowchart TB
     T --> CMD
   end
   subgraph effect ["Effect actor — I/O only"]
-    H["handle_workspace_cmds / doorbell host"]
+    H["handle_workspace_cmds"]
     D["decide / briefing / plane / toron / journal"]
     H --> D
     D -->|"results re-enter as Msg"| MSG
@@ -230,11 +230,10 @@ sees the same rows.
 - **Peer-first.** Mail the holder, or `flywheel collab` for a direct ask.
   Escalate to the captain only when the holder is silent or a shared build
   breaks (name the file and the error in the same message).
-- **Push digest (advisory).** The embedded doorbell host reads the active
-  board every 30 s; on the first sweep an exclusive overlap between two
-  holders appears it types one advisory line to each holder and sends the
-  captain a fact, then stays quiet until the episode clears. It never blocks
-  a write.
+- **Conflict notes (advisory).** toron serve reads the reservation board
+  every 30 s; when two holders first overlap on an exclusive hold it mails
+  the captain once, then stays quiet until the episode clears. It never
+  blocks a write.
 - **The real serializer is a shared crate.** A lane editing `toron-core`
   (behind flywheel's path dep) blocks every flywheel lane's verify. Land
   compile-green slices, announce red immediately, and sequence that lane

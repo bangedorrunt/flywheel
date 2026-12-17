@@ -1588,7 +1588,7 @@ mod tests {
         use crate::preflight::{Check, Status};
         let clean = vec![
             Check::pass("engine_store"),
-            Check::skip("doorbell", "embedded (no [doorbell] url configured)"),
+            Check::skip("toron-mail", "no toron serve configured"),
         ];
         assert!(
             first_failing_check(&clean).is_none(),

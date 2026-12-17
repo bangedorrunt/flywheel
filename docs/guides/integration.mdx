@@ -51,24 +51,24 @@ Nothing pushes to an agent; agents are woken or poll by design.
 
 ```mermaid
 flowchart LR
-    subgraph wake["doorbell daemon / toron (18080)"]
-        J["journals, subscriptions"]
+    subgraph wake["toron serve (18080)"]
+        J["wake ledger, events stream"]
     end
     K9["kind 9 room post / mention / job"] --> J
     K9 --> WL["watch --live (subscribe_trusted)"]
     K9 --> MB["mail inbox --since last"]
-    J --> P["plane prompt: one [doorbell] line"]
+    J --> P["adapter event, or one [wake] line typed into an idle pane"]
     P --> AK["presence working, or kind-9 reply within 120s"]
 ```
 
 | Concern | Mechanism |
 |---|---|
 | Crew-visible broadcast | kind 9 room post, one line per post |
-| Peer wake | doorbell dispatch (plane D), budgets 5/30/3 |
+| Peer wake | toron serve decides; mcp-events adapter first, typed fallback second (ADR-0049) |
 | Pull-based inbox | `toron mail inbox --since last` (atomic high-water) |
 | Delivery proof | `channel post --wait-ack <secs>`; `channel read --author <pin>` |
 | Correlated wait | `toron wait --corr <id>` (TTL-bounded, escalates wedges) |
-| Cross-workspace | `doorbell subscribe --extra wB`; cross-project via `br hold --kind captain --corr external:...` |
+| Cross-project | `br hold --kind captain --corr external:...` |
 
 ## File-first deliverables
 
@@ -80,9 +80,8 @@ Findings longer than about 20 lines go to a durable file first; the post carries
 |---|---|---|
 | `flywheel preflight`: engine store DOWN (sqlite missing/unwritable) | durable loop and compose engine degraded | fix the store path and permissions, or run open-vehicle work and say so |
 | toron unreachable | no mail, no reservations | claim with explicit assignee, record file scope in a bead comment, check `git status` + `br list --status in_progress`, minimal scope, note it in the close reason |
-| doorbell port held by a foreign owner | `doorbell start` fails loud | port conflict, not corruption: stop the foreign holder or relocate the daemon |
 | no live fleet, stale reservations | briefing may read file contention | check `held_paths` holders; stale leases are visible in `toron list_file_reservations` |
-| dispatcher absent, hc socket up | panes can run but no flywheel supervision | `flywheel daemon start`; embedded doorbell degrades loudly |
+| swarm loop absent, hc socket up | panes run but nothing respawns a dead seat or reclaims its bead | `flywheel loop-mode supervise <project>` |
 
 ## Where things live
 
@@ -91,9 +90,9 @@ Findings longer than about 20 lines go to a durable file first; the post carries
 | `~/.config/flywheel/` | `config.toml`, `workflows/`, `crons/`, `profiles/`, `models/`, `policy/` |
 | `$XDG_STATE_HOME/herdr-core/default/default.sock` | hc socket |
 | `<project>/.flywheel/agent-state/<name>.json` | per-agent context (git-ignored) |
-| `~/.local/state/flywheel/` | flywheel loops, journals, runs, facts, doorbell state |
+| `~/.local/state/flywheel/` | flywheel loops, journals, runs, facts |
 | `~/.local/state/toron/toron.pid` | toron pidfile (non-launchd hosts) |
-| `127.0.0.1:18080` | toron daemon (MCP and mailbox); flywheel owns the doorbell |
+| `127.0.0.1:18080` | toron serve: MCP, mailbox, wakes and captain notes |
 | `127.0.0.1:18081` | chiebukuro MCP (HTTP) |
 | `~/.local/state/flywheel/flywheel.sqlite` (engine store) | Durable execution (local sqlite, no server) |
 | `.beads/` | SQLite + `issues.jsonl` + `gates.jsonl` |

@@ -24,22 +24,22 @@ exit 0
 SH
 chmod +x "$TMP/bin/launchctl"
 
-PLIST="$HOME/Library/LaunchAgents/dev.flywheel.doorbell.demo.plist"
+PLIST="$HOME/Library/LaunchAgents/dev.flywheel.demo.plist"
 printf '<plist version="1.0"><dict/></plist>\n' >"$PLIST"
 
 (
   # shellcheck disable=SC1091
   . "$ROOT/scripts/stack.sh"
-  restart_label dev.flywheel.doorbell.demo
+  restart_label dev.flywheel.demo
   restart_label dev.flywheel.noplist
 ) >/dev/null
 
 uid="$(id -u)"
-grep -qxF "bootout gui/$uid/dev.flywheel.doorbell.demo" "$LAUNCHCTL_LOG" \
+grep -qxF "bootout gui/$uid/dev.flywheel.demo" "$LAUNCHCTL_LOG" \
   || fail "a job with a plist must be booted out: $(cat "$LAUNCHCTL_LOG")"
 grep -qxF "bootstrap gui/$uid $PLIST" "$LAUNCHCTL_LOG" \
   || fail "a job with a plist must be bootstrapped from it: $(cat "$LAUNCHCTL_LOG")"
-if grep -qF "kickstart -k gui/$uid/dev.flywheel.doorbell.demo" "$LAUNCHCTL_LOG"; then
+if grep -qF "kickstart -k gui/$uid/dev.flywheel.demo" "$LAUNCHCTL_LOG"; then
   fail "kickstart cannot refresh a replaced binary's signature: $(cat "$LAUNCHCTL_LOG")"
 fi
 pass "a job with a plist is re-registered from it"

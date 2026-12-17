@@ -34,7 +34,7 @@ pub(crate) enum StackCmd {
         #[arg(long)]
         fix: bool,
     },
-    /// Reinstall flywheel, doorbell, and toron from source, then verify them.
+    /// Reinstall flywheel and toron from source, then verify them.
     Install {
         /// Print the install/restart plan without changing the host.
         #[arg(long)]
@@ -152,88 +152,6 @@ fn probe_bin(name: &'static str) -> BinaryProbe {
             error: Some(err.to_string()),
         },
     }
-}
-
-/// A dispatcher started before the installed binary was written runs old
-/// bytes, even when `/health` has no host row for it.
-fn pre_binary_processes(processes: &[(u64, u64, String)], binary_mtime: u64) -> Vec<u64> {
-    processes
-        .iter()
-        .filter(|(pid, started, command)| {
-            *pid > 1 && *started < binary_mtime && is_dispatch_command(command)
-        })
-        .map(|(pid, _, _)| *pid)
-        .collect()
-}
-
-fn is_dispatch_command(command: &str) -> bool {
-    let tokens: Vec<&str> = command.split_whitespace().collect();
-    tokens
-        .windows(2)
-        .any(|pair| pair[0].ends_with("flywheel") && pair[1] == "__doorbell")
-        || tokens
-            .windows(2)
-            .any(|pair| pair[0] == "doorbell" && pair[1] == "own")
-}
-
-/// One `ps -axo pid=,lstart=,command=` row: pid, start epoch, command.
-fn parse_dispatcher_row(line: &str) -> Option<(u64, u64, String)> {
-    let mut fields = line.split_whitespace();
-    let pid = fields.next()?.parse::<u64>().ok()?;
-    let dow = fields.next()?;
-    let mon = fields.next()?;
-    let day = fields.next()?;
-    let time = fields.next()?;
-    let year = fields.next()?;
-    let command = fields.collect::<Vec<_>>().join(" ");
-    if command.is_empty() {
-        return None;
-    }
-    let stamp = format!("{dow} {mon} {day:0>2} {time} {year}");
-    let naive = chrono::NaiveDateTime::parse_from_str(&stamp, "%a %b %d %H:%M:%S %Y").ok()?;
-    use chrono::TimeZone;
-    let started = chrono::Local.from_local_datetime(&naive).single()?;
-    Some((pid, started.timestamp() as u64, command))
-}
-
-fn running_dispatchers() -> Vec<(u64, u64, String)> {
-    let out = Command::new("ps")
-        .args(["-axo", "pid=,lstart=,command="])
-        .output();
-    let Ok(out) = out else {
-        return Vec::new();
-    };
-    if !out.status.success() {
-        return Vec::new();
-    }
-    String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .filter_map(parse_dispatcher_row)
-        .collect()
-}
-
-fn stop_pre_binary_dispatchers() {
-    let Some(path) = find_bin("flywheel") else {
-        return;
-    };
-    let Some((mtime, _)) = crate::doorbell::binary_identity(&path) else {
-        return;
-    };
-    for pid in pre_binary_processes(&running_dispatchers(), mtime) {
-        if pid == u64::from(std::process::id()) || !is_live_pid(pid) {
-            continue;
-        }
-        println!("stopping pre-binary dispatcher pid {pid}");
-        let _ = Command::new("kill").arg(pid.to_string()).status();
-    }
-}
-
-fn is_live_pid(pid: u64) -> bool {
-    Command::new("kill")
-        .args(["-0", &pid.to_string()])
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
 }
 
 fn toron_status() -> (Option<Value>, Option<String>) {
@@ -431,7 +349,7 @@ fn binary_json(binary: &BinaryProbe) -> Value {
 /// (project label, pin, harness). Pure over rows + the tokened pin set so
 /// the scan stays testable; the live wiring below feeds both halves.
 /// Rows for harnesses without an events door never count as tokenless —
-/// they ride the doorbell by design.
+/// they ride the send-prompt fallback by design.
 pub(crate) fn tokenless_events_seats(
     rows: &[(String, String, String)],
     token_pins: &std::collections::HashSet<String>,
@@ -500,10 +418,6 @@ fn stack_status(cfg: &Config, json_output: bool, check: bool) -> Result<()> {
     let toron_daemon_addr = toron_addr(cfg);
     let toron_reachable_now = toron_reachable(&toron_daemon_addr);
     let binaries = [probe_bin("flywheel"), probe_bin("toron")];
-    let installed_stamp = binaries[0]
-        .path
-        .as_deref()
-        .and_then(crate::doorbell::binary_identity);
     let installed_flywheel_version = binaries[0]
         .version
         .as_deref()
@@ -511,19 +425,9 @@ fn stack_status(cfg: &Config, json_output: bool, check: bool) -> Result<()> {
         .unwrap_or("");
     let flywheel_version_skew = !installed_flywheel_version.is_empty()
         && installed_flywheel_version != env!("CARGO_PKG_VERSION");
-    // The doorbell runs inside flywheel: a dispatcher started before the
-    // installed binary was written runs old bytes.
-    let stale_pids: Vec<u64> = installed_stamp
-        .map(|(mtime, _)| {
-            pre_binary_processes(&running_dispatchers(), mtime)
-                .into_iter()
-                .filter(|pid| is_live_pid(*pid))
-                .collect()
-        })
-        .unwrap_or_default();
     let (toron, toron_error) = toron_status();
     // bd-rrlo2: report events-door seats without a token file. Display
-    // only: a missing token degrades a seat to the doorbell fallback, it
+    // only: a missing token degrades a seat to the send-prompt fallback, it
     // never fails the stack.
     let (seat_rows, token_pins) = events_seats_and_tokens();
     let tokenless = tokenless_events_seats(&seat_rows, &token_pins);
@@ -557,7 +461,6 @@ fn stack_status(cfg: &Config, json_output: bool, check: bool) -> Result<()> {
     let bad = required_binaries_bad
         || !unspawnable_jobs.is_empty()
         || flywheel_version_skew
-        || !stale_pids.is_empty()
         || toron.is_none()
         || toron_restart_required
         || !toron_reachable_now
@@ -574,7 +477,6 @@ fn stack_status(cfg: &Config, json_output: bool, check: bool) -> Result<()> {
                 "installed_version": installed_flywheel_version,
                 "version_skew": flywheel_version_skew,
             },
-            "doorbell": { "stale_live_pids": stale_pids },
             "toron": {
                 "addr": toron_daemon_addr,
                 "reachable": toron_reachable_now,
@@ -622,21 +524,6 @@ fn stack_status(cfg: &Config, json_output: bool, check: bool) -> Result<()> {
             );
         }
 
-        println!("\n== doorbell ==");
-        if stale_pids.is_empty() {
-            println!("stale live hosts: none");
-        } else {
-            println!(
-                "stale live hosts: {} (pids {})",
-                stale_pids.len(),
-                stale_pids
-                    .iter()
-                    .map(u64::to_string)
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            );
-        }
-
         println!("\n== toron ==");
         if !toron_reachable_now {
             println!("daemon down: {toron_daemon_addr} (connection refused)");
@@ -671,7 +558,7 @@ fn stack_status(cfg: &Config, json_output: bool, check: bool) -> Result<()> {
         if tokenless.is_empty() {
             println!("all events-door seats have a token");
         } else {
-            println!("seats without a token (doorbell fallback):");
+            println!("seats without a token (send-prompt fallback):");
             for (project, pin, harness) in &tokenless {
                 println!("  {project} {pin} ({harness})");
             }
@@ -758,9 +645,6 @@ fn stack_install(
     if !status.success() {
         bail!("stack install failed");
     }
-    if !dry_run {
-        stop_pre_binary_dispatchers();
-    }
     // A fleet-wide binary change is a digest fact: every other pane is now
     // running different code than it booted with (bd-0uzrq.6).
     broadcast_install();
@@ -772,8 +656,8 @@ fn stack_install(
     Ok(())
 }
 
-/// Queue the install notice where the digest reads it. Best effort: a missing
-/// project must not fail an install that already replaced the binaries.
+/// Mail the install notice to the captain. Best effort: a missing project
+/// must not fail an install that already replaced the binaries.
 fn broadcast_install() {
     let cfg = crate::config::Config::default();
     let Ok(cwd) = std::env::current_dir() else {
@@ -782,14 +666,12 @@ fn broadcast_install() {
     let Some(project) = crate::cron::detect_project_in(&cfg, &cwd, None) else {
         return;
     };
-    let state_dir = crate::config::state_dir();
     let digest = format!(
         "stack install: {} replaced at {}",
         crate::cmd::stack::installed_flywheel_version(),
         chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
     );
-    crate::doorbell::service_emit_wake_in(&state_dir, &project, "stack-install", "captain");
-    let _ = crate::append_pending_fact(&state_dir, &project, &digest);
+    let _ = crate::mail_captain_fact(&project, &digest);
 }
 
 /// The installed flywheel version, or "unknown" when the binary is not found.
@@ -863,13 +745,13 @@ mod tests {
     fn flywheel_job_labels_come_from_their_plists() {
         let names = [
             "dev.flywheel.daemon.plist",
-            "dev.flywheel.doorbell.flywheel.plist",
+            "dev.flywheel.cron.plist",
             "com.toron.serve.plist",
             "dev.flywheel.cron.plist.bak",
         ];
         assert_eq!(
             super::flywheel_job_labels(names.iter().copied()),
-            vec!["dev.flywheel.daemon", "dev.flywheel.doorbell.flywheel"]
+            vec!["dev.flywheel.cron", "dev.flywheel.daemon"]
         );
     }
 
@@ -923,44 +805,6 @@ mod tests {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap().to_string();
         assert!(super::toron_reachable(&addr), "a listening daemon is up");
-    }
-
-    /// bd-stale-gen-by-build-5zv4n live rework: an identity-less dispatcher
-    /// still has a process start time; before the binary mtime means old code.
-    #[test]
-    fn a_dispatcher_started_before_the_binary_is_stale_without_a_host_row() {
-        let table = vec![
-            (
-                28693,
-                1_796_950_000,
-                "flywheel __doorbell --project flywheel --workspace session:old".to_string(),
-            ),
-            (
-                30000,
-                1_796_960_000,
-                "flywheel __doorbell --project flywheel --workspace session:new".to_string(),
-            ),
-            (40000, 1_796_950_000, "cargo build".to_string()),
-            (41000, 1_796_950_000, "flywheel doorbell own".to_string()),
-            (42000, 1_796_950_000, "vim src/__doorbell.rs".to_string()),
-        ];
-        assert_eq!(
-            super::pre_binary_processes(&table, 1_796_955_000),
-            vec![28693, 41000]
-        );
-    }
-
-    #[test]
-    fn ps_rows_parse_single_and_double_digit_days() {
-        let row = super::parse_dispatcher_row(
-            "28693 Fri Dec 11 14:10:00 2026 flywheel __doorbell --project flywheel",
-        )
-        .expect("row");
-        assert_eq!(row.0, 28693);
-        assert_eq!(row.2, "flywheel __doorbell --project flywheel");
-        let row = super::parse_dispatcher_row("7 Sat Dec  5 09:00:01 2026 flywheel doorbell own")
-            .expect("row");
-        assert_eq!(row.0, 7);
     }
 
     /// bd-rrlo2: tokenless reporting is a pin-set difference — a seat

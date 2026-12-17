@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# bd-jp9z1.4: a test that spawns the flywheel/toron/doorbell binary must build
+# bd-jp9z1.4: a test that spawns the flywheel/toron binary must build
 # that Command through src/test_sandbox.rs. Cheap signal: the file names the
 # built binary and does not mention the helper.
 #
@@ -33,7 +33,7 @@ offends() {
         echo "test-sandbox: $file spawns a shell with bare Command::new; route it through TestSandbox" >&2
         return 0
     fi
-    grep -q 'CARGO_BIN_EXE_\(flywheel\|toron\|doorbell\)' "$file" || return 1
+    grep -q 'CARGO_BIN_EXE_\(flywheel\|toron\)' "$file" || return 1
     grep -q 'test_sandbox' "$file" && return 1
     echo "test-sandbox: $file spawns a built binary without src/test_sandbox.rs" >&2
     return 0

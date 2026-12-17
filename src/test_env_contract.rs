@@ -1,6 +1,6 @@
 //! bd-w7g8: prove a test process never touches the operator's HOME.
 //!
-//! [`doorbell_rt::testkit::apply_test_env`] is the contract; this is the proof
+//! [`crate::testkit::apply_test_env`] is the contract; this is the proof
 //! that it holds for a process this workspace actually spawns. The child below
 //! is this same test binary re-executed with its own environment, so the run is
 //! hermetic without needing the production binary to be built (a unit test in a
@@ -160,7 +160,7 @@ const PROBE: &str = "test_env_contract::operator_home_probe_child";
 
 #[test]
 fn a_test_process_does_not_touch_the_operator_home() {
-    let root = doorbell_rt::testkit::harness_root();
+    let root = crate::testkit::harness_root();
     let _ = std::fs::remove_dir_all(&root);
     let operator_home =
         std::env::temp_dir().join(format!("flywheel-operator-home-{}", std::process::id()));
@@ -202,7 +202,7 @@ fn a_test_process_does_not_touch_the_operator_home() {
     .env("PATH", format!("{}:/usr/bin:/bin", shim_dir.display()))
     .env("TORON_MCP_URL", "http://127.0.0.1:1/never-a-daemon")
     .env(PROBE_MARKER, "1");
-    doorbell_rt::testkit::apply_test_env(&mut cmd);
+    crate::testkit::apply_test_env(&mut cmd);
 
     let out = cmd.output().expect("spawn the probe child");
     let stdout = String::from_utf8_lossy(&out.stdout);
@@ -260,7 +260,7 @@ fn operator_home_probe_child() {
     );
 
     let root = PathBuf::from(
-        std::env::var(doorbell_rt::testkit::UNDER_TEST_ENV)
+        std::env::var(crate::testkit::UNDER_TEST_ENV)
             .expect("TORON_UNDER_TEST must be set by the harness"),
     );
 

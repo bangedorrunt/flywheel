@@ -87,10 +87,6 @@ fn rows() -> Vec<Row> {
             toron_argv::mail_send(PROJECT, PIN, PEER, "subject", "body", &tagged),
         ),
         row("next peek", toron_argv::next_peek(PROJECT, PIN)),
-        row(
-            "mail inbox",
-            toron_argv::mail_inbox(PIN, PROJECT, "2026-01-01T00:00:00Z"),
-        ),
         row("receipt list", toron_argv::receipt_list()),
         row("mail whois", toron_argv::mail_whois(PROJECT, PIN)),
         row(
@@ -104,10 +100,6 @@ fn rows() -> Vec<Row> {
         row(
             "channel join",
             toron_argv::channel_join("contract-room", PROJECT, PIN, true),
-        ),
-        row(
-            "contact request",
-            toron_argv::contact_request(PEER, PIN, PROJECT, "introduce"),
         ),
         row("contact captain", toron_argv::contact_captain(PROJECT, PIN)),
         row("daemon status", toron_argv::daemon_status()),

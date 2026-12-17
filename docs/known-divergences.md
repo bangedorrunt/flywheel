@@ -22,22 +22,16 @@ a bug, not a divergence — file a bead.
    cursor + Delivered in one transaction; `--peek` commits neither). Use the
    plane-P read for polling; use `next` when you need the envelope semantics.
 
-3. **Wake: `bus/wake` + `wake_sock` are KEEP (live callers).** Live callers:
-   `flywheel/src/doorbell_host.rs`, `flywheel/src/main.rs`,
-   `toron/crates/toron-cli/src/{main,plane,wake_sock}.rs`,
-   `toron/crates/toron-core/src/bus/wake.rs`, e2e `sc32_watch_once` (governor:
-   the callers themselves). Decision: **KEEP** (`bd-wake-decommission-dsd8`,
-   closed 2026-11-06); the stale "wave 3 deletes" marker is removed and the
-   live contract is `watch --live` consuming the MCP serve's
-   `start_wake_sidecar`. DECOMMISSION would require migrating both to the
-   doorbell first. Never silently delete under a live caller.
+3. **Wake: `bus/wake` and `wake.sock` are removed (2026-12-17).** toron serve
+   is the only wake decider (toron ADR-0049 item 7; ADR-0036 superseded).
+   Wakes reach a seat through its mcp-events plugin first and typed
+   `wake_orders` into an idle pane as the fallback.
 
-4. **The embedded doorbell host never types; its notes are toron mail.**
-   ADR-0049 made toron serve the only wake decider. The host's own notes
-   (`Effect::Notify`) go out through `ToronMailSink` as mail to the pin, and
-   the serve rings that mail like any other: the seat's mcp-events plugin
-   first, `wake_orders` typing into an idle pane as the fallback. A seat
-   without a plugin therefore gets one note, not two.
+4. **The doorbell is removed; captain notes are toron mail.** toron serve's
+   supervision pass mails the captain about blocked seats, reservation
+   conflicts, the request-release ladder, forks and human questions. Flywheel's
+   own facts go out as toron mail (`mail_captain_fact`). Seat respawn and bead
+   reclaim stay in the swarm loop (`flywheel loop-mode supervise`).
 
 5. **Backend default is rex-first, not hc.** Any prose naming hc as the default
    or only pane plane is stale (governor: toron ADR-0045 —

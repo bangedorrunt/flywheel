@@ -6,7 +6,6 @@
 //! Clock enters tick only as Msg payload (Tick{now}); no Instant now.
 
 use std::collections::BTreeMap;
-use std::fmt::Write as _;
 
 use serde::{Deserialize, Serialize};
 
@@ -207,20 +206,20 @@ impl Presence {
     /// via digest not prompt); done reads as Idle (available). Anything
     /// unparseable is Unknown, never idle.
     pub fn from_str(s: &str) -> Self {
-        match doorbell_core::parse_presence_word(s) {
-            doorbell_core::PresenceVerdict::Busy => Self::Busy {
+        match crate::crew_core::parse_presence_word(s) {
+            crate::crew_core::PresenceVerdict::Busy => Self::Busy {
                 source: "presence".into(),
             },
-            doorbell_core::PresenceVerdict::Blocked => Self::Busy {
+            crate::crew_core::PresenceVerdict::Blocked => Self::Busy {
                 source: "presence-blocked: no typing target".into(),
             },
-            doorbell_core::PresenceVerdict::Idle => Self::Idle {
+            crate::crew_core::PresenceVerdict::Idle => Self::Idle {
                 source: "presence".into(),
             },
-            doorbell_core::PresenceVerdict::Dead => Self::Dead {
+            crate::crew_core::PresenceVerdict::Dead => Self::Dead {
                 source: "presence".into(),
             },
-            doorbell_core::PresenceVerdict::Unknown => Self::Unknown,
+            crate::crew_core::PresenceVerdict::Unknown => Self::Unknown,
         }
     }
     /// Status-render token: verdict plus source, so `flywheel status`
@@ -325,47 +324,10 @@ pub struct Question {
     pub created_at: u64,
 }
 
-/// One open captain call, folded from the open_human cache.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct OpenDecision {
-    pub corr: String,
-    pub body: String,
-    pub created_at: u64,
-}
-
-/// OPEN DECISIONS fold: every open_human entry, oldest first (corr
-/// tiebreak — stable across folds). Never truncated: a buried decision
-/// renders no matter how many routine rows surround it.
-pub fn open_decisions(model: &WorkspaceModel) -> Vec<OpenDecision> {
-    let mut rows: Vec<OpenDecision> = model
-        .open_human
-        .values()
-        .map(|q| OpenDecision {
-            corr: q.corr.clone(),
-            body: q.body.clone(),
-            created_at: q.created_at,
-        })
-        .collect();
-    rows.sort_by(|a, b| (a.created_at, &a.corr).cmp(&(b.created_at, &b.corr)));
-    rows
-}
-
-pub use crate::workspace_reporting::{Divergence, DivergenceSpec};
 /// Single-home re-exports (bd-fuql): wake-state types + pure folds live in
-/// `doorbell_core::wake_core`; the tick borrows them through these names
+/// `crate::crew_core::wake_core`; the tick borrows them through these names
 /// so external users (`main.rs` digest rendering) keep resolving.
-pub use doorbell_core::wake_core::{DigestEntry, digest_detail_truncate, render_digest};
-
-/// Compatibility wrapper for the established workspace reporting seam. The
-/// projection implementation lives in `workspace_reporting`; this function
-/// keeps the source-level and call-level contract stable for snapshot readers.
-pub fn record_divergence(spec: &DivergenceSpec<'_>) -> Vec<Divergence> {
-    crate::workspace_reporting::record_divergence(spec)
-}
-
-pub fn render_divergence(rows: &[Divergence]) -> String {
-    crate::workspace_reporting::render_divergence(rows)
-}
+pub use crate::crew_core::wake_core::{DigestEntry, digest_detail_truncate};
 
 /// One workspace model — honest composition, not a god object.
 ///
@@ -404,7 +366,7 @@ pub struct WorkspaceModel {
     pub policy: crate::workspace_policy::WorkspacePolicy,
     /// Pin and npub of every seat, so a presence event from a forged author
     /// is refused.
-    pub index: doorbell_core::SelfIndex,
+    pub index: crate::crew_core::SelfIndex,
     pub swarm: crate::durable::LoopModel,
     pub assignment: BTreeMap<String, Receipt>,
     pub roles: BTreeMap<String, String>,
@@ -413,10 +375,10 @@ pub struct WorkspaceModel {
     pub seq: u64,
     /// ONE wake home (bd-fuql): WaitCorr waits, ladder entries, shown
     /// wakes, and pending digests live in this table
-    /// (`doorbell_core::wake_core`: `waits`/`ladders`/`shown`/`digests`) —
+    /// (`crate::crew_core::wake_core`: `waits`/`ladders`/`shown`/`digests`) —
     /// D1/D2/D5 contracts unchanged, single persistence, single decision,
     /// single why.
-    pub wake: doorbell_core::wake_core::WakeModel,
+    pub wake: crate::crew_core::wake_core::WakeModel,
     /// ADR-0010 D2 (bd-8jlv): ack watermark per pin — highest handled
     /// presentation seq. Entries with seq <= watermark are handled fact.
     pub wake_acked: std::collections::BTreeMap<String, u64>,
@@ -496,7 +458,7 @@ impl WakeClass {
 
 /// Single definition lives in `doorbell-core` (bd-ene2) — the daemon
 /// FileHost presence filter shares it; this re-export keeps call sites.
-pub use doorbell_core::is_urgent_line;
+pub use crate::crew_core::is_urgent_line;
 
 /// Edge-triage predicate (bd-l72k): a machine-rendered addressed kind-9
 /// wake (`doorbell::doorbell_line(Channel, _)` head). Routine chatter:
@@ -531,132 +493,12 @@ pub fn classify_cmd(cmd: &Cmd) -> WakeClass {
     }
 }
 
-/// Wedge alarm: a non-empty queue older than two batch intervals means
-/// the digest path cannot deliver — fail loud, never silently batch.
-pub fn digest_overdue(queue_len: usize, last_digest_unix: u64, now: u64) -> bool {
-    digest_overdue_with_policy(
-        queue_len,
-        last_digest_unix,
-        now,
-        &crate::workspace_policy::WorkspacePolicy::default(),
-    )
-}
-
-pub fn digest_overdue_with_policy(
-    queue_len: usize,
-    last_digest_unix: u64,
-    now: u64,
-    policy: &crate::workspace_policy::WorkspacePolicy,
-) -> bool {
-    queue_len > 0 && now.saturating_sub(last_digest_unix) > 2 * policy.digest_interval_secs
-}
-
-/// bd-2fxx: deadline-attached holds. The wait value IS the
-/// needed-by unix secs (stamped now+TTL at the WaitCorr effect site,
-/// decided in the Sweep arm). No new store: these folds read it.
-pub fn sorted_holds(model: &WorkspaceModel) -> Vec<(String, u64)> {
-    let mut holds: Vec<(String, u64)> = model
-        .wake
-        .waits
-        .iter()
-        .map(|(c, d)| (c.clone(), *d))
-        .collect();
-    holds.sort_by(|a, b| (a.1, &a.0).cmp(&(b.1, &b.0)));
-    holds
-}
-
-/// bd-2fxx: digest render with the hold section appended, earliest
-/// needed-by first; overdue rows carry ESCALATE. Pure — both the afk
-/// CLI and the Digest effect share it. render_digest delegates with
-/// no holds so entries-only callers stay unbroken.
-pub fn render_digest_with_holds(
-    entries: &[DigestEntry],
-    holds: &[(String, u64)],
-    now: u64,
-) -> String {
-    let mut out = render_digest(entries, now);
-    if holds.is_empty() {
-        out.push_str("holds: none\n");
-        return out;
-    }
-    let _ = writeln!(out, "holds ({} earliest-deadline first):", holds.len());
-    for (corr, needed_by) in holds {
-        if *needed_by <= now {
-            let overdue = now.saturating_sub(*needed_by);
-            let _ = writeln!(
-                out,
-                "- ESCALATE {corr} needed-by {needed_by} ({overdue}s overdue)"
-            );
-        } else {
-            let remaining = needed_by.saturating_sub(now);
-            let _ = writeln!(out, "- {corr} needed-by {needed_by} ({remaining}s left)");
-        }
-    }
-    out
-}
-
 /// bd-zfnx.6: a parked corr lives at most this long before the Sweep arm
 /// times it out (deadline path removes + Audit wait-timeout record).
 pub const PENDING_WAIT_TTL_SECS: u64 = 3600;
 /// bd-zfnx.6: hard cap on parked corrs. Over-cap inserts evict the
 /// earliest deadline first, each with an Audit wait-timeout record.
 pub const PENDING_WAIT_CAP: usize = 512;
-
-/// Default grace window between re-rings (secs). Override with
-/// FLYWHEEL_DOORBELL_GRACE_SECS.
-pub const DOORBELL_GRACE_DEFAULT_SECS: u64 = 90;
-/// Default max rings before escalation. Override with
-/// FLYWHEEL_DOORBELL_RING_MAX.
-pub const DOORBELL_RING_MAX_DEFAULT: u32 = 3;
-
-/// Deterministic default grace window. Host overrides live in
-/// `WorkspacePolicy::from_environment`, never in reducer helpers.
-#[allow(dead_code)]
-pub const fn doorbell_grace_secs() -> u64 {
-    DOORBELL_GRACE_DEFAULT_SECS
-}
-
-/// Deterministic default ring cap. Host overrides live in
-/// `WorkspacePolicy::from_environment`, never in reducer helpers.
-#[allow(dead_code)]
-pub const fn doorbell_ring_max() -> u32 {
-    DOORBELL_RING_MAX_DEFAULT
-}
-
-pub fn project_from_workspace_label(label: &str) -> Option<String> {
-    let trimmed = label.trim();
-    let stripped = trimmed.strip_prefix("flywheel-").unwrap_or(trimmed);
-    (!stripped.is_empty()).then(|| stripped.to_string())
-}
-
-/// D1 shrunk prompt: the payload rides the toron message, hc gets
-/// the doorbell only.
-pub fn doorbell_mail_line_for(
-    project: Option<&str>,
-    unacked: usize,
-    pin: &str,
-    _corr: &str,
-) -> String {
-    let project = project
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("flywheel");
-    format!(
-        "{} Urgent mail: {unacked} unacked message(s) for {pin} in project {project}. Read and reply with: toron next --project {project} --as {pin}",
-        doorbell_core::agent_text::WAKE_PREFIX
-    )
-}
-
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "default-project wrapper kept for unit tests and adr0010_d1 source contract"
-    )
-)]
-pub fn doorbell_mail_line(unacked: usize, pin: &str, corr: &str) -> String {
-    doorbell_mail_line_for(Some("flywheel"), unacked, pin, corr)
-}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Msg {
@@ -1647,10 +1489,10 @@ pub fn tick(model: &WorkspaceModel, msg: &Msg) -> (WorkspaceModel, Vec<Cmd>) {
                     .insert(pin.clone(), Presence::from_str(status));
             }
         }
-        Msg::Fact { summary } => match doorbell_core::fact_captain_pin(&next.roles) {
+        Msg::Fact { summary } => match crate::crew_core::fact_captain_pin(&next.roles) {
             Some(pin) => cmds.push(Cmd::Notify {
                 pin,
-                line: doorbell_core::fact_prompt_line(summary),
+                line: crate::crew_core::fact_prompt_line(summary),
             }),
             None => cmds.push(Cmd::FactMiss {
                 why: format!("fact without captain alias: {summary}"),
@@ -1825,7 +1667,7 @@ pub fn tick(model: &WorkspaceModel, msg: &Msg) -> (WorkspaceModel, Vec<Cmd>) {
             explicit_topology,
             reason,
         } => {
-            let pin = doorbell_core::fact_captain_pin(&next.roles).unwrap_or_default();
+            let pin = crate::crew_core::fact_captain_pin(&next.roles).unwrap_or_default();
             let effect_key =
                 reclassify_effect_key(goal, reason, explicit_topology.as_deref(), &pin);
             cmds.push(Cmd::Reclassify {
@@ -1837,7 +1679,7 @@ pub fn tick(model: &WorkspaceModel, msg: &Msg) -> (WorkspaceModel, Vec<Cmd>) {
             });
             cmds.push(Cmd::Audit {
                 kind: "reclassify_requested".into(),
-                pin: doorbell_core::fact_captain_pin(&next.roles).unwrap_or_default(),
+                pin: crate::crew_core::fact_captain_pin(&next.roles).unwrap_or_default(),
                 detail: format!(
                     "material={reason}; goal_len={}; effect_key={effect_key}",
                     goal.len()
@@ -1870,12 +1712,12 @@ pub fn tick(model: &WorkspaceModel, msg: &Msg) -> (WorkspaceModel, Vec<Cmd>) {
                 decide_reason.as_str()
             };
             let line = reclassify_announce_line(&vehicle, announce_reason, sticky_held);
-            if let Some(pin) = doorbell_core::fact_captain_pin(&next.roles) {
+            if let Some(pin) = crate::crew_core::fact_captain_pin(&next.roles) {
                 cmds.push(Cmd::Notify { pin, line });
             }
             cmds.push(Cmd::Audit {
                 kind: "reclassify_ready".into(),
-                pin: doorbell_core::fact_captain_pin(&next.roles).unwrap_or_default(),
+                pin: crate::crew_core::fact_captain_pin(&next.roles).unwrap_or_default(),
                 detail: format!(
                     "primitive={primitive} topology={final_topo} sticky={sticky_held} argv_len={} vehicle={vehicle}",
                     argv.len()
@@ -1982,47 +1824,6 @@ pub fn tick(model: &WorkspaceModel, msg: &Msg) -> (WorkspaceModel, Vec<Cmd>) {
     }
 
     (next, cmds)
-}
-
-/// OPEN DECISIONS from a journal-msg sequence (status/helm consumer
-/// path): fold ticks from Default over the msgs and return the open
-/// fold. Same replay rule as cmd_doorbell_why; commands are discarded —
-/// only the open_human cache matters here.
-#[cfg(test)]
-pub fn open_decisions_from_msgs(msgs: &[Msg]) -> Vec<OpenDecision> {
-    let mut model = WorkspaceModel::default();
-    for m in msgs {
-        let (next, _) = tick(&model, m);
-        model = next;
-    }
-    open_decisions(&model)
-}
-
-/// bd-2fxx: holds whose needed-by has passed — the wedge-pattern
-/// escalation signal (mirrors digest_overdue: fail loud, never silently
-/// batch). Non-empty means escalate now.
-#[cfg(test)]
-pub fn overdue_holds(model: &WorkspaceModel, now: u64) -> Vec<(String, u64)> {
-    sorted_holds(model)
-        .into_iter()
-        .filter(|(_, d)| *d <= now)
-        .collect()
-}
-
-/// Status/helm/digest rendering of the fold. Always prints the section
-/// (even empty — "none" is a fact); entries are never cut off.
-#[cfg(test)]
-pub fn render_open_decisions(model: &WorkspaceModel) -> String {
-    let rows = open_decisions(model);
-    let mut out = String::from("OPEN DECISIONS");
-    if rows.is_empty() {
-        out.push_str(": none");
-        return out;
-    }
-    for r in &rows {
-        let _ = write!(out, "\n- [{}] {}", r.corr, r.body);
-    }
-    out
 }
 
 #[cfg(test)]
@@ -2566,50 +2367,6 @@ mod tests {
             timeouts.len()
         );
     }
-
-    #[test]
-    fn deadline_holds_sorted_digest_and_overdue_escalation() {
-        let now = 1_000_000u64;
-        let mut m = empty_model();
-        m.wake.waits.insert("late".into(), now - 1);
-        m.wake.waits.insert("soon".into(), now + 10);
-        m.wake.waits.insert("later".into(), now + 100);
-        let order: Vec<String> = sorted_holds(&m).iter().map(|(c, _)| c.clone()).collect();
-        assert_eq!(
-            order,
-            vec!["late".to_string(), "soon".to_string(), "later".to_string()],
-            "holds sort earliest needed-by first: {order:?}"
-        );
-        let overdue: Vec<String> = overdue_holds(&m, now)
-            .iter()
-            .map(|(c, _)| c.clone())
-            .collect();
-        assert_eq!(
-            overdue,
-            vec!["late".to_string()],
-            "only past needed-by escalates: {overdue:?}"
-        );
-        let (next, cmds) = tick(&m, &Msg::Sweep { now });
-        assert!(
-            next.open_human.contains_key("late"),
-            "overdue hold re-surfaces"
-        );
-        assert!(
-            cmds.iter().any(
-                |c| matches!(c, Cmd::Audit { kind, pin, .. } if kind == "wait-timeout" && pin == "late")
-            ),
-            "overdue hold gets a timeout record: {cmds:?}"
-        );
-        let text = render_digest_with_holds(&[], &sorted_holds(&m), now);
-        let late_pos = text.find("late").expect("digest names overdue hold");
-        let soon_pos = text.find("soon").expect("digest names holds");
-        let later_pos = text.find("later").expect("digest names holds");
-        assert!(
-            late_pos < soon_pos && soon_pos < later_pos,
-            "earliest deadline first:\n{text}"
-        );
-        assert!(text.contains("ESCALATE"), "overdue hold flagged:\n{text}");
-    }
 }
 
 #[cfg(test)]
@@ -3050,29 +2807,6 @@ mod presence_model_tests {
             Cmd::LoudMiss { why } if why.contains("presence pin invalid")
         )));
     }
-
-    #[test]
-    fn presence_model_inject_reads_model_not_plane() {
-        let src = include_str!("workspace.rs");
-        assert!(
-            src.contains("presence") && src.contains("Presence"),
-            "inject must read presence in Model"
-        );
-        let doorbell = include_str!("doorbell.rs");
-        assert!(
-            doorbell.contains("should_inject") || doorbell.contains("idle"),
-            "should_inject stays idle|done|blocked"
-        );
-    }
-
-    #[test]
-    fn presence_model_watch_filter_has_20001() {
-        let src = include_str!("cmd/doorbell.rs");
-        assert!(
-            src.contains("30013") && src.contains("20001"),
-            "watch filter must include 30013 and 20001"
-        );
-    }
 }
 
 #[cfg(test)]
@@ -3207,242 +2941,6 @@ mod human_decision_tests {
             !src.contains(&bad) && !src.contains(&bad2),
             "mailbox mints no UI token/card"
         );
-    }
-}
-
-#[cfg(test)]
-mod d6_open_decisions_tests {
-    use super::*;
-    use crate::workspace_reporting::Divergence;
-
-    fn empty_model() -> WorkspaceModel {
-        WorkspaceModel::default()
-    }
-
-    #[test]
-    fn d6_buried_decision_renders_after_routine_rows() {
-        let mut m = empty_model();
-        for i in 0..20 {
-            m.assignment.insert(
-                format!("R-{i:02}"),
-                Receipt {
-                    state: "owed".into(),
-                    wake: "tasked".into(),
-                    due_at: None,
-                    result_path: None,
-                },
-            );
-        }
-        m.open_human.insert(
-            "FM-BURIED".into(),
-            Question {
-                corr: "FM-BURIED".into(),
-                body: "captain call?".into(),
-                created_at: 7,
-            },
-        );
-        let text = render_open_decisions(&m);
-        assert!(text.starts_with("OPEN DECISIONS"), "section header: {text}");
-        assert!(
-            text.contains("FM-BURIED"),
-            "buried decision renders: {text}"
-        );
-        assert!(text.contains("captain call?"), "body renders: {text}");
-        assert_eq!(
-            render_open_decisions(&empty_model()),
-            "OPEN DECISIONS: none"
-        );
-    }
-
-    #[test]
-    fn d6_wait_expiry_promotes_never_drops() {
-        let mut m = empty_model();
-        m.wake.waits.insert("FM-W".into(), 100);
-        let (next, cmds) = tick(&m, &Msg::Sweep { now: 200 });
-        assert!(
-            !next.wake.waits.contains_key("FM-W"),
-            "expired entry leaves the wait cache"
-        );
-        let q = next
-            .open_human
-            .get("FM-W")
-            .expect("expiry promotes into open_human");
-        assert!(
-            q.body.contains("re-surfaced"),
-            "promotion body marks the source: {}",
-            q.body
-        );
-        assert!(
-            cmds.iter()
-                .any(|c| matches!(c, Cmd::Audit { kind, .. } if kind == "wait-timeout")),
-            "wait-timeout audit kept: {cmds:?}"
-        );
-        assert!(
-            !cmds
-                .iter()
-                .any(|c| matches!(c, Cmd::Publish { corr, .. } if corr == "FM-W")),
-            "promotion is silent: {cmds:?}"
-        );
-        let (next2, _) = tick(
-            &next,
-            &Msg::HumanDecision {
-                corr: "FM-W".into(),
-                verdict: "approve".into(),
-            },
-        );
-        assert!(!next2.open_human.contains_key("FM-W"), "answer clears");
-    }
-
-    #[test]
-    fn d6_journal_fold_matches_live_tick() {
-        let msgs = vec![
-            Msg::Presence {
-                pin: "P".into(),
-                state: "idle".into(),
-            },
-            Msg::Sweep { now: 200 },
-        ];
-        let mut live = empty_model();
-        for m in &msgs {
-            let (next, _) = tick(&live, m);
-            live = next;
-        }
-        assert_eq!(open_decisions_from_msgs(&msgs), open_decisions(&live));
-    }
-
-    #[test]
-    fn d6_divergence_reports_all_three_without_closing() {
-        let spec = DivergenceSpec {
-            open_corrs: &[("C-1".to_string(), "bd-1".to_string())],
-            closed_beads: &["bd-1".to_string()],
-            answered_corrs: &[("C-2".to_string(), "bd-2".to_string())],
-            held_beads: &["bd-2".to_string()],
-            done_without_close: &["bd-3".to_string()],
-        };
-        let rows = record_divergence(&spec);
-        assert_eq!(rows.len(), 3, "all three rules fire: {rows:?}");
-        assert!(rows.contains(&Divergence::ClosedBeadOpenCorr {
-            bead: "bd-1".into(),
-            corr: "C-1".into()
-        }));
-        assert!(rows.contains(&Divergence::AnsweredCorrHeldBead {
-            corr: "C-2".into(),
-            bead: "bd-2".into()
-        }));
-        assert!(rows.contains(&Divergence::DoneWithoutLegalClose {
-            bead: "bd-3".into()
-        }));
-        let text = render_divergence(&rows);
-        assert!(text.contains("closed-bead/open-corr"), "{text}");
-        assert!(text.contains("answered-corr/held-bead"), "{text}");
-        assert!(text.contains("done-without-legal-close"), "{text}");
-        let empty = DivergenceSpec {
-            open_corrs: &[],
-            closed_beads: &[],
-            answered_corrs: &[],
-            held_beads: &[],
-            done_without_close: &[],
-        };
-        assert_eq!(record_divergence(&empty), [] as [Divergence; 0]);
-        assert_eq!(render_divergence(&[]), "RECORD DIVERGENCE: none");
-    }
-}
-
-#[cfg(test)]
-mod adr0010_d5_tests {
-    // governed-by: ADR-0010 D5 (bd-65he) — wake classification + afk digest.
-    use super::*;
-
-    #[test]
-    fn adr0010_d5_render_digest_shape() {
-        let entries = vec![
-            DigestEntry {
-                seq: 4,
-                at_unix: 100,
-                kind: "respawn".into(),
-                pin: "P".into(),
-                detail: "doorbell re-ring exhausted pin=P corr=c attempts=3 (bd-8jlv)".into(),
-            },
-            DigestEntry {
-                seq: 7,
-                at_unix: 160,
-                kind: "fact-miss".into(),
-                pin: "-".into(),
-                detail: "fact without captain alias: deploy".into(),
-            },
-        ];
-        let text = render_digest(&entries, 200);
-        assert!(text.contains("doorbell afk digest (2 items)"), "{text}");
-        assert!(text.contains("[100s ago] respawn P:"), "{text}");
-        assert!(text.contains("[40s ago] fact-miss -:"), "{text}");
-        assert!(text.contains("beads: bd-8jlv"), "{text}");
-        assert!(text.contains("br show bd-8jlv"), "{text}");
-        assert!(
-            text.trim_end().ends_with("br show bd-8jlv"),
-            "ends with exact commands: {text}"
-        );
-    }
-
-    #[test]
-    fn bd_z5ut_digest_never_dresses_epoch_zero_as_an_age() {
-        let entries = vec![DigestEntry {
-            seq: 1,
-            at_unix: 0,
-            kind: "fact-miss".into(),
-            pin: "-".into(),
-            detail: "fact without captain alias: x".into(),
-        }];
-        let text = render_digest(&entries, 1_789_290_000);
-        assert!(
-            text.contains("[age unknown] fact-miss -:"),
-            "unset clock must read as unknown, got: {text}"
-        );
-        assert!(
-            !text.contains("1789290000s ago"),
-            "a raw epoch must never be printed as a duration: {text}"
-        );
-    }
-
-    #[test]
-    fn adr0010_d5_wedge_alarm_predicate() {
-        assert!(!digest_overdue(0, 0, 10_000), "empty queue never wedges");
-        assert!(
-            !digest_overdue(3, 9_900, 10_000),
-            "fresh digest is not a wedge"
-        );
-        assert!(
-            digest_overdue(3, 0, 2 * digest_interval_secs() + 1),
-            "stale non-empty queue is a wedge"
-        );
-    }
-
-    #[test]
-    fn doorbell_mail_line_for_uses_workspace_project() {
-        assert_eq!(
-            doorbell_mail_line_for(Some("toron"), 2, "RubyDune", "c-1"),
-            "[wake] Urgent mail: 2 unacked message(s) for RubyDune in project toron. Read and reply with: toron next --project toron --as RubyDune"
-        );
-        assert_eq!(
-            doorbell_mail_line_for(None, 1, "RubyDune", "c-1"),
-            doorbell_mail_line(1, "RubyDune", "c-1")
-        );
-        assert_eq!(
-            doorbell_mail_line_for(Some("  "), 1, "RubyDune", "c-1"),
-            doorbell_mail_line(1, "RubyDune", "c-1")
-        );
-    }
-
-    #[test]
-    fn replay_fold_preserves_non_flywheel_project() {
-        assert_eq!(
-            project_from_workspace_label("flywheel-toron"),
-            Some("toron".to_string())
-        );
-        assert_eq!(
-            project_from_workspace_label("toron"),
-            Some("toron".to_string())
-        );
-        assert_eq!(project_from_workspace_label("  "), None);
     }
 }
 

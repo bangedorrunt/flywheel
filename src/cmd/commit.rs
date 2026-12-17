@@ -401,7 +401,7 @@ fn notify_holder(coord: &CoordinationCtx, holder: &str, paths: &[String]) {
     {
         return;
     }
-    let body = doorbell_core::agent_text::coordination_notice(
+    let body = crate::crew_core::agent_text::coordination_notice(
         holder,
         &coord.requester,
         paths,
@@ -1867,7 +1867,7 @@ mod tests {
     /// sequence goes through the pure TrackerCas converter.
     #[test]
     fn a_real_cas_retry_records_a_tracker_cas_trace() {
-        use doorbell_rt::effect_trace::{TrackerCasTrace, TrackerEvent};
+        use crate::effect_trace::{TrackerCasTrace, TrackerEvent};
 
         let dir = scratch_repo("cas-conform");
         fs::write(dir.join("r1.txt"), "parent\n").unwrap();

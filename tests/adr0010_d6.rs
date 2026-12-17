@@ -6,29 +6,6 @@
 const WORKSPACE: &str = include_str!("../src/workspace.rs");
 
 #[test]
-fn adr0010_d6_open_decisions_fold_present() {
-    for needle in [
-        "fn open_decisions",
-        "fn render_open_decisions",
-        "OPEN DECISIONS",
-    ] {
-        assert!(WORKSPACE.contains(needle), "workspace.rs missing {needle}");
-    }
-}
-
-#[test]
-fn adr0010_d6_divergence_never_closes() {
-    for needle in [
-        "fn record_divergence",
-        "ClosedBeadOpenCorr",
-        "AnsweredCorrHeldBead",
-        "DoneWithoutLegalClose",
-    ] {
-        assert!(WORKSPACE.contains(needle), "workspace.rs missing {needle}");
-    }
-}
-
-#[test]
 fn adr0010_d6_pending_wait_promotes_and_only_answer_clears() {
     assert!(
         WORKSPACE.contains("pending-wait expired") || WORKSPACE.contains("re-surface"),

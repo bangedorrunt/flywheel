@@ -31,17 +31,16 @@ or leave it; there is no "disable builtin" flag. Exact merge points:
 | judgment packs | `defaults/judgment-packs` in the binary | `judgment-packs/*.yaml` (this copy wins) | `.flywheel/judgment-packs` only if the user tier has no file for that id | `FLYWHEEL_JEV`, `TYPESAFE_API_KEY` | `config seed`, `config drift` |
 | crons | `cron.rs` builtins | `crons/*.yaml` | `.flywheel/crons/*.yaml` | — | `cron lint/start/run` |
 | standing orders | principle registry | `standing-orders.md` (generated, `regen`) | `.flywheel/standing-orders.md` (authored, regen never touches) | — | — |
-| doorbell | budgets 5/30/3, digest 300s/10, TTLs (code) | `[doorbell]` in `config.toml` | — | `DOORBELL_*` | `doorbell …` verbs |
+| captain facts | cron facts on, arrival triple off | `[captain]` in `config.toml` | — | — | `config set captain.*` |
 
 ## 2. The files
 
 ### `~/.config/flywheel/config.toml` — transports and hosts
 
 ```toml
-[doorbell]
-url = "http://127.0.0.1:18080"  # toron daemon (mail and MCP); absent = embedded
-beads_poller = true             # ready-bead/hold sensor, default on (false opts out)
-cron_doorbell_sink = false
+[captain]
+arrival_triple = false  # presence + role bind + join ring on arrival
+cron_facts = true       # each cron tick mails the captain a fact
 ```
 
 Also supported: `[agent_mail] name`,
@@ -136,10 +135,7 @@ ladder: CLI > `TORON_*` env > `./.toron.toml` > `~/.config/toron/`
 | Var | Effect |
 |---|---|
 | `XDG_STATE_HOME` | state root (unset macOS fallback: `~/.local/state` — unified 2026-09-13, was Application Support for the CLI only) |
-| `FLYWHEEL_SOCKET/ROOT/TIMEOUT/BACKEND/MAIL/TORON_URL/TOKEN/MAIL_NAME/CREW_MAX/VERIFY_STRICT/COMPOSE_MAX_SECONDS/DISPATCH_TTL_SECS/PANE_STALL_SECS/RECLAIM_*/MCP_TIMEOUT_SECS/NO_DOORBELL_ENSURE` | per-name overrides (TIMEOUT fail-loud) |
-| `DOORBELL_STATE_DIR` / `DOORBELL_FLYWHEEL_STATE_DIR` / `DOORBELL_PORT` | daemon dir/port resolution (unit exports the first; state default: `$DOORBELL_STATE_DIR` > `$XDG_STATE_HOME/doorbell` > `~/.local/state/doorbell`, legacy `~/Library/Application Support/doorbell` auto-migrated once) |
-| `DOORBELL_TORON_BIN` / `DOORBELL_HC_BIN` | watch/prompt child binaries (tests set `true`) |
-| `DOORBELL_WEBHOOK_ALLOWLIST` | egress hosts allowed for `--sink webhook` rows (comma/space separated, exact or `.suffix`; absent = the daemon registers no webhook adapter and those wakes stay digest-visible) |
+| `FLYWHEEL_SOCKET/ROOT/TIMEOUT/BACKEND/MAIL/TORON_URL/TOKEN/MAIL_NAME/CREW_MAX/VERIFY_STRICT/COMPOSE_MAX_SECONDS/DISPATCH_TTL_SECS/PANE_STALL_SECS/RECLAIM_*/MCP_TIMEOUT_SECS` | per-name overrides (TIMEOUT fail-loud) |
 | `TORON_DATA_DIR` / `TORON_MCP_DATA_DIR` / `TORON_KEY_PASSPHRASE` | toron roots + operator key (never `TORON_OPERATOR_PASSPHRASE`) |
 | `HC_SOCKET_PATH` | hc session socket |
 | `AGENT_NAME` | the only pin env. `--as` wins. `TORON_AGENT` and `FLYWHEEL_MAIL_AS` do not supply a pin. Unset means the guard blocks the commit |
@@ -151,10 +147,9 @@ ladder: CLI > `TORON_*` env > `./.toron.toml` > `~/.config/toron/`
 
 | Daemon | Binary | Port | Unit | Owns |
 |---|---|---|---|---|
-| toron | `toron serve` | 18080 | `com.toron.serve` | mail, reservations, pins, workflow host. One writer |
+| toron | `toron serve` | 18080 | `com.toron.serve` | mail, reservations, pins, workflow host, seat wakes and captain notes. One writer |
 | flywheel | `flywheel serve` | 8787 | `dev.flywheel.daemon` | HTTP window: health, snapshot, send, events. Not a second mail store |
-| flywheel cron | `flywheel cron start` | — | `dev.flywheel.cron` | cron ticks (30s `ElmCron`), the doorbell-supervisor minute schedule, and the host-native awareness digest (15 min, no agent), from the project root |
-| doorbell (wake plane D) | flywheel | — | — | flywheel owns it; toron serves mail and events only, and the doorbell has no port |
+| flywheel cron | `flywheel cron start` | — | `dev.flywheel.cron` | cron ticks (30s `ElmCron`) and the host-native awareness digest (15 min, no agent), from the project root |
 
 All units are launchd-persisted (macOS) / systemd user (Linux).
 `dev.flywheel.cron` is separate from `dev.flywheel.daemon` so a crashed HTTP
@@ -165,52 +160,28 @@ Ports, pidfiles (`flywheel.pid`), sockets and units are disjoint — daemons
 never fight over binds (a second binder hard-fails naming a squatter).
 
 Shared surface (one tree, partitioned): everything lives under the ONE
-state dir (`~/.local/state/flywheel`). `doorbell/` holds pid/gen/project/
-unanswered/audit + `subscriptions.json`; `journals/` holds per-workspace
-decision logs; `owner-{ws}.json` leases arbitrate the single writer per
-workspace (stale = pid dead or heartbeat > 90s).
+state dir (`~/.local/state/flywheel`). `journals/` holds per-workspace
+decision logs; `leases/{ws}.state.json` arbitrates the single supervisor
+per workspace (stale = pid dead or heartbeat > 90s).
 
-Start/stop asymmetry (by design, now documented): `flywheel daemon start`
-ALSO installs/starts `dev.flywheel.cron` and ensures the doorbell daemon
-(ride-along); `daemon stop`, `kill`, and `doorbell stop` never touch the
-other daemons. `flywheel kill` drops the
-spawn's subscription rows but never the daemon. `doorbell stop` refuses
-unmanaged holders, even with `--force`.
+`flywheel daemon start` also installs and starts `dev.flywheel.cron`;
+`daemon stop` and `kill` never touch the other daemons.
 
-## 5. Hosting, plainly (the doorbell host feat)
+## 5. Wakes and captain notes
 
-A subscription row is `identity × scope × filter × sink × budget × endpoint`
-(`state/doorbell/subscriptions.json`). Spawn writes one per pin
-(`spawn-<ws>-<pin>`); `doorbell subscribe` writes `cli-*` rows with an
-optional `--project` and, for `--sink webhook`, the row's own `--url` —
-the daemon registers one adapter per distinct subscribed endpoint at host
-start, gated by `DOORBELL_WEBHOOK_ALLOWLIST`, so the endpoint *is* the
-human's route when they have no pane. Every 60s the daemon reconciles: for each
-subscribed `(project, workspace)` not yet hosted, it claims the lease
-(skips live writers — never steals) and spawns a Brain loop; spawn-scoped
-rows silent for 7 days are reaped. Standby with zero subscriptions is the
-only quiet state; `standby_with_known_workspaces` is degraded and names
-the arming verb. Boot `--host p/w` pairs (baked into the unit) cover the
-known workspaces; subscribe-time rows cover everything else — no manual
-`--host` needed after the first install.
-
-Failure modes we hit and fixed: adopt-without-hosting (`start` returned
-before `--host` applied — restart with hosts); stale unit definitions
-(launchd keeps the loaded plist — `bootout` + `bootstrap` to reload);
-pre-populated hosted list skipping all boots (sole-writer invariant);
-reconcile self-deadlock (never hold a guard across the loop body);
-fresh-binary SIGKILL (ad-hoc `codesign -s -`); malformed plist env
-(blind token replace — now `_KEY`/`_VALUE` tokens); macOS state split
-(unified on `~/.local/state`).
+toron serve is the only wake decider: a seat's plugin takes its wake from the
+toron events stream, and flywheel types a fallback prompt only into an idle
+pane whose input line is empty. toron serve also mails the captain when a seat
+stays blocked, when reservations conflict, when a release request goes
+unanswered, when work forks, and when a seat asks a human question. Respawn
+and bead reclaim stay in the flywheel swarm loop.
 
 ## 6. Stale doctrine (what rots, who reaps it)
 
 | Artifact | Liveness signal | TTL / reaper | Manual command |
 |---|---|---|---|
 | toron reservations | holder activity | intent 5min / held 90d; the LOOP releases on a verified close (reason == bead id) | `toron reserve release --project … --as …`; operator `release-by-reason <bead>` |
-| doorbell subscriptions | pane/workspace alive | `kill` drops its spawn rows; daemon reaps week-silent spawn rows | `flywheel doorbell unsubscribe <id>` |
 | spawn registry pins | hc terminal exists | none automatic (heal warns) | `flywheel recover`; `toron role clear` |
-| doorbell journals | subscription present | rotation 5k lines / 5 MiB (never silent loss) | archive, never delete |
 | bead claims | `updated_at` movement | stale ~2h (agent) / ~1 day (human) | reclaim with audit comment |
 | toron bus events | — | 100k cap / 90d prune | — |
 | legacy slug identities | — | none | operator follow-up |

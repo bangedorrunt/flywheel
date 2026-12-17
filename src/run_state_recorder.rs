@@ -249,7 +249,7 @@ impl RunStateRecorder {
     /// Enqueue one boundary for the writer WITHOUT blocking the caller.
     ///
     /// This is the entry point the live dispatcher uses, and the reason it
-    /// exists: `doorbell_rt::Host::tick` is a SYNCHRONOUS trait method, so the
+    /// exists: a host tick is a SYNCHRONOUS trait method, so the
     /// async store write cannot be awaited there. Awaiting it would mean
     /// blocking on a nested runtime — the exact nested-panic class this codebase
     /// already keeps closed (see `effect_journal::submit_journal_wait`).
@@ -368,57 +368,6 @@ impl RunStateRecorder {
     pub fn thread(&self) -> &ThreadId {
         &self.thread
     }
-}
-
-/// How often the writer task drains the queue, and how many boundaries it keeps.
-const WRITER_INTERVAL: std::time::Duration = std::time::Duration::from_millis(250);
-const WRITER_BATCH: usize = 64;
-const RETAIN_BOUNDARIES: i64 = 512;
-
-/// Start the writer task for a recorder.
-///
-/// The shape mirrors `effect_journal::journal_executor`: a dedicated thread with
-/// its OWN runtime, so a store write never blocks the dispatcher's thread and
-/// never nests a runtime inside another — the nested-panic class this codebase
-/// keeps closed. The clone shares the queue, the boundary sequence and the
-/// parent hint, so this drains the same log the fold enqueues into.
-///
-/// Bounded at both ends: a fixed interval and a fixed batch per wake, so a burst
-/// cannot starve the dispatcher. After each non-empty drain it retains a fixed
-/// window behind the newest boundary, so a long-lived dispatcher cannot grow
-/// the table without limit. A store error is logged and the loop CONTINUES — one
-/// bad boundary must not kill the writer for every later one.
-pub fn spawn_writer(recorder: RunStateRecorder) -> std::thread::JoinHandle<()> {
-    std::thread::Builder::new()
-        .name("flywheel-run-state-writer".into())
-        .spawn(move || {
-            let rt = match tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-            {
-                Ok(rt) => rt,
-                Err(e) => {
-                    eprintln!("flywheel: run-state writer runtime failed to build: {e}");
-                    return;
-                }
-            };
-            rt.block_on(async move {
-                loop {
-                    tokio::time::sleep(WRITER_INTERVAL).await;
-                    match recorder.drain(WRITER_BATCH).await {
-                        Ok(0) => {}
-                        Ok(_) => {
-                            let floor = (recorder.next_seq() - RETAIN_BOUNDARIES).max(0);
-                            if let Err(e) = recorder.retain(floor).await {
-                                eprintln!("flywheel: run-state retain failed: {e}");
-                            }
-                        }
-                        Err(e) => eprintln!("flywheel: run-state writer: {e}"),
-                    }
-                }
-            });
-        })
-        .expect("spawn run-state writer")
 }
 
 #[cfg(test)]

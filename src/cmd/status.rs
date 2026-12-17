@@ -15,30 +15,24 @@ use crate::output::{dim, kind_paint, print_json, status_paint};
 pub(crate) fn cmd_snapshot(cfg: &Config, project: &str) -> Result<()> {
     crate::check_project_spelling(project, "snapshot")?;
     // Wave11: one world read — ws_label derived inside assemble.
-    let snap = crate::snapshot::assemble(cfg, project, crate::doorbell_now_unix());
+    let snap = crate::snapshot::assemble(cfg, project, crate::now_unix());
     print_json(&serde_json::to_value(&snap)?);
     Ok(())
 }
 
 pub(crate) fn cmd_helm(cfg: &Config, project: &str) -> Result<()> {
     crate::check_project_spelling(project, "helm")?;
-    let now = crate::doorbell_now_unix();
     // Wave11: one world read — ws_label derived inside assemble.
-    let snap = crate::snapshot::assemble(cfg, project, now);
-    print!("{}", crate::snapshot::render_helm(&snap, now));
+    let snap = crate::snapshot::assemble(cfg, project, crate::now_unix());
+    print!("{}", crate::snapshot::render_helm(&snap));
     let (holder, whois_stale) = crate::lookup_captain_holder(project);
     let pane_alive = holder
         .as_ref()
         .map(|h| snap.pins.iter().any(|p| p.pin == *h))
         .unwrap_or(false);
-    if let Some(line) = crate::captain_fold_health_line(
-        project,
-        holder,
-        whois_stale,
-        pane_alive,
-        snap.dispatcher == "up",
-        None,
-    ) {
+    if let Some(line) =
+        crate::captain_fold_health_line(project, holder, whois_stale, pane_alive, None)
+    {
         eprintln!("{line}");
     }
     Ok(())
@@ -78,15 +72,7 @@ pub(crate) fn cmd_status(cfg: &Config, project: Option<&str>) -> Result<()> {
         crate::state::load_spawn_registry(&crate::project_dir(cfg, project).to_string_lossy());
     let mail = crate::cmd::mail::mail_or_die(cfg).ok();
     // Wave11: one world read — ws_label derived inside assemble.
-    let snap = crate::snapshot::assemble(cfg, project, crate::doorbell_now_unix());
-    // Wave11 residual: doorbell/facts/integrations still read directly. The
-    // key is canonical, so a stale label never reports or heals a second door.
-    let ws_label = crate::doorbell::canonical_workspace(
-        &crate::state::load_spawn_meta(project).unwrap_or_else(|| crate::swarm_label(project)),
-        &snap.workspace,
-        &snap.workspace_id,
-    )
-    .to_string();
+    let snap = crate::snapshot::assemble(cfg, project, crate::now_unix());
     let actual_by_pane: std::collections::HashMap<String, String> = {
         agents
             .iter()
@@ -173,32 +159,6 @@ pub(crate) fn cmd_status(cfg: &Config, project: Option<&str>) -> Result<()> {
             (k.to_string(), st)
         })
         .collect();
-    let dispatcher =
-        crate::doorbell::dispatcher_status_line(&crate::config::state_dir(), &ws_label);
-    let open_decision_rows: Vec<Value> = snap
-        .decisions
-        .iter()
-        .map(|d| json!({"corr": d.key, "body": d.waits_on, "created_at": d.opened_at}))
-        .collect();
-    let unanswered = crate::doorbell::read_unanswered(&crate::doorbell::unanswered_file(
-        &crate::config::state_dir(),
-        &ws_label,
-    ));
-    let report = crate::doorbell::report_text(&crate::config::state_dir(), &ws_label);
-    let wake_state = crate::doorbell::load_wake_state(&crate::doorbell::wake_state_file(
-        &crate::config::state_dir(),
-        &ws_label,
-    ));
-    let dispatcher_alive = crate::doorbell::dispatcher_pid(&crate::config::state_dir(), &ws_label)
-        .is_some_and(crate::doorbell::pid_alive);
-    if !dispatcher_alive {
-        let _ = crate::doorbell::ensure_running(
-            &std::env::current_exe()?,
-            &crate::config::state_dir(),
-            &ws_label,
-            project,
-        );
-    }
     let (facts_count, last_fact) =
         crate::facts_count_and_last(&crate::config::state_dir(), project);
     if std::io::stdout().is_terminal() {
@@ -230,54 +190,19 @@ pub(crate) fn cmd_status(cfg: &Config, project: Option<&str>) -> Result<()> {
                 println!("    {pane_id} {name}");
             }
         }
-        println!("{report}");
-        println!(
-            "{} {} last_wake={} pin={}",
-            crate::output::accent("◆ doorbell:"),
-            if dispatcher_alive {
-                crate::output::ok("up")
-            } else {
-                crate::output::warn("DOWN (healed)")
-            },
-            wake_state
-                .last_wake_unix
-                .map(|t| t.to_string())
-                .unwrap_or_else(|| "never".into()),
-            wake_state.last_wake_pin.as_deref().unwrap_or("?")
-        );
         println!(
             "{} {} last={}",
             crate::output::accent("facts:"),
             facts_count,
             last_fact.as_deref().unwrap_or("none")
         );
-        if open_decision_rows.is_empty() {
-            println!("OPEN DECISIONS: none");
-        } else {
-            println!("OPEN DECISIONS");
-            for r in &open_decision_rows {
-                println!(
-                    "- [{}] {}",
-                    r["corr"].as_str().unwrap_or("?"),
-                    r["body"].as_str().unwrap_or("")
-                );
-            }
-        }
     } else {
         print_json(&json!({
             "workspace_id": ws_id, "agents": rows, "integrations": integrations,
-            "dispatcher": dispatcher,
-            "unanswered": unanswered,
-            "doorbell": {
-                "alive": dispatcher_alive,
-                "last_wake_unix": wake_state.last_wake_unix,
-                "last_wake_pin": wake_state.last_wake_pin,
-            },
             "facts": {
                 "count": facts_count,
                 "last": last_fact,
             },
-            "open_decisions": open_decision_rows,
             "identity_divergent": identity_divergent,
         }));
     }
@@ -306,7 +231,7 @@ pub(crate) fn cmd_progress(cfg: &Config, project: Option<&str>, json_out: bool) 
     })?;
     crate::check_project_spelling(&project, "progress")?;
     // Wave11: one world read; `progress_view` is the pure serializer.
-    let snap = crate::snapshot::assemble(cfg, &project, crate::doorbell_now_unix());
+    let snap = crate::snapshot::assemble(cfg, &project, crate::now_unix());
     let out = crate::snapshot::progress_view(&snap);
     if json_out || !std::io::stdout().is_terminal() {
         print_json(&out);

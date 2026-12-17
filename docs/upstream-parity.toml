@@ -69,10 +69,10 @@ notes = "Pickup and pause are cataloged primitives; pause preserves working pane
 source = "pstack"
 name = "long-running-supervision"
 upstream = "autopilot-stack, babysitting, bounded orchestration, and durable pickup"
-local_surface = "src/workspace.rs; src/doorbell.rs; src/durable.rs; src/builtin_workflows.rs"
+local_surface = "src/workspace.rs; src/supervisor_host.rs; src/durable.rs; src/builtin_workflows.rs"
 status = "adopted"
-evidence = ["src/workspace.rs", "src/doorbell.rs", "src/durable.rs", "src/builtin_workflows.rs"]
-notes = "The local implementation uses the WorkspaceModel/Tick Law, doorbell wake fabric, and durable loop rather than a polling prompt macro."
+evidence = ["src/workspace.rs", "src/supervisor_host.rs", "src/durable.rs", "src/builtin_workflows.rs"]
+notes = "The local implementation uses the WorkspaceModel/Tick Law, toron serve wake and captain mail, and durable loop rather than a polling prompt macro."
 
 [[capabilities]]
 source = "pstack"

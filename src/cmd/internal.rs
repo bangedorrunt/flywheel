@@ -7,7 +7,6 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
-use crate::cmd::doorbell::doorbell_now_unix;
 use crate::cmd::mail::{mail_or_die, wake_identity_pin};
 use crate::cmd::send::mint_task_id;
 use crate::cmd::spawn::cmd_spawn;
@@ -23,11 +22,11 @@ use crate::{
     project_dir_str, reroute_next_profile, resolve_agents_dyn, resolve_mail_target,
     resolve_mail_target_registry, resolve_role_flag, run_log, stage_prompt,
     stage_prompt_for_project, start_agent_with_retry_dyn_profile, stderr_is_only_warnings,
-    swarm_label, terminal_mail_name, utf8_path,
+    terminal_mail_name, utf8_path,
 };
 use crate::{
-    agent_ref, agentstate, backend, config, doorbell, durable, failure, hc, models, pane,
-    phase_chain, stages, state, verdict,
+    agent_ref, agentstate, backend, durable, failure, hc, models, pane, phase_chain, stages, state,
+    verdict,
 };
 /// internal leaf: JSON batch of push events collected within `timeout_ms`.
 ///
@@ -2058,12 +2057,11 @@ pub(crate) enum TurnDecision {
 /// | crew pane | Allow (exempt) |
 /// | AFK satisfied | Allow (D5 daemon, fresh identity-matched beacon) |
 /// | in-flight unknown | Block (fail closed — never ends blind) |
-/// | no work (0 in-flight, no dispatcher) | Allow |
-/// | beacon fresh (age <= grace) | Allow |
+/// | no work (0 in-flight) | Allow |
+/// | toron serve answers (beacon fresh) | Allow |
 /// | work + stale/missing beacon | Block + follow_up recover |
 pub(crate) fn turn_end_guard(
     in_flight: Option<u64>,
-    dispatcher_required: bool,
     beacon_age_secs: Option<u64>,
     is_crew: bool,
     afk_satisfied: bool,
@@ -2085,14 +2083,14 @@ pub(crate) fn turn_end_guard(
             };
         }
     };
-    if in_flight == 0 && !dispatcher_required {
+    if in_flight == 0 {
         return TurnDecision::Allow;
     }
     match beacon_age_secs {
         Some(age) if age <= grace_secs => TurnDecision::Allow,
         _ => TurnDecision::Block {
             reason: format!(
-                "{in_flight} bead(s) in flight (dispatcher_required={dispatcher_required}) with wake-owner beacon stale past {grace_secs}s"
+                "{in_flight} bead(s) in flight with the wake owner (toron serve) not answering past {grace_secs}s"
             ),
             follow_up: format!("flywheel recover {project}"),
         },
@@ -2297,18 +2295,14 @@ pub(crate) fn cmd_turn_guard(cfg: &Config, project: &str, role: Option<&str>) ->
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(GUARD_GRACE_DEFAULT_SECS);
-    let ws_label = state::load_spawn_meta(project).unwrap_or_else(|| swarm_label(project));
-    let state_dir = config::state_dir();
-    let ws = doorbell::load_wake_state(&doorbell::wake_state_file(&state_dir, &ws_label));
-    let now = doorbell_now_unix();
-    let beacon_age_secs = ws.last_wake_unix.map(|t| now.saturating_sub(t));
-    let dispatcher_required =
-        doorbell::dispatcher_pid(&state_dir, &ws_label).is_some_and(doorbell::pid_alive);
+    // toron serve is the wake owner (ADR-0049): an answer now is a fresh beacon.
+    let beacon_age_secs = crate::toron_http::post_v1("/v1/admin", &json!({"verb": "ping"}))
+        .is_ok()
+        .then_some(0);
     let root = project_dir(cfg, project);
     let in_flight = in_flight_count(&root);
     match turn_end_guard(
         in_flight,
-        dispatcher_required,
         beacon_age_secs,
         is_crew,
         false,
@@ -2319,7 +2313,6 @@ pub(crate) fn cmd_turn_guard(cfg: &Config, project: &str, role: Option<&str>) ->
             print_json(&json!({
                 "decision": "allow",
                 "in_flight": in_flight,
-                "dispatcher_required": dispatcher_required,
                 "beacon_age_secs": beacon_age_secs,
             }));
             Ok(())
@@ -2343,7 +2336,7 @@ mod turn_guard_tests {
 
     #[test]
     fn d14_in_flight_stale_beacon_blocks_with_follow_up() {
-        let d = turn_end_guard(Some(2), false, Some(301), false, false, 300, P);
+        let d = turn_end_guard(Some(2), Some(301), false, false, 300, P);
         match d {
             TurnDecision::Block { reason, follow_up } => {
                 assert!(reason.contains('2'), "names in-flight count: {reason}");
@@ -2353,11 +2346,7 @@ mod turn_guard_tests {
             TurnDecision::Allow => panic!("in-flight + stale beacon must block"),
         }
         assert!(matches!(
-            turn_end_guard(Some(1), false, None, false, false, 300, P),
-            TurnDecision::Block { .. }
-        ));
-        assert!(matches!(
-            turn_end_guard(Some(0), true, Some(9999), false, false, 300, P),
+            turn_end_guard(Some(1), None, false, false, 300, P),
             TurnDecision::Block { .. }
         ));
     }
@@ -2365,11 +2354,11 @@ mod turn_guard_tests {
     #[test]
     fn d14_crew_exempt_afk_satisfies() {
         assert_eq!(
-            turn_end_guard(Some(2), true, Some(9999), true, false, 300, P),
+            turn_end_guard(Some(2), Some(9999), true, false, 300, P),
             TurnDecision::Allow
         );
         assert_eq!(
-            turn_end_guard(Some(2), true, Some(9999), false, true, 300, P),
+            turn_end_guard(Some(2), Some(9999), false, true, 300, P),
             TurnDecision::Allow
         );
     }
@@ -2377,19 +2366,19 @@ mod turn_guard_tests {
     #[test]
     fn d14_fresh_or_idle_allows_unknown_fails_closed() {
         assert_eq!(
-            turn_end_guard(Some(2), false, Some(300), false, false, 300, P),
+            turn_end_guard(Some(2), Some(300), false, false, 300, P),
             TurnDecision::Allow
         );
         assert_eq!(
-            turn_end_guard(Some(0), false, Some(9999), false, false, 300, P),
+            turn_end_guard(Some(0), Some(9999), false, false, 300, P),
             TurnDecision::Allow
         );
         assert_eq!(
-            turn_end_guard(Some(0), false, None, false, false, 300, P),
+            turn_end_guard(Some(0), None, false, false, 300, P),
             TurnDecision::Allow
         );
         assert!(matches!(
-            turn_end_guard(None, false, Some(0), false, false, 300, P),
+            turn_end_guard(None, Some(0), false, false, 300, P),
             TurnDecision::Block { .. }
         ));
     }
@@ -4293,19 +4282,6 @@ pub(crate) fn tail_of(s: &str) -> String {
     let chars: Vec<char> = s.chars().collect();
     let start = chars.len().saturating_sub(4096);
     chars[start..].iter().collect()
-}
-
-/// Best-effort build-slot hold for cargo VERIFY (ADR-0019: "cargo commands
-/// under the build slot"). Advisory — a slot failure must never block the
-/// loop (the always-serialize gate already serializes cargo dispatch).
-///
-/// bd-em85: toron's inbox surface takes `--as`, never `--agent`
-/// (flywheel shelled `--agent` and every inbox-fallback failed loud).
-/// The argv builder below keeps the flag pin-able by test. The fallback
-/// itself stays a subprocess: it runs only when the embedded path has
-/// already failed, so routing it through the facade would recurse.
-pub(crate) fn mail_inbox_fallback_argv(pin: &str, project: &str, since: &str) -> Vec<String> {
-    crate::toron_argv::to_strings(crate::toron_argv::mail_inbox(pin, project, since))
 }
 
 fn acquire_cargo_slot(cfg: &Config, project: &str) {

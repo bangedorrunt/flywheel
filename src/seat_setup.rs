@@ -570,11 +570,6 @@ fn is_hashed_stem(s: &str) -> bool {
         && s[s.len() - 8..].chars().all(|c| c.is_ascii_hexdigit())
 }
 
-/// Wake-state file for a workspace. Single owner; `doorbell` delegates here.
-pub fn wake_state_file(state_dir: &Path, workspace: &str) -> PathBuf {
-    state_dir.join(format!("doorbell-wake-{workspace}.json"))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

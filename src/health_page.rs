@@ -1,9 +1,8 @@
-//! Hardening slice 2 (bd-c0ha): one captain page for a dead doorbell
-//! dispatcher or a stale presence heartbeat, then silence until recovery.
+//! Hardening slice 2 (bd-c0ha): one captain page for a stale presence
+//! heartbeat, then silence until recovery.
 //!
 //! The supervisor pass already pages a dead stop. This rides the same probe:
-//! a dispatcher whose pid file names no live process pages once; a live pid
-//! clears the hold so a later death pages again. A heartbeat older than the
+//! a heartbeat older than the
 //! toron presence TTL pages only when [`pane_binding_may_clear`] says the
 //! binding is an hc pane hc actually answered for, or a rex block it omitted.
 //! A pin hc cannot see on purpose (freebuff, unknown harness) has no hc
@@ -11,24 +10,11 @@
 //! missing pane may page.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
-use std::path::Path;
 
 /// toron's presence TTL (`toron-cli` plane.rs): a heartbeat older than this
 /// is stale. The 45 minute dead-stop and 240s write-liveness windows are
 /// different signals and stay separate.
 pub const PRESENCE_TTL_SECS: u64 = 60;
-
-/// What one doorbell workspace's pid file says.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum DispatcherSignal {
-    /// The pid file names a process that is alive.
-    Alive,
-    /// The pid file names a process that is not alive.
-    Dead { line: String },
-    /// The file is missing, unreadable, or does not parse. No evidence of a
-    /// dispatcher death, so it never pages.
-    Unreadable,
-}
 
 /// What one hc-bound pin's presence row says.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -46,10 +32,6 @@ pub enum HeartbeatSignal {
 /// [`HealthHold`] and, in production, a supervisor message.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HealthEvent {
-    /// A dispatcher died and was not already paged.
-    DeadDoorbell { label: String, line: String },
-    /// A dispatcher is live again (or its workspace is gone): clear the hold.
-    DoorbellRecovered { label: String },
     /// An hc-bound pin's heartbeat went stale and was not already paged.
     StaleHeartbeat { pin: String, line: String },
     /// The heartbeat is fresh again (or the pin is gone): clear the hold.
@@ -60,48 +42,15 @@ pub enum HealthEvent {
 /// the same holds, and a recovery clears them.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct HealthHold {
-    /// Dead doorbell labels already paged.
-    pub dead_doorbells: BTreeSet<String>,
     /// Pins already paged for a stale heartbeat.
     pub stale_pins: BTreeSet<String>,
 }
 
 impl HealthHold {
-    /// Fold one probe snapshot. A dead dispatcher pages once; a live pid
-    /// clears. A stale eligible heartbeat pages once; a fresh beat clears.
-    /// Unreadable dispatchers and kept heartbeats change nothing.
-    pub fn observe(
-        &mut self,
-        dispatchers: &BTreeMap<String, DispatcherSignal>,
-        heartbeats: &BTreeMap<String, HeartbeatSignal>,
-    ) -> Vec<HealthEvent> {
+    /// Fold one probe snapshot. A stale eligible heartbeat pages once; a
+    /// fresh beat clears. Kept heartbeats change nothing.
+    pub fn observe(&mut self, heartbeats: &BTreeMap<String, HeartbeatSignal>) -> Vec<HealthEvent> {
         let mut out = Vec::new();
-        for (label, signal) in dispatchers {
-            match signal {
-                DispatcherSignal::Dead { line } => {
-                    if self.dead_doorbells.insert(label.clone()) {
-                        out.push(HealthEvent::DeadDoorbell {
-                            label: label.clone(),
-                            line: line.clone(),
-                        });
-                    }
-                }
-                DispatcherSignal::Alive => {
-                    if self.dead_doorbells.remove(label) {
-                        out.push(HealthEvent::DoorbellRecovered {
-                            label: label.clone(),
-                        });
-                    }
-                }
-                DispatcherSignal::Unreadable => {}
-            }
-        }
-        for label in self.dead_doorbells.clone() {
-            if !dispatchers.contains_key(&label) {
-                self.dead_doorbells.remove(&label);
-                out.push(HealthEvent::DoorbellRecovered { label });
-            }
-        }
         for (pin, signal) in heartbeats {
             match signal {
                 HeartbeatSignal::Stale { line, .. } => {
@@ -240,36 +189,8 @@ pub fn heartbeat_signals(
     out
 }
 
-/// Doorbell workspaces from `<state>/doorbell/*.state.json`, classified by
-/// the unified pid. A state file without a pid is unreadable, not dead.
-pub fn dispatcher_signals(state_dir: &Path, project: &str) -> BTreeMap<String, DispatcherSignal> {
-    let mut out = BTreeMap::new();
-    let Ok(entries) = std::fs::read_dir(state_dir.join("doorbell")) else {
-        return out;
-    };
-    for entry in entries.flatten() {
-        let name = entry.file_name().to_string_lossy().to_string();
-        let Some(label) = name.strip_suffix(".state.json") else {
-            continue;
-        };
-        let signal = match crate::doorbell::dispatcher_pid(state_dir, label) {
-            Some(pid) if crate::doorbell::pid_alive(pid) => DispatcherSignal::Alive,
-            Some(_) => DispatcherSignal::Dead {
-                line: format!(
-                    "loop-mode supervise: DEAD DOORBELL in {project} — dispatcher {label} has no live pid; restart it (flywheel doorbell start {project})"
-                ),
-            },
-            None => DispatcherSignal::Unreadable,
-        };
-        out.insert(label.to_string(), signal);
-    }
-    out
-}
-
-/// One probe: read the pid files and the presence projection, then fold the
-/// page-once state.
+/// One probe: read the presence projection, then fold the page-once state.
 pub fn probe_events(
-    state_dir: &Path,
     project: &str,
     now: u64,
     presence_body: &str,
@@ -277,53 +198,36 @@ pub fn probe_events(
     live_panes: Option<&HashSet<String>>,
     hold: &mut HealthHold,
 ) -> Vec<HealthEvent> {
-    let dispatchers = dispatcher_signals(state_dir, project);
-    let heartbeats = heartbeat_signals(project, now, rows, presence_body, live_panes);
-    hold.observe(&dispatchers, &heartbeats)
+    hold.observe(&heartbeat_signals(
+        project,
+        now,
+        rows,
+        presence_body,
+        live_panes,
+    ))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// A pid the OS cannot have: above both macOS `pid_max` (~99998) and
-    /// Linux's default (4194304). `kill -0` fails, so the pid file
-    /// classifies Dead without racing a recycled pid.
-    const NO_SUCH_PID: u32 = 9_999_999;
-
-    fn write_workspace(dir: &Path, label: &str, pid: Option<&str>) {
-        let db = dir.join("doorbell");
-        std::fs::create_dir_all(&db).unwrap();
-        let body = match pid {
-            Some(pid) => format!("{{\"pid\":{pid}}}"),
-            None => "{}".to_string(),
-        };
-        std::fs::write(db.join(format!("{label}.state.json")), body).unwrap();
+    fn pages(events: &[HealthEvent], pin: &str) -> bool {
+        events
+            .iter()
+            .any(|e| matches!(e, HealthEvent::StaleHeartbeat { pin: p, .. } if p == pin))
     }
 
-    fn page_pin<'a>(events: &'a [HealthEvent], pin: &str) -> Option<&'a str> {
-        events.iter().find_map(|e| match e {
-            HealthEvent::StaleHeartbeat { pin: p, .. } if p == pin => Some("stale"),
-            HealthEvent::DeadDoorbell { label, .. } if label == pin => Some("dead"),
-            _ => None,
-        })
-    }
-
-    fn pages_label(events: &[HealthEvent], label: &str) -> bool {
-        events.iter().any(|e| match e {
-            HealthEvent::DeadDoorbell { label: l, .. } => l == label,
-            _ => false,
-        })
+    fn row(pin: &str, harness: &str, backend: &str, pane: &str) -> HeartbeatRow {
+        HeartbeatRow {
+            pin: pin.into(),
+            harness: harness.into(),
+            backend: backend.into(),
+            pane_id: pane.into(),
+        }
     }
 
     #[test]
-    fn a_dead_doorbell_pages_once_and_a_mail_only_pin_does_not() {
-        let tmp = tempfile::tempdir().unwrap();
-        let state = tmp.path();
-        write_workspace(state, "deadws", Some(&NO_SUCH_PID.to_string()));
-        write_workspace(state, "livews", Some(&std::process::id().to_string()));
-        write_workspace(state, "unreadablews", Some("not-a-pid"));
-
+    fn a_stale_heartbeat_pages_once_and_a_mail_only_pin_does_not() {
         let live: HashSet<String> = ["w1:p1".to_string()].into_iter().collect();
         let now = 1_000_000u64;
         let stale_ts = now - PRESENCE_TTL_SECS - 1;
@@ -333,126 +237,62 @@ mod tests {
              {{\"name\":\"PlaneDown\",\"project\":\"p\",\"ts\":{stale_ts}}}\n"
         );
         let rows = vec![
-            HeartbeatRow {
-                pin: "RustyOtter".into(),
-                harness: "opencode".into(),
-                backend: "hc".into(),
-                pane_id: "w1:p2".into(),
-            },
-            HeartbeatRow {
-                pin: "FreeBuff".into(),
-                harness: "freebuff".into(),
-                backend: "hc".into(),
-                pane_id: "w1:p9".into(),
-            },
-            HeartbeatRow {
-                pin: "SuperPin".into(),
-                harness: "opencode".into(),
-                backend: "superlogical".into(),
-                pane_id: "w1:p3".into(),
-            },
+            row("RustyOtter", "opencode", "hc", "w1:p2"),
+            row("FreeBuff", "freebuff", "hc", "w1:p9"),
+            row("SuperPin", "opencode", "superlogical", "w1:p3"),
         ];
         let mut hold = HealthHold::default();
 
-        let dispatchers = dispatcher_signals(state, "p");
-        assert!(matches!(
-            dispatchers.get("deadws"),
-            Some(DispatcherSignal::Dead { .. })
-        ));
-        assert_eq!(dispatchers.get("livews"), Some(&DispatcherSignal::Alive));
-        assert_eq!(
-            dispatchers.get("unreadablews"),
-            Some(&DispatcherSignal::Unreadable)
-        );
-        let beats = heartbeat_signals("p", now, &rows, &presence, Some(&live));
-        let events = hold.observe(&dispatchers, &beats);
+        let events = probe_events("p", now, &presence, &rows, Some(&live), &mut hold);
         assert!(
-            pages_label(&events, "deadws"),
-            "a dead dispatcher pages once: {events:?}"
-        );
-        assert!(
-            page_pin(&events, "RustyOtter").is_some(),
+            pages(&events, "RustyOtter"),
             "an eligible stale heartbeat pages once: {events:?}"
         );
-        assert!(!pages_label(&events, "livews"), "a live pid never pages");
         assert!(
-            !pages_label(&events, "unreadablews"),
-            "an unreadable pid file never pages"
+            !pages(&events, "FreeBuff"),
+            "a freebuff pin with no heartbeat is not a stall"
         );
         assert!(
-            page_pin(&events, "FreeBuff").is_none(),
-            "a freebuff pin with no heartbeat is not a stall: {events:?}"
+            pages(&events, "SuperPin"),
+            "rex owns every block, so its missing pane may page"
         );
-        assert!(
-            page_pin(&events, "SuperPin").is_some(),
-            "rex (superlogical) owns every block, so its missing pane may page: {events:?}"
-        );
-        assert!(
-            !crate::pane_keep::pane_binding_may_clear("freebuff", "hc", "w1:p9", Some(&live)),
-            "freebuff is never a clearable hc binding"
-        );
+        assert!(!crate::pane_keep::pane_binding_may_clear(
+            "freebuff",
+            "hc",
+            "w1:p9",
+            Some(&live)
+        ));
 
-        let down_rows = vec![HeartbeatRow {
-            pin: "PlaneDown".into(),
-            harness: "opencode".into(),
-            backend: "hc".into(),
-            pane_id: "w1:p4".into(),
-        }];
-        let down_beats = heartbeat_signals("p", now, &down_rows, &presence, None);
+        let down = vec![row("PlaneDown", "opencode", "hc", "w1:p4")];
+        let down_beats = heartbeat_signals("p", now, &down, &presence, None);
         assert_eq!(
             down_beats.get("PlaneDown"),
-            Some(&HeartbeatSignal::StaleKept),
-            "live_panes=None must keep the pin"
+            Some(&HeartbeatSignal::StaleKept)
         );
-        let mut down_hold = HealthHold::default();
         assert!(
-            down_hold.observe(&BTreeMap::new(), &down_beats).is_empty(),
+            HealthHold::default().observe(&down_beats).is_empty(),
             "hc silence never pages"
         );
 
-        let events = hold.observe(
-            &dispatcher_signals(state, "p"),
-            &heartbeat_signals("p", now, &rows, &presence, Some(&live)),
-        );
+        let events = probe_events("p", now, &presence, &rows, Some(&live), &mut hold);
         assert!(
             events.is_empty(),
             "the next pass must not page again: {events:?}"
         );
 
-        write_workspace(state, "deadws", Some(&std::process::id().to_string()));
         let fresh = format!("{{\"name\":\"RustyOtter\",\"project\":\"p\",\"ts\":{now}}}\n");
-        let events = hold.observe(
-            &dispatcher_signals(state, "p"),
-            &heartbeat_signals("p", now, &rows, &fresh, Some(&live)),
-        );
-        assert!(
-            events.iter().any(
-                |e| matches!(e, HealthEvent::DoorbellRecovered { label } if label == "deadws")
-            ),
-            "a live pid clears the doorbell hold: {events:?}"
-        );
+        let events = probe_events("p", now, &fresh, &rows, Some(&live), &mut hold);
         assert!(
             events.iter().any(
                 |e| matches!(e, HealthEvent::HeartbeatRecovered { pin } if pin == "RustyOtter")
             ),
             "a fresh heartbeat clears the pin hold: {events:?}"
         );
-        assert!(hold.dead_doorbells.is_empty());
-        assert!(hold.stale_pins.is_empty());
 
-        write_workspace(state, "deadws", Some(&NO_SUCH_PID.to_string()));
-        let events = hold.observe(
-            &dispatcher_signals(state, "p"),
-            &heartbeat_signals("p", now, &rows, &presence, Some(&live)),
-        );
+        let events = probe_events("p", now, &presence, &rows, Some(&live), &mut hold);
         assert!(
-            pages_label(&events, "deadws"),
-            "a second death pages once more: {events:?}"
-        );
-        assert!(page_pin(&events, "RustyOtter").is_some());
-        assert!(
-            !pages_label(&events, "unreadablews"),
-            "the unreadable pid file stays silent on every pass"
+            pages(&events, "RustyOtter"),
+            "a second stall pages once more"
         );
     }
 }

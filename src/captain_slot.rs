@@ -1,7 +1,7 @@
 // governed-by: ADR-0011
 //! Captain alias is a FCFS slot (ADR-0011 D4).
 //!
-//! Stale: no fresh presence AND no fresh last_wake AND no live pane.
+//! Stale: no fresh presence AND no live pane.
 //! Override (`toron contact captain --pin`) always wins — this module only
 //! decides whether the current holder is stale and whether FCFS may claim.
 
@@ -9,7 +9,6 @@
 pub struct CaptainEvidence {
     pub holder: Option<String>,
     pub presence_fresh: bool,
-    pub last_wake_fresh: bool,
     pub pane_alive: bool,
     pub pull_fresh: bool,
     /// explicit operator override pin (always wins)
@@ -27,7 +26,7 @@ pub enum CaptainAction {
 pub fn holder_stale(ev: &CaptainEvidence) -> bool {
     match &ev.holder {
         None => true,
-        Some(_) => !(ev.presence_fresh || ev.last_wake_fresh || ev.pane_alive || ev.pull_fresh),
+        Some(_) => !(ev.presence_fresh || ev.pane_alive || ev.pull_fresh),
     }
 }
 
@@ -95,7 +94,7 @@ pub fn rebind_hint(ev: &CaptainEvidence, heartbeat_fresh: bool) -> Option<String
     if ev.override_pin.is_some() {
         return None;
     }
-    if ev.pane_alive || ev.last_wake_fresh || heartbeat_fresh || ev.pull_fresh {
+    if ev.pane_alive || heartbeat_fresh || ev.pull_fresh {
         return None;
     }
     (!holder_stale(ev)).then(|| holder.clone())
@@ -176,7 +175,6 @@ mod tests {
         CaptainEvidence {
             holder: holder.map(str::to_string),
             presence_fresh: false,
-            last_wake_fresh: false,
             pane_alive: false,
             pull_fresh: false,
             override_pin: None,
@@ -279,9 +277,6 @@ mod tests {
         let mut pane = e.clone();
         pane.pane_alive = true;
         assert!(rebind_hint(&pane, false).is_none(), "pane backs it");
-        let mut wake = e.clone();
-        wake.last_wake_fresh = true;
-        assert!(rebind_hint(&wake, false).is_none(), "dispatcher backs it");
         let dead = ev(Some("QuietAnvil"));
         assert!(rebind_hint(&dead, false).is_none());
         let mut ov = e.clone();

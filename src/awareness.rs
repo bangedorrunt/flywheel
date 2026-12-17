@@ -1,18 +1,17 @@
 //! The fleet awareness digest: the deterministic facts, no agent.
 //!
 //! The authored `awareness-digest` workflow dispatched a housekeeper every 15
-//! minutes to re-read `flywheel status` and `__doorbell --report` with an LLM.
+//! minutes to re-read `flywheel status` with an LLM.
 //! Every fact it reported is already local and free, so the cron host computes
 //! it here instead: one line per fire in the host log, and a bead (which the
 //! beads poller already rings the captain with) only when a conflict APPEARS.
 //!
 //! Silence is the healthy state. A periodic line with no reader is noise, and
 //! a wake every 15 minutes for "all fine" costs tokens — the two things a
-//! digest must never do. The rich on-demand views stay `flywheel status` and
-//! `flywheel __doorbell --report`.
+//! digest must never do. The rich on-demand view stays `flywheel status`.
 //!
-//! Covered conflicts: dispatcher down with panes, an unanswered doorbell pin,
-//! and two pins holding one reservation path. Request-release expiry lives in
+//! Covered conflicts: two pins holding one reservation path, and a swarm that
+//! vanished. Blocked seats, release asks and forks are toron serve's. Request-release expiry lives in
 //! `request_receipts` and is not folded here yet (shortcut: needs a receipt
 //! scan, add it when an expired hold is seen in the wild).
 
@@ -20,8 +19,8 @@ use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-/// Schedule name. The cron host owns this one natively, like the doorbell
-/// supervisor: no workflow body, no LLM.
+/// Schedule name. The cron host owns this one natively: no workflow body, no
+/// LLM.
 pub const NAME: &str = "awareness-digest";
 
 /// 5-field vixie schedule. Same cadence the authored cron used.
@@ -77,11 +76,7 @@ pub struct Remembered {
 
 /// Compute the facts for one project from local state.
 pub fn facts(cfg: &crate::config::Config, project: &str) -> Result<Facts> {
-    let state_dir = crate::config::state_dir();
-    let ws_label =
-        crate::state::load_spawn_meta(project).unwrap_or_else(|| crate::swarm_label(project));
-    // Wave11: label-pinned entry (same single world read as assemble).
-    let snap = crate::snapshot::assemble_with_label(cfg, project, &ws_label, unix_secs());
+    let snap = crate::snapshot::assemble(cfg, project, unix_secs());
 
     let agents = snap.pins.len();
     let busy = snap
@@ -100,21 +95,10 @@ pub fn facts(cfg: &crate::config::Config, project: &str) -> Result<Facts> {
         .filter(|p| p.verdict.starts_with("Dead"))
         .count();
     let unknown = agents.saturating_sub(busy + idle + dead);
-    let unanswered =
-        crate::doorbell::read_unanswered(&crate::doorbell::unanswered_file(&state_dir, &ws_label));
     let held: usize = snap.pins.iter().map(|p| p.reservations.len()).sum();
     let swarm = agents > 0;
 
     let mut conflicts = Vec::new();
-    if agents > 0 && snap.dispatcher != "up" {
-        conflicts.push(format!(
-            "dispatcher {} with {agents} pane(s)",
-            snap.dispatcher
-        ));
-    }
-    if !unanswered.is_empty() {
-        conflicts.push(format!("unanswered doorbell: {}", unanswered.join(",")));
-    }
     for (path, holders) in overlaps(&snap.pins) {
         conflicts.push(format!(
             "reservation overlap: {path} held by {}",
@@ -122,15 +106,8 @@ pub fn facts(cfg: &crate::config::Config, project: &str) -> Result<Facts> {
         ));
     }
 
-    let doorbell = if unanswered.is_empty() {
-        "ok".to_string()
-    } else {
-        format!("unanswered pin={}", unanswered.join(","))
-    };
     let fingerprint = format!(
-        "dispatcher: {} · doorbell: {doorbell} · \
-         agents {agents} (busy {busy}, idle {idle}, dead {dead}, unknown {unknown}) · held {held}",
-        snap.dispatcher,
+        "agents {agents} (busy {busy}, idle {idle}, dead {dead}, unknown {unknown}) · held {held}"
     );
     let line = format!(
         "awareness {project} {} · {fingerprint}",
@@ -175,7 +152,7 @@ pub fn decide(facts: &Facts, remembered: &Remembered) -> Action {
     let mut conflicts = facts.conflicts.clone();
     let prior_swarm = remembered.swarm && !remembered.fingerprint.is_empty();
     if prior_swarm && !facts.swarm {
-        conflicts.push("swarm vanished: 0 agents, dispatcher not up".to_string());
+        conflicts.push("swarm vanished: 0 agents".to_string());
     }
     let signature = conflicts.join(" | ");
     if !signature.is_empty() && signature != remembered.signature {
@@ -310,8 +287,7 @@ async fn ensure_conflict_bead(project: &str, conflict: &str, line: &str) -> Resu
          This bead is filed once per CONDITION: while the same condition \
          persists the digest comments here instead of filing another bead, and \
          a cleared conflict resets it.\n\n\
-         Diagnose before acting: `flywheel status {project}` and \
-         `flywheel __doorbell --project {project} --report`."
+         Diagnose before acting: `flywheel status {project}`."
     );
     let raw = match crate::br::run_br(
         None,
@@ -325,7 +301,7 @@ async fn ensure_conflict_bead(project: &str, conflict: &str, line: &str) -> Resu
             "--description",
             &description,
             "--verify",
-            &format!("flywheel __doorbell --project {project} --report"),
+            &format!("flywheel status {project}"),
             "--principle",
             "wake-on-conflict — a deaf fleet must ring once, not log every 15 minutes",
             "--labels",
@@ -403,7 +379,7 @@ mod tests {
     /// A healthy swarm is logged once, then stays quiet until the line moves.
     #[test]
     fn unchanged_facts_stay_silent() {
-        let facts = facts_of("awareness p · dispatcher: up", &[], true);
+        let facts = facts_of("awareness p · agents 1", &[], true);
         assert_eq!(
             decide(&facts, &Remembered::default()),
             Action::Log(facts.line.clone())
@@ -436,7 +412,7 @@ mod tests {
     /// No spawned swarm = no digest at all. An idle host is not an outage.
     #[test]
     fn an_idle_host_never_speaks() {
-        let facts = facts_of("awareness p · dispatcher: absent", &[], false);
+        let facts = facts_of("awareness p · agents 0", &[], false);
         assert_eq!(decide(&facts, &Remembered::default()), Action::Silent);
     }
 
@@ -445,8 +421,8 @@ mod tests {
     #[test]
     fn a_conflict_escalates_once_per_episode() {
         let facts = facts_of(
-            "awareness p · doorbell: unanswered pin=X",
-            &["unanswered doorbell: X"],
+            "awareness p · held 2",
+            &["reservation overlap: a.rs held by X,Y"],
             true,
         );
         let Action::Escalate { signature, .. } = decide(&facts, &Remembered::default()) else {
@@ -461,8 +437,11 @@ mod tests {
         };
         assert_eq!(decide(&facts, &remembered), Action::Silent);
         let worse = facts_of(
-            "awareness p · dispatcher: down",
-            &["unanswered doorbell: X", "dispatcher down with 2 pane(s)"],
+            "awareness p · agents 2",
+            &[
+                "reservation overlap: a.rs held by X,Y",
+                "reservation overlap: b.rs held by Y,Z",
+            ],
             true,
         );
         assert!(matches!(
@@ -495,7 +474,7 @@ mod tests {
         let remembered = Remembered {
             line: "awareness p · stale".into(),
             fingerprint: "awareness p · stale".into(),
-            signature: "unanswered doorbell: X".into(),
+            signature: "reservation overlap: a.rs held by X,Y".into(),
             bead: Some("bd-1".into()),
             swarm: true,
         };
@@ -549,19 +528,19 @@ mod dedupe_tests {
     #[test]
     fn a_condition_key_ignores_count_and_case_noise() {
         assert_eq!(
-            condition_of("unanswered doorbell: SunnyMarsh"),
-            condition_of("Unanswered Doorbell:  sunnyMarsh ")
+            condition_of("reservation overlap: a.rs held by SunnyMarsh,QuietHeron"),
+            condition_of("Reservation Overlap:  a.rs held by sunnyMarsh,QuietHeron ")
         );
         assert_eq!(
             condition_of("swarm vanished: 6 agents"),
             condition_of("swarm vanished: 0 agents")
         );
         assert_ne!(
-            condition_of("unanswered doorbell: SunnyMarsh"),
-            condition_of("unanswered doorbell: QuietHeron")
+            condition_of("reservation overlap: a.rs held by SunnyMarsh,QuietHeron"),
+            condition_of("reservation overlap: b.rs held by QuietHeron,SunnyMarsh")
         );
         assert_ne!(
-            condition_of("unanswered doorbell: SunnyMarsh"),
+            condition_of("reservation overlap: a.rs held by SunnyMarsh,QuietHeron"),
             condition_of("swarm vanished: SunnyMarsh")
         );
     }
@@ -570,11 +549,11 @@ mod dedupe_tests {
     #[test]
     fn the_open_bead_for_a_condition_is_matched_by_title_and_project() {
         let rows = vec![
-            serde_json::json!({"id":"bd-old","title":"awareness: unanswered doorbell: SunnyMarsh in flywheel"}),
-            serde_json::json!({"id":"bd-other-project","title":"awareness: unanswered doorbell: SunnyMarsh in toron"}),
+            serde_json::json!({"id":"bd-old","title":"awareness: reservation overlap: a.rs held by SunnyMarsh,QuietHeron in flywheel"}),
+            serde_json::json!({"id":"bd-other-project","title":"awareness: reservation overlap: a.rs held by SunnyMarsh,QuietHeron in toron"}),
             serde_json::json!({"id":"bd-other-condition","title":"awareness: swarm vanished: 0 agents in flywheel"}),
         ];
-        let key = condition_of("unanswered doorbell: SunnyMarsh");
+        let key = condition_of("reservation overlap: a.rs held by SunnyMarsh,QuietHeron");
         assert_eq!(
             open_bead_for(&rows, "flywheel", &key).as_deref(),
             Some("bd-old")
@@ -646,15 +625,15 @@ esac
 
         let first = ensure_conflict_bead(
             "flywheel",
-            "unanswered doorbell: SunnyMarsh",
-            "awareness flywheel: unanswered doorbell: SunnyMarsh",
+            "reservation overlap: a.rs held by SunnyMarsh,QuietHeron",
+            "awareness flywheel: reservation overlap: a.rs held by SunnyMarsh,QuietHeron",
         )
         .await
         .expect("first filing");
         let second = ensure_conflict_bead(
             "flywheel",
-            "unanswered doorbell: SunnyMarsh",
-            "awareness flywheel: unanswered doorbell: SunnyMarsh; swarm vanished",
+            "reservation overlap: a.rs held by SunnyMarsh,QuietHeron",
+            "awareness flywheel: reservation overlap: a.rs held by SunnyMarsh,QuietHeron; swarm vanished",
         )
         .await
         .expect("second filing");

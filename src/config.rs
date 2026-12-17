@@ -257,64 +257,16 @@ pub struct AgentMailSection {
     pub name: Option<String>,
 }
 
-/// `[doorbell]` section (ADR-0012 D2): the in-process doorbell's switches.
+/// `[captain]` section: what the captain hears without asking.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct DoorbellSection {
+pub struct CaptainSection {
     /// arrival triple (bd-asr2.14, D5): presence + role auto-bind + join
-    /// ring + roster headers. Default false — behavior extensions stay
-    /// opt-in so migration parity holds with the flag off.
+    /// ring + roster headers. Default false.
     #[serde(default)]
     pub arrival_triple: bool,
-    /// rex `program_status_changed` push as the authoritative status source
-    /// (bd-sfxu1), on by default: the stream covers status, exits and block
-    /// closes, and the poll stays as the fallback while it is down. Set
-    /// `program_status_push = false` to force polling.
+    /// Each cron tick mails the captain a fact. Default true; `false` opts out.
     #[serde(default = "default_true")]
-    pub program_status_push: bool,
-    /// beads-poller sensor (bd-asr2.15, D7; ready-bead lane
-    /// bd-ux-papercuts-t2u5): read-only WAL poll of the br sqlite (holds,
-    /// issue changes, ready-bead appearances) emitting Fact Msgs. Default
-    /// true — a ready bead must ring the supervisor without a manual board
-    /// poll; `beads_poller = false` opts out. The poller NEVER writes:
-    /// `sqlite3 --readonly` + SELECT only.
-    #[serde(default = "default_true")]
-    pub beads_poller: bool,
-    /// cron doorbell sink (bd-asr2.16, D7): cron tick completion journals a
-    /// Fact row and queues a pending wake (digest-visible with zero swarm;
-    /// emit/deliver binding lands in bd-asr2.17). Default true. `false` opts out.
-    #[serde(default = "default_true")]
-    pub cron_doorbell_sink: bool,
-    /// Service identities allowed to ring via POST /api/v1/emit
-    /// (bd-asr2.17, D7): name -> token hash + channel scope + rate.
-    /// Empty (default) disables the endpoint. Revocation = delete entry.
-    #[serde(default)]
-    pub services: std::collections::HashMap<String, ServiceEmit>,
-    /// Cross-workspace scopes (bd-asr2.18, D5): subscriptions may span N
-    /// workspaces and external:<proj>:<bead> holds re-ring on foreign
-    /// close. Default false — off is byte-identical single-workspace.
-    #[serde(default)]
-    pub cross_workspace: bool,
-    /// Same-host foreign repo paths for external re-ring (bd-asr2.18):
-    /// project slug -> repo dir containing .beads. Cross-host is out.
-    #[serde(default)]
-    pub external_projects: std::collections::HashMap<String, String>,
-}
-
-/// One tokened service identity (bd-asr2.17, D7): the token itself never
-/// lives here, only its hex sha256. `channels` scopes which `to` targets
-/// the token may ring (`*` = any). `rate_per_min` bounds burst intake.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct ServiceEmit {
-    #[serde(default)]
-    pub token_sha256: String,
-    #[serde(default)]
-    pub channels: Vec<String>,
-    #[serde(default = "default_service_rate")]
-    pub rate_per_min: u32,
-}
-
-fn default_service_rate() -> u32 {
-    6
+    pub cron_facts: bool,
 }
 
 /// Ready-bead lane default (bd-ux-papercuts-t2u5): the beads poller is on
@@ -341,9 +293,8 @@ pub struct Config {
     /// mailbox embeds in-process.
     #[serde(skip)]
     pub toron_url: Option<String>,
-    /// `[doorbell]` — doorbell plane-D daemon: explicit `url` selects the
-    /// daemon host. Absent `url` selects embedded (no health probe).
-    pub doorbell: Option<DoorbellSection>,
+    /// `[captain]` — what the captain hears without asking.
+    pub captain: Option<CaptainSection>,
     /// short name -> hc agent kind (default: oc=opencode, pi=pi, gk=grok)
     pub kinds: Option<BTreeMap<String, String>>,
     /// durable-loop self-heal knobs (bd-event-self-heal-unknown)
@@ -705,59 +656,13 @@ impl Config {
     }
 
     /// Arrival triple flag (bd-asr2.14, D5): false unless opted in.
-    pub fn doorbell_arrival_triple(&self) -> bool {
-        self.doorbell
-            .as_ref()
-            .map(|d| d.arrival_triple)
-            .unwrap_or(false)
+    pub fn captain_arrival_triple(&self) -> bool {
+        self.captain.as_ref().is_some_and(|c| c.arrival_triple)
     }
 
-    /// Beads-poller flag (bd-asr2.15, D7; default-on since
-    /// bd-ux-papercuts-t2u5): true unless explicitly disabled.
-    pub fn doorbell_beads_poller(&self) -> bool {
-        self.doorbell
-            .as_ref()
-            .map(|d| d.beads_poller)
-            .unwrap_or(true)
-    }
-
-    /// Cron doorbell-sink flag (bd-asr2.16, D7): on unless `false`.
-    pub fn doorbell_cron_sink(&self) -> bool {
-        self.doorbell
-            .as_ref()
-            .map(|d| d.cron_doorbell_sink)
-            .unwrap_or(true)
-    }
-
-    /// Service identities for POST /api/v1/emit (bd-asr2.17, D7):
-    /// empty map = endpoint disabled.
-    pub fn doorbell_services(&self) -> std::collections::HashMap<String, ServiceEmit> {
-        self.doorbell
-            .as_ref()
-            .map(|d| d.services.clone())
-            .unwrap_or_default()
-    }
-
-    /// bd-sfxu1: rex program_status push. On by default; the poll remains the
-    /// fallback while the stream is down.
-    pub fn doorbell_program_status_push(&self) -> bool {
-        self.doorbell.as_ref().is_none_or(|d| d.program_status_push)
-    }
-
-    /// Cross-workspace scopes flag (bd-asr2.18, D5): false unless opted in.
-    pub fn doorbell_cross_workspace(&self) -> bool {
-        self.doorbell
-            .as_ref()
-            .map(|d| d.cross_workspace)
-            .unwrap_or(false)
-    }
-
-    /// Same-host foreign repo paths for external re-ring (bd-asr2.18).
-    pub fn doorbell_external_projects(&self) -> std::collections::HashMap<String, String> {
-        self.doorbell
-            .as_ref()
-            .map(|d| d.external_projects.clone())
-            .unwrap_or_default()
+    /// Cron tick facts to the captain: on unless `false`.
+    pub fn captain_cron_facts(&self) -> bool {
+        self.captain.as_ref().is_none_or(|c| c.cron_facts)
     }
 
     pub fn socket_path(&self) -> String {
@@ -2068,22 +1973,6 @@ daily = [
         drop(guard);
     }
 
-    #[cfg(test)]
-    mod program_status_push_tests {
-        use super::*;
-
-        /// bd-0jaqn: the rex event stream is the default status source now;
-        /// the poll is the fallback while it is down.
-        #[test]
-        fn program_status_push_is_on_by_default() {
-            assert!(Config::default().doorbell_program_status_push());
-            let off: Config = toml::from_str("[doorbell]\nprogram_status_push = false\n").unwrap();
-            assert!(
-                !off.doorbell_program_status_push(),
-                "the escape hatch stays"
-            );
-        }
-    }
     #[test]
     fn every_env_lock_user_is_poison_tolerant() {
         fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {

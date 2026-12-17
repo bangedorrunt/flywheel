@@ -58,12 +58,6 @@ pub fn now_us() -> i64 {
         .unwrap_or(0)
 }
 
-/// Read a fresh-enough hook report; `turn_state::status_from_turn` decides
-/// whether it wins over the plane's screen-derived status.
-pub fn read_turn(state_dir: &Path, project: &str, pin: &str) -> Option<TurnReport> {
-    read_json(&turn_path(state_dir, project, pin))
-}
-
 pub fn write_turn(
     state_dir: &Path,
     project: &str,
@@ -83,17 +77,6 @@ pub fn write_turn(
 pub struct MailSignal {
     pub waiting: bool,
     pub urgent: bool,
-}
-
-/// The doorbell writes this when it queues/digests a wake for a pin; the Stop
-/// and PostToolUse hooks read it (bd-2ghz8 signal links replace the file later).
-pub fn write_mail(
-    state_dir: &Path,
-    project: &str,
-    pin: &str,
-    signal: &MailSignal,
-) -> std::io::Result<()> {
-    write_json(&mail_path(state_dir, project, pin), signal)
 }
 
 fn read_mail(state_dir: &Path, project: &str, pin: &str) -> MailSignal {
@@ -182,22 +165,6 @@ mod tests {
             !turn_path(&dir, "AmberProbe", "AmberProbe").is_file(),
             "the pin must never be used as the project key"
         );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn stop_hook_resets_the_cap_when_no_mail_waits() {
-        let dir = std::env::temp_dir().join(format!("b2kaa-stop-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let mut cont = ContinuationState {
-            count: 2,
-            last_urgent_check_us: 0,
-        };
-        let _ = write_json(&continuation_path(&dir, "p", "Pin"), &cont);
-        write_mail(&dir, "p", "Pin", &MailSignal::default()).unwrap();
-        assert!(on_event(&dir, "p", "Pin", "stop").is_none());
-        cont = read_json(&continuation_path(&dir, "p", "Pin")).unwrap();
-        assert_eq!(cont.count, 0, "a quiet stop resets the continuation cap");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -1,6 +1,6 @@
 // governed-by: ADR-0012
-//! Ownership lease (D9, bd-asr2.3): the lease file keeps exactly one writer
-//! per workspace. `WatcherGen` stays the second fence.
+//! Ownership lease (D9, bd-asr2.3): the lease file keeps exactly one swarm
+//! loop supervisor per workspace.
 
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -9,10 +9,8 @@ use std::sync::OnceLock;
 /// Seconds without a heartbeat before a live-pid lease counts stale.
 pub const LEASE_STALE_SECS: u64 = 90;
 
-/// `state_dir/doorbell/owner-{workspace}.json`: who runs the loop for
-/// that workspace right now. Per-workspace (D9: one writer PER workspace;
-/// bd-ene2 fixes the Phase-1 global file that wrongly excluded a second
-/// workspace's loop). Pre-per-ws `owner.json` files are orphaned, never read.
+/// Who runs the loop for that workspace right now (D9: one writer PER
+/// workspace).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OwnerLease {
     pub pid: u32,
@@ -26,12 +24,6 @@ pub struct OwnerLease {
     pub process_start_unix: u64,
 }
 
-pub(crate) fn owner_file(state_dir: &Path, workspace: &str) -> PathBuf {
-    state_dir
-        .join("doorbell")
-        .join(format!("owner-{workspace}.json"))
-}
-
 pub fn unix_now() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -39,12 +31,11 @@ pub fn unix_now() -> u64 {
         .unwrap_or(0)
 }
 
-/// The unified doorbell record: pid, project, watcher generation and the
-/// owner lease in one atomically-replaced JSON object. `owner-*.json` remains
-/// a read fallback for one migration window.
+/// `state_dir/leases/{workspace}.state.json`: the lease in one
+/// atomically-replaced JSON object.
 pub fn state_file(state_dir: &Path, workspace: &str) -> PathBuf {
     state_dir
-        .join("doorbell")
+        .join("leases")
         .join(format!("{workspace}.state.json"))
 }
 
@@ -124,9 +115,8 @@ fn linux_process_start(pid: u32) -> Option<u64> {
     let fields: Vec<&str> = after.split_whitespace().collect();
     let starttime: u64 = fields.get(19)?.parse().ok()?;
     let btime = linux_btime()?;
-    // SAFETY: sysconf with _SC_CLK_TCK only reads a system constant.
-    let ticks = unsafe { libc::sysconf(libc::_SC_CLK_TCK) }.max(1) as u64;
-    Some(btime + starttime / ticks)
+    // /proc reports starttime in USER_HZ ticks, 100 on every Linux ABI.
+    Some(btime + starttime / 100)
 }
 
 fn macos_process_start(pid: u32) -> Option<u64> {
@@ -175,46 +165,6 @@ fn read_lease_at(path: &Path) -> Option<OwnerLease> {
     let raw = std::fs::read_to_string(path).ok()?;
     let value = serde_json::from_str::<serde_json::Value>(&raw).ok()?;
     serde_json::from_value(value.get("lease")?.clone()).ok()
-}
-
-/// Live (non-stale) leases across workspaces — the ws-blind deference
-/// probe (flywheel `resolve_host` has no workspace yet at decide time).
-///
-/// Current writers put the lease in `<ws>.state.json`; `owner-<ws>.json`
-/// remains a read fallback for the migration window. Reading only the unified
-/// shape made a live legacy lease invisible to the hourly audit prune, which
-/// then removed the audit log of a live, unhosted workspace.
-pub(crate) fn live_leases(state_dir: &Path, now_unix: u64) -> Vec<(String, OwnerLease)> {
-    let mut found = std::collections::BTreeMap::new();
-    let Ok(entries) = std::fs::read_dir(state_dir.join("doorbell")) else {
-        return Vec::new();
-    };
-    for entry in entries.filter_map(|e| e.ok()) {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        let (ws, lease) = if let Some(ws) = name.strip_suffix(".state.json") {
-            (ws, read_lease(state_dir, ws))
-        } else if let Some(ws) = name
-            .strip_prefix("owner-")
-            .and_then(|n| n.strip_suffix(".json"))
-        {
-            (ws, read_owner_lease_at(&entry.path()))
-        } else {
-            continue;
-        };
-        if ws.is_empty() {
-            continue;
-        }
-        if let Some(lease) = lease
-            && !lease_stale(&lease, now_unix)
-        {
-            found.entry(ws.to_string()).or_insert(lease);
-        }
-    }
-    found.into_iter().collect()
-}
-
-fn read_owner_lease_at(path: &Path) -> Option<OwnerLease> {
-    serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()
 }
 
 /// Injected observations for the pure staleness predicate: no clock, no
@@ -360,7 +310,6 @@ pub fn release_lease(state_dir: &Path, workspace: &str, lease: &OwnerLease) {
         }
         _ => {}
     }
-    let _ = std::fs::remove_file(owner_file(state_dir, workspace));
 }
 
 fn write_lease(state_dir: &Path, workspace: &str, lease: &OwnerLease) -> Result<(), LeaseDenied> {
@@ -406,7 +355,7 @@ fn write_state_object(
     Ok(())
 }
 
-/// Exclusive advisory lock shared with flywheel's dispatcher-state writer.
+/// Exclusive advisory lock on the lease file.
 /// Bounded so a wedged writer cannot park every heartbeat forever.
 fn lock_state(path: &Path) -> Result<std::fs::File, LeaseDenied> {
     const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
@@ -446,7 +395,7 @@ mod tests {
     fn lease_merges_into_unified_state_and_preserves_other_fields() {
         let d = dir("unified");
         let now = unix_now();
-        std::fs::create_dir_all(d.join("doorbell")).unwrap();
+        std::fs::create_dir_all(d.join("leases")).unwrap();
         std::fs::write(
             state_file(&d, "w"),
             r#"{"pid":42,"project":"proj","generation":{"started_unix":1}}"#,
@@ -472,22 +421,6 @@ mod tests {
         d
     }
 
-    /// `owner-*.json` is the migration-window record. A live one must still
-    /// widen the prune's protected set even when no unified state file exists.
-    #[test]
-    fn live_leases_reads_the_legacy_owner_file() {
-        let d = dir("legacy-live");
-        let now = unix_now();
-        let lease = crate::lease::acquire_lease(&d, "w", now).expect("lease");
-        let owner = crate::lease::owner_file(&d, "w");
-        std::fs::write(&owner, serde_json::to_vec(&lease).expect("json")).expect("owner");
-        let _ = std::fs::remove_file(crate::lease::state_file(&d, "w"));
-        let live = live_leases(&d, now);
-        assert_eq!(live.len(), 1, "legacy owner must still be live: {live:?}");
-        assert_eq!(live[0].0, "w");
-        let _ = std::fs::remove_dir_all(&d);
-    }
-
     #[test]
     fn acquire_heartbeat_takeover_cycle() {
         let d = dir("cycle");
@@ -509,7 +442,6 @@ mod tests {
         assert_eq!(next.pid, std::process::id());
         release_lease(&d, "w", &next);
         assert!(read_lease(&d, "w").is_none());
-        assert_eq!(live_leases(&d, now + 10).len(), 1);
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -591,12 +523,12 @@ mod tests {
     fn lease_stale_boundary_uses_the_injected_now() {
         const NOW: u64 = 1_700_000_000;
         let boot = boot_id();
-        let inputs = crate::lease::LeaseInputs {
+        let inputs = crate::owner_lease::LeaseInputs {
             current_boot: &boot,
             pid_alive: true,
             pid_start: None,
         };
-        let lease = crate::lease::OwnerLease {
+        let lease = crate::owner_lease::OwnerLease {
             pid: std::process::id(),
             boot_id: boot.clone(),
             host: host_name(),
@@ -604,8 +536,12 @@ mod tests {
             heartbeat_unix: NOW - LEASE_STALE_SECS,
             process_start_unix: 12345,
         };
-        assert!(!crate::lease::lease_stale_pure(&lease, NOW, &inputs));
-        assert!(crate::lease::lease_stale_pure(&lease, NOW + 1, &inputs));
+        assert!(!crate::owner_lease::lease_stale_pure(&lease, NOW, &inputs));
+        assert!(crate::owner_lease::lease_stale_pure(
+            &lease,
+            NOW + 1,
+            &inputs
+        ));
     }
 
     /// bd-lease-stale-hotpath-awm4z: the cheap path decides stale without

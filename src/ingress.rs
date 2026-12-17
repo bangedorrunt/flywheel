@@ -93,7 +93,7 @@ fn default_stall_severity() -> String {
     "stalled".to_string()
 }
 
-/// Human-readable summary for a fact — the `[doorbell] <fact-summary>` line
+/// Human-readable summary for a fact — the `[fact] <fact-summary>` line
 /// the captain pane receives (bd-cy0s captain surface). Pure, unit-tested.
 pub fn fact_summary(event: &IngressEvent) -> Option<String> {
     match event {
@@ -147,9 +147,9 @@ pub fn fact_summary(event: &IngressEvent) -> Option<String> {
     }
 }
 
-/// Doorbell line for a fact — reuse existing wake path.
-pub fn fact_doorbell_line(event: &IngressEvent) -> Option<String> {
-    fact_summary(event).map(|s| format!("[doorbell] {s}"))
+/// The captain mail line for a fact.
+pub fn fact_line(event: &IngressEvent) -> Option<String> {
+    fact_summary(event).map(|s| format!("[fact] {s}"))
 }
 
 pub fn is_fact(event: &IngressEvent) -> bool {
@@ -436,10 +436,7 @@ mod tests {
             event: LedgerEvent::Closed,
         };
         assert_eq!(fact_summary(&ledger).unwrap(), "ledger bd-9 closed");
-        assert_eq!(
-            fact_doorbell_line(&ledger).unwrap(),
-            "[doorbell] ledger bd-9 closed"
-        );
+        assert_eq!(fact_line(&ledger).unwrap(), "[fact] ledger bd-9 closed");
         let stalled = IngressEvent::PaneStalled {
             pane_id: "w1:p1".into(),
             terminal_name: "oc".into(),
@@ -455,9 +452,9 @@ mod tests {
                 .contains("pane stalled w1:p1")
         );
         assert!(
-            fact_doorbell_line(&stalled)
+            fact_line(&stalled)
                 .unwrap()
-                .starts_with("[doorbell] pane stalled")
+                .starts_with("[fact] pane stalled")
         );
         let lapsed = IngressEvent::LeaseLapsed {
             path: "src/main.rs".into(),
@@ -465,8 +462,8 @@ mod tests {
         };
         assert_eq!(fact_summary(&lapsed).unwrap(), "lease lapsed src/main.rs");
         assert_eq!(
-            fact_doorbell_line(&lapsed).unwrap(),
-            "[doorbell] lease lapsed src/main.rs"
+            fact_line(&lapsed).unwrap(),
+            "[fact] lease lapsed src/main.rs"
         );
         let git = IngressEvent::GitFact {
             repo: "flywheel".into(),
@@ -475,17 +472,13 @@ mod tests {
             bead_id: None,
         };
         assert!(fact_summary(&git).unwrap().contains("git flywheel abc123d"));
-        assert!(
-            fact_doorbell_line(&git)
-                .unwrap()
-                .starts_with("[doorbell] git")
-        );
+        assert!(fact_line(&git).unwrap().starts_with("[fact] git"));
         let hc = IngressEvent::Hc(TerminalEvent::PaneExited {
             pane_id: "w1:p1".into(),
             terminal_name: "oc".into(),
         });
         assert!(fact_summary(&hc).is_none());
-        assert!(fact_doorbell_line(&hc).is_none());
+        assert!(fact_line(&hc).is_none());
     }
 
     #[test]

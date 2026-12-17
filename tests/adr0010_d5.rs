@@ -6,7 +6,6 @@
 //! mod adr0010_d5_tests (same filter); this file pins the source contract.
 
 const WORKSPACE: &str = include_str!("../src/workspace.rs");
-const MAIN: &str = include_str!("../src/main.rs");
 const DURABLE: &str = include_str!("../src/durable.rs");
 
 /// D5 structural gate: D0 closed — poll_mail_digests is not a Msg
@@ -33,24 +32,6 @@ fn adr0010_d5_wake_classes_present() {
             "D5 (bd-65he): workspace.rs must define WakeClass::{class}"
         );
     }
-}
-
-/// D5 digest path: queue in tick, Digest cmd, afk render with outcomes
-/// first, bead ids kept, exact commands last.
-#[test]
-fn adr0010_d5_digest_path_present() {
-    assert!(
-        WORKSPACE.contains(".digests") && WORKSPACE.contains("Cmd::Digest"),
-        "D5 (bd-65he): tick must queue captain-relevant wakes for digest"
-    );
-    assert!(
-        WORKSPACE.contains("Digest"),
-        "D5 (bd-65he): workspace.rs must define the Digest cmd + render"
-    );
-    assert!(
-        MAIN.contains("Afk"),
-        "D5 (bd-65he): flywheel doorbell afk CLI must exist"
-    );
 }
 
 /// D5 batching knobs: FLYWHEEL_DIGEST_SECS=300 default + threshold N.

@@ -63,17 +63,6 @@ pub struct LaneRow {
     pub age_secs: u64,
 }
 
-/// One open captain decision (D6 open_human fold).
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct DecisionRow {
-    pub key: String,
-    pub kind: String,
-    pub opened_at: u64,
-    pub waits_on: String,
-    pub age_secs: u64,
-    pub hold_kind: String,
-}
-
 /// Mail plane counts (receipts sqlite; degraded when unreadable).
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct MailCounts {
@@ -81,15 +70,6 @@ pub struct MailCounts {
     pub acked: u64,
     pub resulted: u64,
     pub degraded: bool,
-}
-
-/// Journal tail state (D2 watermark fold).
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct JournalState {
-    pub last_seq: u64,
-    pub last_presented: u64,
-    pub last_acked: u64,
-    pub unacked_wakes: u64,
 }
 
 /// Wave11 SnapshotV1: one world read. `project`, `workspace_id`,
@@ -105,17 +85,11 @@ pub struct Snapshot {
     pub freshness_epoch: u64,
     pub pins: Vec<PinRow>,
     pub lanes: Vec<LaneRow>,
-    pub decisions: Vec<DecisionRow>,
     pub mail: MailCounts,
-    pub journal: JournalState,
-    pub drain_pending: usize,
-    pub afk: usize,
     pub degraded: Vec<String>,
     /// ADR-0011 D5/D6: live fleet join surface
     #[serde(default)]
     pub joinable: bool,
-    #[serde(default)]
-    pub dispatcher: String,
     #[serde(default)]
     pub held_paths: Vec<String>,
     #[serde(default)]
@@ -172,17 +146,11 @@ pub struct Diagnostic {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct FleetHealthSignals {
     pub rex_missing_method: Option<String>,
-    pub doorbell_running_binary_mtime: Option<u64>,
-    pub doorbell_disk_binary_mtime: Option<u64>,
-    pub host_log_max_bytes: u64,
-    pub host_log_path: Option<String>,
-    pub host_log_cap_bytes: u64,
     pub chie_ok: bool,
     pub chie_latency_ms: Option<u64>,
     pub chie_error: Option<String>,
 }
 
-const SNAPSHOT_HOST_LOG_CAP_BYTES: u64 = 8 * 1024 * 1024;
 const CHIE_SLOW_THRESHOLD_MS: u64 = 250;
 
 /// Pure fleet diagnostic rules over [`FleetHealthSignals`].
@@ -195,32 +163,6 @@ pub fn diagnose_fleet(signals: &FleetHealthSignals) -> Vec<Diagnostic> {
             summary: format!("Rex server is missing required method `{method}`"),
             evidence: format!("missing_api_method={method}"),
             remedy_cmd: "rex version && flywheel stack status --check".to_string(),
-        });
-    }
-    if let (Some(running), Some(disk)) = (
-        signals.doorbell_running_binary_mtime,
-        signals.doorbell_disk_binary_mtime,
-    ) && disk > running
-    {
-        out.push(Diagnostic {
-            id: "STALE_DOORBELL_GENERATION".to_string(),
-            severity: DiagnosticSeverity::P1,
-            summary: "Running doorbell watcher predates the installed binary".to_string(),
-            evidence: format!("running_mtime={running} disk_mtime={disk}"),
-            remedy_cmd: "flywheel stack status --check".to_string(),
-        });
-    }
-    if signals.host_log_cap_bytes > 0 && signals.host_log_max_bytes > signals.host_log_cap_bytes {
-        let path = signals.host_log_path.as_deref().unwrap_or("<unknown>");
-        out.push(Diagnostic {
-            id: "HOST_LOG_OVER_CAP".to_string(),
-            severity: DiagnosticSeverity::P2,
-            summary: "Doorbell host log exceeds the 8 MiB cap".to_string(),
-            evidence: format!(
-                "bytes={} cap={} path={path}",
-                signals.host_log_max_bytes, signals.host_log_cap_bytes
-            ),
-            remedy_cmd: "flywheel doorbell restart".to_string(),
         });
     }
     if !signals.chie_ok
@@ -242,40 +184,6 @@ pub fn diagnose_fleet(signals: &FleetHealthSignals) -> Vec<Diagnostic> {
         });
     }
     out
-}
-
-/// Journal value → tick Msg. Shared by the afk fold; same replay rule as
-/// `doorbell why`.
-pub fn replay_msg(v: &serde_json::Value) -> Option<crate::workspace::Msg> {
-    serde_json::from_value(v.clone()).ok()
-}
-
-/// Fold the doorbell journal for one workspace label into a live model.
-/// Unparseable rows skip (same rule as `why`); pins restore for
-/// deterministic classification.
-pub fn fold_model_for(
-    entries: &[(String, serde_json::Value)],
-    ws_label: &str,
-) -> crate::workspace::WorkspaceModel {
-    let mut model = crate::workspace::WorkspaceModel::from_environment();
-    model.project = crate::workspace::project_from_workspace_label(ws_label);
-    for (ws, entry) in entries {
-        if ws != ws_label {
-            continue;
-        }
-        let msg_val = entry.get("msg").cloned().unwrap_or(serde_json::Value::Null);
-        let Some(msg) = replay_msg(&msg_val) else {
-            continue;
-        };
-        if let Some(pins) = entry.get("pins").and_then(|p| p.as_array()) {
-            for pin in pins.iter().filter_map(|v| v.as_str()) {
-                model.index.insert_pin(pin.to_string(), None);
-            }
-        }
-        let (next, _) = crate::workspace::tick(&model, &msg);
-        model = next;
-    }
-    model
 }
 
 /// Bead lanes from `.beads/issues.jsonl` under the project dir.
@@ -504,49 +412,6 @@ pub fn assemble_with_label(
         degraded.push("lanes".to_string());
     }
 
-    let journal_entries = crate::doorbell::journal_read_workspaces(
-        &crate::config::state_dir(),
-        &std::collections::BTreeSet::from([ws_label.to_string()]),
-    );
-    let model = fold_model_for(&journal_entries, ws_label);
-    let decisions: Vec<DecisionRow> = crate::workspace::open_decisions(&model)
-        .into_iter()
-        .map(|d| DecisionRow {
-            age_secs: now.saturating_sub(d.created_at),
-            key: d.corr,
-            kind: "corr".to_string(),
-            opened_at: d.created_at,
-            waits_on: d.body,
-            hold_kind: "open".to_string(),
-        })
-        .collect();
-    let last_presented = model
-        .wake
-        .shown
-        .values()
-        .flatten()
-        .map(|e| e.seq)
-        .max()
-        .unwrap_or(0);
-    let last_acked = model.wake_acked.values().copied().max().unwrap_or(0);
-    let unacked_wakes = model
-        .wake
-        .shown
-        .iter()
-        .map(|(pin, es)| {
-            let wm = model.wake_acked.get(pin).copied().unwrap_or(0);
-            es.iter().filter(|e| e.seq > wm).count() as u64
-        })
-        .sum();
-    let journal = JournalState {
-        last_seq: model.seq,
-        last_presented,
-        last_acked,
-        unacked_wakes,
-    };
-    let drain_pending = model.wake.waits.len();
-    let afk = model.wake.digests.len();
-
     let (mail, mail_degraded) = read_mail_counts(project);
     if mail_degraded {
         degraded.push("mail".to_string());
@@ -565,16 +430,8 @@ pub fn assemble_with_label(
         bind_pins_to_board(&mut pins, board, &|name| identities.get(name).cloned());
     }
 
-    let state_dir = crate::config::state_dir();
-    let token = crate::doorbell::dispatcher_token(&state_dir, ws_label);
-    let dispatcher = if token == "absent" {
-        crate::doorbell::dispatcher_token_for_project(&state_dir, project)
-    } else {
-        token
-    }
-    .to_string();
     let coalitions = list_active_coalitions(project, now);
-    let joinable = fleet_joinable(&dispatcher, &pins);
+    let joinable = fleet_joinable(&pins);
 
     let loop_state = match crate::state::load_active_loop(project) {
         Ok(Some(al)) => crate::durable::LoopSnapshot::from_active_loop(&al),
@@ -593,7 +450,7 @@ pub fn assemble_with_label(
         degraded.push("progress".to_string());
     }
     let runs = snapshot_runs();
-    let signals = collect_fleet_health_signals(cfg, &state_dir, ws_label);
+    let signals = collect_fleet_health_signals(cfg);
     let diagnostics = diagnose_fleet(&signals);
 
     Snapshot {
@@ -603,14 +460,9 @@ pub fn assemble_with_label(
         freshness_epoch: now,
         pins,
         lanes,
-        decisions,
         mail,
-        journal,
-        drain_pending,
-        afk,
         degraded,
         joinable,
-        dispatcher,
         held_paths,
         coalitions,
         launch_pending,
@@ -627,39 +479,11 @@ pub fn assemble_with_label(
     }
 }
 
-fn collect_fleet_health_signals(
-    cfg: &crate::config::Config,
-    state_dir: &std::path::Path,
-    ws_label: &str,
-) -> FleetHealthSignals {
+fn collect_fleet_health_signals(cfg: &crate::config::Config) -> FleetHealthSignals {
     let mut signals = FleetHealthSignals {
-        host_log_cap_bytes: SNAPSHOT_HOST_LOG_CAP_BYTES,
         chie_ok: true,
         ..FleetHealthSignals::default()
     };
-
-    let doorbell_dir = state_dir.join("doorbell");
-    for suffix in [".out.log", ".err.log", ".log"] {
-        let candidate = doorbell_dir.join(format!("{ws_label}{suffix}"));
-        if let Ok(meta) = std::fs::metadata(&candidate) {
-            let len = meta.len();
-            if len > signals.host_log_max_bytes {
-                signals.host_log_max_bytes = len;
-                signals.host_log_path = Some(candidate.display().to_string());
-            }
-        }
-    }
-
-    if let Some(watcher_gen) = crate::doorbell::dispatcher_generation(state_dir, ws_label) {
-        signals.doorbell_running_binary_mtime = Some(watcher_gen.binary_mtime_unix);
-        if let Ok(exe) = std::env::current_exe()
-            && let Ok(meta) = std::fs::metadata(exe)
-            && let Ok(modified) = meta.modified()
-            && let Ok(secs) = modified.duration_since(std::time::UNIX_EPOCH)
-        {
-            signals.doorbell_disk_binary_mtime = Some(secs.as_secs());
-        }
-    }
 
     let skip_probes = std::env::var("FLYWHEEL_SNAPSHOT_SKIP_PROBES")
         .ok()
@@ -891,8 +715,8 @@ pub fn looks_like_pane_id(pin: &str) -> bool {
     crate::snapshot_reporting::looks_like_pane_id(pin)
 }
 
-pub fn fleet_joinable(dispatcher: &str, pins: &[PinRow]) -> bool {
-    crate::snapshot_reporting::fleet_joinable(dispatcher, pins)
+pub fn fleet_joinable(pins: &[PinRow]) -> bool {
+    crate::snapshot_reporting::fleet_joinable(pins)
 }
 
 #[allow(dead_code)]
@@ -938,79 +762,30 @@ pub fn bearings_line(snap: &Snapshot) -> String {
     crate::snapshot_reporting::bearings_line(snap)
 }
 
-/// Helm drain: always the three sections, empty-state sentences allowed.
-pub fn render_helm(snap: &Snapshot, now: u64) -> String {
-    let mut out = String::from("OPEN DECISIONS");
-    if snap.decisions.is_empty() {
-        out.push_str(": none — no open captain calls");
-    } else {
-        for d in &snap.decisions {
-            out.push_str(&format!(
-                "\n- [{}] {} (opened {}s ago, waits on: {})",
-                d.key,
-                d.hold_kind,
-                now.saturating_sub(d.opened_at),
-                d.waits_on
-            ));
-        }
+/// Helm drain: always both sections, empty-state sentences allowed.
+pub fn render_helm(snap: &Snapshot) -> String {
+    let mut unread = Vec::new();
+    if snap.mail.owed > 0 {
+        unread.push(format!("{} mail owed", snap.mail.owed));
     }
-    out.push_str("\nUNREAD STATUS");
-    let unread_bits: Vec<String> = {
-        let mut v = Vec::new();
-        if snap.mail.owed > 0 {
-            v.push(format!("{} mail owed", snap.mail.owed));
-        }
-        if snap.journal.unacked_wakes > 0 {
-            v.push(format!("{} unacked wakes", snap.journal.unacked_wakes));
-        }
-        if snap.afk > 0 {
-            v.push(format!("{} afk queued", snap.afk));
-        }
-        if snap.loop_state.mail_degraded {
-            v.push("mail-degraded dispatch hold".to_string());
-        }
-        v
-    };
-    if unread_bits.is_empty() {
-        out.push_str(": all read — no mail owed, no unacked wakes, digest empty");
-    } else {
-        out.push_str(&format!(": {}", unread_bits.join(", ")));
+    if snap.loop_state.mail_degraded {
+        unread.push("mail-degraded dispatch hold".to_string());
     }
-    out.push_str("\nRECORD DIVERGENCE");
-    let open_corrs: Vec<(String, String)> = snap
-        .decisions
-        .iter()
-        .map(|d| (d.key.clone(), d.waits_on.clone()))
-        .collect();
-    let closed_beads: Vec<String> = snap
-        .lanes
-        .iter()
-        .filter(|l| l.status == "closed")
-        .map(|l| l.bead.clone())
-        .collect();
-    let spec = crate::workspace::DivergenceSpec {
-        open_corrs: &open_corrs,
-        closed_beads: &closed_beads,
-        answered_corrs: &[],
-        held_beads: &[],
-        done_without_close: &[],
-    };
-    let rows = crate::workspace::record_divergence(&spec);
-    if rows.is_empty() {
-        out.push_str(": none");
+    let mut out = String::from("UNREAD STATUS");
+    if unread.is_empty() {
+        out.push_str(": all read — no mail owed");
     } else {
-        out.push_str(&format!("\n{}", crate::workspace::render_divergence(&rows)));
+        out.push_str(&format!(": {}", unread.join(", ")));
     }
     out.push_str("\nFLEET");
     if snap.joinable {
         out.push_str(&format!(
-            ": JOINING — not spawning  dispatcher={} pins={} coalitions={}",
-            snap.dispatcher,
+            ": JOINING — not spawning  pins={} coalitions={}",
             snap.pins.len(),
             snap.coalitions.len()
         ));
     } else {
-        out.push_str(&format!(": none live (dispatcher={})", snap.dispatcher));
+        out.push_str(": none live");
     }
     out.push('\n');
     out
@@ -1182,14 +957,9 @@ pub fn schema_keys() -> Vec<&'static str> {
         "freshness_epoch",
         "pins",
         "lanes",
-        "decisions",
         "mail",
-        "journal",
-        "drain_pending",
-        "afk",
         "degraded",
         "joinable",
-        "dispatcher",
         "held_paths",
         "coalitions",
         "launch_pending",
@@ -1378,31 +1148,14 @@ mod adr0010_d10_tests {
                 priority: 1,
                 age_secs: 7,
             }],
-            decisions: vec![DecisionRow {
-                key: "c-1".into(),
-                kind: "corr".into(),
-                opened_at: 900,
-                waits_on: "approve bd-1".into(),
-                age_secs: 100,
-                hold_kind: "open".into(),
-            }],
             mail: MailCounts {
                 owed: 0,
                 acked: 2,
                 resulted: 1,
                 degraded: false,
             },
-            journal: JournalState {
-                last_seq: 9,
-                last_presented: 8,
-                last_acked: 8,
-                unacked_wakes: 0,
-            },
-            drain_pending: 0,
-            afk: 0,
             degraded: vec![],
             joinable: false,
-            dispatcher: "absent".into(),
             held_paths: vec![],
             coalitions: vec![],
             launch_pending: 0,
@@ -1456,8 +1209,7 @@ mod adr0010_d10_tests {
             identity_pin: None,
             observed_pin: None,
         }];
-        assert!(!fleet_joinable("absent", &pins));
-        assert!(fleet_joinable("up", &pins));
+        assert!(!fleet_joinable(&pins));
         let named = vec![PinRow {
             pin: "LucidFalcon".into(),
             verdict: "Idle(hc)".into(),
@@ -1475,33 +1227,14 @@ mod adr0010_d10_tests {
             identity_pin: None,
             observed_pin: None,
         }];
-        assert!(fleet_joinable("absent", &named));
+        assert!(fleet_joinable(&named));
     }
 
     #[test]
-    fn adr0010_d10_helm_empty_queue_prints_three_sections() {
-        let mut s = sample();
-        s.decisions.clear();
-        s.lanes.clear();
-        let text = render_helm(&s, 1000);
-        assert!(text.contains("OPEN DECISIONS: none"), "{text}");
+    fn adr0010_d10_helm_prints_both_sections() {
+        let text = render_helm(&sample());
         assert!(text.contains("UNREAD STATUS: all read"), "{text}");
-        assert!(text.contains("RECORD DIVERGENCE: none"), "{text}");
-    }
-
-    #[test]
-    fn adr0010_d10_helm_full_drain_shape() {
-        let text = render_helm(&sample(), 1000);
-        assert!(
-            text.contains("OPEN DECISIONS\n- [c-1] open (opened 100s ago"),
-            "{text}"
-        );
-        assert!(text.contains("UNREAD STATUS: all read"), "{text}");
-        assert!(
-            text.contains("br show bd-1") || text.contains("RECORD DIVERGENCE"),
-            "{text}"
-        );
-        assert!(text.contains("RECORD DIVERGENCE"), "{text}");
+        assert!(text.contains("FLEET: none live"), "{text}");
     }
 
     #[test]
@@ -1509,7 +1242,7 @@ mod adr0010_d10_tests {
         let mut s = sample();
         s.degraded.push("mail".to_string());
         let line = bearings_line(&s);
-        assert!(line.contains("1 pins, 1 open decisions"), "{line}");
+        assert!(line.contains("1 pins"), "{line}");
         assert!(line.contains("degraded: mail"), "{line}");
     }
 
@@ -1723,24 +1456,14 @@ mod adr0010_d10_tests {
                     age_secs: 2,
                 },
             ],
-            decisions: vec![],
             mail: MailCounts {
                 owed: 0,
                 acked: 0,
                 resulted: 0,
                 degraded: false,
             },
-            journal: JournalState {
-                last_seq: 0,
-                last_presented: 0,
-                last_acked: 0,
-                unacked_wakes: 0,
-            },
-            drain_pending: 0,
-            afk: 0,
             degraded: vec![],
             joinable: true,
-            dispatcher: "up".to_string(),
             held_paths: vec!["src/snapshot.rs".to_string()],
             coalitions: vec![],
             launch_pending: 0,
@@ -1778,10 +1501,6 @@ mod adr0010_d10_tests {
     #[test]
     fn diagnose_fleet_healthy_signals_return_empty() {
         let signals = FleetHealthSignals {
-            host_log_cap_bytes: SNAPSHOT_HOST_LOG_CAP_BYTES,
-            host_log_max_bytes: SNAPSHOT_HOST_LOG_CAP_BYTES,
-            doorbell_running_binary_mtime: Some(100),
-            doorbell_disk_binary_mtime: Some(100),
             chie_ok: true,
             chie_latency_ms: Some(CHIE_SLOW_THRESHOLD_MS),
             ..FleetHealthSignals::default()
@@ -1801,42 +1520,6 @@ mod adr0010_d10_tests {
         assert_eq!(diags[0].id, "REX_VERSION_SKEW");
         assert_eq!(diags[0].severity, DiagnosticSeverity::P0);
         assert!(diags[0].evidence.contains("session.destroy"));
-    }
-
-    #[test]
-    fn diagnose_fleet_stale_doorbell_generation_is_p1_and_equal_mtime_is_ok() {
-        let stale = FleetHealthSignals {
-            doorbell_running_binary_mtime: Some(100),
-            doorbell_disk_binary_mtime: Some(101),
-            chie_ok: true,
-            ..FleetHealthSignals::default()
-        };
-        let diags = diagnose_fleet(&stale);
-        assert_eq!(diags.len(), 1);
-        assert_eq!(diags[0].id, "STALE_DOORBELL_GENERATION");
-        assert_eq!(diags[0].severity, DiagnosticSeverity::P1);
-    }
-
-    #[test]
-    fn diagnose_fleet_host_log_over_cap_is_p2_and_at_cap_is_ok() {
-        let over = FleetHealthSignals {
-            host_log_cap_bytes: SNAPSHOT_HOST_LOG_CAP_BYTES,
-            host_log_max_bytes: SNAPSHOT_HOST_LOG_CAP_BYTES + 1,
-            host_log_path: Some("/tmp/fw.err.log".to_string()),
-            chie_ok: true,
-            ..FleetHealthSignals::default()
-        };
-        let diags = diagnose_fleet(&over);
-        assert_eq!(diags.len(), 1);
-        assert_eq!(diags[0].id, "HOST_LOG_OVER_CAP");
-        assert_eq!(diags[0].severity, DiagnosticSeverity::P2);
-        assert!(diags[0].evidence.contains("/tmp/fw.err.log"));
-
-        let at_cap = FleetHealthSignals {
-            host_log_max_bytes: SNAPSHOT_HOST_LOG_CAP_BYTES,
-            ..over
-        };
-        assert!(diagnose_fleet(&at_cap).is_empty());
     }
 
     #[test]

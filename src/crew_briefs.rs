@@ -158,6 +158,14 @@ impl BriefBook {
     }
 }
 
+/// The identity line a fresh crew pane reads first: its pin, the toron tools
+/// to use with it, and the one action to take now.
+pub fn identity_prime(name: &str, mail_identity: &str, project: &str) -> String {
+    format!(
+        "MODE crew. You are {name}; your mail pin is {mail_identity} (project {project}). Use the toron MCP tools with project {project} and your pin {mail_identity}, never the pane name; only if those tools are missing, run the same toron command with --project {project} --as {mail_identity}. First action now: call presence_publish (pin {mail_identity}, state idle), then reply ready and wait. Do not run flywheel briefing (you are crew, not captain). Guard blocks unattributed or unreserved commits."
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

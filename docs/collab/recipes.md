@@ -43,7 +43,7 @@ flywheel plan-review ~/workspace/flywheel "Add backend list --json stability doc
 ## 3. Peer-triggered handoffs (ADR-0001 §9.4)
 
 **Contract:** agent A finishes a slice and posts kind 9 `@pin` (or a job /
-request-release). The workspace doorbell injects `[doorbell]`; B pulls.
+request-release). toron serve wakes B with one `[wake]` line; B pulls.
 No `loop run` required for peer wake.
 
 ```bash

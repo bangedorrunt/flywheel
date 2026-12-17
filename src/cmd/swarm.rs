@@ -645,9 +645,6 @@ pub(crate) fn retire_with(
             .any(|p| e.mail_identity.as_deref() == Some(p.as_str()))
     });
     crate::state::save_spawn_registry(project, &entries)?;
-    if entries.is_empty() {
-        crate::doorbell::retire_project_dispatchers(&crate::config::state_dir(), project)?;
-    }
     crate::state::forget_resumable(project, pins)?;
     // The beads assignee export drops the
     // retired seats too, so no reader sees them as idle.

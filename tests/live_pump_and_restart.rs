@@ -221,36 +221,6 @@ fn daemon_pump_seat_receives_mail_without_double_ring() {
         inbox.status.success() && text(&inbox).contains(&marker)
     });
     assert!(got, "{harness} seat {pin} never received {marker}");
-
-    // No doorbell double ring: at most one Prompt row for the pin in the ack window.
-    if let Ok(state) = std::env::var("FLYWHEEL_LIVE_STATE_DIR") {
-        let ws = run(&bin, &["--robot-status"]);
-        if ws.status.success()
-            && let Ok(doc) = serde_json::from_slice::<serde_json::Value>(&ws.stdout)
-        {
-            let journals: Vec<PathBuf> = doc
-                .get("agents")
-                .and_then(serde_json::Value::as_array)
-                .map(|rows| {
-                    rows.iter()
-                        .filter_map(|a| a.get("workspace_id").and_then(serde_json::Value::as_str))
-                        .map(|w| {
-                            PathBuf::from(&state)
-                                .join("journals")
-                                .join(format!("{w}.jsonl"))
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
-            let rings: usize = journals
-                .iter()
-                .filter_map(|p| std::fs::read_to_string(p).ok())
-                .flat_map(|s| s.lines().map(str::to_string).collect::<Vec<_>>())
-                .filter(|l| l.contains(&pin) && l.contains("Prompt"))
-                .count();
-            assert!(rings <= 1, "doorbell rang {rings}x for {marker}, want <=1");
-        }
-    }
 }
 
 /// A fully-isolated sandbox toron home: temp HOME, XDG_* homes and data dir,

@@ -508,55 +508,6 @@ fn adr0027_s1_guard_no_double_bell_model_and_no_status_preinsert_and_watchdied_k
 }
 
 #[test]
-fn adr0027_s1_guard_once_calls_tick_not_second_reducer() {
-    let doorbell = flywheel_manifest_dir().join("src/doorbell.rs");
-    let main_rs = flywheel_manifest_dir().join("src/main.rs");
-    let d_content = read_file(&doorbell);
-    let m_content = read_file(&main_rs);
-    let once_section = if let Some(pos) = m_content.find("--once") {
-        m_content[pos.saturating_sub(2000)..std::cmp::min(pos + 4000, m_content.len())].to_string()
-    } else {
-        m_content.clone()
-    };
-    assert!(
-        !once_section.contains("apply_watch_line") || once_section.contains("workspace::tick"),
-        "RED (bd-6b1y #9): --once still uses apply_watch_line second reducer (doorbell.rs 1240/1267) — --once must call tick; helpers may call tick, never a second producer"
-    );
-    assert!(
-        !d_content.contains("apply_status_change") || d_content.contains("tick(&WorkspaceModel"),
-        "RED (bd-6b1y #9): doorbell.rs apply_status_change second reducer still present on live path"
-    );
-    assert!(
-        (m_content.contains("workspace::tick") || m_content.contains("doorbell_tick::tick"))
-            && (m_content.contains("--once") || m_content.contains("once")),
-        "RED (bd-6b1y #9): main.rs must wire --once through tick (not bypass)"
-    );
-}
-
-#[test]
-fn adr0027_s1_guard_every_live_event_constructs_msg() {
-    // Whole-crate source: the live dispatcher moved to cmd/*; the Msg
-    // constructors may live beside the fold (workspace.rs) or the host.
-    let content = support::crate_source();
-    for msg_variant in [
-        "AckSlaTick",
-        "WatchNdjson",
-        "PlaneStatus",
-        "WatchDied",
-        "InboxRows",
-    ] {
-        assert!(
-            content.contains(msg_variant),
-            "RED (bd-6b1y/bd-gs8b E1): main.rs live dispatcher never constructs DoorbellMsg::{msg_variant} / Msg::{msg_variant} — every live edge must be a Msg into tick"
-        );
-    }
-    assert!(
-        content.contains("workspace::tick(") || content.contains("doorbell_tick::tick("),
-        "RED (bd-6b1y E1): live dispatcher must call tick(Model, Msg) as the only state transition (workspace::tick since the ADR-0027 reducer fold)"
-    );
-}
-
-#[test]
 fn adr0027_s1_guard_heal_reclaim_fact_fetch_folded() {
     let durable = flywheel_manifest_dir().join("src/durable.rs");
     let main_rs = flywheel_manifest_dir().join("src/main.rs");
@@ -582,42 +533,6 @@ fn adr0027_s1_guard_heal_reclaim_fact_fetch_folded() {
     assert!(
         !main.contains("swallows") && !main.contains("Err(())") || !main.contains("10853"),
         "RED (bd-6b1y #10): adapter still swallows Err into () at main.rs 10853-10860 — must propagate fact into Msg"
-    );
-}
-
-#[test]
-fn adr0027_s1_why_corr_seq_replays_tick() {
-    let doorbell = flywheel_manifest_dir().join("src/doorbell.rs");
-    let d = read_file(&doorbell);
-    // cmd_doorbell_why moved to cmd/doorbell.rs; search the crate.
-    let m = support::crate_source();
-    assert!(
-        d.contains("doorbell-journal-{workspace}.jsonl") && d.contains("journals"),
-        "RED (bd-6b1y #11): doorbell.rs journal path must be state_dir/journals/doorbell-journal-{{workspace}}.jsonl (1303-1306), not doorbell/<ws_hash>.jsonl"
-    );
-    if let Some(pos) = m.find("fn cmd_doorbell_why") {
-        let why_fn = m[pos..std::cmp::min(m.len(), pos + 8000)].to_string();
-        assert!(
-            why_fn.contains("fold")
-                || why_fn.contains("replay")
-                || why_fn.contains("WorkspaceModel::default")
-                || why_fn.contains("tick("),
-            "RED (bd-6b1y #11): doorbell why must fold tick from Default over journal and assert same Cmd sequence — currently greps pin substring (7480-7556), not replay. why_fn missing fold/replay/tick call"
-        );
-        assert!(
-            why_fn.contains("--corr") || why_fn.contains("corr") && why_fn.contains("seq"),
-            "RED (bd-6b1y #11): why must gain --corr / --seq flags (replay by corr/seq, not pin grep) — why_fn missing corr/seq"
-        );
-        assert!(
-            !why_fn.contains("pin.contains") && !why_fn.contains("grep") || why_fn.contains("fold"),
-            "RED (bd-6b1y #11): why still greps pin substring — must fold tick"
-        );
-    } else {
-        panic!("RED (bd-6b1y #11): fn cmd_doorbell_why not found in main.rs");
-    }
-    assert!(
-        d.contains("journal") && (d.contains("Msg") || d.contains("msg")),
-        "RED (bd-6b1y #11): journal must be log of Msg; why is replay by seq/corr, not grep"
     );
 }
 

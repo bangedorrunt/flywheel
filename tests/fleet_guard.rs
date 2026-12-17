@@ -150,21 +150,6 @@ fn upgrade_refuses_a_crew_pin() {
     );
 }
 
-/// `doorbell supervise` starts (and thereby bounces) the dispatcher in a loop.
-#[test]
-fn doorbell_supervise_refuses_a_crew_pin() {
-    let sandbox = Sandbox::new();
-    refused(
-        &sandbox,
-        sandbox.command(
-            true,
-            Some("CrewPin"),
-            &["doorbell", "supervise", "guard-proj"],
-        ),
-        "doorbell supervise",
-    );
-}
-
 /// `stack install` replaces the installed flywheel/toron binaries.
 #[test]
 fn stack_install_refuses_a_crew_pin() {

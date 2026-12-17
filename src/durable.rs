@@ -562,33 +562,6 @@ pub fn seed_swarm_resume(
     );
 }
 
-/// GS-033 (NEW-L2 / B1): seed the one WorkspaceModel's swarm slice from
-/// ActiveLoop. Shared Model path — doorbell (the RAM owner) calls this
-/// at start; tests / why-replay may too. Loop-only callers keep
-/// [`seed_swarm_resume`] on a `LoopModel`.
-pub fn seed_workspace_from_active_loop(
-    ws: &mut crate::workspace::WorkspaceModel,
-    project: &str,
-) -> anyhow::Result<()> {
-    match crate::state::load_active_loop(project) {
-        Ok(Some(al)) => {
-            seed_swarm_resume(
-                &mut ws.swarm,
-                &al.heal_states,
-                &al.done_mailed,
-                &al.drain_pending,
-                &al.bead_slots,
-                &al.agent_slots,
-            );
-            Ok(())
-        }
-        Ok(None) => Ok(()),
-        Err(e) => Err(anyhow::anyhow!(
-            "seed_workspace_from_active_loop({project}): load_active_loop failed (refusing silent skip): {e:#}"
-        )),
-    }
-}
-
 /// Throwaway WorkspaceModel around a LoopModel so swarm-slice Msgs still
 /// enter through workspace::tick (the one entry). Not a live owner —
 /// doorbell holds the RAM WorkspaceModel. Process split may remain.
@@ -2573,7 +2546,7 @@ fn render_peer_contacts(doc: Option<&Value>, me: &str) -> String {
             (
                 format!(
                     "  {}",
-                    doorbell_core::agent_text::peer_contact_notice(holder, paths)
+                    crate::crew_core::agent_text::peer_contact_notice(holder, paths)
                 ),
                 paths.len(),
             )
@@ -5735,20 +5708,10 @@ async fn reclaim_bead(args: ReclaimBeadArgs) -> anyhow::Result<Value> {
         "reclaim: previous in_progress claim appears abandoned; evidence: pin={}, hc={}, reason={}, updated_at stale or pane_exited",
         args.pin, args.terminal_name, args.reason
     );
-    let project_dir = {
-        let p = std::path::Path::new(&args.project);
-        if p.is_dir() {
-            p.to_path_buf()
-        } else {
-            let ws =
-                std::path::PathBuf::from(format!("/Users/bangedorrunt/workspace/{}", args.project));
-            if ws.is_dir() {
-                ws
-            } else {
-                std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."))
-            }
-        }
-    };
+    let project_dir = crate::project_dir(
+        &crate::config::Config::load().unwrap_or_default(),
+        &args.project,
+    );
     let commented = {
         let project_dir = project_dir.clone();
         let bead_id = args.bead_id.clone();
@@ -6863,11 +6826,11 @@ async fn swarm_loop(
     let mut seen_ctx_limit: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut states: Vec<AgentState> = Vec::new();
     let mut since_snapshot: u64 = 0;
-    let mut wake: doorbell_core::wake_core::WakeModel = {
+    let mut wake: crate::crew_core::wake_core::WakeModel = {
         if let Ok(Some(al)) = crate::state::load_active_loop(&params.project) {
             al.wake.clone()
         } else {
-            doorbell_core::wake_core::WakeModel::default()
+            crate::crew_core::wake_core::WakeModel::default()
         }
     };
 
@@ -7322,22 +7285,14 @@ async fn swarm_loop(
             }
             let candidate_ids: Vec<String> = to_assign.iter().map(|b| b.id.clone()).collect();
             let total = candidate_ids.len();
-            let (next_table, effects) = doorbell_core::wake_core::tick(
-                &wake,
-                &doorbell_core::wake_core::WakeMsg::FloodCheck { ids: candidate_ids },
-            );
+            let (next_table, gate) =
+                crate::crew_core::wake_core::flood_decide(wake, &candidate_ids);
             wake = next_table;
-            let gate = effects.into_iter().find_map(|e| match e {
-                doorbell_core::wake_core::WakeEffect::FloodVerdict { gate } => Some(gate),
-                _ => None,
-            });
             let mut paused = false;
-            if let Some(gate) = gate.as_ref()
-                && let doorbell_core::wake_core::FloodGate::Pause { unseen } = gate
-            {
+            if let crate::crew_core::wake_core::FloodGate::Pause { unseen } = &gate {
                 eprintln!(
                     "flywheel: CRITICAL: {}",
-                    doorbell_core::wake_core::why_flood(gate, total, unseen.len())
+                    crate::crew_core::wake_core::why_flood(&gate, total, unseen.len())
                 );
                 paused = true;
             }
@@ -11487,7 +11442,7 @@ mod tests {
     /// Decided by the persisted Wake table now (was free fns + loop set).
     #[test]
     fn bead_flood_verdict_threshold() {
-        use doorbell_core::wake_core::{FloodGate, WakeModel, flood_decide};
+        use crate::crew_core::wake_core::{FloodGate, WakeModel, flood_decide};
         let ids = |n: usize| (0..n).map(|i| format!("bd-t{i}")).collect::<Vec<_>>();
         for n in [0, 3, 6] {
             let (_, d) = flood_decide(WakeModel::default(), &ids(n));
@@ -11506,7 +11461,7 @@ mod tests {
     /// ActiveLoop, so crash-resume inherits the absorption.
     #[test]
     fn flood_new_count_absorbs_paused_batch_and_catches_runaway() {
-        use doorbell_core::wake_core::{FloodGate, WakeModel, flood_decide};
+        use crate::crew_core::wake_core::{FloodGate, WakeModel, flood_decide};
         let rb = |id: &str| ReadyBead {
             id: id.into(),
             title: String::new(),

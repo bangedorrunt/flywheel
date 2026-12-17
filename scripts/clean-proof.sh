@@ -4,7 +4,7 @@
 # What it proves, always:
 #   build (warnings are errors) · `test --workspace --no-run` (every target,
 #   tests/ included) · full `-p flywheel --bin flywheel` suite · `workflow
-#   verify` with a hermetic XDG_CONFIG_HOME · doorbell crates · verify-clippy ·
+#   verify` with a hermetic XDG_CONFIG_HOME · verify-clippy ·
 #   verify-spock · verify-coverage (the ledger).
 #
 # Siblings come from proof.toml (path + rev), read from the PROVEN revision
@@ -551,8 +551,6 @@ suite_failed_tests >"$TMP/suite-failed-tests.txt" || true
 [ -n "$FAILED_STEP" ] || run_step workflow-verify \
   env "XDG_CONFIG_HOME=$TMP/config" "XDG_STATE_HOME=$TMP/state" \
   "${MBX[@]}" run --quiet --bin flywheel -- workflow verify --json || true
-[ -n "$FAILED_STEP" ] || run_step doorbell \
-  "${MBX[@]}" test -p doorbell-rt -p doorbell-core || true
 [ -n "$FAILED_STEP" ] || run_step verify-spock bash scripts/verify-spock.sh || true
 [ -n "$FAILED_STEP" ] || run_step verify-coverage bash scripts/verify-coverage.sh || true
 

@@ -177,21 +177,6 @@ pub fn next_peek(project: &str, pin: &str) -> Vec<OsString> {
     ])
 }
 
-pub fn mail_inbox(pin: &str, project: &str, since: &str) -> Vec<OsString> {
-    argv(&[
-        "mail",
-        "inbox",
-        "--as",
-        pin,
-        "--project",
-        project,
-        "--since",
-        since,
-        "--limit",
-        "50",
-    ])
-}
-
 pub fn receipt_list() -> Vec<OsString> {
     argv(&["receipt", "list", "--json"])
 }
@@ -235,21 +220,6 @@ pub fn channel_join(slug: &str, project: &str, pin: &str, if_missing: bool) -> V
         out.push("--if-missing".into());
     }
     out
-}
-
-pub fn contact_request(to: &str, from: &str, project: &str, reason: &str) -> Vec<OsString> {
-    argv(&[
-        "contact",
-        "request",
-        "--to",
-        to,
-        "--as",
-        from,
-        "--project",
-        project,
-        "--reason",
-        reason,
-    ])
 }
 
 pub fn contact_captain(project: &str, pin: &str) -> Vec<OsString> {

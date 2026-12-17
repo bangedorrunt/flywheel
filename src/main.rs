@@ -39,21 +39,19 @@ mod config;
 mod control;
 mod crew;
 mod crew_briefs;
+mod crew_core;
 mod crew_menu;
 mod crew_receipt;
 mod cron;
 mod daemon;
 mod decide;
 mod dispatch_bindings;
-mod doorbell;
-mod doorbell_host;
-mod doorbell_owner_host;
-mod doorbell_owner_obs;
-mod doorbell_owner_store;
-mod doorbell_supervise;
 mod durable;
+#[cfg(test)]
+mod effect_trace;
 mod envpin_hop;
 mod integration;
+mod owner_lease;
 mod turn_hooks;
 mod turn_state;
 #[cfg(test)]
@@ -138,7 +136,6 @@ mod state_log;
 mod steer_brief;
 mod steer_delta;
 mod store;
-mod stuck_vs_busy;
 mod supervisor_hints;
 mod supervisor_host;
 mod supervisor_program;
@@ -147,14 +144,14 @@ mod swarm_plan;
 mod test_env_contract;
 #[cfg(test)]
 mod test_source;
+#[cfg(test)]
+mod testkit;
 mod timer_watch;
 mod toron_argv;
 mod toron_http;
 mod toron_inbox;
-mod unanswered_triage;
 mod upstream_parity;
 mod verdict;
-mod wake_liveness;
 mod wake_measure;
 mod wake_orders;
 mod work;
@@ -163,7 +160,6 @@ mod workflow_catalog;
 mod workflow_lowering;
 mod workspace;
 mod workspace_policy;
-mod workspace_reporting;
 mod write_liveness;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -183,25 +179,18 @@ use serde_json::{Value, json};
 use cmd::DaemonCmd;
 use cmd::{
     AgentCmd, ArtifactsCmd, BackendCmd, CaptainCmd, CheckpointCmd, CoalitionCmd, ConfigCmd,
-    CrewCmd, CronCmd, DoorbellCmd, JudgmentCmd, LedgerCmd, LoopCmd, MailCmd, MemoryCmd, ModelCmd,
-    PeerCmd, PolicyCmd, PrinciplesCmd, ProfileCmd, RunsCmd, ShipCmd, SlotCmd, SquadCmd, StackCmd,
-    StageCmd, StandingOrdersCmd, SwarmCmd, WorkCmd, WorkflowCmd, WorktreeCmd, XprojCmd,
+    CrewCmd, CronCmd, JudgmentCmd, LedgerCmd, LoopCmd, MailCmd, MemoryCmd, ModelCmd, PeerCmd,
+    PolicyCmd, PrinciplesCmd, ProfileCmd, RunsCmd, ShipCmd, SlotCmd, SquadCmd, StackCmd, StageCmd,
+    StandingOrdersCmd, SwarmCmd, WorkCmd, WorkflowCmd, WorktreeCmd, XprojCmd,
     blocked_by::cmd_blocked_by,
     cmd_agent, cmd_analytics, cmd_audit, cmd_backend, cmd_captain, cmd_changes, cmd_checkpoint,
-    cmd_commit, cmd_config, cmd_crew, cmd_doorbell_digest, cmd_doorbell_gc, cmd_doorbell_inject,
-    cmd_doorbell_introduce, cmd_doorbell_re_inject, cmd_doorbell_roster, cmd_doorbell_start,
-    cmd_doorbell_status, cmd_doorbell_stop, cmd_doorbell_subscribe, cmd_history,
-    cmd_internal_doorbell, cmd_judgment, cmd_ledger, cmd_mail, cmd_memory, cmd_models, cmd_peer,
-    cmd_policy, cmd_prefer, cmd_principles, cmd_resume, cmd_retire, cmd_runs, cmd_ship, cmd_slot,
-    cmd_stack, cmd_stage, cmd_standing_orders, cmd_swarm, cmd_timeline, cmd_work, cmd_worktree,
-    cmd_xproj,
+    cmd_commit, cmd_config, cmd_crew, cmd_history, cmd_judgment, cmd_ledger, cmd_mail, cmd_memory,
+    cmd_models, cmd_peer, cmd_policy, cmd_prefer, cmd_principles, cmd_resume, cmd_retire, cmd_runs,
+    cmd_ship, cmd_slot, cmd_stack, cmd_stage, cmd_standing_orders, cmd_swarm, cmd_timeline,
+    cmd_work, cmd_worktree, cmd_xproj,
     coalition::cmd_coalition,
     cron::cmd_cron,
     debate::{cmd_debate, cmd_plan_review},
-    doorbell::doorbell_now_unix,
-    doorbell::{
-        cmd_doorbell_afk, cmd_doorbell_subscriptions, cmd_doorbell_unsubscribe, cmd_doorbell_why,
-    },
     internal::{
         SendOptions, VerifyDispatchOpts, cmd_gate_learnings, cmd_internal_ack_overdue,
         cmd_internal_check_reply, cmd_internal_close_check, cmd_internal_compose_inbox,
@@ -222,10 +211,7 @@ use cmd::{
     },
     profile::cmd_profile,
     send::{cmd_send, cmd_send_via_inbox, interrupt_guard_working, mint_task_id, status_label},
-    spawn::{
-        cmd_add, cmd_preflight, cmd_spawn, cmd_steer, doorbell_project_workspaces,
-        ensure_doorbell_supervisor, preflight_gate,
-    },
+    spawn::{cmd_add, cmd_preflight, cmd_spawn, cmd_steer, preflight_gate},
     squad::cmd_squad,
     status::{cmd_helm, cmd_progress, cmd_snapshot, cmd_status},
     workflow::cmd_workflow,
@@ -329,39 +315,6 @@ fn check_send_plane_tripwires(
             .map_err(|e| anyhow!(e))?;
     }
     Ok(())
-}
-
-/// bd-adr0027-proven-leftovers-55nx.9: budget-gate outcome as journal data.
-/// `raw` is tick's complete Prompt injects, `allowed` is take_allowed's
-/// survivors (an order-preserving subsequence); the difference is the drop
-/// set `why` must not replay as injected. Tick output stays complete —
-/// effect rides the `executed` JSON beside cmds, never inside tick.
-#[cfg(test)]
-fn budget_effect(raw: &[(String, String)], allowed: &[(String, String)]) -> serde_json::Value {
-    let mut remaining: Vec<(String, String)> = allowed.to_vec();
-    let mut injected: Vec<String> = Vec::new();
-    let mut dropped: Vec<String> = Vec::new();
-    for (pin, line) in raw {
-        if let Some(pos) = remaining.iter().position(|(p, l)| p == pin && l == line) {
-            remaining.remove(pos);
-            if !injected.contains(pin) {
-                injected.push(pin.clone());
-            }
-        } else if !dropped.contains(pin) {
-            dropped.push(pin.clone());
-        }
-    }
-    serde_json::json!({ "injected": injected, "dropped": dropped })
-}
-
-/// Registry pane ids not yet covered by a live forwarder (pure — tested).
-#[cfg(test)]
-fn doorbell_uncovered_panes(covered: &HashSet<String>, pane_ids: &[String]) -> Vec<String> {
-    pane_ids
-        .iter()
-        .filter(|p| !p.is_empty() && !covered.contains(*p))
-        .cloned()
-        .collect()
 }
 
 #[cfg(test)]
@@ -1049,46 +1002,6 @@ enum Commands {
     },
     /// Print the fleet snapshot contract (flywheel-snapshot.v1) as robot JSON
     Snapshot { project: String },
-    /// bd-3uqz: LABEL the pins in the doorbell's `.unanswered` files as
-    /// mail-only-by-design, dead, or unknown. READ-ONLY by construction: it
-    /// prints JSON and never writes, because those files are what gate P2b reads
-    /// to decide whether a crew is INVISIBLE (bd-y90n). A `dead` label is a
-    /// REVIEW QUEUE ENTRY, not a deletion, and this command has no delete path.
-    ///
-    /// Prints `null` per pin rather than guessing when Jev is unavailable or
-    /// declines, so "we did not ask" never reads as "we checked and it is fine".
-    UnansweredTriage {
-        /// Flywheel state dir, whose `doorbell/` subdirectory holds the
-        /// `.unanswered` files (default: the same XDG ladder flywheel uses).
-        #[arg(long)]
-        flywheel_state_dir: Option<std::path::PathBuf>,
-        /// Report what WOULD be asked and exit, spending no request.
-        #[arg(long)]
-        dry_run: bool,
-    },
-    /// bd-3uqz: is a doorbell brain WEDGED, or genuinely WORKING? The second Jev
-    /// fit, and the one that was built but UNREACHABLE — clippy caught the whole
-    /// module as dead code, which is the correct verdict for a judgment nothing
-    /// can ask.
-    ///
-    /// ANNOTATE-ONLY, and structurally so: the module exposes a LABEL and has no
-    /// function that takes a pid, port, or name and acts on it. This command
-    /// prints the deterministic counters AND the judgment side by side, and cannot
-    /// restart or stop anything, so there is nothing here to gate.
-    ///
-    /// Prints `unknown` with the numbers named when Jev is unavailable or declines,
-    /// so "we did not ask" never reads as "we checked and it is fine", and the
-    /// deterministic reading always stands beside it.
-    StuckVsBusy {
-        /// Doorbell health port. There is no default target: the standalone
-        /// :18980 doorbell is retired, and toron :18080 serves mail, not
-        /// doorbell health. Point at the host serving doorbell /health.
-        #[arg(long, required = true)]
-        port: u16,
-        /// Report what WOULD be asked and exit, spending no request.
-        #[arg(long)]
-        dry_run: bool,
-    },
     /// Session-start drain over the snapshot: OPEN DECISIONS, UNREAD
     /// STATUS, RECORD DIVERGENCE — always printed, even when empty
     Helm { project: String },
@@ -1134,7 +1047,7 @@ enum Commands {
         #[arg(long)]
         model: Option<String>,
     },
-    /// ADR-0011 D5/D6: arrive on a project — helm, join-loud, doorbell, FCFS captain.
+    /// ADR-0011 D5/D6: arrive on a project — helm, join-loud, FCFS captain.
     Arrive {
         project: String,
         #[arg(long = "as")]
@@ -1417,13 +1330,6 @@ enum Commands {
         until: Option<String>,
         #[arg(long)]
         timeout_ms: Option<u64>,
-    },
-    /// bd-durable-doorbell-lngf: supervised pane-wake layer surface.
-    /// Dispatchers are lazily healed — any of these (plus `recover`/`status`)
-    /// restarts a dead one for workspaces that ever ran one.
-    Doorbell {
-        #[command(subcommand)]
-        cmd: DoorbellCmd,
     },
     /// Monitor a swarm: poll every N seconds, feed queued instructions to
     /// idle/finished agents, report blockers. Exits 0 when the queue is drained
@@ -1896,7 +1802,7 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
-    /// One operator door for the installed flywheel, doorbell, and toron
+    /// One operator door for the installed flywheel and toron
     /// stack, with `--json`/`--check`; `install` delegates to the audited
     /// stack script.
     Stack {
@@ -1983,24 +1889,6 @@ enum Commands {
     /// internal: poll swarm state as JSON (durable workflow leaf)
     #[command(name = "__poll", hide = true)]
     __Poll { project: String, to: String },
-    /// internal: detached workspace doorbell (ADR-0005). Spawned by
-    /// `cmd_spawn`; stay alive until `flywheel kill` SIGTERMs us.
-    #[command(name = "__doorbell", hide = true)]
-    __Doorbell {
-        #[arg(long)]
-        project: String,
-        #[arg(long)]
-        workspace: String,
-        /// hc-mock (SC-D1): stdin watch NDJSON → JSON injects, then exit.
-        #[arg(long, hide = true)]
-        once: bool,
-        /// Print `dispatcher: up|down …` and exit (awareness-digest).
-        #[arg(long, hide = true)]
-        report: bool,
-        /// `pin=status` pairs for `--once` (e.g. `BlueRidge=idle`).
-        #[arg(long, hide = true)]
-        status: Vec<String>,
-    },
     /// internal: block up to timeout collecting hc push events (durable leaf)
     ///
     /// Forward-only `events.subscribe` — no replay. The loop's `__poll`
@@ -3405,7 +3293,6 @@ fn main() {
             "loop-mode run (--resume replays a killed run's checkpoints; default is FRESH) / supervise (child-process --once pass cadence, stops after 3 consecutive failures; a dead-stop probe each pass emits ONE loud escalation + one captain page when no pane is working and no commit landed for --stall-minutes, default 45, with work remaining — a recovering fleet clears it without a second; bd-pane-wedge-detect-respawn-pnyi: a per-pane wedge probe reads each registered pin's pane tail + process liveness and pages ONCE per wedge naming the pin, the pane, and the parked error line, cleared when a commit lands — hc exposes no CPU counter, so zero-CPU is read as its observable equivalent, process still alive + nothing moved) / status/list/prune/doctor/replay/why work assign collab xproj mail steer ledger principles artifacts judgment",
                 "artifacts <run_id> [--json] + artifacts stitch <run_id> (state-dir per-run records, stitch_artifacts at artifact.rs:233)",
                 "upstream parity (embedded in --robot-capabilities; offline manifest: docs/upstream-parity.toml)",
-            "doorbell status/start/stop/re-inject/afk/why/roster/introduce (supervised pane-wake layer: lazy-heal + persisted wake state; afk batches captain-relevant wakes; roster is nearby panes+pins+reservations; introduce is contact+channel+subscribe)",
         "burst <project> --kind <harness> --stage <stage> --prompt <text> [--resume <id>] [--dry-run] [--json]",
             "snapshot <project> (fleet snapshot flywheel-snapshot.v1 as robot JSON)",
             "status <project> + progress [<project>] [--json] (bd-swarm-cockpit-pczs cockpit reads: status rows carry pin/npub/pane/verdict/bead/reservations/last_active_ts_us and print JSON when not a TTY; progress groups beads by wave-N label — closed/in_progress/ready/blocked/unknown — and names dispatching_wave, the lowest ready/in-progress wave; project defaults to the workspace cwd)",
@@ -3596,11 +3483,6 @@ fn main() {
         Some(Commands::Status { project }) => cmd_status(&cfg, project.as_deref()),
         Some(Commands::Progress { project, json }) => cmd_progress(&cfg, project.as_deref(), *json),
         Some(Commands::Snapshot { project }) => cmd_snapshot(&cfg, project),
-        Some(Commands::UnansweredTriage {
-            flywheel_state_dir,
-            dry_run,
-        }) => cmd_unanswered_triage(flywheel_state_dir.clone(), *dry_run),
-        Some(Commands::StuckVsBusy { port, dry_run }) => cmd_stuck_vs_busy(*port, *dry_run),
         Some(Commands::Helm { project }) => cmd_helm(&cfg, project),
         Some(Commands::Briefing {
             objective,
@@ -3805,117 +3687,6 @@ fn main() {
             until,
             timeout_ms,
         }) => cmd_watch(&cfg, project, to, until.as_deref(), *timeout_ms),
-        Some(Commands::Doorbell { cmd }) => match cmd {
-            DoorbellCmd::Status { project } => cmd_doorbell_status(&cfg, project),
-            DoorbellCmd::Start { project, operator } => {
-                crate::authority::guard_fleet_mutation(
-                    &cfg,
-                    Some(project),
-                    *operator,
-                    "doorbell start",
-                )
-                .and_then(|()| cmd_doorbell_start(&cfg, project))
-            }
-            DoorbellCmd::Own { install, uninstall } => {
-                crate::cmd::doorbell::cmd_doorbell_own(*install, *uninstall)
-            }
-            DoorbellCmd::Supervise { project, operator } => {
-                crate::authority::guard_fleet_mutation(
-                    &cfg,
-                    Some(project),
-                    *operator,
-                    "doorbell supervise",
-                )
-                .and_then(|()| crate::cmd::doorbell::cmd_doorbell_supervise(&cfg, project))
-            }
-            DoorbellCmd::Stop {
-                project,
-                workspace,
-                operator,
-            } => crate::authority::guard_fleet_mutation(
-                &cfg,
-                Some(project),
-                *operator,
-                "doorbell stop",
-            )
-            .and_then(|()| cmd_doorbell_stop(&cfg, project, workspace)),
-            DoorbellCmd::ReInject { project } => cmd_doorbell_re_inject(&cfg, project),
-            DoorbellCmd::Afk { project, limit } => cmd_doorbell_afk(&cfg, project, *limit),
-            DoorbellCmd::Digest {
-                project,
-                identity,
-                since,
-                format,
-            } => cmd_doorbell_digest(&cfg, project, identity.as_deref(), since.as_deref(), format),
-            DoorbellCmd::Why {
-                project,
-                pin,
-                limit,
-                corr,
-                seq,
-                subscriber,
-                workspace,
-                since,
-                json,
-            } => cmd_doorbell_why(
-                &cfg,
-                project,
-                pin.as_deref(),
-                *limit,
-                corr.as_deref(),
-                *seq,
-                subscriber.as_deref(),
-                workspace.as_deref(),
-                since.as_deref(),
-                *json,
-            ),
-            DoorbellCmd::Inject {
-                project,
-                pin,
-                line,
-                workspace,
-            } => cmd_doorbell_inject(&cfg, project, pin, line, workspace),
-            DoorbellCmd::Subscribe {
-                workspace,
-                pin,
-                sink,
-                url,
-                extra,
-                project,
-            } => cmd_doorbell_subscribe(
-                &cfg,
-                workspace,
-                pin,
-                sink,
-                url.as_deref(),
-                extra,
-                project.as_deref(),
-            ),
-            DoorbellCmd::Roster { project, json } => cmd_doorbell_roster(&cfg, project, *json),
-            DoorbellCmd::Introduce {
-                project,
-                pin,
-                as_pin,
-                channel,
-                workspace,
-                dry_run,
-                json,
-            } => cmd_doorbell_introduce(
-                project,
-                pin,
-                as_pin.as_deref(),
-                channel.as_deref(),
-                workspace.as_deref(),
-                *dry_run,
-                *json,
-            ),
-            DoorbellCmd::Subscriptions {} => cmd_doorbell_subscriptions(&cfg),
-            DoorbellCmd::Unsubscribe { id } => cmd_doorbell_unsubscribe(&cfg, id),
-            DoorbellCmd::Gc {
-                older_than_days,
-                yes,
-            } => cmd_doorbell_gc(*older_than_days, *yes),
-        },
         Some(Commands::LoopMode { cmd }) => match cmd {
             LoopCmd::Run {
                 project,
@@ -4370,13 +4141,6 @@ fn main() {
             operator,
         }) => crate::authority::guard_fleet_mutation(&cfg, project.as_deref(), *operator, what),
         Some(Commands::__Poll { project, to }) => cmd_internal_poll(&cfg, project, to),
-        Some(Commands::__Doorbell {
-            project,
-            workspace,
-            once,
-            report,
-            status,
-        }) => cmd_internal_doorbell(&cfg, project, workspace, *once, *report, status),
         Some(Commands::__PollEvents {
             project,
             timeout_ms,
@@ -6335,27 +6099,6 @@ mod bd2o1v_reset_tests {
     }
 }
 
-/// bd-kj2z: the door means woken — `cmd_arrive` records the arriving
-/// pin's subscription (idempotent, project-named) instead of relying
-/// on `doorbell start`, which arms nothing on an empty registry.
-#[test]
-fn arrive_records_pin_subscription() {
-    let src = include_str!("main.rs");
-    let start = src
-        .rfind("\nfn cmd_arrive(")
-        .expect("real cmd_arrive (rfind skips quoted copies)");
-    let end = src[start..]
-        .find("\n/// (holder pin, whois.stale)")
-        .map(|i| start + i)
-        .unwrap_or(src.len());
-    let body = &src[start..end];
-    let hook = body
-        .find("register_arrival_subscription")
-        .expect("arrive records the pin subscription");
-    let gate = body.find("if let Some(pin) = as_agent").expect("pin-gated");
-    assert!(gate < hook, "subscription follows the pin gate");
-}
-
 /// Key on disk is not a whois row. Arrive must upsert `--as` so captain/whois
 /// resolve after the door (QuietHeron-on-disk-but-unknown).
 #[test]
@@ -6635,15 +6378,6 @@ mod spawn_boot_reliability_tests {
             "--fire-and-forget must require equals form so MSG positionals survive"
         );
         assert!(
-            !send_body.contains("doorbell_persist_wake("),
-            "cmd_send must NOT self-mint last_wake via doorbell_persist_wake (GS-037 P0-C)"
-        );
-        assert!(
-            send_body.contains("wake_before_unix")
-                && send_body.contains("independent wake receipt missing"),
-            "cmd_send --wait landed must require independent wake advance"
-        );
-        assert!(
             send_body.contains("best-effort pane send-text")
                 && send_body.contains("stall_giveup_error"),
             "StallStep::GiveUp must fail-loud after best-effort pane send-text"
@@ -6657,15 +6391,6 @@ mod spawn_boot_reliability_tests {
             giveup_slice.contains("return Err(stall_giveup_error")
                 && !giveup_slice.contains("break agent"),
             "GiveUp must return Err(stall_giveup_error), never break agent into landed"
-        );
-        let persist = crate::tripwire::find_fn(&src, "doorbell_note_observed_wake");
-        let persist_end = crate::tripwire::find_fn(&src, "upsert_workspace_receipt");
-        let persist_body = &src[persist..persist_end];
-        assert!(
-            persist_body.contains("-> Result<()>")
-                && persist_body.contains("save_wake_state")
-                && !persist_body.contains("let _ = doorbell::save_wake_state"),
-            "doorbell_note_observed_wake must fail-loud on save (no let _ =)"
         );
         let spawn = crate::tripwire::find_fn(&src, "cmd_spawn");
         let spawn_end = src[spawn..]
@@ -7080,195 +6805,6 @@ mod spawn_boot_reliability_tests {
     }
 
     #[test]
-    fn gs039_cos_honest_folds_present() {
-        let brain_rt = include_str!("../crates/doorbell-rt/src/brain.rs");
-        assert!(
-            brain_rt.contains(
-                "transitioned && matches!(s.as_str(), \"working\" | \"idle\" | \"done\" | \"blocked\")"
-            ),
-            "production Status REAL observation must survive the move"
-        );
-        assert!(
-            brain_rt.contains("\"working\" | \"idle\" | \"done\" | \"blocked\""),
-            "Status arm must observe hc status transitions"
-        );
-        assert!(
-            brain_rt.contains("persist_wake"),
-            "Status wake arm must stamp wake from observed/delivered pins"
-        );
-        assert!(
-            !brain_rt.contains("injects.first()"),
-            "Status arm must not invent-green from planned injects"
-        );
-        let src = crate::test_source::crate_source();
-        assert!(
-            include_str!("cmd/doorbell.rs").contains("doorbell_note_observed_wake"),
-            "GS-039 P0-1 wake observation helper must be present"
-        );
-        assert!(
-            brain_rt.contains("async fn deliver_prompts") && brain_rt.contains("queued.push(pin)"),
-            "deliver_prompts must return accepted-intent pins for the wake stamp (F5: Queued counts, hear stamps on Delivered)"
-        );
-        let invent_a = format!("{}{}{}", "or_else(", "|", "| injects.first()");
-        let invent_b = format!("{}{}", ".or_else(", invent_a.trim_start_matches("or_else("));
-        assert!(
-            !src.contains(&invent_a) && !src.contains(&invent_b),
-            "P0-1 must NOT stamp last_wake from planned injects (no invent-green or_else+injects.first)"
-        );
-        let send = crate::tripwire::find_fn(&src, "cmd_send");
-        let send_end = crate::tripwire::find_fn(&src, "stall_step");
-        let send_body = &src[send..send_end];
-        assert!(
-            send_body.contains("doorbell_note_observed_wake(")
-                && send_body.contains("settled_status")
-                && send_body.contains("status_l != \"working\"")
-                && send_body.contains("\"idle\"")
-                && send_body.contains("\"blocked\""),
-            "cmd_send --wait must stamp last_wake from observed settled status (GS-039 P0-1)"
-        );
-        let silent = format!("{}{}", "let _ = ", "doorbell_note_observed_wake");
-        assert!(
-            src.contains("observed-wake stamp FAILED on poll")
-                && src.contains("observed-wake stamp FAILED on inbox sweep")
-                && !src.contains(&silent),
-            "poll/sweep must loud-warn on observed-wake save failure (no silent let _ =)"
-        );
-        let brain_rt = include_str!("../crates/doorbell-rt/src/brain.rs");
-        assert!(
-            brain_rt.contains("transitioned") && brain_rt.contains("prev_status"),
-            "brain status arm must gate wake on transition (not static idle rows)"
-        );
-        // message, split so none straddles the line continuation rustfmt puts
-        let wake_start = brain_rt
-            .find("\n    fn flush_wake(")
-            .expect("brain still has a flush_wake");
-        let wake_end = brain_rt[wake_start + 1..]
-            .find("\n    fn ")
-            .map(|i| wake_start + 1 + i)
-            .unwrap_or(brain_rt.len());
-        let wake_save = &brain_rt[wake_start..wake_end];
-        for needle in [
-            "wake state write FAILED on",
-            "({ctx})",
-            "refuse silent drop",
-            "(GS-039)",
-        ] {
-            assert!(
-                wake_save.contains(needle),
-                "flush_wake must print {needle:?} so a lost wake save is loud and names its arm"
-            );
-        }
-        let note = crate::tripwire::find_fn(&src, "doorbell_note_observed_wake");
-        let note_end = crate::tripwire::find_fn(&src, "upsert_workspace_receipt");
-        let note_body = &src[note..note_end];
-        let ratchet = format!("{}{}", "prev.", "saturating_add(1)");
-        assert!(
-            note_body.contains("now <= prev") && !note_body.contains(&ratchet),
-            "doorbell_note_observed_wake must not prev.saturating_add ratchet without new observation"
-        );
-        assert!(
-            src.contains("AUTHORITATIVE OPERATOR OBJECTIVE") && src.contains("GS-039 P0-2"),
-            "open-mode/--raw must frame AUTHORITATIVE operator objective"
-        );
-        assert!(
-            src.contains("allow-crew-expand")
-                && src.contains("GS-039 P0-3")
-                && src.contains("ADR-0011 D2")
-                && src.contains("packed-under-cap is the default"),
-            "compose must pack under crew.max (ADR-0011) instead of robot hard-bail"
-        );
-        assert!(
-            src.contains("GS-039 P0-4")
-                && src.contains("panes still unbound/wrong-name")
-                && src.contains("Fail-closed under verify: empty OR wrong-name"),
-            "spawn must fail if panes unbound or wrong-named after settle"
-        );
-        assert!(
-            src.contains("dim(\"--to all --stage ce-execute\")")
-                && !src.contains("dim(\"--to all --stage p1\")"),
-            "swarm ready must advertise ce-execute, not retired p1"
-        );
-        assert!(
-            src.contains("send_with_wake")
-                && include_str!("cmd/mail.rs").contains("default_value = \"tasked\""),
-            "mail send must default --wake tasked"
-        );
-    }
-
-    #[test]
-    fn spawn_starts_doorbell_dispatcher() {
-        let spawn_src = include_str!("cmd/spawn.rs");
-        let spawn = crate::tripwire::find_fn(spawn_src, "cmd_spawn");
-        let spawn_end = crate::tripwire::find_fn(spawn_src, "doorbell_project_workspaces");
-        let body = &spawn_src[spawn..spawn_end];
-        assert!(
-            body.contains("doorbell::ensure_running"),
-            "cmd_spawn must start/attach the ADR-0005 doorbell dispatcher"
-        );
-        let src = include_str!("main.rs");
-        let kill = crate::tripwire::find_fn(src, "cmd_kill");
-        let kbody = &src[kill..];
-        assert!(
-            kbody.contains("doorbell::stop"),
-            "cmd_kill must stop the doorbell child"
-        );
-    }
-
-    #[test]
-    fn kill_settles_the_project_supervisor_unit() {
-        let src = include_str!("main.rs");
-        let kbody = crate::tripwire::fn_body(src, "cmd_kill");
-        assert!(
-            kbody.contains("settle_project_supervisor"),
-            "cmd_kill must nudge the owner, or boot out the project's supervisor unit when the owner is off"
-        );
-        let daemon = include_str!("daemon.rs");
-        let settle = crate::tripwire::fn_body(daemon, "settle_project_supervisor");
-        assert!(settle.contains("retire_project_supervisor"));
-    }
-
-    #[test]
-    fn spawn_registers_wake_subscriptions() {
-        let src = include_str!("cmd/spawn.rs");
-        let spawn = crate::tripwire::find_fn(src, "cmd_spawn");
-        let spawn_end = crate::tripwire::find_fn(src, "doorbell_project_workspaces");
-        let body = &src[spawn..spawn_end];
-        assert!(
-            body.contains("register_workspace_subscriptions"),
-            "cmd_spawn must record wake subscriptions for the daemon host"
-        );
-    }
-
-    #[test]
-    fn kill_retires_the_doorbell_only_when_the_last_seat_goes() {
-        let crew = state::SpawnEntry::profiled("w:crew", "crew", "coder", "opencode", None);
-        let captain = state::SpawnEntry::profiled("w:cap", "captain", "captain", "opencode", None);
-        let seats = vec![crew.clone(), captain.clone()];
-        assert!(
-            !kill_takes_last_seat(&seats, "captain", config::OnCaptainDeath::Continue, false),
-            "a captain-only kill leaves the crew seat, so its doorbell stays"
-        );
-        assert!(
-            kill_takes_last_seat(&seats, "captain", config::OnCaptainDeath::Stop, false),
-            "stop kills every seat, so the doorbell retires"
-        );
-        assert!(
-            kill_takes_last_seat(&seats, "captain", config::OnCaptainDeath::Continue, true),
-            "--reap-crews kills the last seat too"
-        );
-        assert!(
-            kill_takes_last_seat(
-                std::slice::from_ref(&captain),
-                "captain",
-                config::OnCaptainDeath::Continue,
-                false
-            ),
-            "a project with only the captain has no crew door left"
-        );
-        let _ = crew;
-    }
-
-    #[test]
     /// bd-t38jb: a fake rex backend that mirrors the production refusal of a
     /// narrow close. The kill teardown must use the whole-session scope or it
     /// leaves the registry rows and the session behind.
@@ -7315,24 +6851,6 @@ mod spawn_boot_reliability_tests {
     }
 
     #[test]
-    fn kill_never_touches_daemon() {
-        let src = include_str!("main.rs");
-        let kill = crate::tripwire::find_fn(src, "cmd_kill");
-        let kill_end = crate::tripwire::find_fn(src, "cmd_assign");
-        let kbody = &src[kill..kill_end];
-        assert!(
-            kbody.contains("doorbell::stop"),
-            "cmd_kill must stop the dispatcher child"
-        );
-        for needle in ["18980", "serve --port", "daemon stop", "daemon_start"] {
-            assert!(
-                !kbody.contains(needle),
-                "cmd_kill must never touch the daemon ({needle})"
-            );
-        }
-    }
-
-    #[test]
     fn kill_resolves_through_the_status_door() {
         let src = include_str!("main.rs");
         let kill = crate::tripwire::find_fn(src, "cmd_kill");
@@ -7349,85 +6867,6 @@ mod spawn_boot_reliability_tests {
         assert!(
             kbody.contains("find_workspace(&mut c, project)"),
             "hc arm resolves through the hc client, like status"
-        );
-    }
-
-    #[test]
-    fn spawn_no_peer_aware_keeps_identity_skips_dispatcher() {
-        let src = include_str!("cmd/spawn.rs");
-        let spawn = crate::tripwire::find_fn(src, "cmd_spawn");
-        let spawn_end = crate::tripwire::find_fn(src, "doorbell_project_workspaces");
-        let body = &src[spawn..spawn_end];
-        assert!(
-            body.contains("doorbell::identity_prime"),
-            "--no-peer-aware must still inject the identity line"
-        );
-        assert!(
-            body.contains("if peer_aware") && body.contains("doorbell::ensure_running"),
-            "dispatcher starts only when peer-aware"
-        );
-    }
-
-    #[test]
-    fn edge_triage_escape_spawn_keeps_dispatcher() {
-        let src = include_str!("cmd/spawn.rs");
-        let spawn = crate::tripwire::find_fn(src, "cmd_spawn");
-        let spawn_end = crate::tripwire::find_fn(src, "doorbell_project_workspaces");
-        let body = &src[spawn..spawn_end];
-        assert!(
-            body.contains("if peer_aware"),
-            "dispatcher gate is peer-aware only, never escape-gated"
-        );
-        let gate = body.find("if peer_aware").unwrap();
-        assert!(
-            !body[gate..gate + 200].contains("escape"),
-            "escape must not appear in the dispatcher gate"
-        );
-    }
-
-    /// bd-durable-doorbell-lngf: the wake layer is supervised and
-    /// observable — status shows liveness AND lazy-heals; recover restores
-    /// dispatchers after a crash; doctor warns on dead ones; the persisted
-    /// wake state feeds at-least-once redelivery.
-    #[test]
-    fn doorbell_layer_is_supervised_observable_durable() {
-        let src = crate::test_source::crate_source();
-        let surface = include_str!("cmd/doorbell.rs");
-        assert!(
-            surface.contains("enum DoorbellCmd"),
-            "explicit surface exists"
-        );
-        for needle in [
-            "cmd_doorbell_status",
-            "cmd_doorbell_start",
-            "cmd_doorbell_stop",
-            "cmd_doorbell_re_inject",
-        ] {
-            assert!(src.contains(needle), "{needle} wired into the surface");
-        }
-        let recover = crate::tripwire::find_fn(&src, "cmd_recover");
-        let recover_end = crate::tripwire::find_fn(&src, "rebind_from_registry");
-        let recover_body = &src[recover..recover_end];
-        assert!(
-            recover_body.contains("doorbell::ensure_running"),
-            "recover must heal dead dispatchers"
-        );
-        let status = crate::tripwire::find_fn(&src, "cmd_status");
-        let status_end = crate::tripwire::find_fn(&src, "cmd_binding_rebind");
-        let status_body = &src[status..status_end];
-        assert!(
-            status_body.contains("doorbell::ensure_running") && status_body.contains("wake_state"),
-            "status shows last_wake and lazy-heals"
-        );
-        assert!(
-            src.contains("doorbell_persist_wake"),
-            "dispatcher persists wake state (at-least-once redelivery)"
-        );
-        let dsrc = include_str!("cmd/doorbell.rs");
-        crate::tripwire::find_fn(dsrc, "cmd_internal_doorbell");
-        assert!(
-            dsrc.contains("doorbell::load_wake_state"),
-            "dispatcher restarts from persisted high-waters"
         );
     }
 
@@ -8333,18 +7772,6 @@ mod spawn_join_notice_tests {
         let msg = spawn_join_notice("proj", "w1", "  ");
         assert!(msg.contains("flywheel add proj --kind N"), "{msg}");
     }
-}
-
-/// bd-unpinned-loud-1mlt (GS-028 B6+B7): names of registry entries with no
-/// pinned mail identity. Pure — shared by the spawn-site warning and the
-/// sweep skip counter so both agree on what "unpinned" means. An empty
-/// identity counts as unpinned (same rows the sweep skips).
-fn unpinned_registry_names(registry: &[state::SpawnEntry]) -> Vec<String> {
-    registry
-        .iter()
-        .filter(|e| e.mail_identity.as_deref().is_none_or(str::is_empty))
-        .map(|e| e.name.clone())
-        .collect()
 }
 
 /// GS-030 slice 4 (bd-gs030-failclosed-m1x0): fate of a spawn that drew no
@@ -11466,7 +10893,7 @@ fn cmd_decide(
         check_project_spelling(project, "decide")?;
         let ws_label = state::load_spawn_meta(project).unwrap_or_else(|| swarm_label(project));
         // Wave11: label-pinned entry (same single world read as assemble).
-        let live = snapshot::assemble_with_label(cfg, project, &ws_label, doorbell_now_unix());
+        let live = snapshot::assemble_with_label(cfg, project, &ws_label, now_unix());
         if snap.ready_bead_count == 0 {
             snap.ready_bead_count = live
                 .lanes
@@ -11599,36 +11026,17 @@ pub fn facts_journal_path(state_dir: &std::path::Path, project: &str) -> std::pa
         .join(format!("{}.jsonl", state::state_key(project)))
 }
 
-fn pending_facts_path(state_dir: &std::path::Path, project: &str) -> std::path::PathBuf {
-    state_dir
-        .to_path_buf()
-        .join("facts")
-        .join(format!("{}-pending.jsonl", state::state_key(project)))
+/// Wall-clock unix seconds.
+pub(crate) fn now_unix() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
-fn append_pending_fact(state_dir: &std::path::Path, project: &str, summary: &str) -> Result<()> {
-    let path = pending_facts_path(state_dir, project);
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    use std::io::Write;
-    let mut f = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&path)?;
-    writeln!(f, "{}", serde_json::to_string(summary)?)?;
-    Ok(())
-}
-
-fn drain_pending_facts(state_dir: &std::path::Path, project: &str) -> Vec<String> {
-    let path = pending_facts_path(state_dir, project);
-    let Ok(raw) = std::fs::read_to_string(&path) else {
-        return Vec::new();
-    };
-    let _ = std::fs::remove_file(&path);
-    raw.lines()
-        .filter_map(|l| serde_json::from_str(l.trim()).ok())
-        .collect()
+/// One fact for the captain as toron mail; toron serve wakes the captain.
+pub(crate) fn mail_captain_fact(project: &str, summary: &str) -> Result<()> {
+    toron_http::send(project, "captain", &["captain"], summary, summary).map(|_| ())
 }
 
 pub fn append_fact(
@@ -11674,9 +11082,8 @@ pub fn facts_count_and_last(state_dir: &std::path::Path, project: &str) -> (usiz
     (count, last)
 }
 
-/// Captain surface: a fact becomes a single `[doorbell] <summary>` inject
-/// line for the captain pane. Reuses the existing `doorbell_prompt` wake
-/// path (hc `agent_prompt` with pane fallback). No new Nostr kinds.
+/// Captain surface: a fact becomes one `[fact] <summary>` mail to the
+/// captain, and toron serve wakes the captain pane.
 /// GS-006: NO alias or alias not in registry is a loud miss (FactMiss), not
 /// silent Ok(()), and never falls back to registry.first() (crew[0] misroute).
 pub fn captain_fact_inject(
@@ -11684,7 +11091,7 @@ pub fn captain_fact_inject(
     project: &str,
     event: &ingress::IngressEvent,
 ) -> Result<()> {
-    let Some(line) = ingress::fact_doorbell_line(event) else {
+    let Some(line) = ingress::fact_line(event) else {
         return Ok(());
     };
     let _ = append_fact(state_dir, project, event);
@@ -11694,10 +11101,10 @@ pub fn captain_fact_inject(
         );
         anyhow::bail!("captain fact miss: no alias for project {project}");
     }
-    append_pending_fact(state_dir, project, &line)
+    mail_captain_fact(project, &line)
 }
 
-/// Adapter wiring for `handle_ingress`: facts → journal + captain doorbell.
+/// Adapter wiring for `handle_ingress`: facts → ledger + captain mail.
 #[must_use]
 pub fn ingress_adapters_for_project(
     state_dir: &std::path::Path,
@@ -11711,18 +11118,7 @@ pub fn ingress_adapters_for_project(
         workflow: Box::new(|t| eprintln!("ingress routing bug: workflow via fact seam: {t:?}")),
         cron: Box::new(|n| eprintln!("ingress routing bug: cron via fact seam: {n}")),
         fact: Box::new(move |ev: &ingress::IngressEvent| {
-            let summary = ingress::fact_doorbell_line(ev).unwrap_or_else(|| format!("{ev:?}"));
-            let msg = crate::workspace::Msg::Fact {
-                summary: summary.clone(),
-            };
-            crate::doorbell::journal_append_workspace(
-                &root,
-                &proj,
-                &msg,
-                &[],
-                serde_json::json!({ "stage": "fact_pending", "summary": summary }),
-                None,
-            );
+            let summary = ingress::fact_line(ev).unwrap_or_else(|| format!("{ev:?}"));
             let ledger = facts_journal_path(&root, &proj);
             let wrote = match ledger.parent() {
                 Some(dir) => std::fs::create_dir_all(dir).and_then(|()| {
@@ -11740,187 +11136,11 @@ pub fn ingress_adapters_for_project(
             if let Err(e) = wrote {
                 eprintln!("flywheel: [FactMiss] could not append facts ledger: {e:#}");
             }
-            if let Err(e) = append_pending_fact(&root, &proj, &summary) {
-                eprintln!("flywheel: [FactMiss] could not queue fact for dispatcher: {e:#}");
+            if let Err(e) = mail_captain_fact(&proj, &summary) {
+                eprintln!("flywheel: [FactMiss] could not mail the fact to the captain: {e:#}");
             }
         }),
     }
-}
-
-/// ADR-0010 D10 (bd-67qg): print the fleet snapshot contract as robot
-/// JSON. Validates against `snapshot::schema_keys` — a missing key is a
-/// contract break, never an empty section.
-/// bd-3uqz: wire the triage to a real verb. Without a caller the whole module is
-/// dead code in a binary crate, and a judgment nothing invokes is theater.
-fn cmd_unanswered_triage(
-    flywheel_state_dir: Option<std::path::PathBuf>,
-    dry_run: bool,
-) -> anyhow::Result<()> {
-    use crate::judgment::UreqTransport;
-    let dir = flywheel_state_dir.unwrap_or_else(|| {
-        std::env::var_os("DOORBELL_STATE_DIR")
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(|| {
-                let base = std::env::var_os("XDG_STATE_HOME")
-                    .map(std::path::PathBuf::from)
-                    .unwrap_or_else(|| {
-                        std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default())
-                            .join(".local/state")
-                    });
-                base.join("flywheel")
-            })
-    });
-    let transport = UreqTransport::from_authority(&crate::authority::RuntimeAuthority::resolve())
-        .unwrap_or_else(|_| UreqTransport {
-            api_key: String::new(),
-            url: crate::judgment::SYSTEMONE_URL.to_string(),
-        });
-    let now = crate::unanswered_triage::unix_now();
-    let doorbell_dir = std::env::var_os("DOORBELL_STATE_DIR")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| {
-            std::env::var_os("XDG_STATE_HOME")
-                .map(std::path::PathBuf::from)
-                .unwrap_or_else(|| {
-                    std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default())
-                        .join(".local/state")
-                })
-                .join("doorbell")
-        });
-    let out =
-        crate::unanswered_triage::run(&dir, &doorbell_dir, &transport, dry_run, now, "toron")?;
-    println!("{out}");
-    Ok(())
-}
-
-/// bd-3uqz: fetch the live doorbell health, run the stuck-vs-busy judgment over it,
-/// and print both readings side by side.
-///
-/// The two outputs are deliberately both present. The judgment can be `unknown`,
-/// and when it is, the only useful thing a reader has is the deterministic
-/// counters beside it. Printing the label alone would make an unasked question look
-/// like an answer.
-fn cmd_stuck_vs_busy(port: u16, dry_run: bool) -> anyhow::Result<()> {
-    use crate::judgment::UreqTransport;
-    use crate::stage::{Signal, Stage};
-    let url = format!("http://127.0.0.1:{port}/health");
-    let body = ureq::get(&url)
-        .call()
-        .map_err(|e| {
-            anyhow::anyhow!(
-                "GET {url}: {e}. If this is a connection refusal, nothing is serving doorbell health there: the standalone :18980 doorbell is retired and toron :18080 serves mail, not doorbell health. Pass --port of a host that does."
-            )
-        })?
-        .into_string()
-        .map_err(|e| anyhow::anyhow!("read {url} body: {e}"))?;
-    let health: serde_json::Value =
-        serde_json::from_str(&body).map_err(|e| anyhow::anyhow!("{url} is not JSON: {e}"))?;
-
-    if health.get("watch").is_none() || health.get("wake").is_none() {
-        return Err(anyhow::anyhow!(
-            "{url} answered but carries no watch and no wake counters, so this is not a \
-             doorbell health document. Refusing to ask a judgment about the wrong service."
-        ));
-    }
-
-    let transport = UreqTransport::from_authority(&crate::authority::RuntimeAuthority::resolve())
-        .unwrap_or_else(|_| UreqTransport {
-            api_key: String::new(),
-            url: crate::judgment::SYSTEMONE_URL.to_string(),
-        });
-    let asked_jev = !transport.api_key.is_empty();
-
-    if dry_run {
-        let ev = crate::stuck_vs_busy::evidence(&health);
-        println!(
-            "{}",
-            serde_json::json!({
-                "would_ask": true,
-                "health_url": url,
-                "questions": [crate::stuck_vs_busy::Q_WEDGED, crate::stuck_vs_busy::Q_WORKING],
-                "evidence": serde_json::from_str::<serde_json::Value>(&ev)
-                    .unwrap_or(serde_json::Value::Null),
-            })
-        );
-        return Ok(());
-    }
-
-    let mut menu = crate::crew_menu::HarnessMenu {
-        crew: 0,
-        options: Vec::new(),
-        registered_unconfigured: Vec::new(),
-    };
-    let objective = serde_json::json!({ "health": health }).to_string();
-    let mut ctx = crate::stage::StageCtx {
-        objective: &objective,
-        menu: &mut menu,
-    };
-    let Stage::Compose { stages, .. } = crate::stuck_vs_busy::stage() else {
-        unreachable!("stuck_vs_busy::stage() is a Compose by construction")
-    };
-    let find = |id: &str| {
-        stages
-            .iter()
-            .find(|s| matches!(s, Stage::Code { id: sid, .. } if *sid == id))
-    };
-    let Some(pre) = find("health:has-counters") else {
-        unreachable!("the preflight leaf is named in the module")
-    };
-    let pre_report = pre.run(&mut ctx, &transport);
-    if pre_report.signal != Signal::Holds {
-        println!(
-            "{}",
-            serde_json::json!({
-                "verdict": "unknown",
-                "signal": format!("{:?}", pre_report.signal),
-                "detail": pre_report.detail,
-                "health_url": url,
-                "asked_jev": false,
-                "request_spent": false,
-                "acts_on_the_daemon": false,
-            })
-        );
-        return Ok(());
-    }
-    let Some(jev) = stages
-        .iter()
-        .find(|s| matches!(s, Stage::Jev { id: sid, .. } if *sid == "stuck-vs-busy:noul"))
-    else {
-        unreachable!("the jev leaf is named in the module")
-    };
-    let report = jev.run(&mut ctx, &transport);
-    let verdict = report
-        .detail
-        .split(':')
-        .next()
-        .unwrap_or("unknown")
-        .trim()
-        .to_string();
-
-    // whole safety property: if Jev is unreachable the label says `unknown` and
-    println!(
-        "{}",
-        serde_json::json!({
-            "verdict": verdict,
-            "signal": format!("{:?}", report.signal),
-            "detail": report.detail,
-            "health_url": url,
-            "asked_jev": asked_jev,
-            "request_spent": true,
-            "deterministic_counters": {
-                "restarts": health["watch"]["restarts"],
-                "restart_budget_per_window": health["watch"]["restart_budget_per_window"],
-                "last_event_age_s": health["watch"]["last_event_age_s"],
-                "deaf_ceiling_ms": health["wake"]["deaf_ceiling_ms"],
-                "sweep_last_age_s": health["sweep"]["last_age_s"],
-                "injectable": health["injection"]["injectable"],
-                "pins": health["injection"]["pins"],
-                "degraded": health["degraded"],
-            },
-            "acts_on_the_daemon": false,
-        })
-    );
-    Ok(())
 }
 
 /// bd-7wah: is this stderr only warnings?
@@ -11972,7 +11192,7 @@ fn stderr_is_never_the_error_when_the_parser_already_has_one() {
 pub(crate) fn live_decide_snapshot(cfg: &Config, project: &str) -> decide::Snapshot {
     let ws_label = state::load_spawn_meta(project).unwrap_or_else(|| swarm_label(project));
     // Wave11: label-pinned entry (same single world read as assemble).
-    let live = snapshot::assemble_with_label(cfg, project, &ws_label, doorbell_now_unix());
+    let live = snapshot::assemble_with_label(cfg, project, &ws_label, now_unix());
     decide::Snapshot {
         ready_bead_count: live
             .lanes
@@ -12082,7 +11302,7 @@ fn cmd_briefing(
     let project = project_door(project, "toron", "briefing")?;
     let ws_label = state::load_spawn_meta(project).unwrap_or_else(|| swarm_label(project));
     // Wave11: label-pinned entry (same single world read as assemble).
-    let snap = snapshot::assemble_with_label(cfg, project, &ws_label, doorbell_now_unix());
+    let snap = snapshot::assemble_with_label(cfg, project, &ws_label, now_unix());
     let world = briefing::World {
         project: project.to_string(),
         ready_beads: match load_ready_beads(cfg, project) {
@@ -12094,7 +11314,6 @@ fn cmd_briefing(
                 0
             }
         },
-        dispatcher: snap.dispatcher.clone(),
         joinable: snap.joinable,
         degraded: snap.degraded.clone(),
         foreign_workspaces: Vec::new(),
@@ -12108,8 +11327,8 @@ fn cmd_briefing(
         eprintln!("{}", briefing::join_banner(&world));
     } else {
         eprintln!(
-            "ARRIVE  project={} dispatcher={} pins={} (no live fleet)",
-            world.project, world.dispatcher, world.pin_count
+            "ARRIVE  project={} pins={} (no live fleet)",
+            world.project, world.pin_count
         );
     }
     let unique: Vec<String> = Vec::new();
@@ -12710,10 +11929,9 @@ fn cmd_arrive(
     }
     let ws_label = state::load_spawn_meta(project).unwrap_or_else(|| swarm_label(project));
     // Wave11: label-pinned entry (same single world read as assemble).
-    let snap = snapshot::assemble_with_label(cfg, project, &ws_label, doorbell_now_unix());
+    let snap = snapshot::assemble_with_label(cfg, project, &ws_label, now_unix());
     let world = briefing::World {
         project: project.to_string(),
-        dispatcher: snap.dispatcher.clone(),
         joinable: snap.joinable,
         pin_count: snap.pins.len() as u32,
         held_paths: snap.held_paths.clone(),
@@ -12727,11 +11945,11 @@ fn cmd_arrive(
         eprintln!("{}", briefing::join_banner(&world));
     } else {
         eprintln!(
-            "ARRIVE  project={} dispatcher={} pins={} (no live fleet — not joining)",
-            world.project, world.dispatcher, world.pin_count
+            "ARRIVE  project={} pins={} (no live fleet — not joining)",
+            world.project, world.pin_count
         );
     }
-    print!("{}", snapshot::render_helm(&snap, doorbell_now_unix()));
+    print!("{}", snapshot::render_helm(&snap));
     if let Some(id) = coalition
         && let Some(agent) = as_agent
     {
@@ -12776,7 +11994,7 @@ fn cmd_arrive(
         }
         arrive_maybe_bind_pane(cfg, project, agent);
     }
-    if cfg.doorbell_arrival_triple()
+    if cfg.captain_arrival_triple()
         && let Some(agent) = as_agent
     {
         arrival_triple(cfg, project, agent);
@@ -12790,7 +12008,6 @@ fn cmd_arrive(
     let ev = captain_slot::CaptainEvidence {
         holder,
         presence_fresh: !whois_stale,
-        last_wake_fresh: snap.dispatcher == "up",
         pane_alive,
         pull_fresh: false,
         override_pin: captain_override.map(str::to_string),
@@ -12835,18 +12052,9 @@ fn cmd_arrive(
         ev.holder.clone(),
         !ev.presence_fresh,
         ev.pane_alive,
-        ev.last_wake_fresh,
         ev.override_pin.as_deref(),
     ) {
         eprintln!("{line}");
-    }
-    match cmd_doorbell_start(cfg, project) {
-        Ok(()) => {}
-        Err(e) => eprintln!("flywheel: doorbell start: {e:#}"),
-    }
-    if let Some(pin) = as_agent {
-        let workspace = doorbell::arrival_scope(&swarm_label(project));
-        doorbell::register_arrival_subscription(&config::state_dir(), project, &workspace, pin);
     }
     warn_uncommitted_decision_docs(cfg, project);
     if let Some(obj) = objective {
@@ -12997,13 +12205,11 @@ fn captain_fold_health_line(
     holder: Option<String>,
     whois_stale: bool,
     pane_alive: bool,
-    dispatcher_up: bool,
     override_pin: Option<&str>,
 ) -> Option<String> {
     let ev = captain_slot::CaptainEvidence {
         holder,
         presence_fresh: !whois_stale,
-        last_wake_fresh: dispatcher_up,
         pane_alive,
         pull_fresh: false,
         override_pin: override_pin.map(str::to_string),
@@ -13677,14 +12883,6 @@ fn cmd_recover(cfg: &Config, project: &str, include_captain: bool) -> Result<()>
         "skipped_captain": skipped_captain.len(),
         "skipped_captain_names": skipped_captain,
     }));
-    let exe = std::env::current_exe()?;
-    ensure_doorbell_supervisor(cfg, project);
-    for ws in doorbell_project_workspaces(project) {
-        match doorbell::ensure_running(&exe, &config::state_dir(), &ws, project) {
-            Ok(action) => eprintln!("flywheel: doorbell {ws} healed ({action:?})"),
-            Err(e) => eprintln!("flywheel: doorbell {ws} heal FAILED: {e:#}"),
-        }
-    }
     let recovering_pin = cfg
         .agent_mail
         .as_ref()
@@ -14641,7 +13839,7 @@ fn cmd_view(cfg: &Config, project: &str, to: &str, lines: Option<u32>, source: &
     if std::io::stdout().is_terminal() {
         let ws_label = state::load_spawn_meta(project).unwrap_or_else(|| swarm_label(project));
         // Wave11: label-pinned entry (same single world read as assemble).
-        let snap = snapshot::assemble_with_label(cfg, project, &ws_label, doorbell_now_unix());
+        let snap = snapshot::assemble_with_label(cfg, project, &ws_label, now_unix());
         eprintln!("{}", snapshot::bearings_line(&snap));
     }
     #[cfg(feature = "backend-superlogical")]
@@ -14735,7 +13933,7 @@ fn cmd_watch(
     if std::io::stdout().is_terminal() {
         let ws_label = state::load_spawn_meta(project).unwrap_or_else(|| swarm_label(project));
         // Wave11: label-pinned entry (same single world read as assemble).
-        let snap = snapshot::assemble_with_label(cfg, project, &ws_label, doorbell_now_unix());
+        let snap = snapshot::assemble_with_label(cfg, project, &ws_label, now_unix());
         eprintln!("{}", snapshot::bearings_line(&snap));
     }
     let ws_id = find_workspace(&mut c, project)?;
@@ -14882,17 +14080,6 @@ fn working_agent_names(agents: &[AgentInfo]) -> Vec<String> {
         .collect()
 }
 
-/// `kill` retires the project doorbell only when no crew seat survives the
-/// kill; a captain-only kill leaves the crew's dispatcher running.
-fn kill_takes_last_seat(
-    registry: &[state::SpawnEntry],
-    captain_pin: &str,
-    policy: config::OnCaptainDeath,
-    reap_crews: bool,
-) -> bool {
-    reap_crews || config::registry_after_captain_death(registry, captain_pin, policy).is_empty()
-}
-
 fn cmd_kill(
     cfg: &Config,
     project: &str,
@@ -14988,7 +14175,6 @@ fn cmd_kill(
             blocked.join(", ")
         );
     }
-    let ws_label = state::load_spawn_meta(project).unwrap_or_else(|| swarm_label(project));
     match policy {
         config::OnCaptainDeath::Continue | config::OnCaptainDeath::Adopt if !reap_crews => {
             let remaining = config::registry_after_captain_death(&registry, &captain_pin, policy);
@@ -15008,29 +14194,6 @@ fn cmd_kill(
         _ => {}
     }
     close_kill_workspace(&*backend, &ws_id)?;
-    doorbell::stop_and_wait(&config::state_dir(), &ws_label)?;
-    if kill_takes_last_seat(&registry, &captain_pin, policy, reap_crews) {
-        let retired = doorbell::retire_project_dispatchers(&config::state_dir(), project)?;
-        if retired > 0 {
-            println!("{project}: stopped {retired} retired dispatcher(s)");
-        }
-    }
-    println!("{}", daemon::settle_project_supervisor(project));
-    {
-        use doorbell_rt::subscribe::{Actor, SubscriptionStore};
-        let prefix = format!("spawn-{ws_label}-");
-        let mut store = SubscriptionStore::open(&config::state_dir());
-        for row in store.list() {
-            if row.id.starts_with(&prefix) {
-                match store.unsubscribe(Actor::operator(), &row.id) {
-                    Ok(dropped) => println!("unsubscribed: {}", dropped.id),
-                    Err(e) => {
-                        eprintln!("flywheel: cannot drop wake subscription {}: {e:?}", row.id)
-                    }
-                }
-            }
-        }
-    }
     let remaining =
         config::registry_after_captain_death(&registry, &captain_pin, config::OnCaptainDeath::Stop);
     let _ = state::save_spawn_registry(project, &remaining);
@@ -16041,20 +15204,6 @@ fn emit_role_bound(project: &str, role: &str, pin: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn seed_roles_from_binds(
-    workspace_model: &mut workspace::WorkspaceModel,
-    project: &str,
-) -> anyhow::Result<()> {
-    let binds = state::load_role_binds(project).map_err(|e| {
-        anyhow::anyhow!("seed_roles_from_binds({project}): load_role_binds failed: {e:#}")
-    })?;
-    for (role, pin) in binds {
-        let (next, _) = workspace::tick(workspace_model, &workspace::Msg::RoleBound { role, pin });
-        *workspace_model = next;
-    }
-    Ok(())
-}
-
 fn pending_role_bounds_path(project: &str) -> std::path::PathBuf {
     config::state_dir()
         .join("roles")
@@ -16073,62 +15222,6 @@ fn append_pending_role_bound(project: &str, role: &str, pin: &str) -> anyhow::Re
         .open(&path)?;
     writeln!(f, "{}", serde_json::json!({ "role": role, "pin": pin }))?;
     Ok(())
-}
-
-/// Drain pending RoleBound lines. Missing file → empty. Read I/O Err is
-/// fail-loud (never silent empty). Validate/parse before `remove_file` so a
-/// crash mid-drain cannot lose RoleBound rows; corrupt lines warn loudly
-/// instead of being dropped without a trace (GS-033).
-fn drain_pending_role_bounds(project: &str) -> anyhow::Result<Vec<(String, String)>> {
-    let path = pending_role_bounds_path(project);
-    let raw = match std::fs::read_to_string(&path) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(e) => {
-            return Err(anyhow::Error::from(e).context(format!(
-                "pending role bounds read failed at {}: refusing silent empty",
-                path.display()
-            )));
-        }
-        Ok(raw) => raw,
-    };
-    let mut out = Vec::new();
-    for (idx, line) in raw.lines().enumerate() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        match serde_json::from_str::<serde_json::Value>(trimmed) {
-            Ok(v) => match (
-                v.get("role").and_then(|r| r.as_str()),
-                v.get("pin").and_then(|p| p.as_str()),
-            ) {
-                (Some(role), Some(pin)) if !role.is_empty() && !pin.is_empty() => {
-                    out.push((role.to_string(), pin.to_string()));
-                }
-                _ => {
-                    eprintln!(
-                        "flywheel: warn: pending role bound line {} in {} missing role/pin — skipping corrupt row (RoleBound not applied)",
-                        idx + 1,
-                        path.display()
-                    );
-                }
-            },
-            Err(e) => {
-                eprintln!(
-                    "flywheel: warn: pending role bound line {} in {} is corrupt JSON ({e}) — skipping (RoleBound not applied)",
-                    idx + 1,
-                    path.display()
-                );
-            }
-        }
-    }
-    if let Err(e) = std::fs::remove_file(&path) {
-        eprintln!(
-            "flywheel: warn: could not remove drained pending role bounds {}: {e}",
-            path.display()
-        );
-    }
-    Ok(out)
 }
 
 /// GS-033: fail-closed when mail is configured and a spawn/add/profile/squad
@@ -16266,35 +15359,6 @@ mod wake_identity_tests {
             "created_ts_us": created_us,
             "read_ts_us": read.then(|| created_us + 1),
         })
-    }
-
-    /// bd-unpinned-loud-1mlt (GS-028 B6+B7): the helper lists exactly the
-    /// rows the sweep skips — legacy entries with no (or empty) pin.
-    #[test]
-    fn unpinned_loud_lists_legacy_rows_only() {
-        assert_eq!(
-            unpinned_registry_names(&[]),
-            Vec::<String>::new(),
-            "empty registry is clean"
-        );
-        let reg = vec![
-            entry("flywheel-toron-oc", Some("DustySparrow")),
-            entry("flywheel-toron-pi", None),
-            entry("crew-plan-coder", None),
-        ];
-        assert_eq!(
-            unpinned_registry_names(&reg),
-            vec![
-                "flywheel-toron-pi".to_string(),
-                "crew-plan-coder".to_string()
-            ],
-            "legacy rows listed, pinned excluded"
-        );
-        let pinned = vec![entry("flywheel-toron-oc", Some("DustySparrow"))];
-        assert!(
-            unpinned_registry_names(&pinned).is_empty(),
-            "fully-pinned registry is clean"
-        );
     }
 
     /// GS-030 slice 4 (bd-gs030-failclosed-m1x0): the fate matrix — a
@@ -17793,28 +16857,7 @@ pub(crate) fn page_captain_mail(cfg: &Config, project: &str, subject: &str, line
 /// Logic lives in durable::loop_doctor; this is a thin runtime + render stub.
 fn cmd_loop_doctor(cfg: &Config, fix: bool, json: bool) -> Result<()> {
     let rt = tokio::runtime::Runtime::new()?;
-    let mut report = rt.block_on(durable::loop_doctor(cfg, fix))?;
-    let mut dead_doorbells: Vec<String> = Vec::new();
-    let db_dir = config::state_dir().join("doorbell");
-    if let Ok(entries) = std::fs::read_dir(&db_dir) {
-        for e in entries.flatten() {
-            let Some(label) = e
-                .file_name()
-                .to_string_lossy()
-                .strip_suffix(".state.json")
-                .map(str::to_string)
-            else {
-                continue;
-            };
-            let alive = doorbell::dispatcher_pid(&config::state_dir(), &label)
-                .is_some_and(doorbell::pid_alive);
-            if !alive {
-                dead_doorbells.push(label.to_string());
-            }
-        }
-    }
-    report["doorbell"] =
-        json!({ "dead_dispatchers": { "count": dead_doorbells.len(), "entries": dead_doorbells } });
+    let report = rt.block_on(durable::loop_doctor(cfg, fix))?;
     if json {
         print_json(&report);
         return Ok(());
@@ -17875,26 +16918,6 @@ fn cmd_loop_doctor(cfg: &Config, fix: bool, json: bool) -> Result<()> {
             e["pid"].as_u64().unwrap_or(0),
             e["started_at"].as_str().unwrap_or("?")
         );
-    }
-    let dead_db = report["doorbell"]["dead_dispatchers"]["count"]
-        .as_u64()
-        .unwrap_or(0);
-    println!(
-        "Doorbell dispatchers: {}",
-        if dead_db == 0 {
-            output::ok("all up")
-        } else {
-            output::warn(&format!("{dead_db} DEAD"))
-        }
-    );
-    for entry in report["doorbell"]["dead_dispatchers"]["entries"]
-        .as_array()
-        .map(|a| a.iter())
-        .into_iter()
-        .flatten()
-        .filter_map(|v| v.as_str())
-    {
-        println!("  {entry} (heal: flywheel doorbell start <project>)");
     }
     println!(
         "Registry entries: {}",
@@ -20666,9 +19689,9 @@ pub(crate) fn run_approved_steer(
     payload: &request_receipts::SteerPayload,
 ) -> Result<()> {
     let summary = format!("AUTHORITATIVE OPERATOR OBJECTIVE: {}", payload.objective);
-    append_pending_fact(&crate::config::state_dir(), &payload.project, &summary).map_err(|e| {
+    mail_captain_fact(&payload.project, &summary).map_err(|e| {
         anyhow!(
-            "approve: could not queue material MaterialContext fact for project {}: {e:#}",
+            "approve: could not mail the objective to the captain of {}: {e:#}",
             payload.project
         )
     })?;
@@ -21027,7 +20050,10 @@ fn prime_profile_identity(
     }
     // A fresh agent can open a trust or sign-in dialog first; the prime's
     // Enter must never answer it, so it goes through the wake gate.
-    if let Err(e) = backend.wake_prompt(pane_id, &doorbell::identity_prime(name, pin, project)) {
+    if let Err(e) = backend.wake_prompt(
+        pane_id,
+        &crate::crew_briefs::identity_prime(name, pin, project),
+    ) {
         eprintln!("flywheel: warn: identity prime for {name} ({pane_id}) failed: {e:#}");
     }
 }
@@ -21196,10 +20222,6 @@ fn cmd_upgrade() -> Result<()> {
     if !status.success() {
         bail!("cargo install failed");
     }
-    let removed = crate::doorbell::cleanup_legacy_sidecars(&crate::config::state_dir());
-    if removed > 0 {
-        println!("removed {removed} legacy doorbell sidecars");
-    }
     println!("flywheel upgraded");
     Ok(())
 }
@@ -21266,15 +20288,10 @@ fn cmd_daemon(cfg: &Config, cmd: &DaemonCmd) -> Result<()> {
     match cmd {
         DaemonCmd::Start { port, .. } => {
             daemon::start(&state, &addr(*port))?;
-            cron_host()?;
-            // wave11-b: supervised always-on hosts for armed workspaces.
-            doorbell_supervise::ensure_armed_hosts(cfg)?;
-            Ok(())
+            cron_host()
         }
         DaemonCmd::Stop { port, force, .. } => {
             daemon::stop(&state, &addr(*port), *force)?;
-            // wave11-b: unload the supervised hosts this daemon owned.
-            doorbell_supervise::unload_all_hosts()?;
             daemon::stop_cron()
         }
         DaemonCmd::Restart { port, force, .. } => {
@@ -21285,342 +20302,8 @@ fn cmd_daemon(cfg: &Config, cmd: &DaemonCmd) -> Result<()> {
         DaemonCmd::Status { port } => {
             daemon::status(&state, &addr(*port));
             daemon::status_cron();
-            for (ws, loaded) in doorbell_supervise::hosts_status() {
-                println!(
-                    "doorbell host {ws}: {}",
-                    if loaded {
-                        "loaded"
-                    } else {
-                        "unit present, not loaded"
-                    }
-                );
-            }
             Ok(())
         }
-    }
-}
-
-/// GS-062 ASK-USER D: hosted workspace labels from the doorbell hosting
-/// registry (`{state}/doorbell/*.gen`). Same keys stamp writers use
-/// (`flywheel-{project}` / spawn meta) — not `workspace_root` basename.
-/// Alive dispatchers sort first so `/health` prefers a live pipe
-/// ([`doorbell_rt::wake_liveness::order_hosted_alive_first`]).
-///
-/// FileHost / doorbell serve only write `{workspace}.daemon.gen`
-/// (`ensure_daemon_gen`) — not `{workspace}.gen`. Accept both:
-/// - `{slug}.daemon.gen` → label = strip `.daemon.gen`
-/// - `{slug}.gen` → label = file stem
-///   Then reject if the resulting slug still contains `.` (no-dot defense).
-///   Deduplicate so a fleet with both siblings yields one label. Skipping
-///   `.daemon.gen` blinded flywheel serve `/health` → empty hosted → permanent
-///   NeverStamped while watch stamps + doorbell wake were live.
-///
-/// Alive partition (GS062-ADV-1/ADV-3): FileHost/doorbell write `.daemon.gen` +
-/// `owner-{ws}.json` lease, **not** `{slug}.pid`. Pid-only left stale
-/// `aaa.daemon.gen` ahead of live `zzz` → primary=aaa NeverStamped/Deaf while
-/// zzz Live. Alive = `{slug}.pid` live OR owner lease non-stale **only**
-/// (GS062-ADV-3: watch stamps are NOT an alive disjunct — post-stop/crash
-/// leaves `watch-*.{hb,event}` fresh → false Quiet primary; multi-ws orphan
-/// aaa stamps can outrank live zzz). Keep `.daemon.gen`→slug mapping; no
-/// invented GC of stale `.daemon.gen` files.
-/// Alive / other partitions of the doorbell hosting registry.
-/// Wake classify uses **alive only** (GS062 alive-empty WARNING): when
-/// `alive` is empty do **not** fall through to `other` (orphan stamps →
-/// false Quiet) — empty alive → NeverStamped.
-fn hosted_registry_partitions(state_dir: &std::path::Path) -> (Vec<String>, Vec<String>) {
-    let db = state_dir.join("doorbell");
-    let mut alive = Vec::new();
-    let mut other = Vec::new();
-    let mut seen = std::collections::HashSet::new();
-    let Ok(entries) = std::fs::read_dir(&db) else {
-        return (Vec::new(), Vec::new());
-    };
-    let now_unix = doorbell_rt::lease::unix_now();
-    for ent in entries.flatten() {
-        let path = ent.path();
-        if path.extension().and_then(|x| x.to_str()) != Some("gen") {
-            continue;
-        }
-        let name = path.file_name().and_then(|x| x.to_str()).unwrap_or("");
-        let label = if let Some(slug) = name.strip_suffix(".daemon.gen") {
-            slug
-        } else {
-            match path.file_stem().and_then(|x| x.to_str()) {
-                Some(stem) => stem,
-                None => continue,
-            }
-        };
-        if label.is_empty() || label.contains('.') {
-            continue;
-        }
-        if !seen.insert(label.to_string()) {
-            continue;
-        }
-        let is_alive = registry_label_alive(state_dir, label, now_unix);
-        if is_alive {
-            alive.push(label.to_string());
-        } else {
-            other.push(label.to_string());
-        }
-    }
-    (alive, other)
-}
-
-fn hosted_workspaces_from_registry(state_dir: &std::path::Path) -> Vec<String> {
-    let (alive, other) = hosted_registry_partitions(state_dir);
-    doorbell_rt::wake_liveness::order_hosted_alive_first(alive, other)
-}
-
-/// Alive-only hosted labels for wake classify (ask-user F / alive-empty WARNING).
-#[cfg(test)]
-fn hosted_alive_workspaces_from_registry(state_dir: &std::path::Path) -> Vec<String> {
-    let (alive, _other) = hosted_registry_partitions(state_dir);
-    doorbell_rt::wake_liveness::order_hosted_alive_first(alive, Vec::new())
-}
-
-/// True when a registry label should sort into the `/health` alive partition.
-/// Alive = `{slug}.pid` live OR owner lease non-stale only (GS062-ADV-3).
-fn registry_label_alive(state_dir: &std::path::Path, label: &str, now_unix: u64) -> bool {
-    if doorbell::dispatcher_pid(state_dir, label).is_some_and(doorbell::pid_alive) {
-        return true;
-    }
-    if let Some(lease) = doorbell_rt::lease::read_lease(state_dir, label)
-        && !doorbell_rt::lease::lease_stale(&lease, now_unix)
-    {
-        return true;
-    }
-    false
-}
-
-#[cfg(test)]
-mod hosted_workspaces_from_registry_tests {
-    use super::hosted_workspaces_from_registry;
-
-    #[test]
-    fn daemon_gen_and_slug_gen_dedup_to_slug() {
-        let dir = tempfile_state();
-        let db = dir.join("doorbell");
-        std::fs::create_dir_all(&db).expect("doorbell dir");
-        std::fs::write(db.join("flywheel-proj.gen"), b"{}").expect("slug.gen");
-        std::fs::write(db.join("flywheel-proj.daemon.gen"), b"{}").expect("daemon.gen");
-        std::fs::write(db.join("flywheel-proj.extra.gen"), b"{}").expect("extra.gen");
-        std::fs::write(db.join("flywheel-proj.pid"), b"1").expect("pid");
-
-        let got = hosted_workspaces_from_registry(&dir);
-        assert_eq!(
-            got,
-            vec!["flywheel-proj".to_string()],
-            "slug .gen + .daemon.gen dedup; dotted stems excluded"
-        );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn daemon_only_fleet_yields_slug() {
-        let dir = tempfile_state();
-        let db = dir.join("doorbell");
-        std::fs::create_dir_all(&db).expect("doorbell dir");
-        std::fs::write(db.join("flywheel-only.daemon.gen"), b"{}").expect("daemon.gen");
-        let got = hosted_workspaces_from_registry(&dir);
-        assert_eq!(
-            got,
-            vec!["flywheel-only".to_string()],
-            "daemon-only fleets must yield the slug (not empty): {got:?}"
-        );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// GS062-ADV-1: stale aaa.daemon.gen (no pid/lease) must not sort ahead
-    /// of live zzz — primary via lease/pid on zzz (not stamps alone).
-    #[test]
-    fn stale_aaa_daemon_gen_does_not_outrank_live_zzz_stamps() {
-        let dir = tempfile_state();
-        let db = dir.join("doorbell");
-        std::fs::create_dir_all(&db).expect("doorbell dir");
-        std::fs::write(db.join("aaa.daemon.gen"), b"{}").expect("aaa.daemon.gen");
-        std::fs::write(db.join("zzz.daemon.gen"), b"{}").expect("zzz.daemon.gen");
-        let now = doorbell_rt::lease::unix_now();
-        let claimed = doorbell_rt::lease::acquire_lease(&dir, "zzz", now).expect("lease");
-        assert_eq!(claimed.pid, std::process::id());
-
-        let got = hosted_workspaces_from_registry(&dir);
-        assert_eq!(
-            got.first().map(String::as_str),
-            Some("zzz"),
-            "live zzz lease must beat stale aaa for primary: {got:?}"
-        );
-        let zzz_pos = got.iter().position(|s| s == "zzz").expect("zzz present");
-        let aaa_pos = got.iter().position(|s| s == "aaa").expect("aaa present");
-        assert!(zzz_pos < aaa_pos, "zzz (alive) before aaa (other): {got:?}");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// GS062-ADV-1: live owner-{ws}.json lease also marks the label alive
-    /// (FileHost/doorbell write lease, not {slug}.pid).
-    #[test]
-    fn live_owner_lease_marks_registry_label_alive() {
-        let dir = tempfile_state();
-        let db = dir.join("doorbell");
-        std::fs::create_dir_all(&db).expect("doorbell dir");
-        std::fs::write(db.join("aaa.daemon.gen"), b"{}").expect("aaa.daemon.gen");
-        std::fs::write(db.join("zzz.daemon.gen"), b"{}").expect("zzz.daemon.gen");
-        let now = doorbell_rt::lease::unix_now();
-        let claimed = doorbell_rt::lease::acquire_lease(&dir, "zzz", now).expect("lease");
-        assert_eq!(claimed.pid, std::process::id());
-
-        let got = hosted_workspaces_from_registry(&dir);
-        assert_eq!(
-            got.first().map(String::as_str),
-            Some("zzz"),
-            "live owner lease must put zzz ahead of stale aaa: {got:?}"
-        );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// GS062-ADV-3: fresh orphan watch stamps alone must NOT put a label in
-    /// the alive partition (post-stop/crash leaves hb/event fresh).
-    #[test]
-    fn fresh_orphan_stamps_alone_do_not_mark_registry_label_alive() {
-        let dir = tempfile_state();
-        let db = dir.join("doorbell");
-        std::fs::create_dir_all(&db).expect("doorbell dir");
-        std::fs::write(db.join("zzz.daemon.gen"), b"{}").expect("zzz.daemon.gen");
-        let now = doorbell_rt::lease::unix_now();
-        doorbell_rt::lease::acquire_lease(&dir, "zzz", now).expect("zzz lease");
-        std::fs::write(db.join("aaa.daemon.gen"), b"{}").expect("aaa.daemon.gen");
-        doorbell_rt::watchbeat::touch_event(&dir, "aaa");
-        doorbell_rt::watchbeat::touch_heartbeat(&dir, "aaa");
-
-        let got = hosted_workspaces_from_registry(&dir);
-        assert_eq!(
-            got.first().map(String::as_str),
-            Some("zzz"),
-            "orphan aaa stamps must not outrank live zzz: {got:?}"
-        );
-        let zzz_pos = got.iter().position(|s| s == "zzz").expect("zzz present");
-        let aaa_pos = got.iter().position(|s| s == "aaa").expect("aaa present");
-        assert!(
-            zzz_pos < aaa_pos,
-            "zzz (lease alive) before aaa (stamps-only orphan): {got:?}"
-        );
-        assert_eq!(
-            &got[zzz_pos + 1..],
-            &["aaa".to_string()],
-            "aaa must be other-only, not alive: {got:?}"
-        );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// Alive-empty WARNING: orphan stamps in `other` must not drive wake —
-    /// classify from alive only; empty alive → NeverStamped (not Quiet).
-    #[test]
-    fn alive_empty_orphan_stamps_wake_is_never_stamped() {
-        let dir = tempfile_state();
-        let db = dir.join("doorbell");
-        std::fs::create_dir_all(&db).expect("doorbell dir");
-        std::fs::write(db.join("orphan.daemon.gen"), b"{}").expect("orphan.daemon.gen");
-        doorbell_rt::watchbeat::touch_event(&dir, "orphan");
-        doorbell_rt::watchbeat::touch_heartbeat(&dir, "orphan");
-
-        let alive = super::hosted_alive_workspaces_from_registry(&dir);
-        assert!(alive.is_empty(), "orphan must not be alive: {alive:?}");
-        let hosted = hosted_workspaces_from_registry(&dir);
-        assert_eq!(hosted, vec!["orphan".to_string()]);
-
-        let now_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis() as u64)
-            .unwrap_or(0);
-        let stamps: Vec<(Option<u64>, Option<u64>)> = alive
-            .iter()
-            .map(|ws| {
-                (
-                    doorbell_rt::watchbeat::last_event_ms(&dir, ws),
-                    doorbell_rt::watchbeat::last_heartbeat_ms(&dir, ws),
-                )
-            })
-            .collect();
-        let pipe = doorbell_rt::wake_liveness::classify_worst_of(
-            now_ms,
-            stamps,
-            doorbell_rt::wake_liveness::DEFAULT_DEAF_CEILING_MS,
-        );
-        assert_eq!(
-            pipe,
-            doorbell_rt::wake_liveness::PipeHealth::NeverStamped,
-            "alive=[] must not classify orphan Quiet: {pipe:?}"
-        );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// ASK-USER F: multi-alive Deaf + Live → wake=Deaf (worst-of).
-    #[test]
-    fn multi_alive_deaf_plus_live_wake_is_deaf() {
-        let dir = tempfile_state();
-        let db = dir.join("doorbell");
-        std::fs::create_dir_all(&db).expect("doorbell dir");
-        let now = doorbell_rt::lease::unix_now();
-        for ws in ["deaf-ws", "live-ws"] {
-            std::fs::write(db.join(format!("{ws}.daemon.gen")), b"{}").expect("daemon.gen");
-            doorbell_rt::lease::acquire_lease(&dir, ws, now).expect("lease");
-        }
-        doorbell_rt::watchbeat::touch_event(&dir, "live-ws");
-        doorbell_rt::watchbeat::touch_heartbeat(&dir, "live-ws");
-        let now_ms = 200_000u64;
-        let stamps = [
-            (None, Some(100_000u64)),
-            (Some(199_000u64), Some(198_000u64)),
-        ];
-        let pipe = doorbell_rt::wake_liveness::classify_worst_of(
-            now_ms,
-            stamps,
-            doorbell_rt::wake_liveness::DEFAULT_DEAF_CEILING_MS,
-        );
-        assert_eq!(
-            pipe,
-            doorbell_rt::wake_liveness::PipeHealth::Deaf {
-                silent_for_ms: 100_000
-            }
-        );
-        let alive = super::hosted_alive_workspaces_from_registry(&dir);
-        assert_eq!(alive.len(), 2, "both leases alive: {alive:?}");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// A fresh state dir per call. It was `<pid>-<now in ns>`, but the clock
-    /// is microsecond-grained on macOS, so two of these tests starting in the
-    /// same microsecond shared one dir and read each other's labels
-    /// (`daemon_only_fleet_yields_slug` saw `["flywheel-only", "zzz"]`).
-    fn tempfile_state() -> std::path::PathBuf {
-        tempfile::Builder::new()
-            .prefix("fw-hosted-reg-")
-            .tempdir()
-            .expect("state dir")
-            .keep()
-    }
-
-    /// Every call is its own dir, also when many tests start at once.
-    #[test]
-    fn concurrent_state_dirs_are_distinct() {
-        let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
-        let handles: Vec<_> = (0..8)
-            .map(|_| {
-                let b = barrier.clone();
-                std::thread::spawn(move || {
-                    b.wait();
-                    (0..64).map(|_| tempfile_state()).collect::<Vec<_>>()
-                })
-            })
-            .collect();
-        let dirs: Vec<std::path::PathBuf> = handles
-            .into_iter()
-            .flat_map(|h| h.join().unwrap())
-            .collect();
-        let unique: std::collections::BTreeSet<_> = dirs.iter().collect();
-        for d in &dirs {
-            let _ = std::fs::remove_dir_all(d);
-        }
-        assert_eq!(unique.len(), dirs.len(), "state dirs collided");
     }
 }
 
@@ -21641,61 +20324,11 @@ async fn serve_async(cfg: config::Config, port: u16) -> Result<()> {
     #[derive(Clone)]
     struct AppState {
         cfg: config::Config,
-        emit_budgets:
-            Arc<std::sync::Mutex<std::collections::HashMap<String, crate::doorbell::PinBudget>>>,
-        /// Stamp-writer workspace labels (`flywheel-{project}` / spawn meta).
-        /// Plumbed from the doorbell hosting registry (`{state}/doorbell/*.gen`)
-        /// — the same keys `__doorbell` / spawn write under. Not
-        /// `workspace_root().file_name()`.
-        hosted_workspaces: Arc<std::sync::Mutex<Vec<String>>>,
     }
 
-    async fn health(State(st): State<Arc<AppState>>) -> String {
-        let state_dir = config::state_dir();
-        let (alive, hosted) = {
-            let (a, o) = hosted_registry_partitions(&state_dir);
-            let alive = doorbell_rt::wake_liveness::order_hosted_alive_first(a, Vec::new());
-            let hosted = doorbell_rt::wake_liveness::order_hosted_alive_first(alive.clone(), o);
-            let mut g = st
-                .hosted_workspaces
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            *g = hosted.clone();
-            (alive, hosted)
-        };
-        let now_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis() as u64)
-            .unwrap_or(0);
-        let stamps: Vec<(String, Option<u64>, Option<u64>)> = alive
-            .iter()
-            .map(|ws| {
-                (
-                    ws.clone(),
-                    doorbell_rt::watchbeat::last_event_ms(&state_dir, ws),
-                    doorbell_rt::watchbeat::last_heartbeat_ms(&state_dir, ws),
-                )
-            })
-            .collect();
-        let (pipe, worst_ws, last_event_ms, last_heartbeat_ms) =
-            wake_liveness::classify_worst_of_stamps(
-                now_ms,
-                stamps,
-                wake_liveness::DEFAULT_DEAF_CEILING_MS,
-            );
-        let workspace = worst_ws.unwrap_or_default();
-        json!({
-            "status": "ok",
-            "wake": {
-                "workspace": workspace,
-                "hosted": hosted,
-                "pipe": wake_liveness::to_json(pipe),
-                "last_event_ms": last_event_ms,
-                "last_heartbeat_ms": last_heartbeat_ms,
-                "deaf_ceiling_ms": wake_liveness::DEFAULT_DEAF_CEILING_MS,
-            }
-        })
-        .to_string()
+    // Wake liveness is toron serve's (ADR-0049); this daemon only answers.
+    async fn health() -> String {
+        json!({ "status": "ok" }).to_string()
     }
 
     async fn snapshot(State(st): State<Arc<AppState>>) -> Result<String, StatusCode> {
@@ -21732,75 +20365,6 @@ async fn serve_async(cfg: config::Config, port: u16) -> Result<()> {
                 .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
         }
         Ok(json!({ "ok": true, "targets": targets.len() }).to_string())
-    }
-
-    /// Tokened service emit (bd-asr2.17, D7): a config-declared service
-    /// identity rings a `to` target through the existing toron wire
-    /// (`mail send --wake tasked` publishes the kind-9 addressed post —
-    /// never a second bus). Empty services table = 404 (disabled).
-    async fn emit(State(st): State<Arc<AppState>>, body: String) -> Result<String, StatusCode> {
-        use crate::doorbell::EmitDeny;
-        let req: Value = serde_json::from_str(&body).map_err(|_| StatusCode::BAD_REQUEST)?;
-        let service = req["service"].as_str().ok_or(StatusCode::BAD_REQUEST)?;
-        let token = req["token"].as_str().ok_or(StatusCode::BAD_REQUEST)?;
-        let project = req["project"].as_str().ok_or(StatusCode::BAD_REQUEST)?;
-        let to = req["to"].as_str().ok_or(StatusCode::BAD_REQUEST)?;
-        let subject = req["subject"].as_str().unwrap_or("doorbell emit");
-        let msg = req["msg"].as_str().ok_or(StatusCode::BAD_REQUEST)?;
-        let services = &st.cfg.doorbell_services();
-        if services.is_empty() {
-            return Err(StatusCode::NOT_FOUND);
-        }
-        let rate = match crate::doorbell::authorize_emit(services, service, token, to) {
-            Ok(r) => r,
-            Err(EmitDeny::UnknownService) => return Err(StatusCode::UNAUTHORIZED),
-            Err(EmitDeny::BadToken) => return Err(StatusCode::UNAUTHORIZED),
-            Err(EmitDeny::ScopeDenied) => return Err(StatusCode::FORBIDDEN),
-        };
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        {
-            let mut budgets = st
-                .emit_budgets
-                .lock()
-                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-            let b = budgets
-                .entry(service.to_string())
-                .or_insert_with(|| crate::doorbell::PinBudget::new(1, rate, now));
-            if !b.allows(now) {
-                return Err(StatusCode::TOO_MANY_REQUESTS);
-            }
-            b.record_at(now);
-        }
-        let policy = config::Policy::load().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-        if policy.violation(msg).is_some() {
-            return Err(StatusCode::FORBIDDEN);
-        }
-        let project_s = project.to_string();
-        let service_s = service.to_string();
-        let to_s = to.to_string();
-        let subject_s = subject.to_string();
-        let msg_s = msg.to_string();
-        let cfg = st.cfg.clone();
-        crate::backend::run_mail_off_runtime(move || {
-            let mail = crate::mail_or_die(&cfg)?.with_name(service_s);
-            mail.send(
-                &project_s,
-                &[to_s],
-                &subject_s,
-                &msg_s,
-                "normal",
-                false,
-                None,
-            )?;
-            Ok::<_, anyhow::Error>(())
-        })
-        .await
-        .map_err(|_| StatusCode::BAD_GATEWAY)?;
-        crate::doorbell::service_emit_wake_in(&config::state_dir(), project, service, to);
-        Ok(json!({ "ok": true, "service": service, "to": to }).to_string())
     }
 
     async fn sse_handler(State(st): State<Arc<AppState>>) -> axum::response::Response {
@@ -21842,33 +20406,25 @@ async fn serve_async(cfg: config::Config, port: u16) -> Result<()> {
             .into_response()
     }
 
-    let st = Arc::new(AppState {
-        cfg: cfg.clone(),
-        emit_budgets: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
-        hosted_workspaces: Arc::new(std::sync::Mutex::new(hosted_workspaces_from_registry(
-            &config::state_dir(),
-        ))),
-    });
+    let st = Arc::new(AppState { cfg: cfg.clone() });
     let app = Router::new()
         .route("/health", get(health))
         .route("/api/v1/snapshot", get(snapshot))
         .route("/api/v1/send", post(send))
-        .route("/api/v1/emit", post(emit))
         .route("/events", get(sse_handler))
         .route(
             "/openapi.json",
             get(|| async {
                 json!({
-                "openapi": "3.0.0",
-                "info": { "title": "flywheel", "version": VERSION },
-                "paths": {
-                    "/health": { "get": { "summary": "health" } },
-                    "/api/v1/snapshot": { "get": { "summary": "full agent state" } },
-                    "/api/v1/emit": { "post": { "summary": "tokened service emit (kind-9 ring)" } },
-                    "/events": { "get": { "summary": "SSE state stream" } }
-                }
-            })
-            .to_string()
+                    "openapi": "3.0.0",
+                    "info": { "title": "flywheel", "version": VERSION },
+                    "paths": {
+                        "/health": { "get": { "summary": "health" } },
+                        "/api/v1/snapshot": { "get": { "summary": "full agent state" } },
+                        "/events": { "get": { "summary": "SSE state stream" } }
+                    }
+                })
+                .to_string()
             }),
         )
         .with_state(st);
@@ -21891,7 +20447,6 @@ fn cmd_serve(_cfg: &Config, _port: u16) -> Result<()> {
 #[cfg(test)]
 mod integration_tests {
     use super::*;
-    use crate::cmd::internal::mail_inbox_fallback_argv;
     use crate::cmd::workflow::{
         workflow_hybrid_fields, workflow_list_brief_rows, workflow_list_full_rows,
     };
@@ -22471,7 +21026,7 @@ mod integration_tests {
             ),
             (
                 "identity prime".into(),
-                crate::doorbell::identity_prime("flywheel-toron-oc4", "DustySparrow", "toron"),
+                crate::crew_briefs::identity_prime("flywheel-toron-oc4", "DustySparrow", "toron"),
             ),
             (
                 "launch bootstrap".into(),
@@ -22598,21 +21153,6 @@ mod integration_tests {
     fn render_orchestration_rejects_unknown() {
         assert!(render_orchestration_prompt("unknown-kind", "swarm-mode", "0.1.0", "ts").is_err());
         assert!(render_orchestration_prompt("opencode", "bogus-cmd", "0.1.0", "ts").is_err());
-    }
-
-    /// bd-em85: flywheel shelled `toron mail inbox` with the wrong flag once;
-    /// the fallback builder keeps `--as` (never `--agent`) pin-able by test.
-    #[test]
-    fn toron_shell_argv_uses_as_never_agent() {
-        let argv = mail_inbox_fallback_argv("DustySparrow", "flywheel", "2026-09-06T00:00:00Z");
-        assert!(
-            argv.contains(&"--as".to_string()),
-            "toron argv must carry --as: {argv:?}"
-        );
-        assert!(
-            !argv.contains(&"--agent".to_string()),
-            "toron has no --agent flag: {argv:?}"
-        );
     }
 
     /// bd-glup / bd-ug9z: both playbooks are ASCII-only (the bd-zq8u
@@ -23411,8 +21951,8 @@ mod ingress_wiring_tests {
             "ledger bd-9 blocked"
         );
         assert_eq!(
-            crate::ingress::fact_doorbell_line(&ledger).unwrap(),
-            "[doorbell] ledger bd-9 blocked"
+            crate::ingress::fact_line(&ledger).unwrap(),
+            "[fact] ledger bd-9 blocked"
         );
         let stalled = crate::ingress::IngressEvent::PaneStalled {
             pane_id: "w2:p2".into(),
@@ -23429,9 +21969,9 @@ mod ingress_wiring_tests {
                 .contains("pane stalled w2:p2")
         );
         assert!(
-            crate::ingress::fact_doorbell_line(&stalled)
+            crate::ingress::fact_line(&stalled)
                 .unwrap()
-                .starts_with("[doorbell] pane stalled")
+                .starts_with("[fact] pane stalled")
         );
         let proj = format!("facts-test-{}", uuid::Uuid::new_v4());
         let root = crate::temp_state_root("facts-captain");

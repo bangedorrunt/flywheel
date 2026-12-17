@@ -175,9 +175,7 @@ use crate::{
     spawn_model_rows, start_agent_with_retry_profile, swarm_label, utf8_path,
     verify_or_respawn_pane,
 };
-use crate::{
-    agent_ref, backend, config, doorbell, hc, models, pane, profile, request_receipts, state,
-};
+use crate::{agent_ref, backend, hc, models, pane, profile, request_receipts, state};
 
 /// bd-add-plane-dnzz: rex-plane add. The hc arm below builds an
 /// `hc::Client` and its workspace list, so a rex-plane swarm is invisible
@@ -226,16 +224,6 @@ fn confirm_rex_prime(
         eprintln!(
             "flywheel: warn: rex prime for {name} ({pane_id}) never submitted (box still holds the prime after Enter retries) — seat may be idle with an unsubmitted prime"
         );
-    }
-}
-
-/// The dispatcher's key for a workspace: the live session id, or the label
-/// only when the plane answered none.
-fn dispatcher_workspace<'a>(ws: &'a hc::WorkspaceInfo, label: &'a str) -> &'a str {
-    if ws.workspace_id.is_empty() {
-        label
-    } else {
-        ws.workspace_id.as_str()
     }
 }
 
@@ -521,7 +509,7 @@ pub(crate) fn cmd_add_rex(
             if settle_secs > 0 {
                 std::thread::sleep(Duration::from_secs(settle_secs));
             }
-            let prime = crate::doorbell::identity_prime(&name, identity, project);
+            let prime = crate::crew_briefs::identity_prime(&name, identity, project);
             if let Err(e) = backend.pane_run(&prev, &prime) {
                 eprintln!("flywheel: warn: rex prime for {name} ({prev}) failed: {e:#}");
             } else {
@@ -906,7 +894,7 @@ pub(crate) fn cmd_add(cfg: &Config, project: &str, opts: AddOpts) -> Result<()> 
                 crate::prime_line_via_send_text(
                     &mut c,
                     &prev,
-                    &crate::doorbell::identity_prime(
+                    &crate::crew_briefs::identity_prime(
                         &name,
                         mail_identity.as_deref().unwrap_or(&name),
                         project,
@@ -1261,15 +1249,11 @@ pub(crate) fn cmd_steer(cfg: &Config, opts: SteerOpts<'_>) -> Result<()> {
         }
     }
     let summary = format!("AUTHORITATIVE OPERATOR OBJECTIVE: {objective}");
-    if let Err(e) =
-        crate::append_pending_fact(&crate::config::state_dir(), &project_owned, &summary)
-    {
+    if let Err(e) = crate::mail_captain_fact(&project_owned, &summary) {
         if let Some(g) = steer_receipt.take() {
-            g.mark_failed(&format!("material fact queue failed: {e:#}"));
+            g.mark_failed(&format!("objective mail failed: {e:#}"));
         }
-        bail!(
-            "steer: could not queue material MaterialContext fact for project {project_owned}: {e:#}"
-        );
+        bail!("steer: could not mail the objective to the captain of {project_owned}: {e:#}");
     }
     let mut crew_owned = crew.map(|s| s.to_string());
     let mut role_model_owned: Vec<String> = Vec::new();
@@ -1284,8 +1268,7 @@ pub(crate) fn cmd_steer(cfg: &Config, opts: SteerOpts<'_>) -> Result<()> {
         if let Some(p) = project {
             let ws_label = state::load_spawn_meta(p).unwrap_or_else(|| crate::swarm_label(p));
             // Wave11: label-pinned entry (same single world read as assemble).
-            let snap =
-                crate::snapshot::assemble_with_label(cfg, p, &ws_label, crate::doorbell_now_unix());
+            let snap = crate::snapshot::assemble_with_label(cfg, p, &ws_label, crate::now_unix());
             eprintln!("{}", crate::snapshot::bearings_line(&snap));
         }
         let mut ctx =
@@ -3237,7 +3220,9 @@ projects available: {}",
             let peer_args: Vec<String> = peer_template
                 .as_ref()
                 .map(|t| vec![peer_prompt_template(t, &name, identity, project)])
-                .unwrap_or_else(|| vec![doorbell::identity_prime(&name, identity, project)]);
+                .unwrap_or_else(|| {
+                    vec![crate::crew_briefs::identity_prime(&name, identity, project)]
+                });
             let has_peer_prime = !peer_args.is_empty();
             let state_dir = crate::config::state_dir();
             let mut edge = crate::seat_setup::gather_edge(&kind, &state_dir);
@@ -3345,7 +3330,7 @@ projects available: {}",
                 prime_line_via_send_text(
                     &mut c,
                     &pane_id,
-                    &doorbell::identity_prime(&name, identity, project),
+                    &crate::crew_briefs::identity_prime(&name, identity, project),
                 );
                 prime_bootstrap(&mut c, &pane_id, &kind);
             }
@@ -3482,45 +3467,6 @@ projects available: {}",
         eprintln!("flywheel: cannot publish shared agent bindings: {e:#}");
     }
     crate::seat_record::note_registered(project, &registry);
-    doorbell::register_workspace_subscriptions(
-        &config::state_dir(),
-        project,
-        &label,
-        &registry
-            .iter()
-            .filter_map(|e| e.mail_identity.clone())
-            .collect::<Vec<_>>(),
-    );
-    {
-        use doorbell_rt::subscribe::SubscriptionStore;
-        let prefix = format!("spawn-{label}-");
-        let landed = SubscriptionStore::open(&config::state_dir())
-            .list()
-            .iter()
-            .filter(|s| s.id.starts_with(&prefix))
-            .count();
-        let wake = agent_ref::AgentEffect {
-            state: if landed == 0 {
-                agent_ref::EffectState::Unknown
-            } else {
-                agent_ref::EffectState::Settled
-            },
-            evidence: Some(format!("subscribers={landed}")),
-            ..agent_ref::AgentEffect::prepare(project, &label, agent_ref::AgentPhase::Wake)
-        };
-        if let Err(e) = agent_ref::journal_effect(project, &wake) {
-            eprintln!("flywheel: warn: cannot journal wake observation for {label}: {e:#}");
-        }
-        if landed == 0 {
-            eprintln!(
-                "flywheel: WARNING — no doorbell wake subscription landed for workspace {label} \
-                 (subscribers=0): rings / inbox-digest wakes / ack-SLA nudges will NOT be delivered \
-                 to this swarm. Check the plane with `flywheel doorbell status`; re-arm with \
-                 `doorbell start --host {project}/{label}` (bd-enov/F17)."
-            );
-        }
-    }
-
     if !opts.no_verify {
         let listed = c.workspace_list()?;
         let created_id = ws.workspace_id.clone();
@@ -3718,16 +3664,6 @@ the panes may still be live in hc; `--no-verify` skips this check in scripts"
             .filter_map(|e| e.mail_identity.clone())
             .collect();
         ensure_and_join_channels(project, &opts.join_channels, &pins);
-    }
-
-    if peer_aware {
-        let exe = crate::self_exe().unwrap_or_else(|_| PathBuf::from("flywheel"));
-        let workspace = dispatcher_workspace(&ws, &label);
-        for old in doorbell::retire_other_workspaces(&config::state_dir(), project, workspace) {
-            eprintln!("flywheel: retired {project}'s doorbell for old workspace {old}");
-        }
-        doorbell::ensure_running(&exe, &config::state_dir(), workspace, project)
-            .context("doorbell dispatcher")?;
     }
 
     println!(
@@ -4242,7 +4178,9 @@ pub(crate) fn cmd_spawn_rex(
             let peer_args: Vec<String> = peer_template
                 .as_ref()
                 .map(|t| vec![peer_prompt_template(t, &name, identity, project)])
-                .unwrap_or_else(|| vec![doorbell::identity_prime(&name, identity, project)]);
+                .unwrap_or_else(|| {
+                    vec![crate::crew_briefs::identity_prime(&name, identity, project)]
+                });
             let has_peer_prime = !peer_args.is_empty();
             let state_dir = crate::config::state_dir();
             let mut edge = crate::seat_setup::gather_edge(&kind, &state_dir);
@@ -4453,45 +4391,6 @@ pub(crate) fn cmd_spawn_rex(
         eprintln!("flywheel: cannot publish shared agent bindings: {e:#}");
     }
     crate::seat_record::note_registered(project, &registry);
-    doorbell::register_workspace_subscriptions(
-        &config::state_dir(),
-        project,
-        &label,
-        &registry
-            .iter()
-            .filter_map(|e| e.mail_identity.clone())
-            .collect::<Vec<_>>(),
-    );
-    {
-        use doorbell_rt::subscribe::SubscriptionStore;
-        let prefix = format!("spawn-{label}-");
-        let landed = SubscriptionStore::open(&config::state_dir())
-            .list()
-            .iter()
-            .filter(|s| s.id.starts_with(&prefix))
-            .count();
-        let wake = agent_ref::AgentEffect {
-            state: if landed == 0 {
-                agent_ref::EffectState::Unknown
-            } else {
-                agent_ref::EffectState::Settled
-            },
-            evidence: Some(format!("subscribers={landed}")),
-            ..agent_ref::AgentEffect::prepare(project, &label, agent_ref::AgentPhase::Wake)
-        };
-        if let Err(e) = agent_ref::journal_effect(project, &wake) {
-            eprintln!("flywheel: warn: cannot journal wake observation for {label}: {e:#}");
-        }
-        if landed == 0 {
-            eprintln!(
-                "flywheel: WARNING — no doorbell wake subscription landed for workspace {label} \
-                 (subscribers=0): rings / inbox-digest wakes / ack-SLA nudges will NOT be delivered \
-                 to this swarm. Check the plane with `flywheel doorbell status`; re-arm with \
-                 `doorbell start --host {project}/{label}` (bd-enov/F17)."
-            );
-        }
-    }
-
     if !opts.no_verify {
         let listed = backend.workspace_list()?;
         if !listed.iter().any(|lws| lws.workspace_id == ws.workspace_id) {
@@ -4666,16 +4565,6 @@ pub(crate) fn cmd_spawn_rex(
         ensure_and_join_channels(project, &opts.join_channels, &pins);
     }
 
-    if peer_aware {
-        let exe = crate::self_exe().unwrap_or_else(|_| PathBuf::from("flywheel"));
-        let workspace = dispatcher_workspace(&ws, &label);
-        for old in doorbell::retire_other_workspaces(&config::state_dir(), project, workspace) {
-            eprintln!("flywheel: retired {project}'s doorbell for old workspace {old}");
-        }
-        doorbell::ensure_running(&exe, &config::state_dir(), workspace, project)
-            .context("doorbell dispatcher")?;
-    }
-
     println!(
         "swarm ready: flywheel {} {} {}",
         kind_paint("send"),
@@ -4683,41 +4572,6 @@ pub(crate) fn cmd_spawn_rex(
         dim("--to all --stage ce-execute")
     );
     Ok(())
-}
-
-/// bd-durable-doorbell-lngf: the registered workspaces of `project` that
-/// ever ran a dispatcher (the lazy-heal scope). The dispatcher key is the
-/// workspace LABEL (`swarm_label`, e.g. `flywheel-flywheel`) — the same key
-/// `cmd_spawn` writes pid/gen files under — never the hc pane-id prefix.
-pub(crate) fn doorbell_project_workspaces(project: &str) -> Vec<String> {
-    let registry = state::load_spawn_registry(project);
-    if registry.is_empty() {
-        return Vec::new();
-    }
-    let state_dir = config::state_dir();
-    let mut candidates = Vec::new();
-    if let Some(meta) = state::load_spawn_meta(project) {
-        candidates.push(meta);
-    }
-    candidates.push(swarm_label(project));
-    candidates
-        .into_iter()
-        .filter(|l| doorbell::state_file(&state_dir, l).exists())
-        .collect::<std::collections::BTreeSet<_>>()
-        .into_iter()
-        .collect()
-}
-
-/// bd-durable-doorbell-lngf: register the local supervisor —
-/// `heal_tick` + an every-minute schedule on the cron host (idempotent by
-/// name). This process becomes a supervisor WORKER until it exits; the
-/// schedule itself lives server-side, so ticks that land while nothing is
-/// connected stay queued and execute at-least-once later. Server
-/// unreachable → skip silently; the lazy fallback still covers us.
-pub(crate) fn ensure_doorbell_supervisor(cfg: &crate::config::Config, project: &str) {
-    if let Err(e) = crate::daemon::install_doorbell_supervisor(cfg, project) {
-        eprintln!("flywheel: doorbell supervisor install failed: {e:#}");
-    }
 }
 
 #[cfg(test)]
@@ -5084,7 +4938,7 @@ mod spawn_profile_plan_tests {
             ("pub(crate) fn cmd_spawn(", "\nfn poll_child_exit("),
             (
                 "pub(crate) fn cmd_spawn_rex(",
-                "\npub(crate) fn doorbell_project_workspaces(",
+                "\nmod spawn_profile_plan_tests",
             ),
         ] {
             let start = src
@@ -6385,7 +6239,7 @@ mod workspace_origin_tests {
         let add_end = crate::tripwire::find_fn(&src, "preflight_gate");
         let add_body = &src[add..add_end];
         assert!(
-            !add_body.contains("add_args.push(doorbell::identity_prime"),
+            !add_body.contains("add_args.push(crate::crew_briefs::identity_prime"),
             "cmd_add must not push the identity line into agent.start args — opencode \
              reads a positional arg as a directory and dies chdir ENOENT"
         );
@@ -6393,7 +6247,7 @@ mod workspace_origin_tests {
             .find("prime_line_via_send_text(")
             .expect("cmd_add must type the identity line via pane.send_text");
         assert!(
-            add_body[typed..].contains("doorbell::identity_prime("),
+            add_body[typed..].contains("crate::crew_briefs::identity_prime("),
             "the typed prime must carry the pane's identity line"
         );
         let settle = add_body
@@ -6599,7 +6453,7 @@ mod launch_args_tests {
             (
                 "cmd_spawn_rex",
                 "pub(crate) fn cmd_spawn_rex(",
-                "\npub(crate) fn doorbell_project_workspaces(",
+                "\nmod spawn_profile_plan_tests",
             ),
         ] {
             let body = body_of(src, start, end);
@@ -6979,8 +6833,8 @@ mod adr0013_spawn_effect_tests {
             .find("DoorReceiptGuard::begin(")
             .expect("cmd_steer must journal the steer intent");
         let fact = steer
-            .find("append_pending_fact(")
-            .expect("cmd_steer must queue the MaterialContext fact");
+            .find("mail_captain_fact(")
+            .expect("cmd_steer must mail the objective to the captain");
         let dispatch = steer
             .find("cmd_workflow(cfg, &run)")
             .expect("cmd_steer must dispatch the run");
@@ -7139,37 +6993,6 @@ mod adr0013_spawn_effect_tests {
         assert!(
             repair.contains("a.name.as_deref() != Some(routable.as_str())"),
             "the comparison must be against the PIN label, never e.name"
-        );
-    }
-
-    /// I6: the wake read is its own observation row, separate from spawn.
-    #[test]
-    fn wake_observation_is_separate_journal_evidence() {
-        let src = crate::test_source::crate_source();
-        let spawn = body_of(&src, "pub(crate) fn cmd_spawn(", "\nfn poll_child_exit(");
-        let obs = &spawn[spawn
-            .find("agent_ref::AgentEffect {")
-            .expect("cmd_spawn must journal the wake observation")..];
-        let row = obs
-            .find("agent_ref::AgentEffect {")
-            .map(|i| &obs[i..])
-            .expect("the wake observation is its own effect row");
-        let row = &row[..row.find("};\n").expect("the wake effect literal ends")];
-        assert!(
-            row.contains("agent_ref::AgentPhase::Wake"),
-            "the wake read is its own effect row: {row}"
-        );
-        assert!(
-            row.contains("subscribers={landed}"),
-            "the wake row must carry the observed subscriber count: {row}"
-        );
-        assert!(
-            row.contains("agent_ref::EffectState::Unknown"),
-            "a wake read that found nothing is Unknown, not a silent absence: {row}"
-        );
-        assert!(
-            !row.contains("spawn_effect"),
-            "wake observation is separate evidence — it must never settle the spawn effect: {row}"
         );
     }
 
@@ -10487,39 +10310,6 @@ mod requested_spawn_flags_tests {
         opts.counts.oc = None;
         assert_eq!(requested_spawn_flags(&opts), "--kind coder=2");
         assert_eq!(requested_spawn_flags(&SpawnOpts::default()), "");
-    }
-}
-
-#[cfg(test)]
-mod dispatcher_workspace_tests {
-    use super::*;
-
-    fn ws(workspace_id: &str) -> hc::WorkspaceInfo {
-        hc::WorkspaceInfo {
-            workspace_id: workspace_id.to_string(),
-            number: 1,
-            label: "flywheel-chiebukuro".into(),
-            focused: false,
-            pane_count: 0,
-            tab_count: 0,
-            active_tab_id: String::new(),
-            agent_status: toron_core::pane_types::AgentStatus::Unknown,
-            cwd: None,
-        }
-    }
-
-    #[test]
-    fn dispatcher_workspace_keys_by_the_session_id() {
-        assert_eq!(
-            dispatcher_workspace(&ws("session:01a1d1e6"), "flywheel-chiebukuro"),
-            "session:01a1d1e6",
-            "the live session id is the key"
-        );
-        assert_eq!(
-            dispatcher_workspace(&ws(""), "flywheel-chiebukuro"),
-            "flywheel-chiebukuro",
-            "the label survives only when the plane answers no id"
-        );
     }
 }
 

@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Changed
+- **The doorbell is gone.** Its supervision notes (blocked seats, reservation conflicts, the request-release ladder, forks and human questions) now come from `toron serve` as captain mail; seat respawn and bead reclaim stay in the swarm loop (`flywheel loop-mode supervise`). Removed: `flywheel doorbell`, `unanswered-triage`, `stuck-vs-busy`, both doorbell crates, the per-project doorbell units (`stack.sh install` boots out any left from an older install), toron's `wake.sock` bus, and the `[doorbell]` config section, replaced by `[captain]` with `arrival_triple` and `cron_facts`. Bead reclaim no longer uses a hardcoded home path.
 - **One stack address, no fallbacks.** The toron daemon address is `stack.toml` `toron_url` (env override `TORON_MCP_URL`) and the plane is `stack.toml` `plane` (env override `FLYWHEEL_BACKEND`). `FLYWHEEL_TORON_URL`, `[mail.toron] url`, `[agent_mail] url`/`token`, the `[backend]` section, `flywheel backend default` and the pre-XDG config copy are removed; config.toml now refuses unknown keys. `flywheel setup-mcp --flywheel` writes `toron_url` in `stack.toml`.
 - **Mutation testing retired.** The harness, specs, witness store and every reader (fence, proof, CI, ship land, crew receipts) are deleted. Old proof receipts still load; their mutation keys no longer gate a landing.
 

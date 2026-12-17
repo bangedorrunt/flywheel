@@ -320,10 +320,6 @@ mod tests {
             crate::comms_send::sender_token(None, &env).unwrap(),
             "AgentNamePin"
         );
-        assert_eq!(
-            crate::cmd::doorbell::resolve_as_pin(None, &env).as_deref(),
-            Some("AgentNamePin")
-        );
     }
 
     #[test]

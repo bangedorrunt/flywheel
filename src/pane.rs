@@ -3852,17 +3852,10 @@ fn production_drainer_reads(cfg: Config, project: String) -> DrainerReads {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
-        let swarm = crate::swarm_label(&signoff_project);
-        let ws = crate::doorbell::preferred_workspace(
-            &swarm,
-            crate::state::load_spawn_meta(&signoff_project).as_deref(),
-            |l| crate::doorbell::dispatcher_token(&crate::config::state_dir(), l),
-        );
-        // Wave11: label-pinned entry (same single world read as assemble).
-        let snap = crate::snapshot::assemble_with_label(&cfg, &signoff_project, &ws, now);
+        let snap = crate::snapshot::assemble(&cfg, &signoff_project, now);
         let review_residual = snap.lanes.iter().filter(|l| l.status != "closed").count();
         let review_degraded = snap.degraded.iter().any(|d| d.contains("review"));
-        crate::signoff::observe(snap.decisions.len(), review_residual, review_degraded)
+        crate::signoff::observe(snap.mail.owed as usize, review_residual, review_degraded)
     }) as std::sync::Arc<dyn Fn() -> bool + Send + Sync>;
     let inbox = mail.map(|mail| {
         std::sync::Arc::new(move || mail.inbox(&project, &mail.name, false, 25))
@@ -4315,19 +4308,15 @@ mod tests {
     /// exactly), and `auto` that resolves to hc must still take the hc arm.
     #[test]
     fn the_rex_hc_seam_keys_on_the_resolved_plane() {
-        for src in [
-            include_str!("doorbell_host.rs"),
-            include_str!("health_page.rs"),
-        ] {
-            assert!(
-                !src.contains("resolve_backend_name"),
-                "a configured name is not a plane verdict"
-            );
-            assert!(
-                src.contains("resolve_plane"),
-                "the door must read the one resolution"
-            );
-        }
+        let src = include_str!("health_page.rs");
+        assert!(
+            !src.contains("resolve_backend_name"),
+            "a configured name is not a plane verdict"
+        );
+        assert!(
+            src.contains("resolve_plane"),
+            "the door must read the one resolution"
+        );
         let pane = include_str!("pane.rs");
         let start = pane
             .find("\npub fn dead_registry_rows(")

@@ -2,14 +2,14 @@
 //! SIGNOFF auto-pass predicate (ADR-0011 D7).
 //!
 //! Captain-only for irreversible preference. Auto-pass iff REVIEW residual
-//! is empty AND OPEN DECISIONS is empty.
+//! is empty AND no captain mail is owed.
 
 pub fn auto_pass(residual_empty: bool, open_decisions: usize) -> bool {
     residual_empty && open_decisions == 0
 }
 
 /// REVIEW residual is empty when no lane is still in review and helm
-/// did not degrade the review surface. OPEN DECISIONS is `decisions.len()`.
+/// did not degrade the review surface. Open decisions are captain mail owed.
 pub fn observe(open_decisions: usize, review_residual: usize, review_degraded: bool) -> bool {
     auto_pass(review_residual == 0 && !review_degraded, open_decisions)
 }

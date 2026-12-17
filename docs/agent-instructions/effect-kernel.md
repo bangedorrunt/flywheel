@@ -16,7 +16,7 @@ wire / CLI / timer / process observation
     -> result Msg
 ```
 
-`workspace::tick`, `doorbell-core::tick`, and `durable::tick` are reducers. They may inspect only their model and message. They must not read the environment, clock, filesystem, network, process state, randomness, locks, or mutable global state.
+`workspace::tick` and `durable::tick` are reducers. They may inspect only their model and message. They must not read the environment, clock, filesystem, network, process state, randomness, locks, or mutable global state.
 
 ## Laws
 
@@ -152,7 +152,6 @@ What is deliberately NOT migrated: a host-side deadline on a real subprocess (`r
 
 - [Effect kernel decision record](../decisions/0016-functional-effect-kernel-redesign.md)
 - [Doorbell plane decision record](../decisions/0012-doorbell-plane-independent-runtime.md)
-- [Doorbell guide](../guides/doorbell.mdx)
 - [Session door](../guides/session-door.mdx)
 - [Judgment packs](../guides/judgment-packs.mdx)
 - [Delivery cursor persistence](../learnings/delivery-cursor-persist-bd-8nyh-2026-09-29.md)

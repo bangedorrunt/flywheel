@@ -92,23 +92,13 @@ pub(crate) const SETTINGS: &[Setting] = &[
         default_hint: "unset",
     },
     Setting {
-        key: "doorbell.beads_poller",
-        summary: "Read-only br WAL poll. true unless set false. The poller never writes.",
+        key: "captain.cron_facts",
+        summary: "Each cron tick mails the captain a fact. true unless set false.",
         default_hint: "true",
     },
     Setting {
-        key: "doorbell.cron_doorbell_sink",
-        summary: "Cron tick journals a Fact row. true unless set false.",
-        default_hint: "true",
-    },
-    Setting {
-        key: "doorbell.arrival_triple",
-        summary: "Presence, role bind, and join ring. false keeps migration byte-identical.",
-        default_hint: "false",
-    },
-    Setting {
-        key: "doorbell.cross_workspace",
-        summary: "N-workspace subscriptions. false keeps single-workspace behavior.",
+        key: "captain.arrival_triple",
+        summary: "Presence, role bind, and join ring on arrival.",
         default_hint: "false",
     },
     Setting {
@@ -166,10 +156,8 @@ fn effective_setting(cfg: &Config, key: &str) -> String {
             .and_then(|c| c.max)
             .map(|n| n.to_string())
             .unwrap_or_else(|| "5".into()),
-        "doorbell.beads_poller" => cfg.doorbell_beads_poller().to_string(),
-        "doorbell.cron_doorbell_sink" => cfg.doorbell_cron_sink().to_string(),
-        "doorbell.arrival_triple" => cfg.doorbell_arrival_triple().to_string(),
-        "doorbell.cross_workspace" => cfg.doorbell_cross_workspace().to_string(),
+        "captain.cron_facts" => cfg.captain_cron_facts().to_string(),
+        "captain.arrival_triple" => cfg.captain_arrival_triple().to_string(),
         "timer.enabled" => crate::timer_watch::host_enabled(cfg).to_string(),
         "agent_mail.name" => cfg
             .agent_mail
@@ -208,11 +196,7 @@ pub(crate) fn apply_key(table: &mut toml::Table, key: &str, value: &str) -> Resu
     }
     let bool_key = matches!(
         key,
-        "doorbell.beads_poller"
-            | "doorbell.cron_doorbell_sink"
-            | "doorbell.arrival_triple"
-            | "doorbell.cross_workspace"
-            | "timer.enabled"
+        "captain.cron_facts" | "captain.arrival_triple" | "timer.enabled"
     );
     if bool_key && !matches!(value, "true" | "false") {
         bail!("{key} must be true or false, got {value:?}");
@@ -506,10 +490,8 @@ mod config_key_tests {
                 "5"
             } else if setting.key == "on_captain_death" {
                 "stop"
-            } else if setting.key.contains("beads_poller")
-                || setting.key.contains("cron_doorbell")
+            } else if setting.key.contains("cron_facts")
                 || setting.key.contains("arrival_triple")
-                || setting.key.contains("cross_workspace")
                 || setting.key.contains("timer.enabled")
             {
                 "true"
@@ -530,7 +512,7 @@ mod config_key_tests {
             "on_captain_death",
             "default_timeout_ms",
             "[crew]",
-            "[doorbell]",
+            "[captain]",
             "[agent_mail]",
             "[loop]",
         ] {

@@ -1,69 +1,8 @@
 // governed-by: ADR-0010 D1 (bd-w98c) — Wave A.1 gate.
-//! Doorbell payload is toron mail. Re-rings are toron serve's (ADR-0049);
-//! this file pins the line, the knobs and the handler duty.
+//! Wake payload is toron mail. Re-rings are toron serve's (ADR-0049);
+//! this file pins the handler duty.
 
-const WORKSPACE: &str = include_str!("../src/workspace.rs");
 const TPL: &str = include_str!("../integrations/peer-aware.md.tpl");
-
-/// main.rs plus the cmd/* bodies it was split into (the eviction moved
-/// cmd_send there; a source contract that used to grep main.rs must follow).
-fn main_plus_cmd() -> String {
-    fn visit(dir: &std::path::Path, out: &mut String) {
-        let mut entries: Vec<std::path::PathBuf> = std::fs::read_dir(dir)
-            .expect("src readable")
-            .map(|e| e.expect("dir entry").path())
-            .collect();
-        entries.sort();
-        for path in entries {
-            if path.is_dir() {
-                visit(&path, out);
-            } else if path.extension().is_some_and(|e| e == "rs") {
-                out.push_str(&std::fs::read_to_string(&path).expect("read src"));
-                out.push('\n');
-            }
-        }
-    }
-    let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-    let mut out = std::fs::read_to_string(src.join("main.rs")).expect("main.rs");
-    out.push('\n');
-    visit(&src.join("cmd"), &mut out);
-    out
-}
-
-/// D1 ladder knobs: grace 90s, max 3 rings — then Dead→respawn, Unknown→digest.
-#[test]
-fn adr0010_d1_ladder_knobs_present() {
-    assert!(
-        WORKSPACE.contains("FLYWHEEL_DOORBELL_GRACE_SECS"),
-        "D1 (bd-w98c): workspace.rs must read FLYWHEEL_DOORBELL_GRACE_SECS (default 90)"
-    );
-    assert!(
-        WORKSPACE.contains("FLYWHEEL_DOORBELL_RING_MAX"),
-        "D1 (bd-w98c): workspace.rs must read FLYWHEEL_DOORBELL_RING_MAX (default 3)"
-    );
-    assert!(
-        WORKSPACE.contains("90") && WORKSPACE.contains('3'),
-        "D1 (bd-w98c): ladder defaults 90s grace / 3 rings must appear in workspace.rs"
-    );
-}
-
-/// D1 shrunk prompt: `[doorbell] inbox: <n> unacked for <pin>; latest corr=<c>; read + ack`.
-#[test]
-fn adr0010_d1_doorbell_line_ctor_present() {
-    assert!(
-        WORKSPACE.contains("fn doorbell_mail_line"),
-        "D1 (bd-w98c): workspace.rs must define doorbell_mail_line(unacked, pin, corr)"
-    );
-    assert!(
-        WORKSPACE.contains("unacked message(s) for"),
-        "D1 (bd-w98c): doorbell line must render a plain-English unacked-count wake naming the pin"
-    );
-    let main = main_plus_cmd();
-    assert!(
-        main.contains("delivery_id_of") && main.contains("delivery_id"),
-        "D1 (bd-w98c): cmd_send must bind --fire-and-forget <id> to the delivery record (ladder skip key)"
-    );
-}
 
 /// D1 handler duty: read with the toron `next` tool, accept with `ack`
 /// (the CLI as the fallback); the task-id and BEAD line rules ride the prime.

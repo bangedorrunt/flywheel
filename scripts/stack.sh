@@ -14,13 +14,7 @@
 #   scripts/stack.sh plugins [--dry-run]
 #
 # status is read-only. `--check` exits 1 when a binary is missing or toron
-# daemon status fails. The doorbell runs inside flywheel; the doorbell section
-# reports the owner unit (dev.flywheel.doorbell-owner) and its lease. Loaded
-# dev.flywheel.doorbell.* units are legacy per-project supervisors.
-#
-# install runs `flywheel doorbell own --install`: it installs the owner unit
-# and retires the per-project supervisors to the Trash. It also stops
-# dispatchers started before the new binary; the owner respawns them.
+# daemon status fails.
 #
 # install builds from FLYWHEEL_SOURCE (default: this repo) and TORON_SOURCE
 # (default: its sibling ../toron), ad-hoc codesigns on macOS, restarts any
@@ -174,79 +168,6 @@ restart_label() {
   fi
 }
 
-# The installed binary's build stamp: (mtime, len) in GNU then BSD stat form.
-# GNU first: GNU `stat -f` is --file-system, so the BSD form prints a
-# filesystem report on stdout before it fails, and the fallback's output is
-# appended to it. BSD stat rejects -c without printing anything.
-binary_stamp() {
-  stat -c '%Y %s' "$1" 2>/dev/null || stat -f '%m %z' "$1" 2>/dev/null
-}
-
-# Unix seconds for a pid's lstart (BSD date, then GNU).
-start_epoch() {
-  local s
-  s="$(ps -p "$1" -o lstart= 2>/dev/null | sed 's/^ *//;s/ *$//')"
-  [ -n "$s" ] || return 1
-  date -j -f '%a %b %e %T %Y' "$s" +%s 2>/dev/null \
-    || date -d "$s" +%s 2>/dev/null
-}
-
-# A dispatcher or owner started before the installed binary was written runs
-# old bytes.
-recover_pre_binary_dispatchers() {
-  local bin mtime pid cmd start
-  bin="$(bin_dir)/flywheel"
-  [ -x "$bin" ] || return 0
-  mtime="$(binary_stamp "$bin" | awk '{print $1}')"
-  [ -n "$mtime" ] || return 0
-  ps -axo pid=,command= 2>/dev/null | while read -r pid cmd; do
-    case "$pid" in '' | *[!0-9]*) continue ;; esac
-    [ "$pid" -gt 1 ] || continue
-    case "$cmd" in
-      *"flywheel __doorbell"*) ;;
-      *"doorbell own"*) ;;
-      *) continue ;;
-    esac
-    start="$(start_epoch "$pid")" || continue
-    [ "$start" -lt "$mtime" ] || continue
-    echo "  stopping pre-binary dispatcher $pid ($cmd)"
-    kill "$pid" 2>/dev/null || true
-  done
-}
-
-# The owner unit and the age of its lease heartbeat. A switched-off owner
-# (FLYWHEEL_DOORBELL_OWNER=0) is reported, not failed.
-show_owner_status() {
-  local state lease now beat age loaded=no
-  if [ "${FLYWHEEL_DOORBELL_OWNER:-1}" = "0" ]; then
-    echo "owner: switched off (FLYWHEEL_DOORBELL_OWNER=0)"
-    return 0
-  fi
-  state="${XDG_STATE_HOME:-$HOME/.local/state}/flywheel"
-  if command -v launchctl >/dev/null 2>&1 \
-    && launchctl list 2>/dev/null | awk '{print $3}' | grep -qx 'dev.flywheel.doorbell-owner'; then
-    loaded=yes
-  fi
-  lease="$state/doorbell/owner-__owner__.json"
-  if [ -f "$lease" ] && beat="$(jq -r '.heartbeat_unix // empty' "$lease" 2>/dev/null)" && [ -n "$beat" ]; then
-    now="$(date +%s)"
-    age=$((now - beat))
-    if [ "$age" -le 90 ]; then
-      echo "owner: unit loaded=$loaded, lease live (heartbeat ${age}s ago)"
-    else
-      echo "owner: unit loaded=$loaded, lease STALE (heartbeat ${age}s ago)"
-      bad=1
-    fi
-  elif [ "$loaded" = yes ]; then
-    echo "owner: unit loaded=$loaded, no lease"
-    bad=1
-  else
-    # Never installed (unit absent, no lease file): nothing to manage, so a
-    # fresh machine is not red. Installed-but-never-heartbeated stays red.
-    echo "owner: unit loaded=$loaded, no lease (owner not installed)"
-  fi
-}
-
 show_status() {
   local bad=0
   local bin path version dir toron_json
@@ -275,31 +196,6 @@ show_status() {
       bad=1
     fi
   done
-  if [ -x "$dir/doorbell" ] || command -v doorbell >/dev/null 2>&1; then
-    path="${dir}/doorbell"
-    [ -x "$path" ] || path="$(command -v doorbell 2>/dev/null)"
-    version="$("$path" --version 2>&1 || echo unknown)"
-    printf '%-9s %s (unused standalone; remove with: rm %s)\n          %s\n' "doorbell" "$version" "$path" "$path"
-  fi
-
-  echo
-  echo "== doorbell =="
-  show_owner_status
-  # Report the legacy supervise units that are still loaded.
-  if command -v launchctl >/dev/null 2>&1; then
-    units="$(launchctl list 2>/dev/null | awk '$3 ~ /^dev\.flywheel\.doorbell\./ {print $3}')"
-    if [ -n "$units" ]; then
-      echo "legacy supervise units (retire with: flywheel doorbell own --install):"
-      while IFS= read -r unit; do
-        [ -n "$unit" ] && echo "  $unit"
-      done <<<"$units"
-    else
-      echo "legacy supervise units: none loaded"
-    fi
-  else
-    echo "supervise units: unknown (no launchctl on this host)"
-  fi
-
   echo
   echo "== toron =="
   if command -v toron >/dev/null 2>&1; then
@@ -469,22 +365,14 @@ do_install() {
 
   if [ "$NO_RESTART" -eq 0 ]; then
     if [ "$(uname -s)" = "Darwin" ] && command -v launchctl >/dev/null 2>&1; then
-      domain="gui/$(id -u)/com.doorbell.serve"
-      if launchctl print "$domain" >/dev/null 2>&1; then
-        echo "retiring standalone doorbell daemon ($domain)"
-        launchctl bootout "$domain" 2>/dev/null || true
-      fi
+      # The doorbell is gone; boot out any unit an older install left.
+      while IFS= read -r label; do
+        echo "retiring doorbell unit $label"
+        launchctl bootout "gui/$(id -u)/$label" 2>/dev/null || true
+      done < <(launchctl list 2>/dev/null | awk '$3 ~ /^(dev\.flywheel\.doorbell|com\.doorbell\.)/ {print $3}')
       for label in dev.flywheel.daemon dev.flywheel.cron; do
         restart_label "$label"
       done
-      if [ "${FLYWHEEL_DOORBELL_OWNER:-1}" = "0" ]; then
-        # Rollback: per-project supervisors are named dev.flywheel.doorbell.<project>.
-        while IFS= read -r label; do
-          restart_label "$label"
-        done < <(launchctl list 2>/dev/null | awk '$3 ~ /^dev\.flywheel\.doorbell\./ {print $3}')
-      else
-        run "$(bin_dir)/flywheel" doorbell own --install || RESTART_FAILURES="$RESTART_FAILURES doorbell-owner"
-      fi
       if [ "$SKIP_TORON" -eq 0 ]; then
         restart_label com.toron.serve
       fi
@@ -494,7 +382,6 @@ do_install() {
   fi
 
   if [ "$DRY_RUN" -eq 0 ] && [ "$NO_RESTART" -eq 0 ]; then
-    recover_pre_binary_dispatchers
     sleep 1
     if [ -n "$RESTART_FAILURES" ]; then
       echo "restart failures (doctor will decide): $RESTART_FAILURES" >&2

@@ -165,9 +165,9 @@ pub struct ActiveLoop {
     /// Daemon-side pin routing reads the same rows (wave-5 follow-up).
     #[serde(
         default,
-        skip_serializing_if = "doorbell_core::wake_core::WakeModel::is_empty"
+        skip_serializing_if = "crate::crew_core::wake_core::WakeModel::is_empty"
     )]
-    pub wake: doorbell_core::wake_core::WakeModel,
+    pub wake: crate::crew_core::wake_core::WakeModel,
     /// Heal state per agent persists across polls in model' (bd-gs8b #14, crash-safe via ActiveLoop file, was loop-local).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub heal_states: std::collections::BTreeMap<String, HealState>,
@@ -211,7 +211,7 @@ impl ActiveLoop {
             drain_pending: BTreeMap::new(),
             bead_slots: BTreeMap::new(),
             agent_slots: BTreeMap::new(),
-            wake: doorbell_core::wake_core::WakeModel::default(),
+            wake: crate::crew_core::wake_core::WakeModel::default(),
         }
     }
 }
@@ -232,7 +232,7 @@ pub fn loops_dir() -> PathBuf {
 /// slug: base name + short hash of the full path (unique per project).
 /// Single owner lives in doorbell-core (bd-z5ou); this keeps the name.
 pub fn state_key(project: &str) -> String {
-    doorbell_core::registry_key(project)
+    crate::crew_core::registry_key(project)
 }
 
 fn sidecar_file(project: &str) -> PathBuf {
@@ -984,9 +984,6 @@ pub fn save_spawn_registry(project: &str, entries: &[SpawnEntry]) -> Result<()> 
     }
     let body = serde_json::to_string_pretty(entries)?;
     crate::project_state::write_atomic(&path, body.as_bytes())?;
-    if !entries.is_empty() {
-        crate::doorbell::clear_project_retired(&crate::config::state_dir(), project)?;
-    }
     Ok(())
 }
 
@@ -2209,7 +2206,7 @@ fn terminate_loop_entry(entry: &LoopPidEntry) {
 /// determinism requires identical bytes across process restarts).
 /// Single owner lives in doorbell-core (bd-z5ou); this keeps the name.
 pub fn fnv1a64(text: &str) -> u64 {
-    doorbell_core::fnv1a64(text)
+    crate::crew_core::fnv1a64(text)
 }
 
 /// Append one event to the project's JSONL log (creates dir/file on first use).
@@ -4214,43 +4211,6 @@ mod legacy_log_shape_tests {
         assert!(
             !src.contains("eprintln!(\"flywheel: skipping malformed log line"),
             "the loader must not warn on old shapes"
-        );
-    }
-
-    /// bd-2l90d item 2: spawn writes with the project spelling it was called
-    /// with; the doorbell child is launched with --project <canonical slug>.
-    /// Both must land on the SAME registry file, or the host sees no seats.
-    #[test]
-    fn spawn_and_doorbell_child_agree_on_the_registry_key() {
-        let tmp = tempfile::tempdir().expect("temp workspace root");
-        let root = tmp.path();
-        let workspace = root.join("e2e-live-five-events");
-        std::fs::create_dir_all(&workspace).expect("live project workspace");
-
-        let spawn_slug = super::spawn_registry_key_with(root, "e2e-live-five-events");
-        let child_project = crate::doorbell::canonical_project("e2e-live-five-events");
-        let child_slug = super::spawn_registry_key_with(root, &child_project);
-        assert_eq!(
-            spawn_slug, child_slug,
-            "slug spelling must survive --project"
-        );
-
-        let spawn_path = super::spawn_registry_key_with(root, workspace.to_str().unwrap());
-        let child_path = super::spawn_registry_key_with(
-            root,
-            &crate::doorbell::canonical_project(workspace.to_str().unwrap()),
-        );
-        assert_eq!(
-            spawn_path, child_path,
-            "absolute spelling must canonicalise to the same key"
-        );
-        assert_eq!(
-            spawn_path, spawn_slug,
-            "both spellings address one registry file"
-        );
-        assert_ne!(
-            spawn_slug, "e2e-live-five-events",
-            "the live key is path-hashed, not bare slug"
         );
     }
 }

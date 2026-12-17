@@ -593,9 +593,6 @@ pub struct SupModel {
     pub paged: BTreeSet<String>,
     /// Dead-stop already paged.
     pub stalled: bool,
-    /// Dead doorbell workspaces already paged; a live pid clears.
-    #[serde(default)]
-    pub dead_doorbells: BTreeSet<String>,
     /// Pins already paged for a stale heartbeat; a fresh beat clears.
     #[serde(default)]
     pub stale_pins: BTreeSet<String>,
@@ -678,7 +675,6 @@ impl SupModel {
             plane_escalated: false,
             paged: BTreeSet::new(),
             stalled: false,
-            dead_doorbells: BTreeSet::new(),
             stale_pins: BTreeSet::new(),
             failed_cmds: 0,
             deaf_seen: RecentKeys::default(),
@@ -882,18 +878,6 @@ pub enum SupMsg {
     Stalled {
         /// The page text.
         line: String,
-    },
-    /// A doorbell dispatcher's pid file names no live process.
-    DeadDoorbell {
-        /// Doorbell workspace label.
-        label: String,
-        /// The page text.
-        line: String,
-    },
-    /// The dispatcher's pid is live again (or the workspace is gone).
-    DoorbellRecovered {
-        /// Doorbell workspace label.
-        label: String,
     },
     /// An hc-bound pin passed the presence TTL.
     StaleHeartbeat {
@@ -2026,20 +2010,6 @@ impl Program for SupervisorProgram {
                         line: line.clone(),
                     });
                 }
-            }
-            SupMsg::DeadDoorbell { label, line } => {
-                if next.dead_doorbells.insert(label.clone()) {
-                    next.pages += 1;
-                    cmds.push(SupCmd::Page {
-                        n: next.pages,
-                        kind: "dead_doorbell".into(),
-                        pin: label.clone(),
-                        line: line.clone(),
-                    });
-                }
-            }
-            SupMsg::DoorbellRecovered { label } => {
-                next.dead_doorbells.remove(label);
             }
             SupMsg::StaleHeartbeat { pin, line } => {
                 if next.stale_pins.insert(pin.clone()) {

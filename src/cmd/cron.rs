@@ -9,7 +9,7 @@ use std::sync::Arc;
 use crate::config::Config;
 use crate::output::print_json;
 use crate::state::EventKind;
-use crate::{cron, doorbell, log, pane, profile, state, workflow_catalog};
+use crate::{cron, log, pane, profile, state, workflow_catalog};
 
 /// `flywheel cron` subcommands (ADR-0012 Spec 1/4, P12.3): the standalone
 /// cron surface over cron YAMLs. Crons are YAML files in three tiers —
@@ -346,7 +346,7 @@ pub(crate) fn cmd_cron(cfg: &Config, cmd: &CronCmd) -> Result<()> {
                             print_json(&output);
                         }
                         if let Some(p) = project {
-                            doorbell::cron_tick_wake(p, name, &run_id, "completed");
+                            cron_tick_fact(p, name, &run_id, "completed");
                         }
                         Ok(())
                     }
@@ -509,5 +509,19 @@ pub(crate) fn cmd_cron(cfg: &Config, cmd: &CronCmd) -> Result<()> {
             println!("removed cron {name}");
             Ok(())
         }
+    }
+}
+
+/// A finished cron tick mails the captain one fact, unless
+/// `[captain] cron_facts = false`.
+pub(crate) fn cron_tick_fact(project: &str, cron: &str, tick: &str, outcome: &str) {
+    if !Config::load().is_ok_and(|c| c.captain_cron_facts()) {
+        return;
+    }
+    if let Err(e) = crate::mail_captain_fact(
+        project,
+        &format!("[fact] cron {cron} tick {tick} {outcome}"),
+    ) {
+        eprintln!("flywheel: cron fact mail failed: {e:#}");
     }
 }

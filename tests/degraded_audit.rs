@@ -8,7 +8,6 @@
 //!
 //! Test anchor: `mbx test degraded_audit`.
 
-const DOORBELL: &str = include_str!("../src/doorbell.rs");
 const DAEMON: &str = include_str!("../src/daemon.rs");
 const MAIN: &str = include_str!("../src/main.rs");
 const PANE: &str = include_str!("../src/pane.rs");
@@ -25,16 +24,6 @@ const LEDGER: &[(&str, &str, &str)] = &[
         "dry arms: run without --execute",
     ),
     (
-        "bypassed-sink-uncovered",
-        "KEEP",
-        "remote toron_url: mailbox leaves the wire cannot corr",
-    ),
-    (
-        "unroutable pin Digest",
-        "KEEP",
-        "subscribed pin with no pane: digest, never a parked queue",
-    ),
-    (
         "Recover operator",
         "STAYS",
         "rule: supervised recovery, never deleted",
@@ -46,20 +35,10 @@ fn degraded_audit_ledger_markers_present_in_code_or_docs() {
     for (marker, disposition, fires) in LEDGER {
         let needle = match *marker {
             "bypassed-no-effect-runner" => "bypassed-no-effect-runner",
-            "bypassed-sink-uncovered" => "bypassed-sink-uncovered",
-            "unroutable pin Digest" => "Digest",
             "Recover operator" => "fn cmd_recover",
             _ => unreachable!("ledger marker without a probe: {marker}"),
         };
-        let haystacks = [
-            DOORBELL,
-            DAEMON,
-            MAIN,
-            PANE,
-            AGENTS,
-            ORCHESTRATION,
-            CHANGELOG,
-        ];
+        let haystacks = [DAEMON, MAIN, PANE, AGENTS, ORCHESTRATION, CHANGELOG];
         assert!(
             haystacks.iter().any(|h| h.contains(needle)),
             "{disposition} marker vanished without proof: {marker} (fires: {fires})"
@@ -69,7 +48,7 @@ fn degraded_audit_ledger_markers_present_in_code_or_docs() {
 
 #[test]
 fn degraded_audit_no_deletion_without_proof() {
-    assert_eq!(LEDGER.len(), 4, "survey covers all 4 markers");
+    assert_eq!(LEDGER.len(), 2, "survey covers both markers");
     for (marker, disposition, fires) in LEDGER {
         assert!(
             matches!(*disposition, "KEEP" | "STAYS"),

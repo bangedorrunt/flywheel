@@ -25,7 +25,7 @@ kill "$sleeper"; wait "$sleeper" 2>/dev/null || true; sleeper=""
 out="$(bash "$SURV" "$marker" 2>&1)" || fail "reported a process after it died: $out"
 
 mkdir -p "$TMP/bin" "$TMP/$marker"
-printf '#!/usr/bin/env bash\nprintf "123\t0\tdev.flywheel.doorbell.%s\\n" "%s"\n' "$marker" "$marker" >"$TMP/bin/launchctl"
+printf '#!/usr/bin/env bash\nprintf "123\t0\tdev.flywheel.seat.%s\\n" "%s"\n' "$marker" "$marker" >"$TMP/bin/launchctl"
 printf '#!/usr/bin/env bash\nprintf "LABEL ID\\nflywheel-%s-1 abc\\n" "%s"\n' "$marker" "$marker" >"$TMP/bin/rex"
 chmod +x "$TMP/bin/launchctl" "$TMP/bin/rex"
 # Both fakes are named outright, so a sandboxed caller (deny shims, no rex)

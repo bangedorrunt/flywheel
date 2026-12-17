@@ -9,7 +9,6 @@ use anyhow::{Result, bail};
 use serde_json::{Value, json};
 use toron_plane::backend::{BackendError, error::BackendErrorCode};
 
-use crate::cmd::doorbell::doorbell_note_observed_wake;
 use crate::config::Config;
 use crate::hc::{AgentInfo, AgentStatus, Client, WaitOptions};
 use crate::output::{dim, print_json, status_paint};
@@ -450,17 +449,6 @@ pub(crate) fn cmd_send(
             print_json(&json!({ "results": results }));
         }
     };
-    let wake_before_unix = if wait {
-        let ws_label =
-            state::load_spawn_meta(project).unwrap_or_else(|| crate::swarm_label(project));
-        crate::doorbell::load_wake_state(&crate::doorbell::wake_state_file(
-            &crate::config::state_dir(),
-            &ws_label,
-        ))
-        .last_wake_unix
-    } else {
-        None
-    };
     for a in &targets {
         let wait_opts = wait.then(|| WaitOptions {
             timeout_ms: timeout,
@@ -688,82 +676,6 @@ pub(crate) fn cmd_send(
             "send --wait produced no landed:true receipt — refuse invent-green exit 0 (GS-037 P0-A). Re-run when the agent can settle, or pass --fire-and-forget to acknowledge no receipt."
         );
     }
-    if wait && any_landed {
-        let ws_label =
-            state::load_spawn_meta(project).unwrap_or_else(|| crate::swarm_label(project));
-        for r in &results {
-            if r.get("landed") != Some(&json!(true)) {
-                continue;
-            }
-            let settled = r
-                .get("settled_status")
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
-            let status_l = settled.to_ascii_lowercase();
-            if status_l != "working"
-                && status_l != "idle"
-                && status_l != "done"
-                && status_l != "blocked"
-            {
-                continue;
-            }
-            let target = r.get("target").and_then(|v| v.as_str()).unwrap_or("");
-            let pane_id = r.get("pane_id").and_then(|v| v.as_str()).unwrap_or("");
-            let pin = registry
-                .iter()
-                .find(|e| {
-                    e.name == target
-                        || e.pane_id == pane_id
-                        || e.pane_id == target
-                        || e.mail_identity.as_deref() == Some(target)
-                })
-                .and_then(|e| e.mail_identity.clone())
-                .or_else(|| {
-                    if target.is_empty() {
-                        None
-                    } else {
-                        Some(target.to_string())
-                    }
-                });
-            if let Some(pin) = pin
-                && let Err(e) = doorbell_note_observed_wake(&ws_label, &pin)
-            {
-                eprintln!(
-                    "flywheel: observed-wake stamp FAILED after send --wait land for pin={pin}: {e:#} — refuse silent drop (GS-039 P0-1)"
-                );
-            }
-        }
-        let after = crate::doorbell::load_wake_state(&crate::doorbell::wake_state_file(
-            &crate::config::state_dir(),
-            &ws_label,
-        ));
-        let before_unix = wake_before_unix;
-        if after.last_wake_unix.is_none() {
-            bail!(
-                "send --wait reported landed:true but doorbell last_wake did not advance (still never) — independent wake receipt missing (GS-037 P0-C / GS-039 P0-1). Wake stamp must come from doorbell/agent wake observation (Status working/idle or delivered prompt), not cmd_send. Robot-mode: never-wake after meaningful dispatch is a HARD FAIL — inspect `flywheel doorbell status` / wake state under the workspace label."
-            );
-        }
-        match (before_unix, after.last_wake_unix) {
-            (None, Some(_)) => {}
-            (Some(b), Some(a)) if a > b => {}
-            (Some(b), Some(a)) if a == b => {
-                bail!(
-                    "send --wait landed:true but doorbell last_wake did not advance (still {a}) — independent wake receipt missing (GS-037 P0-C). Wake stamp must come from doorbell/agent wake observation, not cmd_send."
-                );
-            }
-            (Some(b), Some(a)) => {
-                bail!(
-                    "send --wait landed but doorbell last_wake went backwards ({b} → {a}) — wake state corrupt (GS-037 P0-C)"
-                );
-            }
-            _ => {
-                bail!(
-                    "send --wait landed:true but doorbell last_wake did not advance — independent wake receipt missing (GS-037 P0-C)"
-                );
-            }
-        }
-    }
-
     if !wait && fire_and_forget.is_none() {
         bail!(
             "send dispatched without land/wake receipt — refuse invent-green exit 0 (GS-037 P0-A). Re-run with --wait (receipt-backed) or pass --fire-and-forget to acknowledge no receipt."

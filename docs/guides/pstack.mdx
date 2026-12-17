@@ -1,6 +1,6 @@
 ---
 title: Pstack deep dive
-description: How pstack's poteto-mode playbooks map to flywheel's durable loops, doorbell, crews, evidence, and ledger.
+description: How pstack's poteto-mode playbooks map to flywheel's durable loops, crews, evidence, and ledger.
 ---
 
 pstack's useful contribution is operational: make fast work follow a deep-first plan, make long-running work resumable, and make shipping depend on observable state instead of a confident handoff. Flywheel adopts those ideas as typed/cataloged operations rather than copying pstack's prompt files.
@@ -10,7 +10,7 @@ pstack's useful contribution is operational: make fast work follow a deep-first 
 | pstack playbook | Flywheel equivalent | Stronger local boundary |
 |---|---|---|
 | `autonomous-run` | `autonomous-work` + durable loop | Beads ownership and close gates |
-| `autopilot-stack` | loop-mode, doorbell, WorkspaceModel | pure Tick reducers and replay |
+| `autopilot-stack` | loop-mode, toron serve wakes, WorkspaceModel | pure Tick reducers and replay |
 | `orchestrate` | briefing → compose/steer | classifier and crew budget proposal |
 | `session-pickup` | `pickup`, `resume`, checkpoint | persisted loop state and ledger truth |
 | `shipping` | `ship`, `ship-beads`, `commit-and-push` | gate row + bead-cited commit SHA |
@@ -23,15 +23,13 @@ pstack's useful contribution is operational: make fast work follow a deep-first 
 sequenceDiagram
     participant O as operator
     participant F as flywheel
-    participant D as doorbell
     participant W as WorkspaceModel
     participant T as Toron
     participant B as Beads
 
     O->>F: arrive + briefing
     F->>T: reserve / mail / jobs
-    F->>D: start supervised wake path
-    D->>W: observed events become Msg values
+    F->>W: observed events become Msg values
     W->>W: tick(Model, Msg) → Model + Cmd
     W->>F: nudge, diagnose, wait, or receipt commands
     F->>B: gate report, commit, close
@@ -39,7 +37,7 @@ sequenceDiagram
     F->>B: inspect open/in-progress and ledger gaps
 ```
 
-The Tick Law matters here. A poll result, clock value, or plane status becomes a message payload. Reducers do not read the clock, call I/O, mutate side maps, or silently drop a transition. The effect layer performs commands and feeds results back as messages. `doorbell why` can replay the journal because the decision lives in the reducer.
+The Tick Law matters here. A poll result, clock value, or plane status becomes a message payload. Reducers do not read the clock, call I/O, mutate side maps, or silently drop a transition. The effect layer performs commands and feeds results back as messages. `loop-mode why` can replay the journal because the decision lives in the reducer.
 
 ## Pickup and pause
 

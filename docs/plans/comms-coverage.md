@@ -2,6 +2,8 @@
 
 Goal: every swarm message reaches its pin through MCP Events first, with the doorbell as the fallback, in every scenario below. Status: covered / partial / gap.
 
+2026-12-17: the doorbell and `tests/live_comms_matrix.rs` are removed. toron serve is now the sole wake decider (ADR-0049), so the matrix rows below are history until a live matrix is rewritten against toron serve's wake ledger.
+
 | # | Scenario | MCP Events path | Doorbell fallback | Formal | Status |
 |---|---|---|---|---|---|
 | S1 | Captain brief reaches a crew | live_events_delivery step 1 | live_compose_join_dispatch, e2e-plane-parity P3 | WorkUnit, AssignBrief | covered (events leg blocked by bd-34y2b) |

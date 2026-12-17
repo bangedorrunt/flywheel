@@ -22,7 +22,6 @@ pub const WAVE_SWARM_ROLES: &[&str] = &["planner", "coder", "reviewer"];
 pub struct World {
     pub project: String,
     pub ready_beads: u32,
-    pub dispatcher: String,
     pub joinable: bool,
     pub degraded: Vec<String>,
     pub foreign_workspaces: Vec<String>,
@@ -214,10 +213,9 @@ fn held_summary(paths: &[String]) -> String {
 /// Loud join banner (ADR-0011 D5). Never silent. Held is a count, not a dump.
 pub fn join_banner(world: &World) -> String {
     format!(
-        "JOINING — not spawning  project={} pins={} dispatcher={} coalition={} held={}",
+        "JOINING — not spawning  project={} pins={} coalition={} held={}",
         world.project,
         world.pin_count,
-        world.dispatcher,
         world.coalition_id.as_deref().unwrap_or("-"),
         held_summary(&world.held_paths)
     )
@@ -537,8 +535,8 @@ pub fn assemble_with_catalog(
     }
     let why = if join {
         format!(
-            "live fleet on {} (pins={}, dispatcher={}) — join by default (ADR-0011 D5)",
-            world.project, world.pin_count, world.dispatcher
+            "live fleet on {} (pins={}) — join by default (ADR-0011 D5)",
+            world.project, world.pin_count
         )
     } else {
         decision.reason.clone()
@@ -695,15 +693,14 @@ pub const JOIN_STAGES: &[&str] = &[
 pub fn sticky_hold_evidence(world: &World) -> Option<String> {
     if world.joinable && world.pin_count > 0 {
         return Some(format!(
-            "joinable fleet on {} with {} crew pin(s), dispatcher={}",
-            world.project, world.pin_count, world.dispatcher
+            "joinable fleet on {} with {} crew pin(s)",
+            world.project, world.pin_count
         ));
     }
     if world.held_paths.len() > 1 {
         return Some(format!(
-            "{} held paths across lanes, dispatcher={}",
-            world.held_paths.len(),
-            world.dispatcher
+            "{} held paths across lanes",
+            world.held_paths.len()
         ));
     }
     None
@@ -1140,7 +1137,6 @@ mod tests {
     fn sticky_hold_yields_to_a_live_fleet() {
         let world = World {
             project: "flywheel".into(),
-            dispatcher: "up".into(),
             joinable: true,
             pin_count: 4,
             held_paths: vec!["src/a.rs".into()],
@@ -1181,7 +1177,6 @@ mod tests {
     fn sticky_hold_contention_releases_a_coalition_argv() {
         let world = World {
             project: "flywheel".into(),
-            dispatcher: "up".into(),
             joinable: false,
             held_paths: vec!["src/a.rs".into(), "crates/b/src/lib.rs".into()],
             ..World::default()
@@ -1209,7 +1204,6 @@ mod tests {
     fn sticky_hold_yields_to_cross_lane_contention() {
         let world = World {
             project: "flywheel".into(),
-            dispatcher: "up".into(),
             joinable: false,
             held_paths: vec!["src/a.rs".into(), "crates/b/src/lib.rs".into()],
             ..World::default()
@@ -1371,7 +1365,6 @@ mod tests {
     fn world_empty() -> World {
         World {
             project: "toron".into(),
-            dispatcher: "absent".into(),
             agent_pin: Some("captain".into()),
             ..World::default()
         }
@@ -1380,7 +1373,6 @@ mod tests {
     fn joinable() -> World {
         World {
             project: "toron".into(),
-            dispatcher: "up".into(),
             joinable: true,
             pin_count: 3,
             coalition_id: Some("coal-1".into()),
@@ -1391,7 +1383,6 @@ mod tests {
     fn solo() -> World {
         World {
             project: "toron".into(),
-            dispatcher: "absent".into(),
             ..World::default()
         }
     }
@@ -1580,7 +1571,6 @@ mod tests {
     fn joinable_world_proposes_join_not_compose() {
         let world = World {
             project: "toron".into(),
-            dispatcher: "up".into(),
             joinable: true,
             pin_count: 3,
             coalition_id: Some("coal-1".into()),
@@ -1604,7 +1594,6 @@ mod tests {
     fn join_banner_summarizes_held_paths() {
         let world = World {
             project: "toron".into(),
-            dispatcher: "up".into(),
             joinable: true,
             pin_count: 1,
             held_paths: (0..10).map(|i| format!("p{i}")).collect(),
@@ -1642,7 +1631,6 @@ mod tests {
         let world = World {
             project: "toron".into(),
             ready_beads: 4,
-            dispatcher: "absent".into(),
             ..World::default()
         };
         let b = assemble("work the ready beads", &world, &["coder".into()], 5, None);
@@ -1675,7 +1663,6 @@ mod tests {
         let world = World {
             project: "flywheel".into(),
             ready_beads: 2,
-            dispatcher: "absent".into(),
             ..World::default()
         };
         let b = assemble(
@@ -1693,7 +1680,6 @@ mod tests {
     fn decide_router_briefing_reads_decide_topology() {
         let world = World {
             project: "flywheel".into(),
-            dispatcher: "absent".into(),
             ..World::default()
         };
         let b = assemble(
@@ -1774,7 +1760,6 @@ mod tests {
         let world = World {
             project: "toron".into(),
             ready_beads: 3,
-            dispatcher: "absent".into(),
             ..World::default()
         };
         let mut b = assemble("work the ready beads", &world, &["coder".into()], 5, None);
@@ -1844,7 +1829,6 @@ mod tests {
     fn sticky_held_open_x_join_clears_invent_argv() {
         let world = World {
             project: "toron".into(),
-            dispatcher: "up".into(),
             joinable: true,
             pin_count: 3,
             coalition_id: Some("coal-1".into()),
@@ -1889,7 +1873,6 @@ mod tests {
                 "swarm",
                 World {
                     project: "toron".into(),
-                    dispatcher: "absent".into(),
                     ..World::default()
                 },
             ),
@@ -1897,7 +1880,6 @@ mod tests {
                 "join",
                 World {
                     project: "toron".into(),
-                    dispatcher: "up".into(),
                     joinable: true,
                     pin_count: 2,
                     coalition_id: Some("c1".into()),
@@ -2187,7 +2169,6 @@ mod tests {
     fn briefing_covers_joinable_world() {
         let world = World {
             project: "toron".into(),
-            dispatcher: "up".into(),
             joinable: true,
             pin_count: 3,
             ..World::default()

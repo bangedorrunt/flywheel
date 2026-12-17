@@ -31,17 +31,10 @@
 # [agent_mail]
 # name = "DustySparrow"   # the identity flywheel acts as on mail
 
-# doorbell plane-D daemon (ADR-0012 D2). Section present (even empty) selects
-# the daemon host; absent section = embedded in-process host.
-# [doorbell]
-# url = "http://127.0.0.1:18980"
+# What the captain hears without asking.
+# [captain]
 # arrival_triple = false  # presence + role auto-bind + join ring (default false)
-# beads_poller = true     # read-only br WAL poll (default true; false opts out; never writes)
-# cron_doorbell_sink = true   # cron tick journals Fact rows (default true; false opts out)
-# cross_workspace = false # N-workspace subscriptions (default false)
-# external_projects = {}  # slug -> repo dir for foreign re-ring (same host only)
-# [doorbell.services]     # name -> token hash + scope + rate; empty disables
-# deploy = { token_sha256 = "<hex>", channels = ["*"], rate_per_min = 6 }
+# cron_facts = true       # each cron tick mails the captain a fact (default true)
 
 # durable-loop self-heal knobs (defaults shown).
 # [loop]

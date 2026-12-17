@@ -98,7 +98,7 @@ abandonment path.
 
 `--drain` asks each working agent to finish its VERIFY fence, records the drain on the active loop, enforces a 3-poll grace, then force-stops with the bead id; the close is skipped. Do not kill working agents casually.
 
-Orphan crews follow `on_captain_death` in config: `stop` (default) kills attributed children; `continue` keeps crews and the doorbell and clears the `captain` alias (mail to `captain` fails until `recover` or `adopt` rebinds); `--reap-crews` overrides unconditionally.
+Orphan crews follow `on_captain_death` in config: `stop` (default) kills attributed children; `continue` keeps crews and clears the `captain` alias (mail to `captain` fails until `recover` or `adopt` rebinds); `--reap-crews` overrides unconditionally.
 
 ## Disk maintenance
 
@@ -106,31 +106,8 @@ The `flywheel engine gc` command was removed with the vendor store it
 managed — there is no vendor store, no settled-promise table, and no
 `/health` refusal anymore. Durable engine rows (runs, parks, journal)
 live in flywheel's own store, `<state>/flywheel.sqlite`; they are bounded by
-the journal's own retention, not by a gc command. The doorbell audit trail
-remains the one per-workspace growth to watch (below).
+the journal's own retention, not by a gc command.
 
-The doorbell audit trail is the other per-workspace growth: one `<workspace>.audit.jsonl` per workspace that ever ran a dispatcher, including the throwaway temp roots of gate runs. Rotation caps a live file at 5 MB; `doorbell gc` removes the files of workspaces nothing will serve again.
-
-```bash
-flywheel doorbell gc
-```
-
-```text
-{
-  "applied": false,
-  "files": [],
-  "freed_bytes": 0,
-  "hint": "pass --yes to delete",
-  "older_than_days": 30,
-  "prunable_bytes": 0,
-  "prunable_files": 0,
-  "state_dir": "/Users/bangedorrunt/.local/state/flywheel/doorbell"
-}
-```
-
-A file is a candidate only when **both** hold: no live dispatcher holds its `.pid`, and one of two death signals fires. Either the `.project` sidecar records an absolute project path that no longer exists (a finished gate run's temp root, dead immediately however recently it wrote), or the file has not been touched for `--older-than-days` (default 30). A bare project name like `flywheel` cannot be tested for existence, so it only ever expires on age. The small sibling files (`.pid`, `.gen`, `.unanswered`, `.audit.loudmiss`) are never candidates, so `doorbell status` still reports the workspace.
-
-If it fails: an empty `files` list means nothing is dead under that horizon, not that the command did nothing. `--yes` deletes the audit rows for good; `doorbell why` for that workspace then has no history, which is why the write is gated and the reason per file (`project-gone` or `idle`) is printed before you pass it.
 
 ## Forensics
 

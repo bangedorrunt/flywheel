@@ -199,7 +199,7 @@ mod cas_tests {
                 .map(|l| serde_json::from_str(l).expect("trace json"))
                 .collect()
         };
-        let traces = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../spec/traces");
+        let traces = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("spec/traces");
         assert_eq!(
             parse(&std::fs::read_to_string(traces.join("TrackerCas.recorded.jsonl")).unwrap()),
             parse(&recorded),

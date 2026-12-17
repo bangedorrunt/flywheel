@@ -1102,7 +1102,7 @@ const ELM_TICK_INTERVAL_SECS: u64 = 30;
 #[derive(Clone)]
 struct CronBody {
     /// ElmCron schedule name: `cron:{name}`, `cron-spec:{name}`, or the
-    /// doorbell-supervisor name. Also the checkpoint key.
+    /// a host-native name. Also the checkpoint key.
     elm_id: String,
     /// Human name for logs and beads.
     display: String,
@@ -1333,10 +1333,9 @@ fn held_cron_ms(clock: &Arc<dyn Clock>) -> u64 {
 /// rewinds the checkpoint), drive each fire in its own task. Runs until the
 /// process dies, like the legacy drain tasks.
 ///
-/// Three kinds of fire: workflow bodies (the plan), the doorbell supervisor
-/// (heals panes every minute), and the awareness digest (local facts, no
-/// agent). The last two are host-native and still get an engine run from
-/// `tick`, so both settle that run themselves.
+/// Two kinds of fire: workflow bodies (the plan) and the awareness digest
+/// (local facts, no agent). The digest is host-native and still gets an
+/// engine run from `tick`, so it settles that run itself.
 async fn run_elm_cron_host(
     cfg: crate::config::Config,
     bodies: Vec<CronBody>,
@@ -1368,16 +1367,6 @@ async fn run_elm_cron_host(
                 body.display, body.schedule
             );
         }
-    }
-    if let Err(e) = elm.add(
-        crate::doorbell::SUPERVISOR_NAME,
-        crate::doorbell::SUPERVISOR_CRON,
-        checkpoints
-            .get(crate::doorbell::SUPERVISOR_NAME)
-            .copied()
-            .unwrap_or(0),
-    ) {
-        eprintln!("cron doorbell-supervisor: invalid schedule: {e:#}");
     }
     if let Err(e) = elm.add(
         crate::awareness::NAME,
@@ -1421,31 +1410,6 @@ async fn run_elm_cron_host(
             eprintln!("cron host: checkpoint save failed (continuing): {e:#}");
         }
         for fire in fires {
-            if fire.name == crate::doorbell::SUPERVISOR_NAME {
-                let engine_store = engine_store.clone();
-                let journal = journal.clone();
-                let key = fire.key.clone();
-                tokio::spawn(async move {
-                    let healed = crate::doorbell::heal_tick_body().await;
-                    match &healed {
-                        Ok(healed) => {
-                            if !healed.is_empty() {
-                                eprintln!("cron doorbell-supervisor: healed {}", healed.join(","));
-                            }
-                        }
-                        Err(e) => eprintln!("cron doorbell-supervisor: heal failed: {e}"),
-                    }
-                    settle_native_run(
-                        engine_store,
-                        journal,
-                        key,
-                        healed.is_ok(),
-                        crate::doorbell::SUPERVISOR_NAME,
-                    )
-                    .await;
-                });
-                continue;
-            }
             if fire.name == crate::awareness::NAME {
                 let engine_store = engine_store.clone();
                 let journal = journal.clone();
@@ -1489,7 +1453,7 @@ async fn run_elm_cron_host(
     }
 }
 
-/// Settle a host-native fire (doorbell supervisor, awareness digest) in the
+/// Settle a host-native fire (the awareness digest) in the
 /// journal scope that started it (`cron`), so its run row reaches a phase.
 async fn settle_native_run(
     engine_store: toron_core::index::durable_engine::ToronEngineStore,
@@ -1619,8 +1583,8 @@ fn cron_spawn_launcher(
 }
 
 /// Settle one finished fire: failure policy (same bead/log shapes as the
-/// legacy sink drain), the weekly-review idea path, and the doorbell Fact
-/// wake for every drained completion (bd-asr2.16).
+/// legacy sink drain), the weekly-review idea path, and the captain fact
+/// mail for every drained completion (bd-asr2.16).
 async fn settle_cron_fire(
     body: &CronBody,
     fire: &CronFire,
@@ -1666,7 +1630,7 @@ async fn settle_cron_fire(
                     );
                 }
                 if let Some(p) = project {
-                    crate::doorbell::cron_tick_wake(p, &body.display, &tick.to_string(), "fired");
+                    crate::cmd::cron::cron_tick_fact(p, &body.display, &tick.to_string(), "fired");
                 }
             }
         }
@@ -1720,7 +1684,7 @@ async fn settle_cron_fire(
                 ),
             }
             if let Some(p) = project {
-                crate::doorbell::cron_tick_wake(p, &body.display, &tick.to_string(), "fired");
+                crate::cmd::cron::cron_tick_fact(p, &body.display, &tick.to_string(), "fired");
             }
         }
     }

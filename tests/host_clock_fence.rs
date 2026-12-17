@@ -11,9 +11,6 @@ const FILES: &[&str] = &[
     "src/durable.rs",
     "src/durable_body.rs",
     "src/workspace.rs",
-    "src/doorbell_host.rs",
-    "src/doorbell.rs",
-    "src/cmd/doorbell.rs",
     "src/mail.rs",
     "src/cmd/captain.rs",
     "src/coalition.rs",
@@ -28,7 +25,6 @@ const NEEDLES: &[&str] = &[
     "Local::now",
     "Timestamp::now(",
     "unix_now(",
-    "doorbell_now_unix(",
     "now_micros(",
     "now_us(",
     "now_us_micros(",
@@ -41,7 +37,6 @@ const NEEDLES: &[&str] = &[
 
 const WRAPPERS: &[&str] = &[
     "unix_now(",
-    "doorbell_now_unix(",
     "now_micros(",
     "now_us(",
     "now_us_micros(",
@@ -53,60 +48,6 @@ const WRAPPERS: &[&str] = &[
 /// (file, needle, exact production count, reason from the law's OUT list).
 /// A stale count fails the fence just like a missing one.
 const ALLOW: &[(&str, &str, usize, &str)] = &[
-    (
-        "crates/doorbell-rt/src/watchbeat.rs",
-        "unix_now(",
-        1,
-        "watchbeat.rs:47 stamp_file heartbeat stamp (OUT)",
-    ),
-    (
-        "crates/doorbell-rt/src/host.rs",
-        "now_unix(",
-        2,
-        "host.rs:66/:294 Host::now_unix trait + impl declarations (OUT)",
-    ),
-    (
-        "crates/doorbell-rt/src/store.rs",
-        "Utc::now",
-        3,
-        "store.rs:534 append_journal_seq, :752 note, :1058 journal stamps (OUT)",
-    ),
-    (
-        "crates/doorbell-rt/src/store.rs",
-        "std::time::Instant::now",
-        2,
-        "store.rs:596/600 with_file_lock deadline (OUT)",
-    ),
-    (
-        "crates/doorbell-rt/src/lease.rs",
-        "unix_now(",
-        1,
-        "lease.rs:60 unix_now helper definition (OUT)",
-    ),
-    (
-        "crates/doorbell-rt/src/lease.rs",
-        "SystemTime::now",
-        1,
-        "lease.rs:61 unix_now helper body (OUT)",
-    ),
-    (
-        "crates/doorbell-rt/src/lease.rs",
-        "std::time::Instant::now",
-        2,
-        "lease.rs:458/462 lock_state deadline (OUT)",
-    ),
-    (
-        "crates/doorbell-rt/src/brain.rs",
-        "Utc::now",
-        1,
-        "brain.rs:1607 audit stamp (OUT)",
-    ),
-    (
-        "crates/doorbell-rt/src/pollers.rs",
-        "Utc::now",
-        1,
-        "pollers.rs:292 spawn_beads_poller stamp (OUT)",
-    ),
     (
         "src/supervisor_host.rs",
         "std::time::Instant::now",
@@ -142,78 +83,6 @@ const ALLOW: &[(&str, &str, usize, &str)] = &[
         "Utc::now",
         1,
         "workspace.rs:1412 human stamp (OUT)",
-    ),
-    (
-        "src/doorbell_host.rs",
-        "now_unix(",
-        1,
-        "doorbell_host.rs Host::now_unix trait impl signature; body uses self.clock",
-    ),
-    (
-        "src/doorbell_host.rs",
-        "Utc::now",
-        2,
-        "doorbell_host.rs:1691/:1705 fetch_inbox_via_cli audit stamps — pending lane A, bd-y5dvc.8 follow-up",
-    ),
-    (
-        "src/doorbell.rs",
-        "std::time::Instant::now",
-        4,
-        "doorbell.rs:684/688 lock_state deadline + :921/922 terminate_pid TERM-escalation deadline (OUT)",
-    ),
-    (
-        "src/doorbell.rs",
-        "unix_now(",
-        4,
-        "doorbell.rs:737 unix_now helper, :2085 spawn_child, :2134 ensure_running, :2597 heal_tick_body owner-watchdog (00e86c005) edge stamps (OUT)",
-    ),
-    (
-        "src/doorbell.rs",
-        "SystemTime::now",
-        2,
-        "doorbell.rs:721 unix_now helper, :1727 now_micros helper (OUT)",
-    ),
-    (
-        "src/doorbell.rs",
-        "Utc::now",
-        1,
-        "doorbell.rs:679 journal_host_exit human stamp (OUT)",
-    ),
-    (
-        "src/doorbell.rs",
-        "now_micros(",
-        2,
-        "doorbell.rs:1863 now_micros helper, :2095 once_json stamp (OUT)",
-    ),
-    (
-        "src/cmd/doorbell.rs",
-        "doorbell_now_unix(",
-        12,
-        "cmd/doorbell.rs:433/:514/:676/:978/:1010/:1241/:1624/:2057/:2201/:2579/:2800/:2830 one-shot CLI handlers (OUT)",
-    ),
-    (
-        "src/cmd/doorbell.rs",
-        "now_unix(",
-        12,
-        "cmd/doorbell.rs CLI handler calls to doorbell_now_unix (OUT)",
-    ),
-    (
-        "src/cmd/doorbell.rs",
-        "Utc::now",
-        2,
-        "cmd/doorbell.rs:973 now, :2872 upsert_workspace_receipt, :2998 handle_workspace_cmds (OUT)",
-    ),
-    (
-        "src/cmd/doorbell.rs",
-        "SystemTime::now",
-        4,
-        "cmd/doorbell.rs:1042 inject, :1395 gc, :2801/:2810 doorbell_now_unix helper (OUT)",
-    ),
-    (
-        "src/cmd/doorbell.rs",
-        "now_micros(",
-        1,
-        "cmd/doorbell.rs:2579 journal_msg_to_workspace stamp (OUT)",
     ),
     (
         "src/cmd/captain.rs",
@@ -403,8 +272,6 @@ fn production_hosts_use_injected_clocks() {
     let mut all = Vec::new();
     let root = repo_root();
     let mut files = Vec::new();
-    rs_files(&root.join("crates/doorbell-rt/src"), &mut files);
-    rs_files(&root.join("crates/doorbell-core/src"), &mut files);
     for rel in FILES {
         files.push(root.join(rel));
     }

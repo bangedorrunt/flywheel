@@ -92,13 +92,12 @@ Sources and precedence: built-ins (compiled-in), global (`~/.config/flywheel/cro
 computes them every 15 minutes (`*/15 * * * *`) in `src/awareness.rs`:
 
 ```text
-awareness flywheel 06:15 · dispatcher: up pid=1234 · doorbell: ok · agents 5 (busy 2, idle 3, dead 0) · held 4
+awareness flywheel 06:15 · agents 5 (busy 2, idle 3, dead 0, unknown 0) · held 4
 ```
 
 It is silent unless something moved: no swarm spawned means no digest at all
 (an idle host is not an outage), an unchanged line writes nothing, and a
-**new** conflict files one bead — dispatcher down with panes, an unanswered
-doorbell pin, or two pins holding one reservation path. The beads poller wakes
+**new** conflict files one bead: two pins holding one reservation path. The beads poller wakes
 an idle captain on a ready bead, so the escalation costs no tokens. One bead
 per conflict episode: while the same conflict persists the digest stays quiet,
 and a cleared conflict resets so a recurrence can ring again. State lives in

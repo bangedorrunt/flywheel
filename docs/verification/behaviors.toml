@@ -11,40 +11,6 @@
 # MUST name a formal model (TLA model+cfg, or a workflow-verify chart).
 
 [[behavior]]
-id = "doorbell.reap-plane-guard"
-owner = "src/cmd/doorbell.rs"
-status = "proven"
-concurrent = true
-formal = "spec/fleet/dispatcher_reap.spock"
-tests = [
-  "src/cmd/doorbell.rs::hc_fallback_list_with_session_doors_reaps_nothing",
-  "src/cmd/doorbell.rs::label_door_is_kept_when_it_is_the_only_door",
-  "src/cmd/doorbell.rs::stop_failure_keeps_the_record_and_says_so",
-]
-
-[[behavior]]
-id = "doorbell.journal-append-atomic"
-owner = "crates/doorbell-rt/src/store.rs"
-status = "proven"
-concurrent = true
-formal = "spec/journal/journal_append.spock"
-tests = [
-  "crates/doorbell-rt/src/store.rs::append_waits_for_the_journal_lock_then_lands_exactly_once",
-  "crates/doorbell-rt/src/store.rs::concurrent_appends_lose_no_rows",
-  "crates/doorbell-rt/src/store.rs::a_torn_row_is_quarantined_and_replay_continues",
-]
-
-[[behavior]]
-id = "spawn.dispatcher-session-key"
-owner = "src/cmd/spawn.rs"
-status = "proven"
-concurrent = false
-tests = [
-  "src/cmd/spawn.rs::dispatcher_workspace_keys_by_the_session_id",
-  "src/cmd/doorbell.rs::every_start_site_keys_by_the_live_session_id",
-]
-
-[[behavior]]
 id = "judgment.pack-seed-content"
 owner = "src/judgment.rs"
 status = "proven"
@@ -52,16 +18,6 @@ concurrent = false
 tests = [
   "src/judgment.rs::seed_all_replaces_a_same_version_pack_whose_bytes_differ",
   "src/judgment.rs::seed_all_never_downgrades_a_newer_user_pack",
-]
-
-[[behavior]]
-id = "doorbell.supervisor-stale-unit"
-owner = "src/daemon.rs"
-status = "proven"
-concurrent = false
-tests = [
-  "src/daemon.rs::stale_units_for_one_project_are_found_by_canonical_key",
-  "src/daemon.rs::bootout_failure_keeps_the_plist_and_reports_the_reason",
 ]
 
 [[behavior]]
@@ -84,52 +40,12 @@ tests = [
 ]
 
 [[behavior]]
-id = "doorbell-host.presence-bridge"
-owner = "src/doorbell_host.rs"
-status = "proven"
-concurrent = false
-tests = [
-  "src/doorbell_host.rs::a_bound_block_without_a_spawn_row_still_maps_to_its_pin",
-]
-
-[[behavior]]
-id = "stuck-vs-busy.evidence"
-owner = "src/stuck_vs_busy.rs"
-status = "proven"
-concurrent = false
-tests = [
-  "src/stuck_vs_busy.rs::both_yes_is_a_contradiction_and_is_not_resolved_by_picking_a_side",
-  "src/stuck_vs_busy.rs::wedged_and_working_are_both_bounded_by_a_confident_opposite",
-]
-
-[[behavior]]
 id = "recipient-guard.explicit-npub"
 owner = "src/recipient_guard.rs"
 status = "proven"
 concurrent = false
 tests = [
   "src/recipient_guard.rs::divergent_pin_send_refuses",
-]
-
-[[behavior]]
-id = "wake-liveness.health"
-owner = "src/wake_liveness.rs"
-status = "proven"
-concurrent = false
-tests = [
-  "crates/doorbell-rt/src/wake_liveness.rs::quiet_when_heartbeat_inside_ceiling",
-  "crates/doorbell-rt/src/wake_liveness.rs::deaf_when_no_frames_past_ceiling",
-]
-
-[[behavior]]
-id = "supervisor.retire-plist"
-owner = "src/doorbell_supervise.rs"
-status = "proven"
-concurrent = false
-formal = "spec/fleet/supervisor_retire.spock"
-tests = [
-  "src/doorbell_supervise.rs::unload_retires_units_and_stops_children",
-  "src/doorbell_supervise.rs::single_owner_ensures_children_and_installs_no_units",
 ]
 
 [[behavior]]
@@ -151,7 +67,6 @@ tests = [
   "src/hc.rs::env_marks_the_pane_for_the_fleet_guard",
   "tests/fleet_guard.rs::upgrade_refuses_a_crew_pane_with_no_pin",
   "tests/fleet_guard.rs::upgrade_refuses_a_crew_pin",
-  "tests/fleet_guard.rs::doorbell_supervise_refuses_a_crew_pin",
   "tests/fleet_guard.rs::stack_install_refuses_a_crew_pin",
   "tests/fleet_guard.rs::daemon_start_refuses_a_crew_pin",
   "tests/stack_guard.rs::stack_script_refuses_a_crew_pin",
@@ -164,22 +79,6 @@ status = "proven"
 concurrent = false
 tests = [
   "tests/clean_proof_slot.rs::clean_proof_slot_serializes_and_recovers",
-]
-
-[[behavior]]
-id = "observe.escalation-carrier"
-owner = "crates/doorbell-core/src/observe.rs"
-status = "proven"
-concurrent = false
-tests = [
-  "crates/doorbell-core/src/observe.rs::every_escalation_line_carries_its_lesson",
-  "crates/doorbell-core/src/observe.rs::a_blocked_bead_rings_once_per_episode",
-  "crates/doorbell-core/src/observe.rs::kind_and_subject_are_both_part_of_the_episode_key",
-  "crates/doorbell-core/src/observe.rs::a_blocked_pane_escalates_at_the_window_not_before",
-  "crates/doorbell-core/src/observe.rs::a_release_wait_escalates_once_after_one_lease_period",
-  "crates/doorbell-core/src/observe.rs::only_a_fork_subject_is_a_fork",
-  "crates/doorbell-core/src/observe.rs::a_release_request_row_parses_from_subject_or_body",
-  "crates/doorbell-core/src/observe.rs::only_a_release_response_answers_an_ask",
 ]
 
 [[behavior]]
@@ -233,17 +132,6 @@ tests = [
 ]
 
 [[behavior]]
-id = "observe.fold-escalation"
-owner = "crates/doorbell-rt/src/brain.rs"
-status = "proven"
-concurrent = false
-tests = [
-  "crates/doorbell-rt/src/brain.rs::a_blocked_pane_escalates_to_the_captain_once_per_episode",
-  "crates/doorbell-rt/src/brain.rs::an_unanswered_release_request_escalates_to_the_captain_once",
-  "crates/doorbell-rt/src/brain.rs::a_fork_subject_escalates_to_the_captain_once_per_bead",
-]
-
-[[behavior]]
 id = "wave.verify-json-carrier"
 owner = "src/cmd/internal.rs"
 status = "proven"
@@ -279,18 +167,6 @@ tests = [
   "src/adr0021_gates.rs::adr0021_witness_exit_refuses_an_empty_report",
   "src/adr0021_gates.rs::adr0021_lowering_flags_an_unbounded_wait",
   "src/adr0021_gates.rs::adr0021_plan_fence_never_converges_on_a_changed_digest",
-]
-
-[[behavior]]
-id = "awareness.gone-pin-ring-resolves"
-owner = "crates/doorbell-rt/src/brain.rs"
-status = "proven"
-concurrent = false
-tests = [
-  "crates/doorbell-rt/src/brain.rs::a_gone_pins_ring_is_resolved_not_unanswered",
-  "crates/doorbell-rt/src/brain.rs::a_pending_ring_for_a_gone_pin_is_resolved_early",
-  "src/doorbell_host.rs::a_gone_pins_pane_is_not_a_wake_target",
-  "src/doorbell_host.rs::a_retired_row_is_not_a_wake_target_even_if_its_pane_is_listed",
 ]
 
 [[behavior]]
@@ -367,16 +243,6 @@ tests = [
   "src/cmd/captain.rs::idle_page_fires_once_per_transition",
   "src/cmd/captain.rs::idle_page_never_fires_for_an_empty_inbox",
   "src/cmd/captain.rs::captain_subjects_skip_crew_senders",
-]
-
-[[behavior]]
-id = "doorbell.status-lane-priority"
-owner = "crates/doorbell-rt/src/brain.rs"
-status = "proven"
-concurrent = false
-tests = [
-  "crates/doorbell-rt/src/brain.rs::a_status_lane_overtakes_mail_already_queued",
-  "src/doorbell_host.rs::a_plane_status_rides_the_status_lane_when_one_is_set",
 ]
 
 [[behavior]]
@@ -787,16 +653,6 @@ concurrent = false
 tests = [
   "src/cmd/captain.rs::a_pulled_message_never_rings_or_pages",
   "src/cmd/captain.rs::both_captain_decisions_use_the_pull_cursor",
-]
-
-[[behavior]]
-id = "live.doorbell-block-ids"
-owner = "tests/live_doorbell_operator_guard.rs"
-status = "proven"
-concurrent = false
-tests = [
-  "tests/live_doorbell_operator_guard.rs::the_capture_block_must_resolve_to_one_live_block",
-  "tests/live_doorbell_operator_guard.rs::a_send_to_the_wrong_pane_fails_loudly",
 ]
 
 [[behavior]]

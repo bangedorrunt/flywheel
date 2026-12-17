@@ -16,13 +16,7 @@ pub(crate) fn looks_like_pane_id(pin: &str) -> bool {
     !workspace.is_empty() && pane.starts_with('p')
 }
 
-pub(crate) fn fleet_joinable(dispatcher: &str, pins: &[crate::snapshot::PinRow]) -> bool {
-    let any_named = pins
-        .iter()
-        .any(|pin| !looks_like_pane_id(&pin.pin) && !pin.pin.is_empty());
-    if !any_named {
-        return dispatcher == "up";
-    }
+pub(crate) fn fleet_joinable(pins: &[crate::snapshot::PinRow]) -> bool {
     // bd-s109e: reboot-killed panes leave the registry intact but are absent.
     pins.iter()
         .any(|pin| !looks_like_pane_id(&pin.pin) && !pin.pin.is_empty() && pin.status != "dead")
@@ -64,12 +58,8 @@ pub(crate) fn serve(snap: &Snapshot) -> serde_json::Value {
 pub(crate) fn bearings_line(snap: &Snapshot) -> String {
     let join = if snap.joinable { " JOINABLE" } else { "" };
     format!(
-        "fleet: {} pins, {} open decisions, {} afk queued, {} unacked wakes dispatcher={}{join}{}",
+        "fleet: {} pins{join}{}",
         snap.pins.len(),
-        snap.decisions.len(),
-        snap.afk,
-        snap.journal.unacked_wakes,
-        snap.dispatcher,
         if snap.degraded.is_empty() {
             String::new()
         } else {
@@ -110,42 +100,31 @@ mod tests {
             seat("CrewThree", "dead"),
         ];
         assert!(
-            !fleet_joinable("up", &dead),
-            "a dispatcher with only dead seats is not a fleet to join"
+            !fleet_joinable(&dead),
+            "only dead seats are not a fleet to join"
         );
         let mut mixed = dead;
         mixed.push(seat("CrewLive", "idle"));
-        assert!(fleet_joinable("up", &mixed), "one live seat is joinable");
-        assert!(fleet_joinable("absent", &mixed));
+        assert!(fleet_joinable(&mixed), "one live seat is joinable");
     }
 
     #[test]
     fn bearings_are_deterministic_and_surface_degradation() {
-        let mut snapshot = Snapshot {
+        let snapshot = Snapshot {
             schema: "flywheel-snapshot.v1".into(),
             generated_at: 1,
             workspace: "w".into(),
             freshness_epoch: 1,
             pins: Vec::new(),
             lanes: Vec::new(),
-            decisions: Vec::new(),
             mail: crate::snapshot::MailCounts {
                 owed: 0,
                 acked: 0,
                 resulted: 0,
                 degraded: false,
             },
-            journal: crate::snapshot::JournalState {
-                last_seq: 0,
-                last_presented: 0,
-                last_acked: 0,
-                unacked_wakes: 0,
-            },
-            drain_pending: 0,
-            afk: 0,
             degraded: vec!["mail".into()],
             joinable: true,
-            dispatcher: "down".into(),
             held_paths: Vec::new(),
             coalitions: Vec::new(),
             launch_pending: 0,
@@ -160,9 +139,7 @@ mod tests {
         };
         assert_eq!(
             bearings_line(&snapshot),
-            "fleet: 0 pins, 0 open decisions, 0 afk queued, 0 unacked wakes dispatcher=down JOINABLE (degraded: mail)"
+            "fleet: 0 pins JOINABLE (degraded: mail)"
         );
-        snapshot.journal.unacked_wakes = 1;
-        assert_ne!(bearings_line(&snapshot), "");
     }
 }

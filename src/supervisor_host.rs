@@ -1389,8 +1389,8 @@ impl LivePorts {
     /// started here, which is not a death.
     fn lead_host_dead(&self, context: &str) -> bool {
         let ws = supervise_lease_workspace(&self.project, Some(context));
-        match doorbell_rt::lease::read_lease(&crate::config::state_dir(), &ws) {
-            Some(lease) => !doorbell_rt::lease::pid_alive(lease.pid),
+        match crate::owner_lease::read_lease(&crate::config::state_dir(), &ws) {
+            Some(lease) => !crate::owner_lease::pid_alive(lease.pid),
             None => false,
         }
     }
@@ -1710,12 +1710,6 @@ impl Ports for LivePorts {
             json!({"kind": "page", "page": kind, "pin": pin}),
         )?;
         match kind {
-            "dead_doorbell" => crate::page_captain_mail(
-                &self.cfg,
-                &self.project,
-                "[loop-mode supervise] dead doorbell",
-                &shown,
-            ),
             "stale_heartbeat" => crate::page_captain_mail(
                 &self.cfg,
                 &self.project,
@@ -2478,9 +2472,9 @@ pub fn run_supervise(
     let lease_ws = supervise_lease_workspace(project, context);
     let sd = crate::config::state_dir();
     let now_s = || clock.now_unix();
-    let mut lease = match doorbell_rt::lease::acquire_lease(&sd, &lease_ws, now_s()) {
+    let mut lease = match crate::owner_lease::acquire_lease(&sd, &lease_ws, now_s()) {
         Ok(l) => l,
-        Err(doorbell_rt::lease::LeaseDenied::Held(o)) => {
+        Err(crate::owner_lease::LeaseDenied::Held(o)) => {
             bail!(
                 "another supervisor host (pid {}) holds {project}; not starting a second",
                 o.pid
@@ -2503,7 +2497,7 @@ pub fn run_supervise(
         context,
         &clock,
     );
-    doorbell_rt::lease::release_lease(&sd, &lease_ws, &lease);
+    crate::owner_lease::release_lease(&sd, &lease_ws, &lease);
     result
 }
 
@@ -2519,7 +2513,7 @@ fn host_loop(
     paths: &CtxPaths,
     me: &str,
     lease_ws: &str,
-    lease: &mut doorbell_rt::lease::OwnerLease,
+    lease: &mut crate::owner_lease::OwnerLease,
     context: Option<&str>,
     clock: &Arc<dyn Clock>,
 ) -> Result<()> {
@@ -2635,7 +2629,7 @@ fn host_loop(
                 rep.failed
             );
         }
-        doorbell_rt::lease::refresh_lease(
+        crate::owner_lease::refresh_lease(
             &crate::config::state_dir(),
             lease_ws,
             lease,
@@ -2737,14 +2731,12 @@ fn probe_msgs(
         }
     }
     let mut hold = crate::health_page::HealthHold {
-        dead_doorbells: model.dead_doorbells.clone(),
         stale_pins: model.stale_pins.clone(),
     };
     let presence = std::fs::read_to_string(crate::mail::presence_path()).unwrap_or_default();
     let rows = crate::health_page::registry_rows(cfg, project);
     let live_panes = crate::live_hc_panes(cfg);
     for event in crate::health_page::probe_events(
-        &crate::config::state_dir(),
         project,
         now,
         &presence,
@@ -2753,12 +2745,6 @@ fn probe_msgs(
         &mut hold,
     ) {
         out.push(match event {
-            crate::health_page::HealthEvent::DeadDoorbell { label, line } => {
-                SupMsg::DeadDoorbell { label, line }
-            }
-            crate::health_page::HealthEvent::DoorbellRecovered { label } => {
-                SupMsg::DoorbellRecovered { label }
-            }
             crate::health_page::HealthEvent::StaleHeartbeat { pin, line } => {
                 SupMsg::StaleHeartbeat { pin, line }
             }
@@ -6156,16 +6142,16 @@ mod tests {
             .spawn()
             .unwrap();
         let ws = supervise_lease_workspace("proj", Some("plane"));
-        let path = doorbell_rt::lease::state_file(&crate::config::state_dir(), &ws);
+        let path = crate::owner_lease::state_file(&crate::config::state_dir(), &ws);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         let now = 1_700_000_000u64;
-        let lease = doorbell_rt::lease::OwnerLease {
+        let lease = crate::owner_lease::OwnerLease {
             pid: sleeper.id(),
-            boot_id: doorbell_rt::lease::boot_id(),
+            boot_id: crate::owner_lease::boot_id(),
             host: "test".into(),
             started_unix: now,
             heartbeat_unix: now,
-            process_start_unix: doorbell_rt::lease::process_start_unix(sleeper.id()).unwrap_or(now),
+            process_start_unix: crate::owner_lease::process_start_unix(sleeper.id()).unwrap_or(now),
         };
         std::fs::write(&path, serde_json::json!({ "lease": lease }).to_string()).unwrap();
         let cfg = crate::config::Config::default();

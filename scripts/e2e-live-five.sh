@@ -6,7 +6,7 @@
 # per-test table, writes a JSON receipt under /tmp, and always tears the session
 # down (trap on EXIT/INT/TERM/HUP). Project dirs live under a fresh temp
 # FLYWHEEL_ROOT, and a survivor check (scripts/live-survivors.sh) after teardown
-# fails the run and the receipt when any seat, doorbell loop, unit or rex
+# fails the run and the receipt when any seat, unit or rex
 # session of this run is still alive. Nothing is sandboxed here that the tests
 # need to be live — the pane IS the live thing, and `--dry-run` never touches it.
 #
@@ -22,7 +22,7 @@
 # Usage: scripts/e2e-live-five.sh [--dry-run] [--keep] [--only <suite>]...
 #   --dry-run  print the session, env, commands and receipt path; create nothing
 #   --keep     leave the session alive on exit (debugging only)
-#   --only     run only this suite (repeatable), e.g. tests/live_comms_matrix.rs
+#   --only     run only this suite (repeatable), e.g. tests/live_cross_pin_leak.rs
 # Exit: 0 all five passed, 1 a test failed, 2 usage/tool error.
 set -euo pipefail
 
@@ -137,16 +137,11 @@ RECEIPT="${E2E_LIVE_FIVE_RECEIPT:-/tmp/e2e-live-five-$STAMP.json}"
 TESTS=(
     tests/live_adr0027_toron_flags.rs
     tests/live_collab_patterns.rs
-    tests/live_doorbell_operator_guard.rs
     tests/live_event_poll_parity.rs
     tests/live_serialize_worktree.rs
-    tests/live_events_delivery.rs
-    tests/live_events_restart.rs
-    tests/live_events_lease.rs
     tests/live_board_compaction.rs
     tests/live_compose_join_dispatch.rs
     tests/live_pump_and_restart.rs
-    tests/live_comms_matrix.rs
     tests/live_opencode_events.rs
     tests/live_cross_pin_leak.rs
 )
@@ -251,27 +246,14 @@ LIVE_WORKSPACE="$(mktemp -d "${TMPDIR:-/tmp}/e2e-live-five-ws.XXXXXX")" || die "
 LIVE_WORKSPACE="$(cd "$LIVE_WORKSPACE" && pwd -P)"
 export FLYWHEEL_ROOT="$LIVE_WORKSPACE"
 mkdir -p "$LIVE_WORKSPACE/$PROJECT" "$LIVE_WORKSPACE/$PROJECT-events" "$LIVE_WORKSPACE/$PROJECT-matrix"
-# bd-833ya: spawn installs a per-project doorbell supervisor. Retiring the
-# seats alone leaves the project registered, and the next stack install boots
-# that supervisor back up. Drop both the registration and the unit.
+# bd-833ya: retiring the seats alone leaves the project registered. Kill
+# drops the registration too.
 retire_throwaway_project() { # project
-    local label fw="${FLYWHEEL_BIN:-flywheel}"
     case "$1" in
         e2e-*) ;;
         *) echo "e2e-live-five: refuse to retire non-throwaway project '$1'" >&2; return 0 ;;
     esac
-    "$fw" kill "$1" --force --force-working --reap-crews >/dev/null 2>&1 || true
-    label="dev.flywheel.doorbell.$1"
-    if [ "$(uname -s)" = Darwin ]; then
-        launchctl bootout "gui/$(id -u)/$label" >/dev/null 2>&1 || true
-        rm -f "$HOME/Library/LaunchAgents/$label.plist"
-    else
-        # doorbell_supervise::host_service: flywheel-doorbell-<project>.service
-        # (e2e-* names are already slug-safe).
-        systemctl --user disable --now "flywheel-doorbell-$1.service" >/dev/null 2>&1 || true
-        rm -f "$HOME/.config/systemd/user/flywheel-doorbell-$1.service"
-        systemctl --user daemon-reload >/dev/null 2>&1 || true
-    fi
+    "${FLYWHEEL_BIN:-flywheel}" kill "$1" --force --force-working --reap-crews >/dev/null 2>&1 || true
 }
 # Lists what this run left alive; waits briefly for kill to land first.
 # Only run-scoped markers: the throwaway project name is shared with a live
@@ -418,9 +400,9 @@ export FLYWHEEL_LIVE_BLOCK="$BLOCK_ID"
 export FLYWHEEL_LIVE_PIN="$PIN"
 export FLYWHEEL_LIVE_PROJECT="$PROJECT"
 export FLYWHEEL_LIVE_AS="$AS"
-# bd-dhx1s: the seat plugin state and the doorbell journals both live under
-# the flywheel state dir (config::state_dir). Pointing this at the toron
-# daemon dir makes every seat_dir/journal lookup miss.
+# bd-dhx1s: the seat plugin state lives under the flywheel state dir
+# (config::state_dir). Pointing this at the toron daemon dir makes every
+# seat_dir lookup miss.
 export FLYWHEEL_LIVE_STATE_DIR="${FLYWHEEL_LIVE_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/flywheel}"
 export TORON_BIN
 # bd-w5tgg: suites run in an env_clear()ed sandbox (PATH = its shim dir),
@@ -504,17 +486,10 @@ passed=0
 failed=0
 for t in "${TESTS[@]}"; do
     log="/tmp/e2e-live-five-$STAMP-$(basename "$t" .rs).log"
-    if [ "$t" = "tests/live_doorbell_operator_guard.rs" ]; then
-        export FLYWHEEL_LIVE_SESSION="$SPAWNED_SESSION"
-        export FLYWHEEL_LIVE_PIN="$SPAWNED_PIN"
-        export FLYWHEEL_LIVE_BLOCK="$SPAWNED_PANE"
-        export FLYWHEEL_LIVE_AS="$SPAWNED_PIN"
-    else
-        export FLYWHEEL_LIVE_SESSION="$SESSION_ID"
-        export FLYWHEEL_LIVE_PIN="$PIN"
-        export FLYWHEEL_LIVE_BLOCK="$BLOCK_ID"
-        export FLYWHEEL_LIVE_AS="$AS"
-    fi
+    export FLYWHEEL_LIVE_SESSION="$SESSION_ID"
+    export FLYWHEEL_LIVE_PIN="$PIN"
+    export FLYWHEEL_LIVE_BLOCK="$BLOCK_ID"
+    export FLYWHEEL_LIVE_AS="$AS"
     if (cd "$TEST_REPO" && "$CARGO_BIN" test --test "$(basename "$t" .rs)" -- --ignored --nocapture >"$log" 2>&1); then
         printf '  PASS  %s\n' "$t"
         passed=$((passed + 1))

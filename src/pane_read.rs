@@ -84,7 +84,11 @@ fn own_text(project: &str, pane_id: &str, harness: &str) -> Vec<String> {
             "MODE crew. You are {}; your mail pin is {pin} (project {project}).",
             entry.name
         ));
-        ours.push(crate::doorbell::identity_prime(&entry.name, pin, project));
+        ours.push(crate::crew_briefs::identity_prime(
+            &entry.name,
+            pin,
+            project,
+        ));
         ours.push(crate::peer_prompt_template(
             PEER_PRIME_TEMPLATE,
             &entry.name,
@@ -263,7 +267,7 @@ mod tests {
     fn an_unsubmitted_identity_prime_is_not_operator_text() {
         let _home = crate::config::test_state_home();
         seed_seat("block:1", "flywheel-demo-oc", "TestPin");
-        let prime = crate::doorbell::identity_prime("flywheel-demo-oc", "TestPin", "demo");
+        let prime = crate::crew_briefs::identity_prime("flywheel-demo-oc", "TestPin", "demo");
         for err in [defer_if_operator_typing(
             &Fixed(Ok(opencode_box_of(&prime))),
             "opencode",
@@ -279,7 +283,7 @@ mod tests {
     fn a_scrolled_identity_prime_tail_is_not_operator_text() {
         let _home = crate::config::test_state_home();
         seed_seat("block:1", "flywheel-demo-oc", "TestPin");
-        let prime = crate::doorbell::identity_prime("flywheel-demo-oc", "TestPin", "demo");
+        let prime = crate::crew_briefs::identity_prime("flywheel-demo-oc", "TestPin", "demo");
         let tail: String = prime
             .chars()
             .skip(prime.chars().count().saturating_sub(80))

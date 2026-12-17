@@ -169,7 +169,7 @@ is a compile-level `IllegalTransition`, table-tested.
 
 ## Doorbell (peer wake)
 
-Mail reaches a spawned seat first as an MCP Events event inside its session; the doorbell types a `[wake]` line in the pane as the fallback. Either way the agent pulls with `toron next`. [Doorbell guide](docs/guides/doorbell.mdx).
+Mail reaches a spawned seat first as an MCP Events event inside its session; when a seat has no events plugin, flywheel types a `[wake]` line into its pane only while the pane is idle and its input line is empty. Either way the agent pulls with `toron next`.
 
 ## Supervisor host (Phase 4a)
 
@@ -221,7 +221,7 @@ Safe set, read or append only: `supervisor fact`, `supervisor steer`, `superviso
 | Workflows | `workflow {list,lint,run,compose,new,crew,history}` — 37 builtins, compose grammar (`--parts`, `--from-yaml`, `--agent`, `--run` idempotent) |
 | Cron | `cron {lint,run,list,show,pause,resume,status,history,start,remove}` (standalone YAMLs) |
 | Coalitions | `coalition {form,status,intent,reserve,negotiate-*,detect,auto-coalesce,disband}` |
-| Fleet | `squad` · `profile` · `model` · `stage` · `runs` · `doorbell {status,start,stop,re-inject}` |
+| Fleet | `squad` · `profile` · `model` · `stage` · `runs` |
 | Durability | `checkpoint timeline audit history changes resume analytics` |
 | Safety | `safety guards policy` |
 | Ops | `deps config upgrade tutorial serve` |
@@ -293,7 +293,7 @@ Stages resolve by semantic name only (`fresh-eyes-explore`, `ce-execute`). `send
 | Debate | `flywheel debate "<proposition>" --rounds 3` | A/B + judge, thread `debate-<ts>` |
 | Plan→review→implement | `flywheel plan-review <project> "<feature>"` | APPROVE/CHANGES/VERIFIED/REJECT; paper-first |
 | Cross-project | `flywheel xproj send …` | product + contact; `--to-project` handshake, then name-based delivery |
-| Peer-triggered | spawn (doorbell ON) | kind-9 `@pin` / job / request-release → events event, else `[wake]`; agent pulls with `toron next` |
+| Peer-triggered | spawn | kind-9 `@pin` / job / request-release → events event, else `[wake]`; agent pulls with `toron next` |
 | Workflow run | `flywheel workflow run <name> --execute --mode headless\|pane` | declarative graph; role-conditioned dispatch; model-injected |
 | Coalition | `flywheel coalition form <goal> --crews <squad>` | intent protocol: declare → soft-conflict → propose → negotiate |
 | Cron | `flywheel cron start` | standalone scheduled primitive; body composes workflows; durable-sleep |
