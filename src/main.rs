@@ -23001,212 +23001,35 @@ mod bd_bvwf1_orphan_workspaces {
 /// everywhere — the captain-facing CLI resolves the spawn registry), sends raw to unprofiled ones, and `--raw`
 /// bypasses conditioning. The VERIFY gate for the bead:
 /// `cargo test -p flywheel send_conditioning`.
-/// bd-register-portability-3c2b: the register-name decision. `None` explicit
-/// AND `None` import source is a refusal (the unnamed-mint bug: a fresh
-/// empty-name registration forked one operator across two npubs) — the error
-/// names both fixes. Explicit --name wins over import.
-fn resolve_register_name(explicit: Option<String>, from_project: Option<&str>) -> Result<String> {
-    let explicit = explicit.filter(|n| !n.trim().is_empty());
-    let importing = from_project.map(|p| !p.trim().is_empty()).unwrap_or(false);
-    match (explicit, importing) {
-        (Some(n), _) => Ok(n),
-        (None, true) => Ok(String::new()),
-        (None, false) => anyhow::bail!(
-            "refusing to mint an UNNAMED mail identity — pass --name <adjective+noun-pin>, \
-             or bind an existing one with --from-project <slug>, or adopt a prior unnamed \
-             mint with --adopt-unnamed <name>"
-        ),
-    }
-}
-
-/// bd-zugo: bind an existing identity key from `from_slug` into `to_slug`'s
-/// named slot. NEVER mints — a missing source key is a loud refusal. The
-/// observed bug: `--from-project` with no matching key silently minted a
-/// fresh npub, whose lease landed on a nameless holder that could not commit
-/// (transfer rejected, TTL 2h, operator force-release only).
-fn bind_source_key(
-    data_dir: &std::path::Path,
-    from_slug: &str,
-    to_slug: &str,
-    name: &str,
-) -> Result<PathBuf> {
-    let src = import_source_key(data_dir, from_slug, name).ok_or_else(|| {
+/// bd-register-portability-3c2b: a register needs a name. A fresh
+/// empty-name registration forked one operator across two npubs, so a
+/// missing name is a refusal naming the fix.
+fn resolve_register_name(explicit: Option<String>) -> Result<String> {
+    explicit.filter(|n| !n.trim().is_empty()).ok_or_else(|| {
         anyhow::anyhow!(
-            "no existing key for `{name}` in project `{from_slug}` — refusing to mint a second \
-             identity (bd-zugo): register `{name}` in `{from_slug}` first, pass \
-             --adopt-unnamed <name>, or drop --from-project to mint a new pin here"
+            "refusing to mint an UNNAMED mail identity — pass --name <adjective+noun-pin> \
+             (add --from-project <slug> to reuse the key it holds there)"
         )
-    })?;
-    let dst_dir = data_dir.join(to_slug).join("agents").join(name);
-    std::fs::create_dir_all(&dst_dir)?;
-    let dst = dst_dir.join("key.ncryptsec");
-    if !dst.exists() {
-        std::fs::copy(&src, &dst)
-            .with_context(|| format!("binding {} into {}", src.display(), dst.display()))?;
-    }
-    Ok(dst)
-}
-
-/// Locate an existing identity key to import: `{data}/{from}/agents/{name}/
-/// key.ncryptsec`. Present = reuse (register_agent adopts it, never mints).
-/// bd-hdec: agent-key slots live at `{data}/{slug}/agents/{name}/` where
-/// `data` is the MAILBOX data dir (`{durable_root}/projects/` — the same
-/// shape toron's bootstrap writes). `data_dir` args at these call sites are
-/// `mailbox_roots().0`, so no extra segment is added here.
-fn import_source_key(data_dir: &std::path::Path, from_slug: &str, name: &str) -> Option<PathBuf> {
-    let p = data_dir
-        .join(from_slug)
-        .join("agents")
-        .join(name)
-        .join("key.ncryptsec");
-    p.is_file().then_some(p).or_else(|| {
-        let legacy = legacy_root_from_mailbox(data_dir)
-            .join(from_slug)
-            .join("agents")
-            .join(name)
-            .join("key.ncryptsec");
-        legacy.is_file().then_some(legacy)
     })
-}
-
-/// The durable root one level above the mailbox data dir (strip the
-/// `projects/` segment); identity layout fix bd-hdec.
-fn legacy_root_from_mailbox(mailbox_dir: &std::path::Path) -> std::path::PathBuf {
-    mailbox_dir
-        .parent()
-        .filter(|p| {
-            p.file_name()
-                .is_some_and(|n| n == toron_core::config::PROJECTS_RELATIVE)
-        })
-        .map(|p| p.to_path_buf())
-        .unwrap_or_else(|| mailbox_dir.to_path_buf())
-}
-
-/// The unnamed mint's key slot: name "" collapses the path to
-/// `{data}/{slug}/agents/key.ncryptsec` (the observed orphan).
-fn unnamed_key_path(data_dir: &std::path::Path, slug: &str) -> PathBuf {
-    data_dir.join(slug).join("agents").join("key.ncryptsec")
-}
-
-/// Cleanup affordance: move an unnamed mint's key into the named slot so the
-/// next register REUSES that npub instead of minting another. Same key bytes,
-/// one identity; no manual DB surgery. Absent unnamed key is an error naming
-/// the state (nothing to adopt).
-fn adopt_unnamed_key(data_dir: &std::path::Path, slug: &str, name: &str) -> Result<PathBuf> {
-    let src = match unnamed_key_path(data_dir, slug) {
-        p if p.is_file() => p,
-        _ => {
-            let legacy = legacy_root_from_mailbox(data_dir)
-                .join(slug)
-                .join("agents")
-                .join("key.ncryptsec");
-            if legacy.is_file() {
-                legacy
-            } else {
-                anyhow::bail!(
-                    "no unnamed mint found under {} or {} — nothing to adopt",
-                    unnamed_key_path(data_dir, slug).display(),
-                    legacy.display()
-                );
-            }
-        }
-    };
-    let dst_dir = data_dir.join(slug).join("agents").join(name);
-    std::fs::create_dir_all(&dst_dir)?;
-    let dst = dst_dir.join("key.ncryptsec");
-    std::fs::rename(&src, &dst)?;
-    Ok(dst)
 }
 
 #[cfg(test)]
 mod register_identity_tests {
     use super::*;
 
-    /// The unnamed-mint refusal: no --name and no import source is an ERROR
-    /// naming both fixes — never a silent empty-name registration.
+    /// The unnamed-mint refusal: no --name is an ERROR naming the fix —
+    /// never a silent empty-name registration.
     #[test]
     fn register_identity_refuses_unnamed_mint() {
-        let err = resolve_register_name(None, None).unwrap_err();
-        let msg = format!("{err:#}");
-        assert!(msg.contains("--name"), "names the fix: {msg}");
-        assert!(
-            msg.contains("--from-project") || msg.contains("--adopt-unnamed"),
-            "names the import affordance: {msg}"
-        );
-    }
-
-    /// Explicit --name passes through; explicit beats import when both given.
-    #[test]
-    fn register_identity_explicit_name_wins() {
+        for name in [None, Some(" ".to_string())] {
+            let msg = format!("{:#}", resolve_register_name(name).unwrap_err());
+            assert!(msg.contains("--name"), "names the fix: {msg}");
+            assert!(msg.contains("--from-project"), "names key reuse: {msg}");
+        }
         assert_eq!(
-            resolve_register_name(Some("BlueLake".into()), Some("beads")).expect("explicit wins"),
+            resolve_register_name(Some("BlueLake".into())).expect("named"),
             "BlueLake"
         );
-    }
-
-    /// Import source discovery: `{data}/{from}/agents/{name}/key.ncryptsec`
-    /// must exist to bind; missing source with no --name still refuses.
-    #[test]
-    fn register_identity_import_source_discovery() {
-        let dir = std::env::temp_dir().join(format!("fw-reg-id-{}", std::process::id()));
-        let src = dir.join("beads/agents/BlueLake");
-        std::fs::create_dir_all(&src).expect("mkdir");
-        std::fs::write(src.join("key.ncryptsec"), b"fake").expect("key");
-        let found = import_source_key(&dir, "beads", "BlueLake");
-        assert!(found.is_some(), "existing key discovered");
-        assert!(
-            import_source_key(&dir, "beads", "Nobody").is_none(),
-            "missing key -> None"
-        );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// bd-zugo: `--from-project` with no matching source key is a LOUD
-    /// refusal — never a silent fresh mint (the ghost holder bug).
-    #[test]
-    fn register_from_project_missing_source_key_refuses() {
-        let dir = std::env::temp_dir().join(format!("fw-bind-miss-{}", std::process::id()));
-        let _ = std::fs::create_dir_all(&dir);
-        let err = bind_source_key(&dir, "toron", "flywheel", "WindyGlen").unwrap_err();
-        let msg = format!("{err:#}");
-        assert!(msg.contains("no existing key"), "names the state: {msg}");
-        assert!(msg.contains("refusing to mint"), "names the refusal: {msg}");
-        assert!(msg.contains("--adopt-unnamed"), "names a remedy: {msg}");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// bd-zugo: a present source key binds into the target slot (same bytes,
-    /// no mint); a second bind is idempotent (never overwrites the dst).
-    #[test]
-    fn register_from_project_binds_existing_key() {
-        let dir = std::env::temp_dir().join(format!("fw-bind-hit-{}", std::process::id()));
-        let src = dir.join("toron/agents/WindyGlen");
-        std::fs::create_dir_all(&src).expect("mkdir src");
-        std::fs::write(src.join("key.ncryptsec"), b"key-bytes").expect("write src");
-
-        let dst = bind_source_key(&dir, "toron", "flywheel", "WindyGlen").expect("bind");
-        assert_eq!(std::fs::read(&dst).unwrap(), b"key-bytes");
-
-        std::fs::write(&dst, b"already-here").unwrap();
-        let again = bind_source_key(&dir, "toron", "flywheel", "WindyGlen").expect("rebind");
-        assert_eq!(std::fs::read(&again).unwrap(), b"already-here");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// Adopt: the unnamed mint (`agents/key.ncryptsec`, name "") moves into
-    /// the named slot — same key bytes, one npub, no DB surgery.
-    #[test]
-    fn register_identity_adopt_moves_unnamed_key() {
-        let dir = std::env::temp_dir().join(format!("fw-reg-ad-{}", std::process::id()));
-        let unnamed = dir.join("flywheel/agents/key.ncryptsec");
-        std::fs::create_dir_all(unnamed.parent().unwrap()).expect("mkdir");
-        std::fs::write(&unnamed, b"npub-bytes").expect("write");
-        adopt_unnamed_key(&dir, "flywheel", "IronSummit").expect("adopt");
-        let named = dir.join("flywheel/agents/IronSummit/key.ncryptsec");
-        assert_eq!(std::fs::read(&named).unwrap(), b"npub-bytes");
-        assert!(!unnamed.exists(), "unnamed slot vacated");
-        assert!(adopt_unnamed_key(&dir, "flywheel", "Other").is_err());
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

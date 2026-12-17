@@ -34,7 +34,8 @@
 //!
 //! Channel events are signed by the in-process operator key (the captain is
 //! the operator authority, ADR-0011 Spec 6) and project-scoped (`#t`) — the
-//! mailbox bus persists them (InProcessBus + SQLite under `TORON_DATA_DIR`).
+//! mailbox bus persists them in flywheel's own `<state>/coalition/` store,
+//! never in toron's (toron serve is its only writer).
 //!
 //! governed-by: ADR-0011 (Spec 1, 2, 5, 6)
 
@@ -232,11 +233,6 @@ fn runtime() -> Result<&'static Runtime> {
         .map_err(|e| anyhow!("{e}"))
 }
 
-/// Durable mailbox roots: same XDG/D3 resolution as the mail shim.
-fn mailbox_roots() -> (PathBuf, PathBuf) {
-    crate::mail::mailbox_roots()
-}
-
 /// The coalition store: durable mailbox + bus + manifest registry.
 ///
 /// `root` is the coalitions directory (state dir by default; overridable for
@@ -274,13 +270,12 @@ fn live_goal_runner(project: &str, goal: &str) -> Result<toron_workflow::engine:
 }
 
 impl CoalitionStore {
-    /// Open the store: build the shared runtime + the durable mailbox
+    /// Open the store: build the shared runtime + the coalition mailbox
     /// (InProcessBus + SQLite, an in-process operator key for channel-event
-    /// signing — same pattern as the mail shim). Roots follow
-    /// `TORON_DATA_DIR` / `TORON_MCP_DATA_DIR`.
+    /// signing). The store is flywheel's own, `<state>/coalition/`: toron
+    /// serve is the only writer of toron's store, so nothing here touches it.
     pub fn open(project: &str, root: PathBuf) -> Result<Self> {
-        let (data_dir, _db) = mailbox_roots();
-        Self::open_at(project, root, data_dir)
+        Self::open_at(project, root, crate::config::state_dir().join("coalition"))
     }
 
     /// Open with an explicit mailbox data root (hermetic tests).
@@ -1572,43 +1567,42 @@ fn bead_status(id: &str, tracker_repo: Option<&str>) -> String {
 mod tests {
     use super::*;
 
-    /// bd-t9ey leftover: coalition mailbox must share the durable XDG root,
-    /// never a per-pid temp sqlite.
+    /// The coalition store is flywheel's own, under the state dir: toron
+    /// serve is the only writer of toron's store, so opening a coalition
+    /// leaves toron's data root untouched.
     #[test]
-    fn mailbox_roots_follow_xdg_not_per_pid() {
+    fn coalition_store_lives_in_flywheels_state_not_torons_root() {
         let _g = crate::config::lock_env();
-        let prev_data = std::env::var_os("TORON_DATA_DIR");
+        let state = tempfile::tempdir().unwrap();
+        let toron = tempfile::tempdir().unwrap();
+        let prev_state = std::env::var_os("XDG_STATE_HOME");
         let prev_mcp = std::env::var_os("TORON_MCP_DATA_DIR");
-        let prev_xdg = std::env::var_os("XDG_DATA_HOME");
         unsafe {
-            std::env::remove_var("TORON_DATA_DIR");
-            std::env::remove_var("TORON_MCP_DATA_DIR");
-            std::env::set_var("XDG_DATA_HOME", "/tmp/fw-coalition-xdg");
+            std::env::set_var("XDG_STATE_HOME", state.path());
+            std::env::set_var("TORON_MCP_DATA_DIR", toron.path());
         }
-        let (data_dir, db) = mailbox_roots();
-        assert_eq!(
-            data_dir,
-            PathBuf::from("/tmp/fw-coalition-xdg/toron/projects"),
-            "coalition mailbox uses resolve_data_root with the canonical projects segment (bd-hdec)"
-        );
-        assert!(
-            !db.to_string_lossy()
-                .contains(&std::process::id().to_string()),
-            "must not be per-pid: {}",
-            db.display()
-        );
-        match prev_data {
-            Some(v) => unsafe { std::env::set_var("TORON_DATA_DIR", v) },
-            None => unsafe { std::env::remove_var("TORON_DATA_DIR") },
+        let opened = CoalitionStore::open("own-store", state.path().join("coalitions"));
+        match prev_state {
+            Some(v) => unsafe { std::env::set_var("XDG_STATE_HOME", v) },
+            None => unsafe { std::env::remove_var("XDG_STATE_HOME") },
         }
         match prev_mcp {
             Some(v) => unsafe { std::env::set_var("TORON_MCP_DATA_DIR", v) },
             None => unsafe { std::env::remove_var("TORON_MCP_DATA_DIR") },
         }
-        match prev_xdg {
-            Some(v) => unsafe { std::env::set_var("XDG_DATA_HOME", v) },
-            None => unsafe { std::env::remove_var("XDG_DATA_HOME") },
-        }
+        opened.expect("open coalition store");
+        assert!(
+            state
+                .path()
+                .join("flywheel/coalition/coalition.sqlite")
+                .exists(),
+            "the coalition store is flywheel's own"
+        );
+        assert_eq!(
+            std::fs::read_dir(toron.path()).unwrap().count(),
+            0,
+            "toron's data root is untouched"
+        );
     }
 
     #[test]

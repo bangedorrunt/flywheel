@@ -1,29 +1,17 @@
-//! In-process agent-mail shim (ADR-0003 Decision 3A/3B, bd-o8j.2/.3).
+//! flywheel's mail door: the `Mail` surface call sites depend on (method
+//! signatures + JSON shapes), served by `toron serve`.
 //!
-//! `src/mail.rs` (the HTTP JSON-RPC client to the agent-mail MCP server) was
-//! deleted. This shim keeps the `Mail` surface call sites depend on (method
-//! signatures + JSON shapes) and routes every operation through one of two
-//! backends:
+//! toron serve is the only writer of its store, so every operation is a
+//! toron MCP `tools/call` over Streamable HTTP (`crate::mcp_http::McpClient`)
+//! or a `/v1` route (`crate::toron_http`). flywheel opens no toron store; with
+//! no serve running, mail fails loudly instead of writing beside one.
 //!
-//! - IN-PROCESS (default): the `toron_core::mailbox::Mailbox` (InProcessBus +
-//!   SQLite index, an operator key attached so `ensure_project`/send/register
-//!   work) — zero HTTP, one mailbox per process, built eagerly at the first
-//!   `Mail` construction (`init_mailbox`, se2.1 Phase A).
-//! - REMOTE-DAEMON (OPTIONAL, bd-o8j.3): a standalone `toron serve --mcp-http
-//!   <addr>` over Streamable HTTP (MCP), driven by a minimal MCP client
-//!   (`crate::mcp_http::McpClient`). Selected when the stack names a `toron_url`
-//!   (`Config::toron_mail_config`); the legacy `[agent_mail] url` is never a
-//!   routing source (bd-euav, ADR-0003 V2/V3).
+//! The pane-identity bridge helpers (`project_hash`, `write_pane_identity`,
+//! …) are local filesystem ops: they bridge flywheel's own hc terminals,
+//! which only the local process sees.
 //!
-//! flywheel main.rs dispatch is sync, so each in-process op is `block_on`'d on
-//! a shared tokio runtime (the remote path is ureq-sync, no runtime needed).
-//! The pane-identity bridge helpers (`project_hash`,
-//! `write_pane_identity`, …) are LOCAL filesystem ops regardless of backend —
-//! they bridge flywheel's own hc terminals, which only the local process sees.
-//!
-//! Known limitations (reported, not papered over):
-//! - toron message ids are hex event ids, not u64 sequence numbers;
-//! - `ensure_product` needs an operator key; `demo_mailbox` has none.
+//! Known limitation: toron message ids are hex event ids, not u64 sequence
+//! numbers.
 //!
 //! governed-by: ADR-0003
 
@@ -264,16 +252,6 @@ pub fn mailbox_roots() -> (PathBuf, PathBuf) {
     };
     let root = toron_core::config::resolve_data_root(&env);
     (mailbox_data_dir(&root), db_at(&root))
-}
-
-/// The store's own root dirs: the test serve's in tests, else the resolved
-/// durable root.
-pub(crate) fn built_mailbox_roots() -> (PathBuf, PathBuf) {
-    #[cfg(test)]
-    if let Some(root) = built_mail_root() {
-        return (root.to_path_buf(), root.join("index.sqlite"));
-    }
-    mailbox_roots()
 }
 
 /// bd-hdec: the Mailbox data dir is the DURABLE ROOT'S `projects/` segment
@@ -800,6 +778,27 @@ impl Mail {
             "verb": "presence_list", "project": project_key,
         }))?;
         Ok(v["rows"].as_array().cloned().unwrap_or_default())
+    }
+
+    /// Register `name` in `project_key` with the key it already holds in
+    /// `key_from` (ADR-0037 W2): toron serve checks the pin owns that key and
+    /// refuses when it holds none there. A pin already registered here is
+    /// left as it is.
+    pub fn reuse_pin(&self, project_key: &str, key_from: &str, name: &str) -> Result<()> {
+        crate::toron_http::admin(&json!({
+            "verb": "reuse_pin", "project": project_key, "key_from": key_from,
+            "profile": { "name": name },
+        }))
+        .map(|_| ())
+    }
+
+    /// True when `agent` is registered in `project_key`, registering it with
+    /// the key it holds in another project when it has exactly one.
+    pub fn ensure_registered(&self, project_key: &str, agent: &str) -> Result<bool> {
+        let v = crate::toron_http::admin(&json!({
+            "verb": "ensure_registered", "project": project_key, "agent": agent,
+        }))?;
+        Ok(v["registered"].as_bool().unwrap_or(false))
     }
 
     /// `register_agent` (upsert on the agent's key).

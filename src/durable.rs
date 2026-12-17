@@ -6798,7 +6798,7 @@ async fn swarm_loop(
         let check = crate::preflight::check_loop_identity(&cfg, Some(&params.project));
         if let crate::preflight::Status::Fail(msg) = check.status {
             return Err(anyhow::anyhow!(
-                "loop identity for '{}' has no local key — {} (ADR-0026 Spec 4; fix: flywheel mail register --name <pin> --from-project <project> or --adopt-unnamed <name>)",
+                "loop identity for '{}' has no local key — {} (ADR-0026 Spec 4; fix: flywheel mail register --name <pin> --from-project <project>)",
                 params.project,
                 msg
             ));

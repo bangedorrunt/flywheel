@@ -127,13 +127,13 @@ pub(crate) enum MailCmd {
         project_flag: Option<String>,
     },
     /// register/refresh an agent identity (upsert). One operator is one
-    /// identity (bd-register-portability-3c2b): a name is REQUIRED — bind an
-    /// existing key with --from-project/--adopt-unnamed instead of minting.
+    /// identity (bd-register-portability-3c2b): a name is REQUIRED — reuse
+    /// the key the pin holds in another project with --from-project.
     Register {
         project: Option<String>,
         #[arg(long = "project", value_name = "PROJECT")]
         project_flag: Option<String>,
-        /// agent name (adjective+noun pin; REQUIRED unless importing)
+        /// agent name (adjective+noun pin; REQUIRED)
         #[arg(long)]
         name: Option<String>,
         #[arg(long, default_value = "flywheel")]
@@ -143,15 +143,10 @@ pub(crate) enum MailCmd {
         /// short task description shown in listings
         #[arg(long)]
         task: Option<String>,
-        /// bind this operator's EXISTING key from another project's registry
-        /// (`{data}/{slug}/agents/<name>/key.ncryptsec`) instead of minting
-        /// a second npub
+        /// reuse the key this pin already holds in another project instead
+        /// of minting a second npub (toron serve checks the pin owns it)
         #[arg(long)]
         from_project: Option<String>,
-        /// adopt a prior unnamed mint (`agents/key.ncryptsec`) under this
-        /// name — moves the key so register reuses its npub
-        #[arg(long)]
-        adopt_unnamed: Option<String>,
     },
     /// renew this identity's file reservations (extend the TTL)
     Renew {
@@ -498,31 +493,16 @@ pub(crate) fn cmd_mail(cfg: &Config, cmd: &MailCmd) -> Result<()> {
             model,
             task,
             from_project,
-            adopt_unnamed,
         } => {
             let project = mail_project(project, project_flag, "register")?;
             let key = crate::project_dir_str(cfg, project)?;
             let mail = crate::mail_or_die(cfg)?;
             mail.ensure_project(&key)?;
-            let mut decided = crate::resolve_register_name(name.clone(), from_project.as_deref())?;
-            if let Some(adopt) = adopt_unnamed.as_deref() {
-                let (data_dir, _) = crate::mail::mailbox_roots();
-                crate::adopt_unnamed_key(&data_dir, project, adopt)?;
-                if decided.is_empty() {
-                    decided = adopt.to_string();
-                }
-            }
-            if decided.is_empty() {
-                anyhow::bail!(
-                    "--from-project needs --name <pin> — the pin selects WHICH of that \
-                     project's identities binds here"
-                );
-            }
+            let decided = crate::resolve_register_name(name.clone())?;
             if let Some(from) = from_project.as_deref()
                 && from != project
             {
-                let (data_dir, _) = crate::mail::mailbox_roots();
-                crate::bind_source_key(&data_dir, from, project, &decided)?;
+                mail.reuse_pin(&key, from, &decided)?;
             }
             let v = mail.register_agent(
                 &key,
@@ -1314,10 +1294,9 @@ pub(crate) fn digest_for(mail: &mail::Mail, key: &str, name: &str) -> Result<Val
 /// gap rows — never a silent skip, never an abort that hides the readable
 /// members. Unknown/empty products render a gap, not an empty success.
 ///
-/// Identity fold: before reading member M as `name`, bind the pin's
-/// EXISTING key into M's slot from the first member slot that holds it
-/// ([`bind_source_key`], never a mint). A pin known nowhere renders gaps
-/// everywhere and mints nothing.
+/// Identity fold: before reading member M as `name`, toron serve registers
+/// the pin in M with the key it already holds elsewhere (ADR-0037 W2, never
+/// a mint). A pin known nowhere renders gaps everywhere and mints nothing.
 ///
 /// `member_dirs`: (slug, registry dir-key) pairs; the CLI resolves dirs
 /// via `project_dir_str`, tests pass slugs (no registry → name fallback).
@@ -1357,33 +1336,26 @@ pub(crate) fn product_digest_for(
         .iter()
         .map(|(s, d)| (s.as_str(), d.as_str()))
         .collect();
-    let (data_dir, _) = mail::built_mailbox_roots();
     for slug in &slugs {
         let Some(dir) = dirs.get(slug.as_str()) else {
             gaps_out.push(gap(slug, "no project dir supplied for member".to_string()));
             continue;
         };
-        if mail_key_present(&data_dir, slug, name).is_none() {
-            let donor = slugs
-                .iter()
-                .find(|s| mail_key_present(&data_dir, s, name).is_some());
-            match donor {
-                Some(from) => {
-                    if let Err(e) = crate::bind_source_key(&data_dir, from, slug, name) {
-                        gaps_out.push(gap(slug, format!("identity fold failed: {e:#}")));
-                        continue;
-                    }
-                }
-                None => {
-                    gaps_out.push(gap(
-                        slug,
-                        format!(
-                            "no key for `{name}` in any member — register it in one member first \
-                             (`flywheel mail register <member> --name {name}`); refusing to mint"
-                        ),
-                    ));
-                    continue;
-                }
+        match mail.ensure_registered(slug, name) {
+            Ok(true) => {}
+            Ok(false) => {
+                gaps_out.push(gap(
+                    slug,
+                    format!(
+                        "no key for `{name}` in any member — register it in one member first \
+                         (`flywheel mail register <member> --name {name}`); refusing to mint"
+                    ),
+                ));
+                continue;
+            }
+            Err(e) => {
+                gaps_out.push(gap(slug, format!("identity fold failed: {e:#}")));
+                continue;
             }
         }
         match digest_for(mail, dir, name) {
@@ -1395,17 +1367,6 @@ pub(crate) fn product_digest_for(
         }
     }
     json!({ "product": product_key, "agent": name, "members": members_out, "gaps": gaps_out })
-}
-
-/// Key-file presence probe for the identity fold (bd-jcqq): `Some` when
-/// `{data}/{slug}/agents/{name}/key.ncryptsec` (or the legacy layout)
-/// exists. Read-only — never creates.
-pub(crate) fn mail_key_present(
-    data_dir: &std::path::Path,
-    slug: &str,
-    name: &str,
-) -> Option<std::path::PathBuf> {
-    crate::import_source_key(data_dir, slug, name)
 }
 
 /// S8.1: the wake identity for an hc agent name. The spawn-registry
@@ -2203,7 +2164,7 @@ mod product_digest_tests {
     }
 
     #[test]
-    fn product_digest_binds_key_across_members_without_mint() {
+    fn product_digest_folds_the_key_across_members_without_mint() {
         let mail = pd_mail();
         let (a, b) = (pd_slug("folda"), pd_slug("foldb"));
         let key = format!("pd-fold-{}", std::process::id());
@@ -2219,67 +2180,15 @@ mod product_digest_tests {
             .and_then(|m| m.as_array())
             .expect("members");
         assert_eq!(members.len(), 2, "fold makes B readable: {v}");
-        let (data_dir, _) = mail::built_mailbox_roots();
-        let key_of = |p: &str| {
-            std::fs::read(
-                data_dir
-                    .join(p)
-                    .join("agents")
-                    .join(pin)
-                    .join("key.ncryptsec"),
-            )
-            .expect("fold-bound key file")
+        // The fold re-wraps the same secret (fresh salt), so compare identity,
+        // not ciphertext: both members resolve the pin to one npub.
+        let npub_of = |p: &str| {
+            mail.whois(p, pin).expect("whois")["npub"]
+                .as_str()
+                .expect("npub")
+                .to_string()
         };
-        assert_eq!(key_of(&a), key_of(&b), "same key bytes in both members");
-    }
-
-    /// bd-jcqq: the fold probes the root the LIVE mailbox was built with.
-    /// Proves it the way the suite poisons roots — clear the TORON_*
-    /// overrides under the env lock, call the fold, restore — because before
-    /// the fix the probe re-resolved env, landed on the home fallback, found
-    /// no key for the pin it had just registered, and gapped both members
-    /// with "refusing to mint".
-    #[test]
-    fn product_digest_fold_probes_the_built_root_not_a_fresh_env_resolution() {
-        let _g = crate::config::lock_env();
-        let mail = pd_mail();
-        let (a, b) = (pd_slug("proba"), pd_slug("probb"));
-        let key = format!("pd-probe-{}", std::process::id());
-        let pin = "ProbeFalcon";
-        pd_register(&mail, &a, pin);
-        mail.ensure_project(&b).expect("ensure B");
-        pd_seed(&mail, &a, pin, "report from A");
-        pd_product(&mail, &key, &[a.clone(), b.clone()]);
-        let dirs = vec![(a.clone(), a.clone()), (b.clone(), b.clone())];
-
-        let saved: Vec<(&str, Option<std::ffi::OsString>)> =
-            ["TORON_DATA_DIR", "TORON_MCP_DATA_DIR"]
-                .into_iter()
-                .map(|name| (name, std::env::var_os(name)))
-                .collect();
-        unsafe {
-            std::env::remove_var("TORON_DATA_DIR");
-            std::env::remove_var("TORON_MCP_DATA_DIR");
-        }
-        let v = product_digest_for(&mail, &key, pin, &dirs);
-        for (name, value) in saved {
-            unsafe {
-                match value {
-                    Some(value) => std::env::set_var(name, value),
-                    None => std::env::remove_var(name),
-                }
-            }
-        }
-
-        let members = v
-            .get("members")
-            .and_then(|m| m.as_array())
-            .expect("members");
-        assert_eq!(
-            members.len(),
-            2,
-            "the fold must probe the built mail root, not a fresh env resolution: {v}"
-        );
+        assert_eq!(npub_of(&a), npub_of(&b), "one key across both members");
     }
 }
 

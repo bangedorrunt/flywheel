@@ -88,7 +88,7 @@ pub fn guard_recipient(name: &str, binding: &Binding) -> Result<(), String> {
             Err(format!(
                 "refusing to send to \"{name}\": the name is bound to npub {a} but the pane acting \
                  under it stamps npub {b} — a send addressed by name would be read by nobody. \
-                 Repair: re-register the pin (flywheel mail register --adopt-unnamed), re-arrive \
+                 Repair: re-register the pin (flywheel mail register --name <pin>), re-arrive \
                  the pane, or address the npub you mean directly."
             ))
         }
