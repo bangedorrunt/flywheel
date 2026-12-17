@@ -4,7 +4,7 @@
 # One scenario list, run against whichever plane `FLYWHEEL_BACKEND` selects:
 #
 #   P1 spawn            a live pane exists and its pin is bound
-#   P2 status + roster  the pin is listed AND routable (never `missing`)
+#   P2 status           the registry joins the pin to a live pane (never `dead`)
 #   P3 send             landed + receipt, and the agent RUNS the task (marker)
 #   P4 mail             a live pin draws no false "may reach nobody" advisory
 #   P5 steer --direct   the crew dispatches on this plane
@@ -32,7 +32,7 @@ usage() {
   cat <<'EOF'
 Usage: e2e-plane-parity.sh [--keep] [--help]
 
-The pane-plane parity gate (bd-ryst): P1 spawn, P2 status+roster, P3 send,
+The pane-plane parity gate (bd-ryst): P1 spawn, P2 status, P3 send,
 P4 mail, P5 steer --direct, P6 recover, P7 kill — run against whichever
 plane FLYWHEEL_BACKEND selects.
 
@@ -77,11 +77,9 @@ print(" resolved:", r.get("configured"), "->", r.get("plane"), "|", r.get("reaso
 ' || true
 
 BASE="${TMPDIR:-/tmp}/rexparity.$$"
-# bd-mz1c6: the project name must never be a bare timestamp — spawn installs
-# a per-project supervisor unit named after the slug, and a %H%M%S basename
-# leaks dev.flywheel.doorbell.<HHMMSS> units into the real launchd. BASE is
-# already unique per run ($$), so a fixed leaf keeps every run isolated
-# without minting numeric slugs.
+# bd-mz1c6: the project name is never a bare timestamp. BASE is already
+# unique per run ($$), so a fixed leaf keeps every run isolated without
+# minting numeric slugs.
 PROJ="$BASE/parity"
 # Pin the plane for every flywheel child (spawn/status/send/steer/recover).
 export FLYWHEEL_BACKEND="$BACKEND"
@@ -157,18 +155,16 @@ print(next(a["pane_id"] for a in d["agents"] if a.get("observed_pin")))
 say "pin=$PIN pane=$PANE ws=$WS"
 pass "status lists the pin with its pane"
 
-say "P2 doorbell roster is plane-true (not 'missing')"
-ROSTER=$("$FW" doorbell roster "$PROJ" --json 2>/dev/null)
-STATE=$(printf '%s' "$ROSTER" | python3 -c '
+say "P2 status joins the pin to a live pane (not 'dead')"
+STATE=$(status_json | python3 -c '
 import json,sys
 pin=sys.argv[1]
-rows=json.load(sys.stdin)
-hit=[r for r in rows if r.get("pin")==pin]
-print(hit[0]["state"] if hit else "absent")
+hit=[a for a in json.load(sys.stdin)["agents"] if a.get("identity_pin")==pin]
+print(hit[0]["status"] if hit else "absent")
 ' "$PIN")
-[ "$STATE" = "missing" ] && die "roster says the live pin is MISSING (hc-plane liveness)"
-[ "$STATE" = "absent" ] && die "roster does not list the pin at all"
-pass "roster state=$STATE (pane is routable)"
+[ "$STATE" = "dead" ] && die "status says the live pin's pane is dead"
+[ "$STATE" = "absent" ] && die "status does not join the pin to any pane"
+pass "status=$STATE (pane is routable)"
 
 say "P3 send: landed + receipt + the agent runs it"
 # The pane reads idle as a bare shell BEFORE the TUI boots, so an idle check
@@ -278,14 +274,13 @@ raw=sys.stdin.read(); i=raw.find("{")
 print(json.JSONDecoder().raw_decode(raw[i:])[0]["recovered"])
 ' 2>/dev/null || echo 0)
 [ "$RECOVERED" -ge 1 ] || die "recover recovered nothing: $REC"
-# The registry row moves to the minted pane; the roster joins the registry
-# with the plane, so it names the new pane even while the harness boots.
-NEW_PANE=$("$FW" doorbell roster "$PROJ" --json 2>/dev/null | python3 -c '
+# The registry row moves to the minted pane; status joins the registry with
+# the plane, so it names the new pane even while the harness boots.
+NEW_PANE=$(status_json | python3 -c '
 import json,sys
 pin=sys.argv[1]
-rows=json.load(sys.stdin)
-hit=[r for r in rows if r.get("pin")==pin]
-print(hit[0]["pane"] if hit else "")
+hit=[a for a in json.load(sys.stdin)["agents"] if a.get("identity_pin")==pin]
+print(hit[0]["pane_id"] if hit else "")
 ' "$V_PIN")
 [ -n "$NEW_PANE" ] || die "registry lost the recovered pin $V_PIN"
 [ "$NEW_PANE" = "$V_PANE" ] && die "registry still names the dead pane $V_PANE"

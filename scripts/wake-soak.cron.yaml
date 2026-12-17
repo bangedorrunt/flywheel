@@ -1,6 +1,6 @@
 # Nightly wake soak (bd-wake-soak-a1st0). Paused: `flywheel cron resume wake-soak`.
 name: wake-soak
-description: "Five sandbox seats for an hour with scheduled mail, board and crew-done wakes and periodic toron/doorbell/rex restarts; reports lost, doubled, late and mistyped wakes."
+description: "Five sandbox seats for an hour with scheduled mail and crew-brief wakes and periodic toron/flywheel serve/rex restarts; reads toron serve's wake log and reports lost, doubled, late and mistyped wakes."
 schedule: "0 3 * * *"
 owner: oracle
 scope: host

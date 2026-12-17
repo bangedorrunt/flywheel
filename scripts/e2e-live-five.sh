@@ -142,6 +142,7 @@ TESTS=(
     tests/live_board_compaction.rs
     tests/live_compose_join_dispatch.rs
     tests/live_pump_and_restart.rs
+    tests/live_comms_matrix.rs
     tests/live_opencode_events.rs
     tests/live_cross_pin_leak.rs
 )

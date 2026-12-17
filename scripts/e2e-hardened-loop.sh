@@ -34,11 +34,9 @@ case " $LOOP_EXTRA " in
 esac
 EV_DIR="$HOME/.local/state/flywheel"
 # bd-3dge: the gate runs against a SCRATCH state dir. The operator's
-# ~/.local/state is not a test fixture: a subscription written there is a
-# REAL row the live doorbell hosts, and every host holds a wake socket on
-# the toron daemon (measured: 20 "flywheel-fw-gate-<pid>" rows in the
-# operator's store, and the daemon refusing LIVE subscribers at 73 rows).
-# Every state path this gate reads must follow XDG_STATE_HOME.
+# ~/.local/state is not a test fixture: rows a gate writes there are real
+# rows the live stack acts on. Every state path this gate reads must follow
+# XDG_STATE_HOME.
 GATE_STATE="$(mktemp -d)/state"
 mkdir -p "$GATE_STATE/flywheel"
 export XDG_STATE_HOME="$GATE_STATE"

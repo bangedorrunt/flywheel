@@ -1,5 +1,5 @@
 //! bd-o1z4m live witness: a fresh opencode seat wakes on one addressed mail
-//! through its native events stream, exactly once (no doorbell double-ring).
+//! through its native events stream, exactly once (no second typed note).
 //!
 //! Live carve-out (AGENTS.md): every test is `#[ignore]`d AND this file is
 //! gated on FLYWHEEL_LIVE_E2E, so it can never run by default. It uses a temp

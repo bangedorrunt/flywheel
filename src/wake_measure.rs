@@ -1,12 +1,6 @@
-//! Step 4a: flywheel's older wake paths write one ring line each into the
-//! shared day file (`toron wake-report` reads it). The adapters' deliveries
-//! are counted by toron's events stream; see `toron_core::wake_measure`.
-//!
-//! Paths named here: `inbox-host` (comms inbox host ring), `comms-direct`
-//! (a direct comms ring after a send), `mail-wake` (the NIP-17 mail wake
-//! host), `doorbell` (the doorbell's plane sink: mail, events pump, cron,
-//! beads poller and webhook rings all leave through it), `crew-prompt`
-//! (crew/captain prompt wakes) and `peer-wake` (peer p2p wakes).
+//! flywheel's side of toron's wake log (`toron_core::wake_measure`, read by
+//! `toron wake-report`): one line per note typed on toron's fallback order.
+//! The adapters' deliveries are counted by toron's events stream.
 
 /// A note typed on toron's fallback order (ADR-0049 in toron).
 pub(crate) const FALLBACK: &str = "fallback";

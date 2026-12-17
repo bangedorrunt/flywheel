@@ -1,8 +1,7 @@
 //! Static contract for `scripts/e2e-plane-parity.sh` (bd-mz1c6).
 //!
-//! Spawn installs a supervisor unit named after the project slug, so a
-//! scratch project derived from `%H%M%S` leaks
-//! `dev.flywheel.doorbell.<HHMMSS>` units into the real launchd. This test
+//! The scratch project is never a bare `%H%M%S` timestamp: a numeric slug
+//! collides across runs and reads as a time, not a project. This test
 //! runs always (no gate, no sandbox needed): it reads the script, never
 //! runs it, and spawns nothing — hence no TestSandbox routing.
 

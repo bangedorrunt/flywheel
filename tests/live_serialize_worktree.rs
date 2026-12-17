@@ -1,7 +1,7 @@
 //! Live: a linked worktree gates `loop run` until the operator opts out.
 //!
 //! `live_*.rs` carve-out. Scenario B creates a workspace on the REAL hc and
-//! runs `loop run` against the operator's live preflight (doorbell, toron mail
+//! runs `loop run` against the operator's live preflight (toron serve, toron mail
 //! store under the real data dir, operator key). Isolating it would mean faking
 //! all of those, so it is `#[ignore]`d and gated on `FLYWHEEL_LIVE_E2E`.
 //!
@@ -60,7 +60,7 @@ fn engine_up() -> bool {
 /// preflight checks must pass for the success half). Skips when down.
 ///
 /// Opt-in only (`FLYWHEEL_LIVE_E2E=1`): it creates a workspace on the REAL
-/// hc and runs `loop run` against the operator's live preflight (doorbell,
+/// hc and runs `loop run` against the operator's live preflight (toron serve,
 /// toron mail store under the real data dir, operator key). Isolating it
 /// would mean faking all of those, so a plain `cargo test` must not reach
 /// any of them; the pure halves are unit-tested in `src/preflight.rs`

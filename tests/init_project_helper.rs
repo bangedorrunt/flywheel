@@ -276,7 +276,7 @@ fn send_addressed_mail_live(bin: &str, project: &str, pin: &str, marker: &str) -
 }
 
 /// RetireProject cleanup (live_events_delivery shape): kill the
-/// project, boot out its doorbell owner, remove its unit + dir.
+/// project and remove its dir.
 #[allow(dead_code)]
 fn retire_live_project(bin: &str, project: &str, dir: &std::path::Path) {
     let _ = live_env_cmd(bin)
@@ -288,28 +288,6 @@ fn retire_live_project(bin: &str, project: &str, dir: &std::path::Path) {
             "--reap-crews",
         ])
         .output();
-    let label = ["dev", "flywheel", "doorbell", project].join(".");
-    if cfg!(target_os = "macos") {
-        let uid = std::process::Command::new("id")
-            .arg("-u")
-            .output()
-            .ok()
-            .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string())
-            .unwrap_or_default();
-        let _ = std::process::Command::new("launchctl")
-            .args(["bootout", &format!("gui/{uid}/{label}")])
-            .output();
-        if let Ok(home) = std::env::var("HOME") {
-            let _ = std::fs::remove_file(format!("{home}/Library/LaunchAgents/{label}.plist"));
-        }
-    } else {
-        let _ = std::process::Command::new("systemctl")
-            .args(["--user", "disable", "--now", &format!("{label}.service")])
-            .output();
-        if let Ok(home) = std::env::var("HOME") {
-            let _ = std::fs::remove_file(format!("{home}/.config/systemd/user/{label}.service"));
-        }
-    }
     if dir.file_name().and_then(|n| n.to_str()) == Some(project) {
         let _ = std::fs::remove_dir_all(dir);
     }

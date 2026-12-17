@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # bd-wake-soak-a1st0: the soak report must count one lost, one doubled and one
-# late wake from recorded journal lines, and one wake typed into a non-empty
+# late wake from toron serve's wake log, and one note typed into a non-empty
 # prompt from the end-of-run pane capture.
 set -euo pipefail
 
@@ -11,35 +11,33 @@ trap 'rm -rf "$TMP"' EXIT
 fail() { echo "FAIL: $*" >&2; exit 1; }
 pass() { echo "PASS: $*"; }
 
-REPORT="$TMP/report"
-mkdir -p "$REPORT/journals"
-python3 - "$REPORT" <<'PY'
+# fixture <dir> <schedule-json> <wake-lines-json> [panes-json]: times in seconds
+# after a fixed base; wake lines are [t, path, seat, corr].
+fixture() {
+    mkdir -p "$1/wake"
+    python3 - "$@" <<'PY'
 import json, os, sys
-from datetime import datetime, timedelta, timezone
-
-root = sys.argv[1]
-base = datetime(2026, 12, 11, tzinfo=timezone.utc)
-due = int(base.timestamp() * 1e6)
+root, schedule, lines = sys.argv[1], json.loads(sys.argv[2]), json.loads(sys.argv[3])
+base = 1_765_411_200  # 2025-12-11T00:00:00Z
 with open(os.path.join(root, "schedule.jsonl"), "w", encoding="utf-8") as f:
-    for wake in ("wake-0001", "wake-0002", "wake-0003", "wake-0004"):
-        f.write(json.dumps({"id": wake, "due_us": due}) + "\n")
-
-def row(seconds, wake):
-    ts = (base + timedelta(seconds=seconds)).strftime("%Y-%m-%dT%H:%M:%SZ")
-    return {"ts": ts, "actions": [{"Prompt": {"pin": "SoakPi1", "line": "[wake] soak " + wake}}]}
-
-rows = [
-    row(5, "wake-0001"),
-    row(2, "wake-0003"),
-    row(4, "wake-0003"),
-    row(125, "wake-0004"),
-]
-with open(os.path.join(root, "journals", "doorbell-journal-soak.jsonl"), "w", encoding="utf-8") as f:
-    for item in rows:
-        f.write(json.dumps(item) + "\n")
-json.dump({"pins": [{"pin": "SoakPi1", "lines": ["soak> typed soak wake-0001"]}]},
-          open(os.path.join(root, "panes.json"), "w"), indent=2)
+    for wake, at, seat in schedule:
+        f.write(json.dumps({"id": wake, "due_us": (base + at) * 1_000_000, "seat": seat}) + "\n")
+with open(os.path.join(root, "wake", "2025-12-11.jsonl"), "w", encoding="utf-8") as f:
+    for at, path, seat, corr in lines:
+        row = {"t": (base + at) * 1000, "path": path, "seat": seat}
+        if corr:
+            row["corr"] = corr
+        f.write(json.dumps(row) + "\n")
+if len(sys.argv) > 4:
+    open(os.path.join(root, "panes.json"), "w").write(sys.argv[4])
 PY
+}
+
+REPORT="$TMP/report"
+fixture "$REPORT" \
+    '[["wake-0001",0,"SoakPi1"],["wake-0002",0,"SoakPi2"],["wake-0003",0,"SoakOc1"],["wake-0004",0,"SoakOc2"]]' \
+    '[[5,"fallback","SoakPi1",null],[2,"events-stream","SoakOc1","m3"],[4,"events-stream","SoakOc1","m3"],[125,"events-stream","SoakOc2","m4"]]' \
+    '{"pins":[{"pin":"SoakPi1","lines":["soak> typed [wake from toron] when you are free"]}]}'
 
 out="$(bash "$ROOT/scripts/soak.sh" --report "$REPORT")" || fail "the report exited nonzero: $out"
 json_out="$(printf '%s\n' "$out" | sed '$d')"
@@ -49,9 +47,9 @@ doc = json.loads(sys.argv[1])
 want = {
     "expected": 4,
     "lost": ["wake-0002"],
-    "doubled": ["wake-0003"],
+    "doubled": ["SoakOc1 m3"],
     "late": ["wake-0004"],
-    "mistyped": ["wake-0001"],
+    "mistyped": ["SoakPi1"],
 }
 for key, value in want.items():
     if doc[key] != value:
@@ -68,23 +66,13 @@ esac
 pass "the one-line summary names every count"
 
 CLEAN="$TMP/clean"
-mkdir -p "$CLEAN/journals"
-python3 - "$CLEAN" <<'PY'
-import json, os, sys
-from datetime import datetime, timezone
-root = sys.argv[1]
-base = datetime(2026, 12, 11, tzinfo=timezone.utc)
-due = int(base.timestamp() * 1e6)
-with open(os.path.join(root, "schedule.jsonl"), "w", encoding="utf-8") as f:
-    f.write(json.dumps({"id": "wake-0001", "due_us": due}) + "\n")
-row = {"ts": base.strftime("%Y-%m-%dT%H:%M:%SZ"),
-       "actions": [{"Prompt": {"pin": "SoakPi1", "line": "[wake] soak wake-0001"}}]}
-with open(os.path.join(root, "journals", "j.jsonl"), "w", encoding="utf-8") as f:
-    f.write(json.dumps(row) + "\n")
-PY
+fixture "$CLEAN" \
+    '[["wake-0001",0,"SoakPi1"],["wake-0002",10,"SoakPi1"]]' \
+    '[[300,"fallback","SoakPi1",null]]' \
+    '{"pins":[{"pin":"SoakPi1","lines":["> [wake from toron] when you are free, call the toron next tool (2 new)"]}]}'
 out="$(bash "$ROOT/scripts/soak.sh" --report "$CLEAN")" || fail "the clean report exited nonzero: $out"
 case "$out" in
-    *"soak: expected 1, lost 0, doubled 0, late 0, mistyped 0;"*) ;;
+    *"soak: expected 2, lost 0, doubled 0, late 0, mistyped 0;"*) ;;
     *) fail "a clean run was reported dirty: $out" ;;
 esac
-pass "a clean run reports zero anomalies"
+pass "one held typed note covering two mails is a clean run"

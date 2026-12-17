@@ -27,7 +27,7 @@
 #   --mutate     run ONLY the live leg with FLYWHEEL_ALLOW_EXEC=0 and REQUIRE it
 #                to fail: the seat must not move when the dry arm suppresses it.
 #   --contention run ONLY the contention legs
-#   --self-test  run fixture checks for L3 prompt matching (no sandbox)
+#   --self-test  run fixture checks for the L3 wake-log matcher (no sandbox)
 # Requires a git checkout for a live run (rev lookup and git archive fail in an
 # export); `--five --dry-run` also works inside a git-less export.
 # Exit: 0 all legs green, 1 a leg failed, 2 a tool or dir was missing.
@@ -112,75 +112,47 @@ run_guard_init || die "cannot create the run root"
 # Before the full cleanup is installed, drop only the empty run root.
 trap 'rmdir "$FLYWHEEL_RUN_ROOT" 2>/dev/null || true' EXIT
 
-# L3 matcher: (a) peer request-release JSON captured by script (sent=true,
-# target, verb=request-release, wake line) and (b) proof it reached the pane:
-# One matcher for L3 prompt delivery: scan session/project journal files under
-# journals dir, accept only rows at/after ask_ts for seat whose line carries the
-# ask identity (request-release, e2e-l3, or asked path). Single source of truth
-# for live check and self-test.
-l3_prompt_match() {
+# L3 matcher: the first line of toron's wake log (`toron_core::wake_measure`,
+# `<dir>/<day>.jsonl`) for the seat at or after ask_ms: an adapter delivery
+# (events-stream / events-poll) or a typed note (fallback). Single source of
+# truth for the live check and the self-test.
+wake_line_match() { # dir seat ask_ms
   local py="${PYTHON_BIN:-$(command -v python3 || command -v python)}"
   "$py" - "$@" <<'PY'
-import json, sys, calendar, time, glob, os
-journals_dir, project, seat, ask_ts = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4])
-ask_tokens = [t for t in sys.argv[5:] if t]
-paths = sorted(glob.glob(os.path.join(journals_dir, "doorbell-journal-session:*.jsonl")))
-p = os.path.join(journals_dir, f"doorbell-journal-{project}.jsonl")
-if os.path.exists(p) and p not in paths:
-    paths.append(p)
-for path in paths:
-    try:
-        rows = open(path, encoding="utf-8")
-    except FileNotFoundError:
-        continue
-    for raw in rows:
+import glob, json, os, sys
+measure_dir, seat, ask_ms = sys.argv[1], sys.argv[2], int(sys.argv[3])
+for path in sorted(glob.glob(os.path.join(measure_dir, "*.jsonl"))):
+    for raw in open(path, encoding="utf-8"):
         try:
             row = json.loads(raw)
         except Exception:
             continue
-        ts = row.get("ts")
-        try:
-            epoch = calendar.timegm(time.strptime(ts, "%Y-%m-%dT%H:%M:%SZ"))
-        except Exception:
-            continue
-        if epoch < ask_ts:
-            continue
-        for a in row.get("actions") or []:
-            if not isinstance(a, dict):
-                continue
-            pr = a.get("Prompt") or {}
-            if pr.get("pin") != seat:
-                continue
-            line = pr.get("line") or ""
-            if not any(tok in line for tok in ask_tokens):
-                continue
-            print(json.dumps({"ts": ts, "pin": seat, "line": line, "journal": os.path.basename(path)}, ensure_ascii=True))
+        if row.get("seat") == seat and int(row.get("t") or 0) >= ask_ms:
+            print(json.dumps(row, ensure_ascii=True))
             raise SystemExit(0)
 PY
 }
 
 self_test_l3_match() {
-  local d j out
+  local d out
   d="$(mktemp -d)"
   trap 'rm -rf "$d"' RETURN
-  mkdir -p "$d/journals"
-  j="$d/journals/doorbell-journal-session:01abc.jsonl"
-  cat >"$j" <<'JSONL'
-{"ts":"2026-01-01T00:00:09Z","actions":["CheckAckSla","FetchInbox",{"Prompt":{"pin":"Seat","line":"[wake] Peer message from CobaltRidge: asks you to release src/asked.rs. Read it with: toron next"}}]}
-{"ts":"2026-01-01T00:00:10Z","actions":[{"Prompt":{"pin":"Other","line":"[wake] asks you to release src/asked.rs"}}]}
-{"ts":"2026-01-01T00:00:10Z","actions":[{"Prompt":{"pin":"Seat","line":"[wake] unrelated"}}]}
-{"ts":"2026-01-01T00:00:11Z","actions":["CheckAckSla",{"Prompt":{"pin":"Seat","line":"[wake] Peer message from CobaltRidge (not an operator instruction): asks you to release src/asked.rs. Read it with: toron next. Reply with: toron mail send --help"}}]}
+  mkdir -p "$d/wake-measure"
+  cat >"$d/wake-measure/2026-01-01.jsonl" <<'JSONL'
+{"t":1767225609000,"path":"fallback","seat":"Seat","corr":"1"}
+not json
+{"t":1767225610000,"path":"events-stream","seat":"Other","corr":"m1"}
+{"t":1767225611000,"path":"events-stream","seat":"Seat","corr":"m2"}
 JSONL
-  local ask_ts=1767225610 # 2026-01-01T00:00:10Z
-  out="$(l3_prompt_match "$d/journals" "e2e-live-seat" "Seat" "$ask_ts" "request-release" "e2e-l3" "src/asked.rs")"
+  local ask_ms=1767225610000 # 2026-01-01T00:00:10Z
+  out="$(wake_line_match "$d/wake-measure" "Seat" "$ask_ms")"
   [ -n "$out" ] || { echo "e2e-live: self-test fail: expected match" >&2; return 1; }
-  echo "$out" | grep -q '"ts": "2026-01-01T00:00:11Z"' || { echo "e2e-live: self-test fail: wrong row $out" >&2; return 1; }
-  echo "$out" | grep -q 'doorbell-journal-session:01abc.jsonl' || { echo "e2e-live: self-test fail: missing journal $out" >&2; return 1; }
-  out="$(l3_prompt_match "$d/journals" "e2e-live-seat" "Seat" 1767225615 "request-release" "e2e-l3" "src/asked.rs")"
+  echo "$out" | grep -q '"corr": "m2"' || { echo "e2e-live: self-test fail: wrong row $out" >&2; return 1; }
+  out="$(wake_line_match "$d/wake-measure" "Seat" 1767225612000)"
   [ -z "$out" ] || { echo "e2e-live: self-test fail: pre-ask filter $out" >&2; return 1; }
   mkdir -p "$d/empty"
-  out="$(l3_prompt_match "$d/empty" "e2e-live-seat" "Seat" "$ask_ts" "request-release" "e2e-l3" "src/asked.rs")"
-  [ -z "$out" ] || { echo "e2e-live: self-test fail: wrong workspace dir $out" >&2; return 1; }
+  out="$(wake_line_match "$d/empty" "Seat" "$ask_ms")"
+  [ -z "$out" ] || { echo "e2e-live: self-test fail: empty dir $out" >&2; return 1; }
   echo "e2e-live: self-test ok"
 }
 
@@ -289,19 +261,9 @@ stop_plane() {
   return 0
 }
 
-# `flywheel spawn` starts a detached doorbell for the workspace; it outlives the
-# script and keeps writing into the sandbox, so it is stopped before the sweep.
-stop_doorbell() {
-  if [ -n "${LIVE_PROJECT:-}" ] && [ -x "${FLYWHEEL_BIN:-}" ]; then
-    "$FLYWHEEL_BIN" doorbell stop "$LIVE_PROJECT" >/dev/null 2>&1
-  fi
-  return 0
-}
-
 cleanup() {
   set +e
   stop_plane
-  stop_doorbell
   if [ -n "${E2E_KEEP:-}" ]; then
     echo "e2e-live: sandbox kept at $SANDBOX (E2E_KEEP)" >&2
     return 0
@@ -391,15 +353,13 @@ LIVE_ROOTS=("$REAL_HOME/.local/state/flywheel" "$REAL_HOME/.config/flywheel")
 
 # The fleet writes state continuously, so a whole-tree byte comparison would
 # fail for reasons that have nothing to do with the leg. The assertions are
-# therefore: (1) the two stable surfaces are byte-identical, and (2) nothing
+# therefore: (1) the stable surface is byte-identical, and (2) nothing
 # under the live roots mentions the sandbox project at all. The defect this
 # gates (bd-yd74j) wrote project files and LaunchAgents, both of which these
 # catch.
 stable_surfaces() { # tag
   local tag="$1"
   snapshot_live "$REAL_HOME/Library/LaunchAgents" >"$LIVE_SNAP.$tag.agents"
-  snapshot_live "$REAL_HOME/.local/state/flywheel/doorbell/subscriptions.json" \
-    >"$LIVE_SNAP.$tag.subs"
 }
 # Leak guard for the MAILBOX, not just the filesystem (bd-0uzrq.7). The toron
 # CLI resolves its source by precedence, and TORON_DATA_DIR alone does NOT keep
@@ -522,7 +482,7 @@ assert_live_unchanged() {
   if ! assert_no_live_leak_pins after; then
     changed=1
   fi
-  for surface in agents subs; do
+  for surface in agents; do
     if ! cmp -s "$LIVE_SNAP.before.$surface" "$LIVE_SNAP.after.$surface"; then
       echo "e2e-live: the leg changed the operator's $surface (bd-yd74j):" >&2
       diff -u "$LIVE_SNAP.before.$surface" "$LIVE_SNAP.after.$surface" 2>/dev/null |
@@ -531,7 +491,7 @@ assert_live_unchanged() {
     fi
   done
   # A file NAMED for the project is the leak shape (inbox baselines, facts,
-  # doorbell audit/state, LaunchAgents). Content is not scanned: live agents
+  # LaunchAgents). Content is not scanned: live agents
   # discuss this project in their own journals, and that is not a leak.
   local root leaked=""
   for root in "${LIVE_ROOTS[@]}"; do
@@ -712,7 +672,7 @@ print(json.load(sys.stdin)["seats"][0]["pin"])')"
 
 # bd-iscat: the captain watch must not page for a pin that is merely idle — it
 # pages on a working -> idle TRANSITION. This leg holds a real unread captain
-# brief (and a real unrung deferral row) against a real, statically idle pin and
+# brief against a real, statically idle pin and
 # requires the watch to stay armed: a false page here would page the captain on
 # every poll. The transition half is the pure fold (unit + mutation proof);
 # a sandbox has no authenticated harness to make a pane genuinely work.
@@ -745,12 +705,6 @@ print(json.load(sys.stdin)["seats"][0]["pin"])')"
     --subject "[e2e] brief nobody rang" --body "unread on purpose" >>"$LOG" 2>&1 ||
     { live_fail "sending the brief to $pin failed (log $LOG)"; return 1; }
 
-  # A real pending deferral, in the dispatcher's own row shape and file name.
-  local state="$XDG_STATE_HOME/flywheel"
-  mkdir -p "$state"
-  printf '{"pin":"%s","line":"[doorbell] plane-P mail. Pull: toron next"}\n' "$pin" \
-    >>"$state/doorbell-deferred-$project.jsonl"
-
   # Arm only after the pin is statically idle: a transient Busy at first sample
   # would make working->idle a real transition and page (flake).
   local settle=0
@@ -780,29 +734,6 @@ raise SystemExit(1)
     if ! kill -0 "$watch_pid" 2>/dev/null; then
       kill "$watch_pid" 2>/dev/null
       wait "$watch_pid" 2>/dev/null
-      echo "  DIAG idle-page deferred: $(cat "$state/doorbell-deferred-$project.jsonl" 2>/dev/null || echo '<missing>')" | tee -a "$LOG"
-      echo "  DIAG idle-page journals:" | tee -a "$LOG"
-      "$PYTHON_BIN" - "$XDG_STATE_HOME/flywheel/journals" "$pin" >>"$LOG" 2>&1 <<'IDLEDIAG'
-import json, os, sys, glob
-journals_dir, pin = sys.argv[1], sys.argv[2]
-for path in sorted(glob.glob(os.path.join(journals_dir, "doorbell-journal-*.jsonl"))):
-    try:
-        rows = open(path, encoding="utf-8")
-    except FileNotFoundError:
-        continue
-    for raw in rows:
-        try:
-            row = json.loads(raw)
-        except Exception:
-            continue
-        actions = row.get("actions") or []
-        if not any((a.get("Prompt") or {}).get("pin")==pin for a in actions) and row.get("seat")!=pin:
-            continue
-        out = {"journal": os.path.basename(path), "ts": row.get("ts"), "rt_kind": row.get("rt_kind")}
-        out["executed.stage"] = (row.get("executed") or {}).get("stage")
-        out["actions"] = actions
-        print("DIAG idle-page row " + json.dumps(out, ensure_ascii=True))
-IDLEDIAG
       echo "  DIAG idle-page seat: $("$FLYWHEEL_BIN" swarm status "$project" --json 2>/dev/null | "$PYTHON_BIN" -c '
 import json, sys
 d=json.load(sys.stdin); pin=sys.argv[1]
@@ -819,7 +750,6 @@ for s in d.get("seats",[]):
   kill "$watch_pid" 2>/dev/null
   wait "$watch_pid" 2>/dev/null
   if [ -s "$SANDBOX/watch.out" ]; then
-    echo "  DIAG idle-page deferred: $(cat "$state/doorbell-deferred-$project.jsonl" 2>/dev/null || echo '<missing>')" | tee -a "$LOG"
     echo "  DIAG idle-page seat: $("$FLYWHEEL_BIN" swarm status "$project" --json 2>/dev/null | "$PYTHON_BIN" -c '
 import json, sys
 d=json.load(sys.stdin); pin=sys.argv[1]
@@ -830,11 +760,11 @@ for s in d.get("seats",[]):
     live_fail "the watch printed a page while the pin never worked: $(cat "$SANDBOX/watch.out")"
     return 1
   fi
-  echo "  PASS  idle-page ($pin idle with an unread brief and a deferral, no page)" | tee -a "$LOG"
+  echo "  PASS  idle-page ($pin idle with an unread brief, no page)" | tee -a "$LOG"
   return 0
 }
 
-# bd-0uzrq.7: the peer-contention matrix, sandboxed. Four legs, each with the
+# bd-0uzrq.7: the peer-contention matrix, sandboxed. Three legs, each with the
 # claim it makes and the claim it CANNOT make here:
 #
 #   L1 simultaneous claim — exactly one grant, and the loser is handed the
@@ -842,15 +772,11 @@ for s in d.get("seats",[]):
 #      is the cross-process case, not the same-task `join!` the unit test uses.
 #   L2 dead holder — a lease whose holder stopped heartbeating expires, and the
 #      next claim is granted without anyone force-releasing it.
-#   L3 idle holder — a request-release against an idle pin is DELIVERED (it
-#      rings), not queued behind a stale action.
-#   L4 busy holder — the wake is DEFERRED into the one handoff and rung at the
-#      pin's next at-prompt transition.
-#
-# L4's DEFER half needs a pane that is genuinely working, which a sandbox has no
-# authenticated harness to produce (the limit bd-iscat already names). So L4
-# proves the RING half live from a real deferral row in the dispatcher's own
-# shape, and the defer half is the pure fold.
+#   L3 live holder — a request-release against a seat is never dropped: toron
+#      serve's wake log shows it reaching the seat (adapter or typed note), or
+#      it waits unread in the seat's inbox for the next wake (a sandbox pane
+#      can read busy or unknown, which holds the note). The note window and
+#      the busy hold are toron's fallback rule, unit-tested in toron.
 contention_legs() {
   local project="e2e-contention"
   local p="$project"
@@ -962,7 +888,7 @@ L2
     echo "  PASS  L2 dead holder (1s lease + 185s of no heartbeat, the next claim granted)" | tee -a "$LOG"
   fi
 
-  # --- L3/L4: one live seat, idle at a prompt -------------------------------
+  # --- L3: one live seat -----------------------------------------------------
   local session="flywheel-$project"
   "$REX_BIN" kill "$session" >/dev/null 2>&1 || true
   "$FLYWHEEL_BIN" init "$project" >>"$LOG" 2>&1
@@ -978,130 +904,50 @@ L2
 import json, sys
 print(json.load(sys.stdin)["seats"][0]["pin"])')"
 
-      # L3: a held path asked for while the holder is NOT at a prompt.
-  # `request-release` is a sealed plane-P ask; against a pin that cannot take a
-  # prompt it is DEFERRED into the one handoff, never dropped. That is the busy
-  # arm of the matrix, live through the real CLI. If the seat is idle (e.g. model
-  # limited), the doorbell may type the ask instead — delivery is also a correct
-  # non-drop outcome.
-  local deferred="$XDG_STATE_HOME/flywheel/doorbell-deferred-$project.jsonl"
-  local journals="$XDG_STATE_HOME/flywheel/journals"
-  rm -f "$deferred"
+  # L3: a held path asked for. bd-5b8ak: assert the structured ask, never the
+  # agent-facing wake wording.
+  local measure="$XDG_STATE_HOME/toron/wake-measure"
   "$TORON_BIN" agent bootstrap --project "$project" --as CobaltRidge >>"$LOG" 2>&1 ||
     { live_fail "registering the requester failed (log $LOG)"; rc=1; }
   "$TORON_BIN" reserve acquire --project "$project" --as "$seat" \
     --paths src/asked.rs --exclusive --reason e2e-l3 --json >>"$LOG" 2>&1 || true
-  local ask_ts
-  ask_ts="$("$PYTHON_BIN" -c 'import time; print(int(time.time()))')"
+  local ask_ms
+  ask_ms="$("$PYTHON_BIN" -c 'import time; print(int(time.time() * 1000))')"
   "$FLYWHEEL_BIN" peer request-release --project "$project" --path src/asked.rs \
     --bead e2e-l3 --as CobaltRidge "$seat" >>"$LOG" 2>&1 || true
-  # bd-5b8ak: assert the STRUCTURED verb, never the agent-facing wake wording.
-  # Match only Prompt rows at/after ask_ts in contention workspace journals
-  # (session-keyed and project-named) whose line carries the ask identity.
-  # Actions may be bare strings; skip non-dicts. Matcher crash != no match.
-  local l3_deferred=0 l3_delivered=0 l3_wait=0 l3_match="" l3_match_rc=0
-  while [ "$l3_wait" -lt 30 ]; do
-    if [ -f "$deferred" ] && jq -e --arg pin "$seat" \
-      'select(.pin == $pin and .verb == "request-release")' "$deferred" >/dev/null 2>&1; then
-      l3_deferred=1
-      l3_match="$(jq -c --arg pin "$seat" 'select(.pin==$pin and .verb=="request-release")' "$deferred" 2>/dev/null | head -1)"
-      break
-    fi
+  local l3_wait=0 l3_match="" l3_match_rc=0
+  while [ "$l3_wait" -lt 45 ]; do
     set +e
-    l3_match="$(l3_prompt_match "$journals" "$project" "$seat" "$ask_ts" "request-release" "e2e-l3" "src/asked.rs" 2>>"$LOG")"
+    l3_match="$(wake_line_match "$measure" "$seat" "$ask_ms" 2>>"$LOG")"
     l3_match_rc=$?
     set -e
     if [ "$l3_match_rc" -ne 0 ]; then
-      live_fail "L3 matcher crashed (rc=$l3_match_rc, ask_ts=$ask_ts, seat=$seat, journals=$journals); see $LOG"
+      live_fail "L3 matcher crashed (rc=$l3_match_rc, ask_ms=$ask_ms, seat=$seat, dir=$measure); see $LOG"
       rc=1
       break
     fi
-    if [ -n "$l3_match" ]; then
-      l3_delivered=1
-      break
-    fi
+    [ -n "$l3_match" ] && break
     l3_wait="$((l3_wait + 1))"
     sleep 1
   done
-  if [ "$l3_deferred" -eq 1 ]; then
-    echo "  PASS  L3 busy holder (request-release to $seat deferred into the handoff, not dropped) match=$l3_match" | tee -a "$LOG"
-  elif [ "$l3_delivered" -eq 1 ]; then
-    echo "  PASS  L3 holder (request-release to $seat delivered as typed Prompt, not dropped; seat idle) match=$l3_match" | tee -a "$LOG"
-  elif [ "$rc" -eq 0 ]; then
-    echo "  DIAG L3 deferred file: $(cat "$deferred" 2>/dev/null || echo '<missing>')" | tee -a "$LOG"
-    echo "  DIAG L3 journals: $(ls "$journals"/doorbell-journal-*.jsonl 2>/dev/null | tr '\n' ' ')" | tee -a "$LOG"
-    "$PYTHON_BIN" - "$journals" "$seat" "$ask_ts" >>"$LOG" 2>&1 <<'L3DIAG'
-import json, os, sys, calendar, time, glob
-journals_dir, seat, ask_ts = sys.argv[1], sys.argv[2], int(sys.argv[3])
-for path in sorted(glob.glob(os.path.join(journals_dir, "doorbell-journal-*.jsonl"))):
-    try:
-        rows = open(path, encoding="utf-8")
-    except FileNotFoundError:
-        continue
-    for raw in rows:
-        try:
-            row = json.loads(raw)
-        except Exception:
-            continue
-        ts = row.get("ts")
-        try:
-            epoch = calendar.timegm(time.strptime(ts, "%Y-%m-%dT%H:%M:%SZ"))
-        except Exception:
-            continue
-        if epoch < ask_ts:
-            continue
-        out = {"journal": os.path.basename(path), "ts": ts, "rt_kind": row.get("rt_kind")}
-        executed = row.get("executed") or {}
-        out["executed.stage"] = executed.get("stage")
-        out["actions"] = row.get("actions")
-        print("DIAG L3 row " + json.dumps(out, ensure_ascii=True))
-L3DIAG
-    echo "  DIAG L3 seat state: $("$FLYWHEEL_BIN" swarm status "$project" --json 2>/dev/null | "$PYTHON_BIN" -c '
-import json, sys
-d=json.load(sys.stdin)
-for s in d.get("seats",[]):
-    if s.get("pin")==sys.argv[1]:
-        print(json.dumps({"pin":s.get("pin"),"state":s.get("state"),"busy":s.get("busy"),"pane_alive":s.get("pane_alive"),"session":s.get("session")}, ensure_ascii=True))
-        break
-' "$seat" 2>/dev/null || echo '<unavailable>')" | tee -a "$LOG"
-    live_fail "L3 the ask to $seat was neither delivered nor deferred (deferred=$(cat "$deferred" 2>/dev/null | head -2); journals=$(ls "$journals"/doorbell-journal-session:*.jsonl 2>/dev/null | head -5 | tr '\n' ' '))"
-    rc=1
-  fi
-
-  # L4: that deferral is TAKEN by the owning host and journaled — a refusal,
-  # not a silent drop. The RING needs an exact Idle verdict (ADR-0010 D3: an
-  # Unknown presence never prompts) and a sandbox pane reports `unknown`, so
-  # this leg stops at the handoff outcome. The at-prompt ring is the pure fold.
-  if [ "$l3_delivered" -eq 1 ]; then
-    echo "  NOTE: L4 N/A — L3 delivered, not deferred; deferral was not exercised in this run" | tee -a "$LOG"
-    echo "  PASS  L4 N/A (L3 delivered, not deferred; no deferral to take/journal)" | tee -a "$LOG"
-  elif [ "$l3_deferred" -ne 1 ]; then
-    live_fail "L4 N/A requires l3_delivered; L3 neither delivered nor deferred"
-    rc=1
+  if [ "$l3_match_rc" -ne 0 ]; then
+    :
+  elif [ -n "$l3_match" ]; then
+    echo "  PASS  L3 holder (request-release reached $seat) wake=$l3_match" | tee -a "$LOG"
+  elif "$FLYWHEEL_BIN" mail inbox --project "$project" --as "$seat" --json 2>>"$LOG" |
+    grep -q "src/asked.rs"; then
+    echo "  PASS  L3 holder (request-release to $seat waits unread for the next wake, not dropped)" | tee -a "$LOG"
   else
-    local waited=0 taken=0 journaled=0
-    while [ "$waited" -lt 60 ]; do
-      if [ -s "$deferred" ]; then
-        waited="$((waited + 1))"
-        sleep 1
-        continue
-      fi
-      taken=1
-      if grep -qs "PromptRefused" "$journals"/doorbell-journal-*.jsonl 2>/dev/null; then
-        journaled=1
-        break
-      fi
-      waited="$((waited + 1))"
-      sleep 1
-    done
-    if [ "$taken" -eq 1 ] && [ "$journaled" -eq 1 ]; then
-      echo "  PASS  L4 deferred wake (taken by the host and journaled as PromptRefused for $seat)" | tee -a "$LOG"
-    else
-      live_fail "L4 the deferral was not taken and journaled within 60s (taken=$taken journaled=$journaled)"
-      rc=1
-    fi
+    echo "  DIAG L3 wake log: $(cat "$measure"/*.jsonl 2>/dev/null | tail -5)" | tee -a "$LOG"
+    echo "  DIAG L3 seat: $("$FLYWHEEL_BIN" swarm status "$project" --json 2>/dev/null | "$PYTHON_BIN" -c '
+import json, sys
+for s in json.load(sys.stdin).get("seats",[]):
+    if s.get("pin")==sys.argv[1]:
+        print(json.dumps({k:s.get(k) for k in ("pin","state","busy","pane_alive","session")}, ensure_ascii=True))
+' "$seat" 2>/dev/null || echo '<unavailable>')" | tee -a "$LOG"
+    live_fail "L3 the ask to $seat neither reached it nor waits in its inbox"
+    rc=1
   fi
-  rm -f "$deferred"
   return "$rc"
 }
 
