@@ -42,6 +42,26 @@ jobs:
           mcp_events="$(awk '/^\[\[sibling\]\]/{n=""} /^path = /{n=$3} /^rev = /{if(n=="\"../mcp-events\""){gsub(/"/,"",$3); print $3}}' proof.toml)"
           [ -n "$mcp_events" ] || { echo "proof.toml mcp-events rev missing" >&2; exit 1; }
           echo "mcp_events=$mcp_events" >> "$GITHUB_OUTPUT"
+  macos:
+    # The operator's machines are macOS; cfg(target_os = "macos") code is
+    # invisible to the Linux jobs, so check both binaries on a Mac runner.
+    needs: prepare
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { path: flywheel, fetch-depth: 0 }
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { repository: bangedorrunt/toron, path: toron, ref: '${{ needs.prepare.outputs.toron_rev }}', token: '${{ secrets.CI_TORON_TOKEN }}' }
+      - uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772
+        with: { toolchain: nightly }
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with: { workspaces: 'flywheel\ntoron' }
+      - name: Check flywheel on macOS
+        working-directory: flywheel
+        run: cargo check --workspace --all-targets --locked
+      - name: Check toron on macOS
+        working-directory: toron
+        run: cargo check --workspace --all-targets --locked
   build:
     needs: prepare
     runs-on: ubuntu-latest

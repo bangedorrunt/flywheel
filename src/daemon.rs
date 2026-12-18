@@ -220,6 +220,13 @@ pub fn plist_xml(
     )
 }
 
+#[cfg(target_os = "macos")]
+fn home_launch_agents() -> anyhow::Result<PathBuf> {
+    let home = std::env::var("HOME")
+        .map_err(|_| anyhow::anyhow!("HOME unset; cannot locate LaunchAgents"))?;
+    Ok(PathBuf::from(home).join("Library").join("LaunchAgents"))
+}
+
 #[cfg(target_os = "linux")]
 fn home_systemd_user() -> anyhow::Result<PathBuf> {
     if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME")
