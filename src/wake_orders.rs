@@ -2,8 +2,9 @@
 //!
 //! toron serve alone decides when a seat must be woken by a typed note
 //! instead of its in-seat adapter. This loop, in the flywheel daemon, only
-//! carries an order out: ask toron whether it still stands, find the seat's
-//! pane, refuse a pane whose input line holds someone's typing, type the
+//! carries an order out: ask toron whether it still stands, check that the
+//! pane toron names is this seat's own, refuse a pane whose input line holds
+//! someone's typing, type the
 //! note into a pane that reports idle or done, and say what happened. A
 //! refusal is a deferral; toron offers the order again later. flywheel keeps
 //! no wake policy of its own.
@@ -26,6 +27,8 @@ pub struct Order {
     pub pin: String,
     pub count: u64,
     pub note: String,
+    /// The pane toron has bound to the seat: the only pane the note may go to.
+    pub pane: String,
 }
 
 /// What became of one order.
@@ -46,9 +49,11 @@ pub trait Orders {
     fn report(&self, id: u64, delivered: bool) -> Result<()>;
 }
 
-/// Where a seat lives: its pane and harness.
+/// Who lives in a pane: the harness of the live seat with this pin in this
+/// pane, or `None` when the pane is not that seat's (retired, rebound, or
+/// another project's seat with the same pin).
 pub trait Seats {
-    fn pane(&self, project: &str, pin: &str) -> Option<(String, String)>;
+    fn harness(&self, pin: &str, pane: &str) -> Option<String>;
 }
 
 /// The pane: read its input line, type the note behind the idle gate.
@@ -69,13 +74,16 @@ pub fn carry_out(
         Ok(None) => return Outcome::Withdrawn,
         Err(e) => return Outcome::Deferred(format!("toron did not confirm the order: {e:#}")),
     };
-    let Some((pane_id, harness)) = seats.pane(&order.project, &order.pin) else {
-        return Outcome::Deferred(format!("{} has no pane", order.pin));
+    let Some(harness) = seats.harness(&order.pin, &order.pane) else {
+        return Outcome::Deferred(format!(
+            "pane {} is not {}'s live seat",
+            order.pane, order.pin
+        ));
     };
-    if let Err(why) = pane.may_type(&order.project, &harness, &pane_id) {
+    if let Err(why) = pane.may_type(&order.project, &harness, &order.pane) {
         return Outcome::Deferred(why);
     }
-    match pane.type_note(&pane_id, &order.note) {
+    match pane.type_note(&order.pane, &order.note) {
         Ok(()) => Outcome::Delivered,
         Err(why) => Outcome::Deferred(why),
     }
@@ -145,18 +153,17 @@ impl Orders for Toron {
 pub struct SeatRecords(pub PathBuf);
 
 impl Seats for SeatRecords {
-    fn pane(&self, project: &str, pin: &str) -> Option<(String, String)> {
-        let seats: Vec<_> = crate::seat_record::list(&self.0, None)
+    fn harness(&self, pin: &str, pane: &str) -> Option<String> {
+        let mut seats = crate::seat_record::list(&self.0, None)
             .ok()?
             .into_iter()
-            .filter(|s| s.pin == pin && s.retired_ms.is_none() && s.pane.is_some())
-            .collect();
-        let seat = match seats.iter().find(|s| s.project == project) {
-            Some(seat) => seat,
-            None if seats.len() == 1 => &seats[0],
-            None => return None,
-        };
-        Some((seat.pane.clone()?, seat.harness.clone().unwrap_or_default()))
+            .filter(|s| s.pin == pin && s.retired_ms.is_none() && s.pane.as_deref() == Some(pane));
+        let seat = seats.next()?;
+        // Two live seats claiming one pane: the records are wrong, type nothing.
+        if seats.next().is_some() {
+            return None;
+        }
+        Some(seat.harness.unwrap_or_default())
     }
 }
 
@@ -238,11 +245,15 @@ mod tests {
         }
     }
 
-    struct OneSeat(Option<(String, String)>);
+    /// The one live seat: (pin, pane, harness).
+    struct OneSeat(Option<(String, String, String)>);
 
     impl Seats for OneSeat {
-        fn pane(&self, _: &str, _: &str) -> Option<(String, String)> {
-            self.0.clone()
+        fn harness(&self, pin: &str, pane: &str) -> Option<String> {
+            self.0
+                .as_ref()
+                .filter(|(p, n, _)| p == pin && n == pane)
+                .map(|(_, _, h)| h.clone())
         }
     }
 
@@ -276,6 +287,7 @@ mod tests {
             pin: "Bea".into(),
             count: 2,
             note: toron_core::fallback::note(2),
+            pane: "pane-1".into(),
         }
     }
 
@@ -295,7 +307,7 @@ mod tests {
     }
 
     fn seat() -> OneSeat {
-        OneSeat(Some(("pane-1".into(), "claude".into())))
+        OneSeat(Some(("Bea".into(), "pane-1".into(), "claude".into())))
     }
 
     #[test]
@@ -326,6 +338,17 @@ mod tests {
             (seat(), pane(true, false)),
             (seat(), pane(false, true)),
             (OneSeat(None), pane(false, false)),
+            // The same pin in another pane (another project's seat, or a
+            // rebind): never typed into.
+            (
+                OneSeat(Some(("Bea".into(), "pane-9".into(), "claude".into()))),
+                pane(false, false),
+            ),
+            // Another seat now lives in the bound pane.
+            (
+                OneSeat(Some(("Cyd".into(), "pane-1".into(), "claude".into()))),
+                pane(false, false),
+            ),
         ] {
             let t = toron(true);
             assert!(matches!(
