@@ -2419,7 +2419,7 @@ mod apply_gate_tests {
     }
 
     /// bd-01q9d: adopting a seat moves its registry row to a live rex block
-    /// and the doorbell's block verifier accepts the new binding.
+    /// and the rex block verifier accepts the new binding.
     #[test]
     fn seat_adopt_rebinds_the_pane_and_rex_block_verifies() {
         let _g = crate::config::lock_env();

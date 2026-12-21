@@ -2,7 +2,7 @@
 //! step 2, rule 1: nobody opens another owner's database).
 //!
 //! The effect journal, the durable engine store, the scoped journals (cron,
-//! doorbell, supervisor) and run-state checkpoints live here. toron's
+//! supervisor) and run-state checkpoints live here. toron's
 //! `index.sqlite` belongs to `toron serve` alone. The tables come from
 //! toron-core's schema, so the file carries the same migrations; the seat
 //! record (`seat_record`) shares the file with its own table.

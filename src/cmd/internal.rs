@@ -699,7 +699,7 @@ pub(crate) fn respawn_binding_as(
     // The seat's mail pin. Spawn labels the pane with the pin, so the old
     // pane is found by the pin as well as by the registry name, and the new
     // pane is labelled with it again (a pane renamed to its registry name
-    // loses the pin the doorbell and `toron` route by).
+    // loses the pin `toron` routes by).
     let identity: Option<String> = recorded
         .as_ref()
         .and_then(|e| e.mail_identity.clone())
@@ -2030,7 +2030,7 @@ fn thread_head(
 /// ADR-0010 D14 — captain-facing turn-end guard (harness-hook adapter).
 ///
 /// Predicate: if beads are in_progress OR a dispatcher is required, and
-/// the wake-owner beacon (doorbell wake_state) is stale past
+/// the wake-owner beacon is stale past
 /// `FLYWHEEL_GUARD_GRACE_SECS` (default 300s), the captain-facing
 /// Stop/idle path blocks with a follow_up recover turn. Crew panes are
 /// exempt. A D5 AFK daemon with a fresh identity-matched beacon satisfies
@@ -2106,7 +2106,7 @@ fn in_flight_count(project_root: &std::path::Path) -> Option<u64> {
 
 /// Delegation-shaped tool stems denied on the captain/steer pane (the
 /// dispatcher-owning primary). A delegation-shaped harness spawn creates
-/// work with NO spawn-registry metadata — invisible to the doorbell, the
+/// work with NO spawn-registry metadata — invisible to toron serve, the
 /// dispatcher, and the guard — so the fence sits on the tool surface, not
 /// in a prompt.
 const DELEGATION_STEMS: [&str; 8] = [

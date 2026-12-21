@@ -65,7 +65,6 @@ forms, never a silent off/default. `Today` marks what the code currently does:
 | `FLYWHEEL_TIMEOUT` | 1_800_000 ms (`DEFAULT_TIMEOUT_MS`) | S: non-number refuses naming ms |
 | `FLYWHEEL_ALLOW_EXEC` | on (only `0` opts out) | L today: any other value stays on (contract keeps this exact spelling) |
 | `FLYWHEEL_TIMER` | on (only `0\|false\|off` opts out) | L today (contract keeps this exact spelling) |
-| `FLYWHEEL_NO_DOORBELL_ENSURE` | ensure on (`1` skips with loud hint) | L today |
 | `FLYWHEEL_VERIFY_STRICT` | off (`1`/`true` arms) | L today |
 | `FLYWHEEL_BR_BIN` | `br` | L: empty ignored |
 | `FLYWHEEL_BR_HOLD_TIMEOUT_MS` | 10 s (`BR_HOLD_TIMEOUT`; must be >0) | L today |
@@ -98,8 +97,6 @@ forms, never a silent off/default. `Today` marks what the code currently does:
 | `FLYWHEEL_INBOX_CLOCK_SCALE` | struct default (must be >0) | L today |
 | `FLYWHEEL_DIGEST_SECS` | 300 s (`DIGEST_INTERVAL_DEFAULT_SECS`) | L today |
 | `FLYWHEEL_DIGEST_THRESHOLD` | 10 lines | L today |
-| `FLYWHEEL_DOORBELL_RING_MAX` | 3 | L today |
-| `FLYWHEEL_DOORBELL_GRACE_SECS` | 90 s | L today |
 | `FLYWHEEL_SHIP_GATE_MODE` | `Warn` (only `block` arms) | L today |
 | `FLYWHEEL_RUN_STATE_LOG` | off (`1`/`true` attaches) | L today |
 | `FLYWHEEL_WEDGE_INSPECT_COUNT` | 3 | L today |

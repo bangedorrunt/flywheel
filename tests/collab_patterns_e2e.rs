@@ -1,7 +1,7 @@
 //! Collaboration-pattern e2e: CLI surface + pure parsers (always on).
 //!
 //! Every binary call here runs through [`run`]: a `TestSandbox` child with a
-//! temp HOME/XDG, no inherited TORON_/FLYWHEEL_/DOORBELL_ settings, and an hc
+//! temp HOME/XDG, no inherited TORON_/FLYWHEEL_ settings, and an hc
 //! socket path that does not exist.
 //!
 //! The live soaks (debate, plan-review, xproj inbox) live in

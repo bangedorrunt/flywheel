@@ -1,6 +1,6 @@
 //! Installed-binary staleness (bd-xaw8): the tier-aware harness menu was
 //! invisible for 16.5h because the installed binary predated its wiring.
-//! Mirrors the doorbell `stale_build` health field: compare the running
+//! Compare the running
 //! executable's mtime against the newest source mtime under `src/`.
 //! Honestly tri-state: stale and fresh are proven, unknown (unresolvable
 //! paths) serializes as absent, never as a false claim either way.
@@ -30,8 +30,7 @@ pub fn freshness_of(exe_mtime_s: Option<u64>, src_mtime_s: Option<u64>) -> Fresh
     }
 }
 
-/// Newest mtime (unix secs) under a directory, non-recursive walk like the
-/// doorbell probe (work-list, no helper to test separately).
+/// Newest mtime (unix secs) under a directory, non-recursive walk.
 pub fn newest_mtime_under(dir: &Path) -> Option<u64> {
     let mut newest: Option<u64> = None;
     let mut stack = vec![dir.to_path_buf()];
@@ -70,8 +69,8 @@ pub fn exe_mtime() -> Option<u64> {
 }
 
 /// Sources root for the installed binary: the checkout this binary was built
-/// from. Same assumption as the doorbell probe (operator builds on this
-/// machine); unknown elsewhere rather than wrong.
+/// from. Assumes the operator builds on this
+/// machine; unknown elsewhere rather than wrong.
 pub fn sources_root() -> Option<PathBuf> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     root.is_dir().then_some(root)

@@ -444,7 +444,7 @@ mod tests {
         // No captain bound for the project: nobody can vouch for the seat.
         let unowned = format!("fleet-guard-unowned-{}", std::process::id());
         enter_seat(&unowned, "CrewPin");
-        let err = super::guard_fleet_mutation(&cfg, Some(&unowned), false, "doorbell stop")
+        let err = super::guard_fleet_mutation(&cfg, Some(&unowned), false, "crew stop")
             .expect_err("no captain means no crew permission");
         assert!(
             format!("{err}").contains("no captain is bound"),

@@ -1,7 +1,7 @@
 //! Pure step-to-seat binder (ADR-0022 D8).
 //!
 //! Answers "which live seat serves this step". Decision only: no wiring into
-//! the engine or the doorbell, no I/O. The reconciler (D7) and the SeatMachine
+//! the engine, no I/O. The reconciler (D7) and the SeatMachine
 //! come later. Each binding is journaled with the step's effect key elsewhere;
 //! journaling is NOT in this slice.
 

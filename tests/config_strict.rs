@@ -83,12 +83,6 @@ fn config_strict_startup_knobs_refuse_garbage() {
             "1|true|on|0|false|off",
             "1",
         ),
-        (
-            "FLYWHEEL_NO_DOORBELL_ENSURE",
-            "perhaps",
-            "1|true|on|0|false|off",
-            "1",
-        ),
         ("FLYWHEEL_SHIP_GATE_MODE", "sometimes", "block|warn", "warn"),
         (
             "FLYWHEEL_SUPERVISOR_JOIN",

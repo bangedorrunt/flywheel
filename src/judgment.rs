@@ -1157,7 +1157,7 @@ pub struct ExpandOut {
     /// Some(pin, detail) → caller pushes `Cmd::Audit kind=judgment`.
     pub audit: Option<(String, serde_json::Value)>,
     /// Battery row (bd-lpn6): second `Cmd::Audit kind=judgment` when the
-    /// doorbell screen ran. None when skipped or flag off.
+    /// inbound screen ran. None when skipped or flag off.
     pub screen_audit: Option<(String, serde_json::Value)>,
     /// Battery summary for the miss-ledger row. None when skipped.
     pub screen: Option<ScreenSummary>,
@@ -1191,7 +1191,7 @@ pub enum PostStage {
         model_id: String,
     },
     /// Flag on and deployable: POST outside the tx, then finish.
-    /// `screen` is the doorbell battery (bd-lpn6): a second pack asked over
+    /// `screen` is the inbound screen battery (bd-lpn6): a second pack asked over
     /// inbound material in the same outside-tx window; detections annotate
     /// routing only, never flip the table leaf.
     Ready {
@@ -1202,7 +1202,7 @@ pub enum PostStage {
     },
 }
 
-/// One doorbell-screen battery ask: pack + redacted inbound-material slice.
+/// One inbound-screen battery ask: pack + redacted inbound-material slice.
 /// Built in prepare (no network); asked beside the reclassify POST.
 #[derive(Debug, Clone)]
 pub struct ScreenAsk {
@@ -1303,7 +1303,7 @@ fn prepare_post_with_authority_and_gate(
     slice_fields.insert("table_primitive".to_string(), a.table_primitive.clone());
     slice_fields.insert("table_topology".to_string(), a.table_topology.clone());
     let slice = build_state_slice(slice_fields);
-    let screen = match find_pack_for(&a.project, "doorbell-screen") {
+    let screen = match find_pack_for(&a.project, "inbound-screen") {
         Ok(screen_pack) => {
             let mut screen_fields = BTreeMap::new();
             screen_fields.insert("material.text".to_string(), a.goal.clone());
@@ -1315,7 +1315,7 @@ fn prepare_post_with_authority_and_gate(
             })
         }
         Err(e) => {
-            eprintln!("flywheel: doorbell-screen pack absent ({e}) — battery skipped");
+            eprintln!("flywheel: inbound-screen pack absent ({e}) — battery skipped");
             None
         }
     };
@@ -1347,7 +1347,7 @@ pub fn run_post<T: Transport>(
 
 /// Phase 3 (merge only, no network): fold the POST outcome beside the table
 /// leaf. `posted=None` on a `Ready` plan is a programming error — deny
-/// loud, never quiet-merge. `screen_posted` carries the doorbell-battery
+/// loud, never quiet-merge. `screen_posted` carries the screen-battery
 /// outcome (None = battery skipped in prepare); detections annotate routing
 /// only — the table leaf still wins on primitive and topology.
 pub fn finish_plan(
@@ -1504,7 +1504,7 @@ pub fn finish_plan(
     }
 }
 
-/// Fold one doorbell-battery outcome into routing advisory (bd-lpn6).
+/// Fold one screen-battery outcome into routing advisory (bd-lpn6).
 /// Returns (advisory parts, escalate, ledger summary, audit effect).
 /// `ask=None` = battery skipped in prepare: quiet, no rows. Detections
 /// (injection / credential-request Nouls firing high and confident) escalate
@@ -3677,7 +3677,7 @@ questions:
     }
 
     const SCREEN_YAML: &str = r#"
-id: doorbell-screen
+id: inbound-screen
 version: 1
 model: jev-preview
 questions:
@@ -3704,7 +3704,7 @@ questions:
     fn screen_answers(injection_p: f64, urgency_level: usize) -> Answers {
         Answers {
             model_id: JEV_MODEL_PIN.into(),
-            pack_id: "doorbell-screen".into(),
+            pack_id: "inbound-screen".into(),
             pack_version: 1,
             by_question: BTreeMap::from([
                 (
@@ -4760,8 +4760,8 @@ pub fn default_judgment_packs() -> &'static [(&'static str, &'static str)] {
             include_str!("../defaults/judgment-packs/coalition-intent.v1.yaml"),
         ),
         (
-            "doorbell-screen.v1.yaml",
-            include_str!("../defaults/judgment-packs/doorbell-screen.v1.yaml"),
+            "inbound-screen.v1.yaml",
+            include_str!("../defaults/judgment-packs/inbound-screen.v1.yaml"),
         ),
         (
             "p2p-conflict-resolution.v1.yaml",
@@ -5075,8 +5075,8 @@ mod bd_pack_sync {
         let (name, _) = bundled_pack("reclassify").expect("bundled reclassify");
         assert_eq!(name, "reclassify.v3.yaml");
         assert_eq!(bundled_version("reclassify"), Some(3));
-        let (single, _) = bundled_pack("doorbell-screen").expect("single-version pack");
-        assert_eq!(single, "doorbell-screen.v1.yaml");
+        let (single, _) = bundled_pack("inbound-screen").expect("single-version pack");
+        assert_eq!(single, "inbound-screen.v1.yaml");
     }
 
     /// A user pack NEWER than the bundled default is never downgraded, even
@@ -5105,12 +5105,12 @@ mod bd_pack_sync {
     fn seed_copies_a_missing_pack_up_and_drift_then_agrees() {
         let r = root("copy");
         let proj = r.join("project/.flywheel/judgment-packs");
-        std::fs::write(proj.join("doorbell-screen.v1.yaml"), PACK).expect("write");
+        std::fs::write(proj.join("inbound-screen.v1.yaml"), PACK).expect("write");
         let before = pack_drift(&r.join("judgment-packs"), &proj);
         assert_eq!(before[0].status, "missing", "not yet in the user tier");
 
         pack_seed(&r.join("judgment-packs"), &proj, PackOverwrite::None, false).expect("seed");
-        assert!(r.join("judgment-packs/doorbell-screen.v1.yaml").exists());
+        assert!(r.join("judgment-packs/inbound-screen.v1.yaml").exists());
         let after = pack_drift(&r.join("judgment-packs"), &proj);
         assert_eq!(
             after[0].status, "identical",

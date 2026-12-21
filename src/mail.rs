@@ -276,7 +276,7 @@ fn mailbox_data_dir(durable_root: &Path) -> PathBuf {
 /// land at `<root>/presence.jsonl` — **never** `<root>/projects/presence.jsonl`.
 ///
 /// Reading the projects-level path yields a dead file (nothing writes it),
-/// which starves the doorbell presence map: every registry pin reads
+/// which starves the presence map: every registry pin reads
 /// Unknown-presence and the reducer's filter holds every wake for digest, so
 /// the ring silently never fires. Both the embedded host and the `why`
 /// replay fold read this one path.
@@ -954,7 +954,7 @@ impl Mail {
     /// `fetch_inbox` itself never does), then applies
     /// [`inbox_row_ack_overdue`]. It deliberately does NOT call toron's
     /// `check_ack_sla_expired`: that primitive EVENTS an `ack-sla-expired`
-    /// wake per overdue post, and the doorbell's 60s scan already owns the
+    /// wake per overdue post, and toron serve's own scan already owns the
     /// emit — a second emitter here would double every ring.
     ///
     /// The rows are the projection's own shape (`id`, `thread_id`,

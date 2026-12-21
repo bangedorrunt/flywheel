@@ -637,7 +637,7 @@ mod tests {
     }
 
     #[test]
-    fn delivery_log_reads_plugin_event_ids_not_a_doorbell_journal() {
+    fn delivery_log_reads_plugin_event_ids() {
         let dir = TempDir::new().unwrap();
         let log = dir.path().join("deliveries.jsonl");
         fs::write(

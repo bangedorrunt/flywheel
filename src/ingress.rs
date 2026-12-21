@@ -4,7 +4,7 @@
 //! are mapped into Spec 3's [`crate::durable::LoopMsg`] at the
 //! [`handle_ingress`] boundary (bd-0or2). Two enums, one seam — no new bus.
 //! Adapters are injected closures; this module does no IO. The runtime wires
-//! the real leaves (hc subscribe, doorbell, WorkflowHost notify, cron
+//! the real leaves (hc subscribe, toron watch, WorkflowHost notify, cron
 //! runner) at the call sites. Zero behavior change: `tick` + journal remain
 //! the pins.
 use serde::{Deserialize, Serialize};
@@ -24,7 +24,7 @@ pub enum TerminalEvent {
     },
 }
 
-/// Minimal typed watch hit (the `toron watch --once` doorbell).
+/// Minimal typed watch hit (`toron watch --once`).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct WatchHit {
     pub project: String,
@@ -541,7 +541,7 @@ mod tests {
         });
         assert!(
             ingress_to_loop_msg(&watch).is_none(),
-            "watch stays on doorbell, not loop"
+            "watch stays off the loop"
         );
     }
 

@@ -1,8 +1,7 @@
 // governed-by: ADR-0039
 //! bd-b2kaa: per-seat hook installation and the hook CLI. Each harness gets
 //! its own config dir under the flywheel state root — never the operator's —
-//! and the hooks report turn state / mail into per-seat files the doorbell
-//! reads. The decisions are pure in `turn_state.rs`; this module is the port.
+//! and the hooks report turn state / mail into per-seat files. The decisions are pure in `turn_state.rs`; this module is the port.
 
 use std::path::{Path, PathBuf};
 

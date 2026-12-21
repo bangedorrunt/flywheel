@@ -161,7 +161,7 @@ pub fn ok(s: &str) -> String {
     paint_slot(s, Slot::Success)
 }
 
-/// Accent cyan — focus, tabs, doorbell, header highlights.
+/// Accent cyan — focus, tabs, header highlights.
 pub fn accent(s: &str) -> String {
     paint_slot(s, Slot::AccentCyan)
 }

@@ -1,4 +1,4 @@
-//! One sandbox for every test that starts a flywheel/toron/doorbell process or
+//! One sandbox for every test that starts a flywheel or toron process or
 //! touches the supervisor.
 //!
 //! Contract (AGENTS.md "Test sandbox"): a temp HOME plus every XDG dir and

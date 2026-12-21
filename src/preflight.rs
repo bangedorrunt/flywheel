@@ -405,8 +405,8 @@ pub fn hosted_pin_count(pins: &[String], plane_panes: &BTreeSet<String>) -> usiz
 /// `preflight --mode workflow --project toron` returned 12/12 PASS while
 /// dispatch was impossible — agents started then died on the readiness wait
 /// with `agent_not_running`, the crew workspace was reaped, hc had no
-/// workspace matching the allocated id, and `doorbell status` read
-/// injectable=0 / panes_missing=12. `check_plane` only pings the socket, so
+/// workspace matching the allocated id, and no pane was injectable
+/// (12 missing). `check_plane` only pings the socket, so
 /// nothing in preflight could see any of that.
 ///
 /// Pins present with ZERO of them hosted is the only failing shape. A fleet
@@ -1366,8 +1366,8 @@ mod tests {
 
     /// bd-uona (2): the shape that actually failed — `preflight --mode workflow
     /// --project toron` returned 12/12 PASS while agents died on the readiness
-    /// wait, hc had no workspace for the allocated id, and `doorbell status`
-    /// reported injectable=0, panes_missing=12. Pins present and ZERO of them
+    /// wait, hc had no workspace for the allocated id, and no pane was
+    /// injectable (12 missing). Pins present and ZERO of them
     /// hosted is the only failing shape.
     #[test]
     fn preflight_gate_pane_materializable_fails_only_on_zero_hosted_pins() {

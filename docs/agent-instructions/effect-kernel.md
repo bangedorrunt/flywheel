@@ -151,7 +151,6 @@ What is deliberately NOT migrated: a host-side deadline on a real subprocess (`r
 ## Related sources
 
 - [Effect kernel decision record](../decisions/0016-functional-effect-kernel-redesign.md)
-- [Doorbell plane decision record](../decisions/0012-doorbell-plane-independent-runtime.md)
 - [Session door](../guides/session-door.mdx)
 - [Judgment packs](../guides/judgment-packs.mdx)
 - [Delivery cursor persistence](../learnings/delivery-cursor-persist-bd-8nyh-2026-09-29.md)

@@ -166,9 +166,9 @@ is a compile-level `IllegalTransition`, table-tested.
   matches zero tests; workers write receipts, the loop writes verdicts; a
   worker `br close` on a loop-owned bead is reopened.
 
-## Doorbell (peer wake)
+## Wakes and crew supervision
 
-Mail reaches a spawned seat first as an MCP Events event inside its session; when a seat has no events plugin, flywheel types a `[wake]` line into its pane only while the pane is idle and its input line is empty. Either way the agent pulls with `toron next`.
+Mail reaches a spawned seat first as an MCP Events event inside its session. toron serve alone decides when a seat needs a typed wake note instead; flywheel's daemon carries the order out, typing toron's note only into the seat's own pane while it is idle and its input line is empty. Either way the agent pulls with `toron next`. Every 30 s toron serve also checks the crews and mails the captain about blocked seats, reservation conflicts, the request-release ladder, forks and human questions; respawn and bead reclaim stay in flywheel's swarm loop.
 
 ## Supervisor host (Phase 4a)
 

@@ -180,7 +180,7 @@ pub struct LoopParams {
     /// ADR-0016: declared-pause resurface window (secs), resolved once at
     /// loop start — the drain path reads params, never env per pane.
     /// `#[serde(default)]` keeps pre-field params at the 3600s crate default
-    /// (the declared-wait TTL twin on the doorbell path).
+    /// (the declared-wait TTL).
     #[serde(default = "default_pause_resurface_secs")]
     pub pause_resurface_secs: u64,
     /// ADR-0016: write-liveness walk budget (secs), resolved once at loop
@@ -536,7 +536,7 @@ impl LoopModel {
 
 /// GS-030/GS-033 (NEW-L2): seed a LoopModel's crash-resume state from the
 /// persisted ActiveLoop snapshot. Pure — the single seed **any** owner of
-/// swarm resume state calls (doorbell `WorkspaceModel.swarm` via
+/// swarm resume state calls (`WorkspaceModel.swarm` via
 /// [`seed_workspace_from_active_loop`], loop-local `LoopModel`, shared
 /// Model path). Two call sites must never diverge on resume semantics:
 /// heal counters carry over with `awaiting_clear` reset (within-episode),
@@ -563,8 +563,7 @@ pub fn seed_swarm_resume(
 }
 
 /// Throwaway WorkspaceModel around a LoopModel so swarm-slice Msgs still
-/// enter through workspace::tick (the one entry). Not a live owner —
-/// doorbell holds the RAM WorkspaceModel. Process split may remain.
+/// enter through workspace::tick (the one entry). Not a live owner.
 ///
 /// The `..Default::default()` wrap is a transitional throwaway fold (GS-033
 /// Option A honesty): it must not be read as a second live WorkspaceModel.
@@ -615,8 +614,7 @@ pub struct PausedWait {
     /// Tick-clock secs of the FIRST declaration. A repeat never re-stamps
     /// this, so the reported age (and the resurface) stays honest.
     pub since: u64,
-    /// Resurface window in secs (default 3600 — the doorbell's pending-wait
-    /// park TTL, so both wait kinds age the same).
+    /// Resurface window in secs (default 3600).
     pub resurface_secs: u64,
     /// Windows already resurfaced (bounded, observable repeats).
     #[serde(default)]
@@ -11706,8 +11704,8 @@ mod tests {
     }
 
     /// GS-030 slice 1 (one wake, bd-gs030-one-wake-k8m3): the live loop must
-    /// not run the digest leaf — the doorbell is the single wake producer
-    /// (WatchNdjson ring + InboxRows urgent/high Prompt). A re-added live
+    /// not run the digest leaf — toron serve is the single wake decider.
+    /// A re-added live
     /// call fails this test. The fn definition plus register call remain as
     /// the debug surface. (Shape note: the assertion matches the loop-body
     /// call indentation, so this test's own source never matches itself.)
@@ -11716,7 +11714,7 @@ mod tests {
         let src = include_str!("durable.rs");
         assert!(
             !src.contains("\n                poll_mail_digests,"),
-            "live loop must not ctx.run the digest leaf: the doorbell owns wake"
+            "live loop must not ctx.run the digest leaf: toron serve owns wake"
         );
     }
 
@@ -16899,7 +16897,7 @@ mod loop_invoke_vehicle_tests {
         );
         assert!(
             include_str!("durable.rs").contains("fn seed_workspace_from_active_loop"),
-            "NEW-L2: workspace wrapper must exist for the doorbell owner"
+            "NEW-L2: workspace wrapper must exist"
         );
     }
 
@@ -17210,14 +17208,14 @@ mod loop_invoke_vehicle_tests {
         );
         assert!(
             !src.contains(&["rebuild_assignment", "_from_receipts"].concat()),
-            "RED (55nx.3): swarm references the doorbell-only seed"
+            "RED (55nx.3): swarm references the receipt-rebuilt assignment seed"
         );
     }
 }
 
 /// GS-033 Option A tripwires: the live loop must not construct a second
-/// WorkspaceModel (B1). Doorbell-slice Msgs still stay off the loop (the
-/// loop is the effect runner, not a second doorbell). Needles split so
+/// WorkspaceModel (B1). Inbox-slice Msgs stay off the loop (the loop is
+/// the effect runner). Needles split so
 /// these self-scans do not match their own source.
 #[cfg(test)]
 mod single_writer_tests {
@@ -17231,7 +17229,7 @@ mod single_writer_tests {
         .concat();
         assert!(
             !src.contains(&live),
-            "Option A: swarm_loop must not construct WorkspaceModel::default() — doorbell is the one RAM owner"
+            "Option A: swarm_loop must not construct WorkspaceModel::default()"
         );
         let wrap_ty = ["crate::workspace::Workspace", "Model {"].concat();
         let mut wrap_sites: Vec<usize> = Vec::new();
@@ -17287,11 +17285,11 @@ mod single_writer_tests {
         );
     }
 
-    /// Doorbell-slice Msgs the loop must never construct (watch / inbox /
+    /// Inbox-slice Msgs the loop must never construct (watch / inbox /
     /// status / role / presence / receipt / sweep / watch-died / fact /
     /// ack-sla / human-decision).
     #[test]
-    fn single_writer_loop_constructs_no_doorbell_slice_msgs() {
+    fn single_writer_loop_constructs_no_inbox_slice_msgs() {
         let src = include_str!("durable.rs");
         let variants = [
             ["Msg::Watch", "Ndjson {"].concat(),
@@ -17310,7 +17308,7 @@ mod single_writer_tests {
         for needle in &variants {
             assert!(
                 !src.contains(needle.as_str()),
-                "Option A: swarm_loop must not construct {needle} (doorbell slice)"
+                "Option A: swarm_loop must not construct {needle} (inbox slice)"
             );
         }
     }

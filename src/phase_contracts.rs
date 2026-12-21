@@ -560,7 +560,7 @@ mod tests {
     #[test]
     fn review_contract_passing_and_failing_witnesses() {
         let ok = review_contract(&json!({
-            "findings": [ "race in doorbell watcher" ], "verdict": "AGREE-WITH-CHANGES"
+            "findings": [ "race in wake watcher" ], "verdict": "AGREE-WITH-CHANGES"
         }));
         assert!(ok.ok, "{}", ok.evidence);
 

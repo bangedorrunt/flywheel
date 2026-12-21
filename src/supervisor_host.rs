@@ -24,7 +24,7 @@
 //!
 //! A steer is a `steer@1` envelope (`op`, `priority`, optional `delta`,
 //! `sup_epoch`). `priority` is `urgent` unless the op is `resume` (the same
-//! rule the fold uses). The doorbell reads that field and rings; this host
+//! rule the fold uses). toron serve reads that field and wakes; this host
 //! only appends. When `inbox_lead` can be read, `sup_epoch` is the epoch
 //! toron stored on `lead@1`. `FLYWHEEL_SUPERVISOR_EPOCH=fold` keeps the
 //! fold's counter and writes no lead fact. An escalation is `escalate@1`
@@ -80,7 +80,7 @@ pub trait Ports {
     /// Stop `child`'s pane.
     fn exit(&mut self, child: &str, generation: u64) -> Result<(), String>;
     /// Append the `steer@1` envelope. Returns the log offset. Does not type
-    /// a pane: the doorbell rings from the envelope's `priority`.
+    /// a pane: toron serve wakes from the envelope's `priority`.
     fn append_steer(&mut self, s: &SteerSend) -> Result<u64, String>;
     /// Append one `task@1` for an assignment. Does not type a pane.
     /// Missing npub is an error, not a quiet success.

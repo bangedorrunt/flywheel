@@ -113,8 +113,8 @@ where
 /// thread has no runtime context, so the shared-runtime `block_on` inside
 /// `f` is the same thread->runtime bridge the async helper uses.
 ///
-/// The embedded doorbell's `Host` methods are sync but the brain drives them
-/// from its runtime thread; every mail-touching one goes through this.
+/// Sync host methods driven from a runtime thread
+/// (every mail-touching one) go through this.
 pub fn run_mail_off_runtime_sync<T, F>(f: F) -> T
 where
     F: FnOnce() -> T + Send,

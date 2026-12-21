@@ -18,7 +18,7 @@ pub enum InputLine {
     Empty,
     /// the operator has typed something that has not been submitted
     OperatorText,
-    /// the box holds one of OUR OWN wake lines (`[doorbell] …`, `⟦toron⟧ …`).
+    /// the box holds one of OUR OWN wake lines (`⟦toron⟧ …`).
     /// Not operator typing: the line is already queued, so a second write is
     /// both unnecessary and destructive (bd-8wdgn).
     WakeQueued,
@@ -103,7 +103,7 @@ fn sidebar_column(tail: &str, marker: &str) -> Option<usize> {
 
 /// Convert a column from `sidebar_column` to a byte boundary in THIS row. A raw
 /// byte offset from another row can land inside a multibyte character and make
-/// the slice panic, taking the doorbell host down on a wake.
+/// the slice panic, taking the wake path down.
 fn column_boundary(line: &str, col: usize) -> usize {
     line.char_indices()
         .nth(col)

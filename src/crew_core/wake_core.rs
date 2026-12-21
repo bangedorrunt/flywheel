@@ -193,7 +193,6 @@ mod wake_core_tests_bd_0nem {
             "tokio",
             "nostr",
             "flywheel",
-            "doorbell",
             "hc",
             "sqlx",
             "axum",

@@ -319,7 +319,7 @@ pub fn load_door_receipt(project: &str, door: &str, slot: &str) -> Option<DoorRe
 
 /// Hosted caller (ADR-0019 D5): `location == hosted` AND no rex block in
 /// this process. No block means `REX_SESSION` empty/unset. A cron or
-/// doorbell process with no rex session is NOT hosted-shaped unless the
+/// background process with no rex session is NOT hosted-shaped unless the
 /// pin's binding location is `Hosted` — absence of a pane is not a
 /// hosted claim. A captain sitting in a rex block is local and never
 /// takes the approval park.

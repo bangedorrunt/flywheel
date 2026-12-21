@@ -1,7 +1,7 @@
 //! Per-seat events token lifecycle (bd-5vi2x, ADR-0039 D6).
 //!
-//! ONE module shared by the Claude channel bridge (bd-si4b5) and the doorbell
-//! subscriber (bd-l5vb2). The operator-authorized side mints a pin token,
+//! ONE module for every seat with an events door (Claude channel bridge,
+//! bd-si4b5, and the pinned plugins). The operator-authorized side mints a pin token,
 //! writes the plaintext to a 0600 file, and journals ONLY hashes — never the
 //! secret. Consumers read the file by path (`TORON_TOKEN_FILE`) and
 //! re-read it on 401 so a rotation takes effect without a restart.

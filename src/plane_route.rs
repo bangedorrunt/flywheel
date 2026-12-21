@@ -1,5 +1,5 @@
 // governed-by: ADR-0025
-//! Plane tripwire classifiers (Spec 5) — pure, no I/O, no Nostr kinds.
+//! Plane tripwire classifiers (Spec 5) — pure, no I/O.
 //!
 //! Two tripwires, both fail-closed and audited:
 //!
@@ -159,46 +159,6 @@ pub fn check_job_tripwire(
     Err(
         "plane_error: work assignment uses the job plane (43001) (remedy: toron job or dispatch_job, not gift-wrap mail send)".to_string(),
     )
-}
-
-/// The four dispatch surfaces in priority order (Spec 5).
-#[cfg(test)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum Plane {
-    Job,
-    Doorbell,
-    Kind9,
-    GiftWrap,
-}
-
-/// Dispatch-surface priority: job > doorbell > kind9 > gift-wrap (fixed, not user-tunable).
-#[cfg(test)]
-pub fn dispatch_surface_priority(
-    is_job_assign: bool,
-    is_doorbell: bool,
-    is_kind9: bool,
-    _is_gift_wrap: bool,
-) -> Plane {
-    if is_job_assign {
-        Plane::Job
-    } else if is_doorbell {
-        Plane::Doorbell
-    } else if is_kind9 {
-        Plane::Kind9
-    } else {
-        Plane::GiftWrap
-    }
-}
-
-/// Human-readable dispatch-surface priority for display.
-#[cfg(test)]
-pub fn plane_label(plane: Plane) -> &'static str {
-    match plane {
-        Plane::Job => "job",
-        Plane::Doorbell => "doorbell",
-        Plane::Kind9 => "kind9",
-        Plane::GiftWrap => "gift-wrap",
-    }
 }
 
 #[cfg(test)]
@@ -376,38 +336,6 @@ mod tests {
         let err =
             check_job_tripwire(body, true, false, false, true, Some("p"), false, true).unwrap_err();
         assert!(err.contains("plane_error"), "raw should not bypass: {err}");
-    }
-
-    #[test]
-    fn plane_route_dispatch_surface_priority() {
-        assert_eq!(
-            dispatch_surface_priority(true, true, true, true),
-            Plane::Job
-        );
-        assert_eq!(
-            dispatch_surface_priority(false, true, true, true),
-            Plane::Doorbell
-        );
-        assert_eq!(
-            dispatch_surface_priority(false, false, true, true),
-            Plane::Kind9
-        );
-        assert_eq!(
-            dispatch_surface_priority(false, false, false, true),
-            Plane::GiftWrap
-        );
-        assert_eq!(
-            dispatch_surface_priority(false, false, false, false),
-            Plane::GiftWrap
-        );
-    }
-
-    #[test]
-    fn plane_route_no_new_kinds() {
-        let planes = [Plane::Job, Plane::Doorbell, Plane::Kind9, Plane::GiftWrap];
-        assert_eq!(planes.len(), 4);
-        assert_eq!(plane_label(Plane::Job), "job");
-        assert_eq!(plane_label(Plane::GiftWrap), "gift-wrap");
     }
 
     #[test]

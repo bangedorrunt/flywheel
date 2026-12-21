@@ -1,7 +1,7 @@
 //! `flywheel captain` — the captain's own poll-exit door
 //! (bd-captain-watch-poll-exit-bbwm).
 //!
-//! The captain has no push channel: routine mail raises no doorbell wake and a
+//! The captain has no push channel: routine mail raises no wake and a
 //! busy pane cannot be injected. So the operator hand-rolled poll-exit shell
 //! watchers that block until one line appears and then exit, letting the
 //! harness completion callback resume the captain. This ships that as ONE
@@ -232,7 +232,7 @@ fn is_captain_row(row: &Value, pin: &str, crew: &std::collections::BTreeSet<Stri
 /// The subjects of the rows a pin holds from the captain side.
 ///
 /// A system notice (empty subject from a 64-hex sender) is not a brief and is
-/// dropped by the doorbell's own classifier, shared here so the page names only
+/// dropped by the system-notice classifier, shared here so the page names only
 /// what a person can act on; a real row with no subject still gets a label.
 fn captain_subjects(
     rows: &[Value],
@@ -328,7 +328,7 @@ fn preflight_arm_exit(
 /// matches the toron `since` contract (equal timestamps are not new), so a row
 /// already in the inbox at arm time is never re-reported.
 fn newest_since(rows: &[Value], baseline_us: i64) -> Option<&Value> {
-    // bd-271ws: the doorbell's system-notice classifier, shared — an empty-
+    // bd-271ws: the system-notice classifier, shared — an empty-
     // subject reservation-release DM never wakes the captain.
     rows.iter()
         .filter(|row| created_us(row).is_some_and(|us| us > baseline_us))

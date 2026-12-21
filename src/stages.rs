@@ -367,7 +367,7 @@ const SEED_FRESH_READONLY: &[&str] = &["ce-review", "ce-verify"];
 
 /// bd-ceiling-report-template-vz8a: the stages that hit or carry a ceiling
 /// report gain [`CEILING_REPORT_TEMPLATE`]. `ce-execute` renders it (the
-/// executor; the doorbell fold escalates it, bd-jhz8x.2) and `wave-verify`
+/// executor, bd-jhz8x.2) and `wave-verify`
 /// accepts the amendment close that cites it. The retired wave-gate /
 /// wave-dispatch / wave-observe stages are engine steps now, so they have no
 /// prompt to carry it.

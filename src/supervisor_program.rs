@@ -1021,7 +1021,7 @@ pub enum SupCmd {
         /// Gen.
         generation: u64,
     },
-    /// Append the steer envelope. The doorbell rings from its `priority`;
+    /// Append the steer envelope. toron serve wakes from its `priority`;
     /// this command does not type a pane.
     AppendSteer {
         /// Steer seq.

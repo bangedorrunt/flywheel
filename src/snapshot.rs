@@ -2,8 +2,7 @@
 // governed-by: ADR-0011
 //! One fleet snapshot contract (`flywheel-snapshot.v1`) + helm drain data.
 //!
-//! Assembled once per invocation from the workspace model (journal fold,
-//! same replay rule as `doorbell why`), beads JSON, hc agent list, and
+//! Assembled once per invocation from the workspace model (journal fold), beads JSON, hc agent list, and
 //! fallible sources that degrade to empty (never a hard error — a snapshot
 //! with degraded sources is still a snapshot; `degraded` names them).
 //! status / view / watch / steer_brief render from `assemble`; `helm`

@@ -1,5 +1,5 @@
 // governed-by: ADR-0010 D5 (bd-65he) — Wave 2 gate.
-//! Classify wakes in tick; doorbell afk digest (gated on D0 + D3).
+//! Classify wakes in tick; afk digest (gated on D0 + D3).
 //!
 //! Test names: adr0010_d5_* — filtered by `mbx +nightly-aarch64-apple-darwin test adr0010_d5`.
 //! Behavior tests for the pure core live in src/workspace.rs #[cfg(test)]

@@ -1,7 +1,7 @@
 //! Spawn-time `context@1` and `role@1` appends.
 //!
 //! Best-effort: a refusal is logged and the spawn still succeeds. The
-//! operator is the doorbell's system producer, because the first role of a
+//! operator is flywheel's system producer, because the first role of a
 //! context must be an operator-signed captain. Each fact is its own producer
 //! scope (`ingest_seq_for`): the context is addressed to the producer, the
 //! role to the subject npub, and each fresh scope starts at seq 0 with its own

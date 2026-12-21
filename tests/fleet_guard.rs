@@ -1,5 +1,5 @@
 //! The captain-only fleet-mutation guard (bd-0uzrq.6) must cover EVERY door
-//! that replaces a live binary or bounces the doorbell (bd-0uzrq.24). These
+//! that replaces a live binary or bounces the daemon (bd-0uzrq.24). These
 //! drive the real binary: a helper-only test stays green when an arm is dropped
 //! from `main`'s dispatch.
 //!
@@ -161,8 +161,7 @@ fn stack_install_refuses_a_crew_pin() {
     );
 }
 
-/// `daemon start` installs/supervises the serve host and every armed doorbell
-/// host with it. `--port` keeps even a bypassed run off the live ports.
+/// `daemon start` installs/supervises the serve host. `--port` keeps even a bypassed run off the live ports.
 #[test]
 fn daemon_start_refuses_a_crew_pin() {
     let sandbox = Sandbox::new();

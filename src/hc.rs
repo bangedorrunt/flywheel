@@ -104,7 +104,7 @@ pub fn plane_launch_env(
         env.insert("FLYWHEEL_MAIL_AS".to_string(), pin.to_string());
     }
     // The pane is spawned by the running rex server, whose env is the
-    // operator's. Anything the agent or its doorbell host writes must land in
+    // operator's. Anything the agent writes must land in
     // the SAME roots the spawner resolved, or a sandboxed run (e2e-live) leaks
     // into the live state (bd-yd74j). Only set vars are carried; a var absent
     // here is not invented.
@@ -569,7 +569,7 @@ pub struct WorktreeInfo {
 }
 
 /// A terminal ended. Built from toron-core's `BackendEvent::PaneExited` —
-/// the only exit signal the doorbell routes on.
+/// the only exit signal routed on.
 // serde wire shape: the exit signal is routed by pane, not by these ids.
 #[allow(dead_code)]
 #[derive(Debug, Clone, Deserialize)]
@@ -599,7 +599,7 @@ pub struct PaneAgentStatusChanged {
 }
 
 /// Typed payload of a `PushEvent`: the live pushes only. The bare
-/// `PaneAgentStatusChanged` variant is what the watch loop + doorbell match
+/// `PaneAgentStatusChanged` variant is what the watch loop match
 /// arms name (the subscription push lands as `..Sub` with the same payload).
 #[derive(Debug, Clone)]
 // The bare variant is matched by the watch loop even though today only the
@@ -1156,7 +1156,7 @@ pub struct EventStream {
 /// Delegation: the subscription handshake + socket lifecycle are entirely
 /// toron-core's. One all-terminals stream (`events.subscribe` takes a single
 /// terminal, not a list — one socket, never one per pane); the requested
-/// pane ids filter at the mapping edge, so the doorbell never sees
+/// pane ids filter at the mapping edge, so the watcher never sees
 /// unregistered panes (which fell back to pin=pane_id and injected phantom
 /// pins). An empty subscription list means all panes (current behavior).
 pub fn subscribe(c: &Client, subscriptions: &[Subscription]) -> Result<EventStream> {
@@ -1271,7 +1271,7 @@ fn pump_backend_events<R>(
 }
 
 /// Gap history (bd-v9k6), kept with the live loop: a gap used to BREAK the
-/// reader, which killed the subscription — the doorbell cleared coverage
+/// reader, which killed the subscription — the watcher cleared coverage
 /// and re-subscribed (a NEW socket per gap; the fresh subscriber started
 /// BEHIND the ring, so it was told `events_lost` again). The loop below
 /// delivers the gap in band and keeps reading instead.
@@ -1566,7 +1566,7 @@ mod plane_launch_env_tests {
 
     /// bd-yd74j: the pane runs in the SPAWNER's state roots. The rex server
     /// that splits the pane has the operator's env, so without these the pane
-    /// (and its doorbell host) writes live state under a sandboxed run.
+    /// writes live state under a sandboxed run.
     #[test]
     fn env_carries_the_spawners_state_roots() {
         let _g = crate::config::lock_env();

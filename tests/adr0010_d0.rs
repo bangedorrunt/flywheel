@@ -54,7 +54,7 @@ fn adr0010_d0_digest_producer_deleted() {
 }
 
 /// D0 one Model: every `WorkspaceModel::default()` site in the live files is
-/// the single doorbell owner, a replay fold, a throwaway fold, or a test.
+/// the loop owner, a throwaway fold, or a test.
 /// Anything else is a second live owner and fails.
 #[test]
 fn adr0010_d0_one_live_workspace_model() {
@@ -81,15 +81,11 @@ fn check_file(name: &str, src: &str) {
         }
         let allowed = cur_test
             || cur_fn == "tick_loop_owner"
-            || (name == "main.rs" && cur_fn == "cmd_internal_doorbell")
-            || (name == "main.rs" && cur_fn == "cmd_doorbell_why")
-            || (name == "main.rs" && cur_fn == "cmd_doorbell_afk")
             || (name == "main.rs" && cur_fn == "cmd_reclassify");
         assert!(
             allowed,
             "D0 (bd-aucr): {name}:{} live WorkspaceModel::default() inside fn {cur_fn} — \
-             second live owner (allowed: tick_loop_owner, cmd_internal_doorbell, \
-             cmd_doorbell_why/cmd_doorbell_afk replay, cmd_reclassify throwaway, tests)",
+             second live owner (allowed: tick_loop_owner, cmd_reclassify throwaway, tests)",
             idx + 1
         );
     }

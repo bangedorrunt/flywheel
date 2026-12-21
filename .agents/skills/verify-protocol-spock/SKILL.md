@@ -29,7 +29,6 @@ spec `x.spock`, expecting the same invariant (snake_case).
 | `no_closed_row_lost`: a CAS retry never reverts a landed tracker row | `spec/journal/tracker_cas.spock` | `bug_stale_splice` |
 | `bounded_retries` + temporal `termination`: retry loops end | `spec/journal/tracker_cas.spock` | none (a bound) |
 | grant needs a complete, empty board | `spec/journal/reservation_board.spock` | `bug_truncated_grants`, `bug_no_refresh` |
-| one ring per mail across routes | `spec/doorbell/events_dedupe.spock` | `bug_bus_id_only`, `bug_drain_skips_check`, `bug_ring_skips_check` |
 | claim-watch: a pause never reopens or drops locks; verifier only on a legal close | `spec/fleet/flywheel_claim_watch.spock` | `bug_pause_reopens_and_drops_locks`, `bug_verifier_on_nonlegal_close` |
 
 ## How to run
@@ -55,11 +54,9 @@ Tear step when Tear or the sibling mcp-events checkout is absent.
 A model check verifies the model, not the Rust. Recorded runs of the real code
 are checked against the models:
 
-- Pure converters in `crates/doorbell-rt/src/effect_trace.rs` turn effect
-  journal rows (DeferredQueue, WakeClaim) and CAS events (TrackerCas) into
+- Pure converters in `src/effect_trace.rs` turn CAS events (TrackerCas) into
   `spock trace` observations: `{"action", "args", "state"}`.
-- Recorders: `tests/conformance_deferred_queue.rs`,
-  `tests/conformance_wake_claim.rs`, the CAS race in `src/cmd/commit.rs`
+- Recorders: `tests/conformance_assign_brief.rs`, the CAS race in `src/cmd/commit.rs`
   (`a_real_cas_retry_records_a_tracker_cas_trace`) and the brief book in
   `src/crew_briefs.rs` (`a_recorded_open_supersede_done_conforms`). Each run
   compares the real trace with its checked-in fixture and runs `spock trace`

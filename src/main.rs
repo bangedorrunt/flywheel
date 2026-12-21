@@ -2563,7 +2563,7 @@ pub(crate) fn find_workspace(c: &mut Client, project: &str) -> Result<String> {
 }
 
 /// [`find_workspace`]'s pick, whole: the sender needs its LABEL, which is
-/// what a doorbell host is keyed by (`crate::doorbell::inbox_owner_key`).
+/// what the inbox owner is keyed by.
 pub(crate) fn find_workspace_info(c: &mut Client, project: &str) -> Result<hc::WorkspaceInfo> {
     let meta = state::load_spawn_meta(project);
     let aliases = workspace_label_aliases(project, meta.as_deref());
@@ -6123,7 +6123,7 @@ fn arrive_registers_arriver_pin() {
     );
 }
 
-/// bd-gpj0: open-mode arrive must bind `HC_TERMINAL_ID` so doorbell can push,
+/// bd-gpj0: open-mode arrive must bind `HC_TERMINAL_ID` so wake notes reach it,
 /// or say pull-only when the env is absent. A pin with no pane stays
 /// digest-bound (`no_injectable_panes`).
 #[test]
@@ -6981,7 +6981,7 @@ const PRIME_ENTER_SETTLE: Duration = Duration::from_millis(100);
 /// when the pane can take it; otherwise `pane.send_text` + settle + Enter.
 /// Returns whether delivery was confirmed. If text landed but Enter failed,
 /// retries Enter only — never re-types the text (no invent-green, no double
-/// paste). Callers that need honesty (doorbell / recipe send) must check the
+/// paste). Callers that need honesty (wake notes / recipe send) must check the
 /// bool; boot-prime paths may still warn-and-continue.
 /// Confirm a typed prime actually submitted: probe until the box empties,
 /// re-sending Enter (at most `max_retries`) when it does not. A transport-ok
@@ -10987,7 +10987,7 @@ fn cmd_decide(
 pub(crate) fn temp_state_root(tag: &str) -> std::path::PathBuf {
     let dir = std::env::temp_dir().join(format!("flywheel-state-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
-    for sub in ["journals", "doorbell", "facts"] {
+    for sub in ["journals", "facts"] {
         std::fs::create_dir_all(dir.join(sub)).expect("temp state root");
     }
     dir
@@ -11001,8 +11001,6 @@ pub(crate) fn temp_state_root(tag: &str) -> std::path::PathBuf {
 pub(crate) fn assert_live_root_untouched(project: &str) {
     let live = config::state_dir();
     for leaked in [
-        live.join("journals")
-            .join(format!("doorbell-journal-{project}.jsonl")),
         live.join("facts")
             .join(format!("{}.jsonl", state::state_key(project))),
         live.join("facts")
@@ -11772,7 +11770,7 @@ fn arrive_maybe_bind_pane(cfg: &Config, project: &str, pin: &str) {
     match crate::inbox_ports::arrive_pane_from_env(rex.as_deref(), hc.as_deref()) {
         Some(pane) => {
             bind_pane_mail_identity(cfg, project, pin, pane, Some(pin));
-            eprintln!("arrive bound pane {pane} to {pin} (doorbell can push)");
+            eprintln!("arrive bound pane {pane} to {pin} (wake notes reach it)");
             if let Err(e) = state::record_arrived_binding(project, pane, pin) {
                 eprintln!("flywheel: arrive could not record the pane binding for {pin}: {e:#}");
             }
@@ -11784,8 +11782,8 @@ fn arrive_maybe_bind_pane(cfg: &Config, project: &str, pin: &str) {
             }
         }
         None => eprintln!(
-            "flywheel: no REX_BLOCK and no HC_TERMINAL_ID — this session is pull-only; doorbell \
-             pushes stay digest-bound. Pull with `toron next --project <p> --as <pin>`."
+            "flywheel: no REX_BLOCK and no HC_TERMINAL_ID — this session is pull-only; no wake \
+             note can reach it. Pull with `toron next --project <p> --as <pin>`."
         ),
     }
 }
@@ -14349,8 +14347,7 @@ mod verify_gate_tests {
             "cargo build",
             "cargo build --tests",
             "pytest tests/test_x.py",
-            "bash scripts/verify-doorbell-daemon.sh",
-            "doorbell ping",
+            "bash scripts/verify-wake.sh",
             "flywheel kill --force && sleep 2",
             "br show bd-x --json | grep -q closed",
         ] {
@@ -15074,7 +15071,7 @@ fn bind_spawn_role(
 /// bd-w5tgg: on Linux `current_exe()` reads `/proc/self/exe`, which names
 /// `<path> (deleted)` once the running binary was replaced (cargo build or
 /// install over a live flywheel). Spawning that path fails ENOENT, so a
-/// long-lived host could never start a doorbell or respawn a seat again after
+/// long-lived host could never respawn a seat again after
 /// an upgrade. Fall back to the live file at the same path.
 pub(crate) fn self_exe() -> std::io::Result<std::path::PathBuf> {
     std::env::current_exe().map(live_exe_path)
@@ -15179,7 +15176,7 @@ mod role_bind_best_effort_tests {
     }
 }
 
-/// Persist + queue `Msg::RoleBound` so the doorbell owner ticks it
+/// Persist + queue `Msg::RoleBound` so the Model owner ticks it
 /// immediately (pending drain) and on crash-resume (role_binds snapshot).
 /// Upsert + pending append are compensated: on append Err the snapshot is
 /// rolled back so the pair stays atomic (GS-033).
@@ -15432,7 +15429,7 @@ mod wake_identity_tests {
             src.contains("drain_pending_role_bounds")
                 && src.contains("role_bound_live")
                 && src.contains("Msg::RoleBound"),
-            "B8: doorbell must tick pending RoleBound on the one Model"
+            "B8: the owner must tick pending RoleBound on the one Model"
         );
         let drain = src
             .find("fn drain_pending_role_bounds(")
@@ -16200,7 +16197,7 @@ mod wake_identity_tests {
     }
 
     /// bd-gpj0: arrive with HC_TERMINAL_ID records the open-mode pane so
-    /// doorbell injection can see it (clears `no_injectable_panes` when
+    /// wake notes can reach it (clears `no_injectable_panes` when
     /// hc lists that pane).
     #[test]
     fn arrive_maybe_bind_pane_records_current_pane() {
@@ -21997,8 +21994,7 @@ mod ingress_wiring_tests {
     }
 }
 
-/// GS-033 Option A tripwires: doorbell is the one RAM owner and must seed
-/// swarm resume. Dual-as-end-state speech is forbidden. Needles split so
+/// GS-033 Option A tripwires: one RAM owner seeds swarm resume. Dual-as-end-state speech is forbidden. Needles split so
 /// these self-scans do not match their own source.
 #[cfg(test)]
 mod adr0010_d13_tests {

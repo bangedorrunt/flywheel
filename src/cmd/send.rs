@@ -107,7 +107,7 @@ pub(crate) fn cmd_send_via_inbox(
 /// Rows keep the `prior_status`/`landed` JSON fields. Exit 0 means every
 /// prompt was accepted (or, with `--wait`, settled); anything else is loud.
 /// Divergence from the hc arm, by acceptance contract: no P0-A fail-loud
-/// gate and no doorbell last_wake gate here — a prompt-ok row is the dispatch
+/// gate and no last_wake gate here — a prompt-ok row is the dispatch
 /// receipt, the same contract as `--via-inbox` `queued`/`woke`.
 #[cfg(feature = "backend-superlogical")]
 #[allow(clippy::too_many_arguments)]

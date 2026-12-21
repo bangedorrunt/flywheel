@@ -230,7 +230,7 @@ pub fn loops_dir() -> PathBuf {
 /// (mktemp-style scratch projects) would collapse every per-project sidecar
 /// onto `<abs-path>.json` (PathBuf::join discards the base) — they get a
 /// slug: base name + short hash of the full path (unique per project).
-/// Single owner lives in doorbell-core (bd-z5ou); this keeps the name.
+/// Single owner lives in `crew_core` (bd-z5ou); this keeps the name.
 pub fn state_key(project: &str) -> String {
     crate::crew_core::registry_key(project)
 }
@@ -1278,7 +1278,7 @@ pub fn save_session_topology(project: &str, topology: &str) -> Result<()> {
     Ok(())
 }
 
-/// GS-033 B8: last-writer-wins crew role → pin snapshot so the doorbell
+/// GS-033 B8: last-writer-wins crew role → pin snapshot so the Model
 /// owner can seed `WorkspaceModel.roles` without waiting on watch.
 /// File: `state_dir/role_binds/<key>.json` (`{"coder":"DustySparrow",...}`).
 pub fn role_binds_file(project: &str) -> PathBuf {
@@ -2204,7 +2204,7 @@ fn terminate_loop_entry(entry: &LoopPidEntry) {
 /// FNV-1a 64: a trivial, byte-stable hash. Chosen over
 /// `DefaultHasher` (not guaranteed stable across Rust releases — replay
 /// determinism requires identical bytes across process restarts).
-/// Single owner lives in doorbell-core (bd-z5ou); this keeps the name.
+/// Single owner lives in `crew_core` (bd-z5ou); this keeps the name.
 pub fn fnv1a64(text: &str) -> u64 {
     crate::crew_core::fnv1a64(text)
 }
@@ -2278,7 +2278,7 @@ pub const LOG_TAIL_LINES: usize = 5_000;
 pub const LOG_TAIL_BYTES: u64 = 4 * 1024 * 1024;
 
 /// Parse one log line, tolerating older shapes without warning (bd-ihiqo.2).
-/// A doorbell `already-pulled` audit or a row with no `kind` is not a flywheel
+/// An `already-pulled` audit or a row with no `kind` is not a flywheel
 /// event; it is skipped, not reported as corruption on every command.
 fn legacy_log_line(value: &serde_json::Value) -> bool {
     value.get("kind").is_none() || value["kind"].as_str() == Some("already-pulled")
@@ -4179,7 +4179,7 @@ mod legacy_log_shape_tests {
         );
     }
 
-    /// bd-ihiqo.2: old log shapes (a doorbell audit kind, a row with no kind,
+    /// bd-ihiqo.2: old log shapes (an audit kind, a row with no kind,
     /// or a sequence-typed payload) must be skipped without a warning.
     #[test]
     fn old_log_shapes_are_skipped_silently() {

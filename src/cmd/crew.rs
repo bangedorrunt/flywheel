@@ -820,8 +820,8 @@ fn capture_pane_text(
 fn relaunch_prime_line(name: &str, pin: Option<&str>, token: &str) -> String {
     crate::control::op_prompt(&format!(
         "CREW CONTROL relaunch: pane for {name} was recreated by the control plane \
-         (incarnation {token}). Re-anchor to your current task and re-ack the \
-         doorbell; your mail identity is {}.",
+         (incarnation {token}). Re-anchor to your current task and read your \
+         mail; your mail identity is {}.",
         pin.unwrap_or(name)
     ))
 }
@@ -1019,7 +1019,7 @@ pub(crate) struct PromptDispatch {
     pub sender: String,
     pub prompt: String,
     pub urgent: bool,
-    /// The bead this prompt is about; rides `corr` so the doorbell can
+    /// The bead this prompt is about; rides `corr` so toron serve can
     /// supersede an older brief about the same work.
     pub bead: Option<String>,
 }
@@ -1775,7 +1775,7 @@ mod tests {
         }
     }
 
-    /// bd-0uzrq.11: `--bead` rides `corr`, and `corr` is what the doorbell
+    /// bd-0uzrq.11: `--bead` rides `corr`, and `corr` is what toron serve
     /// supersedes on when a row has no thread. A captain's correction about the
     /// same bead therefore replaces the queued brief instead of ringing beside
     /// it.

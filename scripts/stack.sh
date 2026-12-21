@@ -365,11 +365,6 @@ do_install() {
 
   if [ "$NO_RESTART" -eq 0 ]; then
     if [ "$(uname -s)" = "Darwin" ] && command -v launchctl >/dev/null 2>&1; then
-      # The doorbell is gone; boot out any unit an older install left.
-      while IFS= read -r label; do
-        echo "retiring doorbell unit $label"
-        launchctl bootout "gui/$(id -u)/$label" 2>/dev/null || true
-      done < <(launchctl list 2>/dev/null | awk '$3 ~ /^(dev\.flywheel\.doorbell|com\.doorbell\.)/ {print $3}')
       for label in dev.flywheel.daemon dev.flywheel.cron; do
         restart_label "$label"
       done

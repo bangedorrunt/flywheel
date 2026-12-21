@@ -36,8 +36,7 @@ impl SelfIndex {
 }
 
 /// fnv1a64 (bd-z5ou): single owner of the registry-key hash. Formerly
-/// duplicated byte-identically in flywheel `state` and doorbell-rt
-/// `file_host` behind "mirrors" comments — the second copy is how key
+/// duplicated byte-identically in two crates behind "mirrors" comments — the second copy is how key
 /// skew goes silent.
 pub fn fnv1a64(s: &str) -> u64 {
     let mut h: u64 = 0xcbf29ce484222325;

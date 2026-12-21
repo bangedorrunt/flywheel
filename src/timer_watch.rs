@@ -3,7 +3,7 @@
 //!
 //! The decision is pure ([`decide`]). The clock is read at the CLI and at
 //! the sweep thread, then passed in. No shell is stored. The pane wake is
-//! the doorbell's constant line, from the envelope, not from text typed here.
+//! toron serve's constant line, from the envelope, not from text typed here.
 //!
 //! The intent file is the journal: it is written before `append`. A failed
 //! write refuses the send. A retry of the same outcome resends the stored

@@ -13,7 +13,7 @@
 //! - facts: `bind` and `deaf` facts append to
 //!   `<state>/facts/<project-key>-inbox.jsonl`, keyed and idempotent.
 //! - notify: a `notify@1` envelope appended to the supervisor's / captain's
-//!   inbox under a synthetic, stable system producer (the doorbell has no
+//!   inbox under a synthetic, stable system producer (flywheel has no
 //!   key of its own); the normal wake then rings that pane like any other.
 //! - urgency: an unread urgent row (toron's `pending_urgent`, the rule of
 //!   `toron next --peek --urgent`). A `steer@1` body whose `priority` is
@@ -49,15 +49,16 @@ pub fn arrive_pane_from_env<'a>(
     plane_pane.map(str::trim).filter(|s| !s.is_empty())
 }
 
-/// A rex block id. The doorbell child often has no `REX_SESSION` of its
-/// own (launchd, a respawn). The pane id is the fact that says which
+/// A rex block id. A background flywheel process often has no
+/// `REX_SESSION` of its own (launchd, a respawn). The pane id is the fact that says which
 /// typer to use, not the child's environment.
 pub fn is_rex_block(pane_id: &str) -> bool {
     pane_id.starts_with("block:")
 }
 
-/// Pure: the system producer the doorbell's notifications are sent as (a
-/// stable 64-hex id per project; no key, `from` only has to equal it).
+/// Pure: the system producer flywheel's notifications are sent as (a
+/// stable 64-hex id per project; no key, `from` only has to equal it). The
+/// hash seed is an identity: changing it would orphan stored epochs.
 pub fn system_producer(project: &str) -> String {
     use sha2::{Digest, Sha256};
     hex::encode(Sha256::digest(
@@ -97,7 +98,7 @@ impl FlywheelPorts {
         Some(w.npub)
     }
 
-    /// Claim the next producer epoch for the doorbell's system producer.
+    /// Claim the next producer epoch for flywheel's system producer.
     /// Callers that append `steer@1` / `escalate@1` use it so the triple is
     /// fresh. Flag-off never reaches here: only the supervisor host calls it,
     /// and that host runs only while the comms flag is on.
@@ -114,7 +115,7 @@ impl FlywheelPorts {
         let p2 = producer.to_string();
         crate::mail::block_on(async move {
             store
-                .claim_epoch(&p2, &format!("doorbell:{}", std::process::id()))
+                .claim_epoch(&p2, &format!("flywheel:{}", std::process::id()))
                 .await
                 .map(|c| c.epoch)
                 .map_err(|e| e.to_string())

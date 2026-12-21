@@ -235,7 +235,7 @@ pub(crate) struct RexAddExtras<'a> {
 }
 
 /// Throwaway (`e2e-`) seats must live under the temp dir: a seat started in
-/// the real HOME strands panes, doorbell loops and launchd units when a gate
+/// the real HOME strands panes and launchd units when a gate
 /// fails. Point `FLYWHEEL_ROOT` at a temp dir for live runs.
 pub(crate) fn refuse_non_temp_seat_dir(project: &str, dir: &std::path::Path) -> anyhow::Result<()> {
     let name = std::path::Path::new(project)
@@ -1753,7 +1753,7 @@ pub(crate) fn provision_seat_events_token<C: crate::events_tokens::TokenCli>(
     }
     if let Err(e) = ensure_seat_events_token(cli, state_dir, project, pin, now_us) {
         eprintln!(
-            "flywheel: warn: events token mint failed for {pin}: {e}; using doorbell fallback"
+            "flywheel: warn: events token mint failed for {pin}: {e}; using the typed wake-note fallback"
         );
     }
 }
@@ -2194,7 +2194,7 @@ pub(crate) fn interpret_seat_events<C: crate::events_tokens::TokenCli>(
 }
 
 /// Fail-open spawn step: plan and interpret seat events preparation, warning
-/// and keeping the seat as a plain doorbell pin on any failure.
+/// and keeping the seat on typed wake notes on any failure.
 pub(crate) fn prepare_seat_events<C: crate::events_tokens::TokenCli>(
     cli: &C,
     spec: &SeatEventsSpec,
@@ -2207,18 +2207,18 @@ pub(crate) fn prepare_seat_events<C: crate::events_tokens::TokenCli>(
     // bd-0jaqn addendum: pre-747e91ff refused to build seat paths with no
     // HOME (the edge snapshot would hold relative data-home and plugin
     // paths). Keep that fail-closed edge in the effectful interpreter —
-    // gather/derive stay pure and total — so the seat still spawns, on the
-    // doorbell fallback, exactly as before.
+    // gather/derive stay pure and total — so the seat still spawns, on
+    // typed wake notes.
     if std::env::var("HOME").is_err() {
         eprintln!(
-            "flywheel: warn: HOME is unset; using doorbell fallback for {}",
+            "flywheel: warn: HOME is unset; using the typed wake-note fallback for {}",
             spec.pin
         );
         return;
     }
     if let Some(Err(err)) = &spec.pi_operator_settings {
         eprintln!(
-            "flywheel: warn: seat events preparation for {} failed: {err}; using doorbell fallback",
+            "flywheel: warn: seat events preparation for {} failed: {err}; using the typed wake-note fallback",
             spec.pin
         );
         return;
@@ -2226,7 +2226,7 @@ pub(crate) fn prepare_seat_events<C: crate::events_tokens::TokenCli>(
     let effects = plan_seat_events(spec);
     if let Err(err) = interpret_seat_events(cli, spec, &effects, now_us, pane_env) {
         eprintln!(
-            "flywheel: warn: seat events preparation for {} failed: {err}; using doorbell fallback",
+            "flywheel: warn: seat events preparation for {} failed: {err}; using the typed wake-note fallback",
             spec.pin
         );
     }
@@ -3379,7 +3379,7 @@ projects available: {}",
                 ),
                 (Some(p), None) => {
                     eprintln!(
-                        "flywheel: warn: spawned {name} ({}) profile {p} with no mail identity (mail not configured); doorbell sweep skips unpinned panes",
+                        "flywheel: warn: spawned {name} ({}) profile {p} with no mail identity (mail not configured); toron serve cannot wake an unpinned pane",
                         agent.pane_id
                     );
                     state::SpawnEntry::profiled(
@@ -3397,7 +3397,7 @@ projects available: {}",
                 ),
                 (None, None) => {
                     eprintln!(
-                        "flywheel: warn: spawned {name} ({}) with no mail identity (unpinned legacy entry); doorbell sweep skips unpinned panes — re-register with a mail identity to restore inbox checks",
+                        "flywheel: warn: spawned {name} ({}) with no mail identity (unpinned legacy entry); toron serve cannot wake an unpinned pane — re-register with a mail identity to restore inbox checks",
                         agent.pane_id
                     );
                     state::SpawnEntry::legacy(agent.pane_id.clone(), name.clone())
@@ -4299,7 +4299,7 @@ pub(crate) fn cmd_spawn_rex(
                 ),
                 (Some(p), None) => {
                     eprintln!(
-                        "flywheel: warn: spawned {name} ({}) profile {p} with no mail identity (mail not configured); doorbell sweep skips unpinned panes",
+                        "flywheel: warn: spawned {name} ({}) profile {p} with no mail identity (mail not configured); toron serve cannot wake an unpinned pane",
                         pane_id
                     );
                     state::SpawnEntry::profiled(
@@ -4317,7 +4317,7 @@ pub(crate) fn cmd_spawn_rex(
                 ),
                 (None, None) => {
                     eprintln!(
-                        "flywheel: warn: spawned {name} ({}) with no mail identity (unpinned legacy entry); doorbell sweep skips unpinned panes — re-register with a mail identity to restore inbox checks",
+                        "flywheel: warn: spawned {name} ({}) with no mail identity (unpinned legacy entry); toron serve cannot wake an unpinned pane — re-register with a mail identity to restore inbox checks",
                         pane_id
                     );
                     state::SpawnEntry::legacy(pane_id.clone(), name.clone())
@@ -4757,7 +4757,7 @@ mod spawn_profile_plan_tests {
         for kind in ["codex", "grok", "fx", "codex-unknown", "", "Muse"] {
             assert!(
                 !crate::harness_registry::has_events_door(kind),
-                "{kind} keeps the doorbell fallback"
+                "{kind} keeps typed wake notes"
             );
         }
     }
@@ -4774,7 +4774,7 @@ mod spawn_profile_plan_tests {
         };
         let now_us = 5_000_000i64;
         // Through the same gate the spawn loop uses: doors get tokens,
-        // other harnesses keep the doorbell fallback and no file.
+        // other harnesses keep typed wake notes and no file.
         for (kind, pin) in [
             ("pi", "PiSeat"),
             ("opencode", "OpencodeSeat"),
@@ -6968,11 +6968,7 @@ mod adr0013_spawn_effect_tests {
     #[test]
     fn rex_repair_pass_binds_the_mail_pin_not_the_lane_name() {
         let src = include_str!("spawn.rs");
-        let spawn = body_of(
-            src,
-            "pub(crate) fn cmd_spawn_rex(",
-            "\nfn doorbell_project_workspaces(",
-        );
+        let spawn = body_of(src, "pub(crate) fn cmd_spawn_rex(", "\n#[cfg(test)]");
         let repair = spawn
             .find("let routable_label = |e: &state::SpawnEntry|")
             .expect("cmd_spawn_rex must carry the A+B repair pass");
@@ -10767,11 +10763,11 @@ mod prepare_seat_events_tests {
 
     /// bd-0jaqn addendum (RED without the HOME guard): with HOME unset,
     /// events preparation refuses to build seat paths and leaves the pane on
-    /// the doorbell fallback — the pre-747e91ff fail-closed edge. No token
+    /// typed wake notes — the pre-747e91ff fail-closed edge. No token
     /// is minted, no events env lands, and the seat still spawns (callers
     /// proceed after prepare either way).
     #[test]
-    fn home_unset_skips_events_with_doorbell_fallback() {
+    fn home_unset_skips_events_with_typed_wake_notes() {
         let _g = crate::config::lock_env();
         let state = crate::config::state_dir();
         let prev_home = std::env::var_os("HOME");
@@ -11384,7 +11380,7 @@ mod prepare_seat_events_tests {
         assert_eq!(
             agy_env,
             BTreeMap::from([("KEEP".to_string(), "1".to_string())]),
-            "dir failure must leave pane_env clean for doorbell fallback"
+            "dir failure must leave pane_env clean for typed wake notes"
         );
     }
 

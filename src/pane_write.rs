@@ -408,7 +408,7 @@ mod tests {
     }
 
     /// Phase 3 extension negative control: the lower primitives (Enter /
-    /// raw wire names) are fenced too, in the doorbell host and anywhere new.
+    /// raw wire names) are fenced too, anywhere new.
     #[test]
     fn the_extended_fence_catches_the_lower_primitives() {
         for bad in [

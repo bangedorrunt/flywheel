@@ -4,11 +4,11 @@
 //! [`crate::state_log`] is the pure codec. This module is the effect: it owns
 //! the store handle, the monotonic boundary counter, and the two bounds that
 //! keep a long-lived dispatcher's log from growing without limit. It is called
-//! from the INTERPRETER (`doorbell_host::RtHost`) and never from a reducer.
+//! from the INTERPRETER and never from a reducer.
 //!
 //! ## Why the snapshot point is NOT the tick boundary
 //!
-//! `doorbell_host` runs:
+//! The interpreter runs:
 //!
 //! ```text
 //! workspace::tick(&model, &msg) -> (next, cmds)   // the fold, pure
@@ -27,7 +27,7 @@
 //! * [`RunStateRecorder::MAX_PAYLOAD_BYTES`] — a model that serializes larger
 //!   than this is REFUSED loudly, not truncated. A truncated snapshot is a lie
 //!   that would replay into a state the fold never held. The dispatcher's
-//!   `doorbell.queues` can grow with every unanswered pin, so this is a real
+//!   wake queues can grow with every unanswered pin, so this is a real
 //!   ceiling, not a formality.
 //! * [`RunStateRecorder::retain`] — rows are pruned strictly below a stated
 //!   floor, so a long-lived thread cannot grow without bound. The floor is an

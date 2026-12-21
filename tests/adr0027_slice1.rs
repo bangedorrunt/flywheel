@@ -19,8 +19,6 @@
 //! - mail send flags --corr --wake --priority --audience --result-path
 //!   ride SendMessage.extra_tags (never 1059 envelope)
 //! - toron receipt get/list reads the receipts store
-//! - why --corr / --seq replay folds tick from Default over
-//!   state_dir/journals/doorbell-journal-{workspace}.jsonl
 //!
 //! Test names: adr0027_s1_* — filtered by `cargo test adr0027_s1`
 //! Verify: `cargo test --manifest-path flywheel/Cargo.toml adr0027_s1`
@@ -469,41 +467,6 @@ fn adr0027_s1_guard_no_diagnose_pane_exited_filter() {
             .count()
             >= 1,
         "RED (bd-gs8b #4): the heal step must emit Diagnose actions unconditionally; tick output is the plan"
-    );
-}
-
-#[test]
-fn adr0027_s1_guard_no_double_bell_model_and_no_status_preinsert_and_watchdied_keeps_model() {
-    let main_rs = flywheel_manifest_dir().join("src/main.rs");
-    let content = read_file(&main_rs);
-    let count = content
-        .matches("let mut bell_model = doorbell_tick::DoorbellModel::default()")
-        .count();
-    assert!(
-        count <= 1,
-        "RED (bd-6b1y #6): main.rs has {count} bell_model = Default (7747/7819) — must be ONE model for dispatcher lifetime"
-    );
-    assert!(
-        !content.contains("let mut status_by_pin"),
-        "RED: live dispatcher still owns status_by_pin; Model.doorbell.statuses is the only hc-status map"
-    );
-    let preinsert_occurrences = content.matches("bell_model.statuses.insert").count();
-    if preinsert_occurrences > 2 {
-        let has_live_insert = content.contains("// apply_status_change. `from` is kept")
-            || content.contains("bell_model.statuses.insert(pin.clone(), to.clone())");
-        if has_live_insert {
-            let specific = content
-                .matches("bell_model.statuses.insert(pin.clone(), to.clone())")
-                .count();
-            assert!(
-                specific <= 1,
-                "RED (bd-6b1y #7): main.rs still pre-inserts statuses before PlaneStatus tick (live 8006, refresh 8444) — stop; let tick see `from` (drain fires on working->idle/done/blocked)"
-            );
-        }
-    }
-    assert!(
-        !content.contains("let (_, tick_actions) = doorbell_tick::tick(&bell_model, &msg)"),
-        "RED (bd-6b1y #8): main.rs WatchDied still discards model' (`let (_, tick_actions) = tick(...)` at 8055) — keep the returned model"
     );
 }
 

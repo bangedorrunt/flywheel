@@ -77,7 +77,7 @@ pub enum EventsPlugin {
 /// note is the only wake (ADR-0049).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EventsClient {
-    /// No MCP Events door; doorbell only.
+    /// No MCP Events door; typed wake notes only.
     None,
     /// Pinned MCP Events plugin installed into the seat.
     Plugin(EventsPlugin),
@@ -90,7 +90,7 @@ impl EventsClient {
         matches!(self, Self::Plugin(_))
     }
 
-    /// True when the harness runs an in-seat events client (so doorbell defers/tracks it in `events_door_pins`).
+    /// True when the harness runs an in-seat events client (tracked in `events_door_pins`).
     #[must_use]
     pub const fn is_events_door_pin(self) -> bool {
         matches!(self, Self::Plugin(_))

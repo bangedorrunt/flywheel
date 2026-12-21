@@ -11,7 +11,7 @@
 //!
 //! Everything here is PURE. There is no store handle, no clock read, no
 //! environment access, and no `RunStateStore` field — writing a checkpoint is
-//! an EFFECT and belongs to the interpreter (`doorbell_host::RtHost`), not
+//! an EFFECT and belongs to the interpreter, not
 //! here. Keeping the codec pure is what makes the round-trip property
 //! testable without a database and keeps `tick` untouched.
 //!

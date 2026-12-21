@@ -42,7 +42,7 @@ expect = "operator-text"
 # An open command palette owns keystrokes, even when the input box is empty.
 
 # SYNTHETIC (bd-8wdgn), not a rex capture: the box reproduced from the live
-# failure holds the doorbell's own queued line. It is NOT operator typing and
+# failure holds our own queued wake note. It is NOT operator typing and
 # must not be treated as such.
 [[screen]]
 file = "wake-line-queued.txt"
@@ -51,7 +51,7 @@ expect = "wake-queued"
 # bd-g4xlr: the current opencode footer ("auto <model> · <effort>") is a status
 # row, not typed text. new-empty-footer is a REAL capture; new-typed-footer is
 # SYNTHETIC - the same frame with one typed line inserted above the footer.
-# A doorbell bubble above the box is history, not a queued wake.
+# A wake-note bubble above the box is history, not a queued wake.
 [[screen]]
 file = "new-empty-footer.txt"
 expect = "empty"
@@ -72,12 +72,12 @@ expect = "operator-text"
 file = "false-typing-footer.txt"
 expect = "empty"
 
-# An empty box above a doorbell bubble in history classifies empty.
+# An empty box above a wake-note bubble in history classifies empty.
 [[screen]]
 file = "boldcliff-deaf-empty-box.txt"
 expect = "empty"
 
-# SYNTHETIC: keybinds in a doorbell HISTORY bubble must not open the palette.
+# SYNTHETIC: keybinds in a wake-note HISTORY bubble must not open the palette.
 [[screen]]
 file = "history-keybind-mentions.txt"
 expect = "empty"

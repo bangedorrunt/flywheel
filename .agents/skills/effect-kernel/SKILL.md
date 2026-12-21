@@ -1,11 +1,11 @@
 ---
 name: effect-kernel
-description: Enforce the flywheel effect-kernel laws while changing reducers, runtime effects, journaling, doorbell, durable loops, or Jev integration. Pure tick, journal before the provider, remote-command stack.
+description: Enforce the flywheel effect-kernel laws while changing reducers, runtime effects, journaling, durable loops, or Jev integration. Pure tick, journal before the provider, remote-command stack.
 ---
 
 # Effect kernel
 
-Use this skill for any change that crosses `workspace`, `durable`, `doorbell-core`, `doorbell-rt`, `effect_journal`, `authority`, `breaker`, or `judgment`.
+Use this skill for any change that crosses `workspace`, `durable`, `effect_journal`, `authority`, `breaker`, or `judgment`.
 
 ## Required shape
 

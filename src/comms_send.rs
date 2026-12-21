@@ -304,7 +304,7 @@ mod tests {
     const B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 
     fn task() -> TaskV1 {
-        task_from_text("Fix the doorbell\nsecret brief body", Some("bd-x"), vec![])
+        task_from_text("Fix the wake\nsecret brief body", Some("bd-x"), vec![])
     }
 
     use toron_core::comms_task::append_task;

@@ -1,5 +1,5 @@
 // governed-by: ADR-0027
-//! One Workspace Tick — Control Plane as Elm/Redux on Doorbell + 30013
+//! One Workspace Tick — Control Plane as Elm/Redux
 //! Single owner of control-plane types: WorkspaceModel, Msg, Cmd, tick.
 //! The loop slice (durable::tick) is a private reducer called ONLY from
 //! WorkspaceModel::tick. Mail rings are toron serve's (ADR-0049).
@@ -332,7 +332,7 @@ pub use crate::crew_core::wake_core::{DigestEntry, digest_detail_truncate};
 /// One workspace model — honest composition, not a god object.
 ///
 /// OWNERSHIP (GS-033 / ADR-0027 Option A): one live RAM owner.
-/// `cmd_internal_doorbell` constructs the single `WorkspaceModel` for the
+/// The owner constructs the single `WorkspaceModel` for the
 /// workspace lifetime and seeds `swarm` from ActiveLoop (same
 /// `seed_swarm_resume` the loop uses) plus assignment from receipts.
 /// `swarm_loop` must not construct a second `WorkspaceModel::default()` —
@@ -456,12 +456,12 @@ impl WakeClass {
     }
 }
 
-/// Single definition lives in `doorbell-core` (bd-ene2) — the daemon
-/// FileHost presence filter shares it; this re-export keeps call sites.
+/// Single definition lives in `crew_core` (bd-ene2); this re-export keeps
+/// call sites.
 pub use crate::crew_core::is_urgent_line;
 
 /// Edge-triage predicate (bd-l72k): a machine-rendered addressed kind-9
-/// wake (`doorbell::doorbell_line(Channel, _)` head). Routine chatter:
+/// wake (channel line head). Routine chatter:
 /// advances markers with zero prompts, never enters the digest. Urgent
 /// lines never carry this head, but callers must test urgency first.
 /// Unknown/unmarked prompts default CaptainRelevant (digest-visible),
@@ -509,7 +509,7 @@ pub enum Msg {
     WatchNdjson {
         line: String,
     },
-    /// Sole writer of doorbell.statuses. Working pins queue; the
+    /// Sole writer of the pane statuses. Working pins queue; the
     /// working→idle transition drains the queue into Prompt.
     PlaneStatus {
         pin: String,
@@ -769,7 +769,7 @@ impl Cmd {
         }
     }
 
-    /// Swarm executor still drains LoopAction; doorbell cmds stay None.
+    /// Swarm executor still drains LoopAction; other cmds stay None.
     pub fn to_loop_action(&self) -> Option<crate::durable::LoopAction> {
         match self {
             Self::Send { name, text } => Some(crate::durable::LoopAction::Send {

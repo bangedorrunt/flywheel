@@ -367,7 +367,7 @@ pub fn parse_idle_retire_after(raw: &str) -> Result<std::time::Duration, String>
 /// Parent-death policy for the captain (ADR-0025 Spec 4, Wave 4a).
 ///
 /// `stop` (default) — killing the captain also kills its crews (implies
-/// `--force-working` for attributed pins). `continue` — crews+doorbell stay,
+/// `--force-working` for attributed pins). `continue` — crews stay,
 /// captain alias cleared until rebound. `adopt` — new pin takes captain alias
 /// (alias of `recover`; both spellings parse to Adopt).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -629,7 +629,6 @@ impl Config {
         })?;
         parse_flag("FLYWHEEL_TIMER")?;
         parse_flag("FLYWHEEL_ALLOW_EXEC")?;
-        parse_flag("FLYWHEEL_NO_DOORBELL_ENSURE")?;
         parse_enum("FLYWHEEL_SHIP_GATE_MODE", "block|warn", |v| {
             matches!(v, "block" | "warn").then(|| v.to_string())
         })?;
@@ -776,7 +775,7 @@ pub fn is_captain_child(
 /// - `Stop`  — captain + attributed children removed (implies --force-working
 ///   for those children; unrelated working pins unchanged — caller enforces
 ///   the gate, this helper only projects the registry).
-/// - `Continue` — captain removed, children + doorbell stay (alias cleared).
+/// - `Continue` — captain removed, children stay (alias cleared).
 /// - `Adopt` — registry unchanged; alias will be rebound to the recovering pin
 ///   (pure alias map change, not a registry mutation).
 pub fn registry_after_captain_death(
@@ -1748,7 +1747,7 @@ daily = [
     }
 
     #[test]
-    fn on_captain_death_kill_continue_keeps_doorbell_and_crews() {
+    fn on_captain_death_kill_continue_keeps_crews() {
         use crate::state::{self as st, SpawnEntry};
         let _home = test_state_home();
         let proj = format!("oncap-kill-{}", std::process::id());
