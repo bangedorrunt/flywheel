@@ -14,13 +14,13 @@
 #   modal             a dialog/palette (harness-dependent)
 #
 # Usage: scripts/capture-pane-corpus.sh [out-dir] [harness...]
-#   default harnesses: opencode claude pi grok
+#   default harnesses: opencode claude pi
 set -uo pipefail
 
 OUT="${1:-tests/fixtures/pane-screens}"
 shift || true
 HARNESSES=("$@")
-[ "${#HARNESSES[@]}" -gt 0 ] || HARNESSES=(opencode claude pi grok)
+[ "${#HARNESSES[@]}" -gt 0 ] || HARNESSES=(opencode claude pi)
 
 SESSION="bd0uzrq3-capture-$$"
 say() { printf '\n=== %s\n' "$*"; }
@@ -83,8 +83,8 @@ for h in "${HARNESSES[@]}"; do
   clear_line "$b"
   cap "$h" "$b" idle-after-turn
 
-  # A harness-specific dialog. opencode/claude/codex: the command palette;
-  # pi/agy/grok: the same key or a model picker, whichever opens a box.
+  # A harness-specific dialog. opencode/claude: the command palette;
+  # pi/agy: the same key or a model picker, whichever opens a box.
   rex send-key -s "$SESSION" --block "$b" ctrl+p >/dev/null 2>&1
   sleep 2
   cap "$h" "$b" modal

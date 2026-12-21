@@ -3,8 +3,7 @@
 //! and `[slots.<cheap|standard|premium>]` (harness + model + fallbacks).
 //! Profile.model strings resolve against the registry so the per-harness
 //! injection is REAL: the registry knows how each harness wants its model
-//! flag (`omp --model=ID`, `opencode -m provider/ID`, `pi --model pattern`,
-//! `grok -m ID`). Slot aliases (`@cheap`) inherit the slot's harness+model.
+//! flag (`omp --model=ID`, `opencode -m provider/ID`, `pi --model pattern`). Slot aliases (`@cheap`) inherit the slot's harness+model.
 //!
 //! Resolution is never a blocker: an unknown model id warns and passes
 //! through untouched. Profile-sourced ids use `resolve_strict`.
@@ -240,8 +239,7 @@ impl ModelEntry {
     /// The injection string for one harness given the entry's full registry
     /// KEY (`provider/model` for opencode+pi and omp — omp's provider
     /// catalog needs the prefix, verified 2026-08-10); the bare model id
-    /// for every harness today (grok, the one bare-id harness, is switched
-    /// off). Unknown harness: key passthrough (never block).
+    /// for every harness today. Unknown harness: key passthrough (never block).
     pub fn flag_for(&self, key: &str, _harness: &str) -> String {
         key.to_string()
     }
@@ -734,8 +732,8 @@ impl ModelRegistry {
             }
         }
         if !h.is_empty() {
-            // The coupled-default rung belongs to closed harnesses (grok,
-            // claude, codex), which `may_be_asked_for_a_model` excludes. It
+            // The coupled-default rung belongs to closed harnesses (claude),
+            // which `may_be_asked_for_a_model` excludes. It
             // must run BEFORE the open-harness gate or it is dead code.
             if let Some(m) = self.coupled_default_model(&h) {
                 return Ok((h, m, "coupled_default"));
@@ -821,8 +819,8 @@ impl ModelRegistry {
         self.save_to(&path)
     }
 
-    /// The model family of an id (ADR-0019 Spec 4: "worker grok -> reviewer
-    /// not grok"): the provider half of the resolved registry key. Unknown
+    /// The model family of an id (ADR-0019 Spec 4: "worker family X ->
+    /// reviewer not X"): the provider half of the resolved registry key. Unknown
     /// id -> the id itself (a one-model registry is one family; never guess
     /// a family).
     pub fn family_of(&self, id: &str) -> String {
@@ -836,7 +834,7 @@ impl ModelRegistry {
     /// `model_fallback` entry. Same resolution as the registry rung, minus
     /// the lookup, and infallible: a config-authored hop and a
     /// registry-authored one cannot end up routed differently. The hop keeps
-    /// the caller's harness (the grok flip went with grok, 2026-12-15).
+    /// the caller's harness.
     pub fn route_for(&self, model_id: &str, harness: &str) -> FallbackRoute {
         let harness = harness.to_string();
         let model = self.resolve(model_id, harness.as_str());
@@ -856,14 +854,15 @@ impl ModelRegistry {
         Some(self.route_for(&rung, harness))
     }
 
-    /// bd-88m4: coupled-harness default, the grok pattern generalized —
-    /// grok, claude and codex harnesses run only their own models
+    /// bd-88m4: coupled-harness default — coupled harnesses (claude)
+    /// run only their own models
     /// (model-opaque, no key needed): a registered `<harness>/...` family
     /// id (user entries first, then any compiled-in one), else `None` so
     /// the caller keeps current behavior (implied slot or harness
     /// default). Non-coupled harnesses always return `None`. Never a
     /// foreign-provider id (operator note, `resolve_profile_route_full`
-    /// step 4: grok with no family id fails loud, never the premium zai id).
+    /// step 4: a coupled harness with no family id fails loud, never the
+    /// premium zai id).
     pub fn coupled_default_model(&self, harness: &str) -> Option<String> {
         // The coupled SET is a harness fact and lives on the registry row
         // (bd-6setu.1, ADR-0022 D3): one table, not a second `matches!` here.
@@ -964,8 +963,8 @@ impl ModelRegistry {
     /// slot's model (ADR-0007 D1). Unknown kind → None.
     ///
     /// NOTE (bd-ovew): the returned model's provider is NOT harness-checked
-    /// — notably `grok` maps here for its budget band while its model is a
-    /// zai id the grok harness cannot run. Consumers launching on grok must
+    /// — a coupled harness may map here for its budget band while its model
+    /// is an id that harness cannot run. Consumers launching on one must
     /// go through [`Self::coupled_default_model`] (route) or fail loud, never
     /// imply this slot's model onto that harness.
     #[cfg(test)]
@@ -1094,7 +1093,6 @@ pub fn compiled_in_slots() -> BTreeMap<String, SlotSpec> {
             harness: "pi".into(),
             model: "zai/glm-5.3".into(),
             model_fallback: vec!["opencode-go/gpt-6-luna".into()],
-            // Was grok; grok is switched off until further notice (2026-12-15).
             fallback_harness: None,
         },
     );
@@ -1158,14 +1156,14 @@ mod tests {
     }
 
     /// Per-harness injection forms (bd-42fs): every harness gets the full
-    /// `provider/model` key (grok, the bare-id harness, is switched off).
+    /// `provider/model` key.
     #[test]
     fn flag_for_injects_per_harness() {
         let e = sample_entry();
         let key = "anthropic/claude-sonnet-4";
         assert_eq!(e.flag_for(key, "opencode"), key);
         assert_eq!(e.flag_for(key, "pi"), key);
-        assert_eq!(e.flag_for(key, "grok"), key);
+        assert_eq!(e.flag_for(key, "agy"), key);
     }
 
     /// bd-42fs: an unknown model passes through for pi (no provider entry)
@@ -1179,14 +1177,14 @@ mod tests {
             cost_in_per_mtok: 0.0,
             cost_out_per_mtok: 0.0,
             caps: vec![],
-            fallback: Some("grok/grok-4.5".into()),
+            fallback: Some("kimi/kimi-k3".into()),
             effort: Some("high".into()),
             tier: None,
             replaced_by: None,
             retired: false,
         };
         assert_eq!(e.effort.as_deref(), Some("high"));
-        assert_eq!(e.fallback.as_deref(), Some("grok/grok-4.5"));
+        assert_eq!(e.fallback.as_deref(), Some("kimi/kimi-k3"));
         assert_eq!(e.flag_for("zai/glm-5.2", "pi"), "zai/glm-5.2");
     }
 
@@ -1255,7 +1253,7 @@ mod tests {
             "harness inside caps uses the id"
         );
         assert_eq!(
-            reg.resolve("claude-sonnet-4", "grok"),
+            reg.resolve("claude-sonnet-4", "agy"),
             "anthropic/claude-opus-4",
             "harness outside caps falls back"
         );
@@ -1280,7 +1278,7 @@ mod tests {
             },
         );
         assert_eq!(
-            reg.resolve("openai/gpt-5.2", "grok"),
+            reg.resolve("openai/gpt-5.2", "agy"),
             "openai/gpt-5.2",
             "caps-excluded without fallback passes the id through untouched"
         );
@@ -1291,11 +1289,12 @@ mod tests {
     fn added_entry_survives_reload() {
         let _g = with_config_dir();
         let mut reg = ModelRegistry::default();
-        reg.models.insert("anthropic/grok-4".into(), sample_entry());
+        reg.models
+            .insert("anthropic/claude-x".into(), sample_entry());
         reg.save().expect("save");
         let reloaded = ModelRegistry::load().expect("load");
         let ids: Vec<&String> = reloaded.models.keys().collect();
-        assert_eq!(ids, vec!["anthropic/grok-4"]);
+        assert_eq!(ids, vec!["anthropic/claude-x"]);
     }
 
     /// Build a registry from full composite keys (provider = key prefix).
@@ -1830,12 +1829,12 @@ mod tests {
             },
         );
         assert_eq!(
-            reg.resolve("a/one", "grok"),
+            reg.resolve("a/one", "agy"),
             "a/one",
             "lenient resolution terminates at the repeated hop"
         );
         let err = reg
-            .resolve_strict("a/one", "grok")
+            .resolve_strict("a/one", "agy")
             .expect_err("strict resolution must reject a fallback cycle");
         let chain = format!("{err:#}");
         assert!(chain.contains("cycle"), "{chain}");
@@ -1919,7 +1918,7 @@ mod tests {
         );
         assert_eq!(
             premium.fallback_harness, None,
-            "premium fell back to grok, which is switched off until further notice"
+            "the compiled premium slot has no harness swap"
         );
         assert_eq!(
             reg.get("opencode/big-pickle").and_then(|e| e.tier),
@@ -2027,7 +2026,7 @@ mod tests {
     /// fallback mechanisms and they are easy to confuse: `model_fallback` is tried on
     /// the current harness, `fallback_harness` swaps the harness. A premium profile
     /// whose primary is caps-blocked must reach `gpt-6-luna` on the SAME harness —
-    /// swapping to grok first would be a different, more expensive decision than the
+    /// swapping the harness first would be a different, more expensive decision than the
     /// operator asked for.
     #[test]
     fn the_premium_model_fallback_fires_on_the_same_harness_before_any_harness_swap() {
@@ -2054,9 +2053,8 @@ mod tests {
         if let Some(e) = reg.models.get_mut("opencode-go/gpt-6-luna") {
             e.caps = vec!["some-other-harness".into()];
         }
-        // Premium has no harness swap since grok was switched off
-        // (2026-12-15): with the model fallback blocked, the next rung is the
-        // harness's own implied slot.
+        // Premium has no harness swap: with the model fallback blocked, the
+        // next rung is the harness's own implied slot.
         let (h2, _m2, step2) = reg
             .resolve_profile_route_full("pi", "@premium", &[])
             .expect("a later rung must still be reachable");
@@ -2131,8 +2129,8 @@ mod tests {
             "names the failure: {err}"
         );
 
-        // The compiled premium slot has no harness swap since grok was
-        // switched off (2026-12-15); an operator-set one still fires.
+        // The compiled premium slot has no harness swap; an operator-set
+        // one still fires.
         reg.slots
             .get_mut(SLOT_PREMIUM)
             .expect("premium slot")
@@ -2162,7 +2160,7 @@ mod tests {
             .resolve_profile_route_full("", "@cheap", &[])
             .expect("registry_fallback rung");
         assert_eq!(route, "registry_fallback");
-        assert_eq!(h, "opencode", "non-grok fallback keeps the harness");
+        assert_eq!(h, "opencode", "an uncoupled fallback keeps the harness");
         assert_eq!(m, "opencode-go/deepseek-v4.1-flash");
     }
 
@@ -2298,16 +2296,11 @@ model = "opencode/big-pickle"
             "a closed harness must not be handed a model"
         );
         assert_eq!(
-            reg.implied_slot_for_harness("grok"),
-            None,
-            "grok is switched off, so it implies nothing"
-        );
-        assert_eq!(
             reg.slots
                 .get("premium")
                 .and_then(|s| s.fallback_harness.as_deref()),
             None,
-            "premium's fallback_harness named grok, which is switched off"
+            "the compiled premium slot has no fallback_harness"
         );
         assert_eq!(
             reg.slots.get("premium").map(|s| s.harness.as_str()),
@@ -2351,13 +2344,7 @@ model = "opencode/big-pickle"
     /// for the wrong reason.
     #[test]
     fn the_coupled_resolver_follows_the_registry_rows() {
-        let reg = reg_with_keys(&[
-            "grok/grok-4.5",
-            "codex/gpt-5",
-            "claude/sonnet-x",
-            "pi/pi-3",
-            "opencode/big",
-        ]);
+        let reg = reg_with_keys(&["claude/sonnet-x", "pi/pi-3", "opencode/big"]);
         for spec in crate::harness_registry::REGISTRY {
             let got = reg.coupled_default_model(spec.canonical);
             assert_eq!(
@@ -2374,39 +2361,27 @@ model = "opencode/big-pickle"
         );
     }
 
-    /// bd-88m4: coupled no-model defaults follow the grok pattern — a
+    /// bd-88m4: coupled no-model defaults — a
     /// registered `<harness>/...` family id wins (user entries first),
     /// absent entries and non-coupled harnesses stay `None` (current
     /// behavior: implied slot or harness default).
     #[test]
-    fn tier_pick_coupled_defaults_follow_grok_pattern() {
+    fn tier_pick_coupled_defaults_prefer_the_family_id() {
         let mut reg = ModelRegistry::default();
         assert_eq!(reg.coupled_default_model("claude"), None);
-        assert_eq!(reg.coupled_default_model("codex"), None);
         assert_eq!(
             reg.coupled_default_model("pi"),
             None,
             "open harness: never coupled"
         );
         reg.models.insert("claude/sonnet-x".into(), sample_entry());
-        reg.models.insert("codex/gpt-x".into(), sample_entry());
         assert_eq!(
             reg.coupled_default_model("claude").as_deref(),
             Some("claude/sonnet-x")
         );
-        assert_eq!(
-            reg.coupled_default_model("codex").as_deref(),
-            Some("codex/gpt-x")
-        );
-        reg.models.insert("grok/grok-4.5".into(), sample_entry());
-        assert_eq!(
-            reg.coupled_default_model("grok"),
-            None,
-            "grok is switched off, so it is not coupled"
-        );
     }
 
-    /// bd-ovew: the routed coupled default (claude; grok was the first) prefers user entries, then any
+    /// bd-ovew: the routed coupled default (claude) prefers user entries, then any
     /// compiled family id, else None (caller fails loud — never a
     /// foreign id).
     #[test]
@@ -2486,15 +2461,15 @@ model = "opencode/big-pickle"
             },
         );
         reg.models.insert(
-            "a/grok-hopper".into(),
+            "a/hopper".into(),
             ModelEntry {
-                fallback: Some("grok/grok-4".into()),
+                fallback: Some("kimi/kimi-k2".into()),
                 ..sample_entry()
             },
         );
         reg.models.insert("a/no-rung".into(), sample_entry());
         reg.models.insert("b/next".into(), sample_entry());
-        reg.models.insert("grok/grok-4".into(), sample_entry());
+        reg.models.insert("kimi/kimi-k2".into(), sample_entry());
 
         assert_eq!(
             reg.fallback_route("a/current", "claude"),
@@ -2503,16 +2478,16 @@ model = "opencode/big-pickle"
                 harness: "claude".into(),
                 model: "b/next".into(),
             }),
-            "a non-grok rung keeps the caller's harness"
+            "an uncoupled rung keeps the caller's harness"
         );
         assert_eq!(
-            reg.fallback_route("a/grok-hopper", "claude"),
+            reg.fallback_route("a/hopper", "claude"),
             Some(FallbackRoute {
-                model_id: "grok/grok-4".into(),
+                model_id: "kimi/kimi-k2".into(),
                 harness: "claude".into(),
-                model: "grok/grok-4".into(),
+                model: "kimi/kimi-k2".into(),
             }),
-            "no flip: grok, the coupled bare-id harness, is switched off (2026-12-15)"
+            "no flip: the hop keeps the caller's harness"
         );
         assert_eq!(
             reg.fallback_route("a/no-rung", "claude"),
@@ -2528,11 +2503,11 @@ model = "opencode/big-pickle"
 
     /// The routing when the fallback id comes from a profile's
     /// `model_fallback` list rather than a registry entry: the hop keeps the
-    /// caller's harness whoever named the id (the grok flip went with grok).
+    /// caller's harness whoever named the id.
     #[test]
     fn route_for_keeps_the_callers_harness_whoever_named_the_id() {
-        let reg = reg_with_keys(&["a/next", "grok/grok-4"]);
-        for id in ["a/next", "grok/grok-4"] {
+        let reg = reg_with_keys(&["a/next", "kimi/kimi-k2"]);
+        for id in ["a/next", "kimi/kimi-k2"] {
             assert_eq!(
                 reg.route_for(id, "pi"),
                 FallbackRoute {

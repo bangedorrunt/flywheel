@@ -14,7 +14,7 @@ questions:
       - "frontier: architecture, novel design, security-critical, perf budget — needs the premium band."
   - id: harness_coupling
     kind: choice
-    instructions: "Does `goal.text` couple to a proprietary harness (claude/codex run only their own models) or run on any harness?"
+    instructions: "Does `goal.text` couple to a proprietary harness (claude runs only its own models) or run on any harness?"
     options: [open, coupled]
     criteria:
       - "open: harness-agnostic work — any crew harness can run it."

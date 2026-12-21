@@ -76,19 +76,6 @@ pub fn build_burst_argv(profile: &BurstProfile, prompt: &str) -> Result<Vec<Stri
             argv.push(full_prompt);
             Ok(argv)
         }
-        "codex" => {
-            let mut argv = vec![
-                "codex".to_string(),
-                "exec".to_string(),
-                "--json".to_string(),
-            ];
-            if let Some(resume) = &profile.resume_id {
-                argv.push("resume".to_string());
-                argv.push(resume.clone());
-            }
-            argv.push(full_prompt);
-            Ok(argv)
-        }
         "opencode" => {
             let mut argv = vec![
                 "opencode".to_string(),
@@ -523,8 +510,8 @@ mod tests {
 
     #[test]
     fn build_rex_burst_shell_cmd_tees_output_and_stays_single_line() {
-        let profile = BurstProfile::stripped("codex", "ce-review", None, None);
-        let env = burst_env(&profile, "burst-codex", "flywheel");
+        let profile = BurstProfile::stripped("claude", "ce-review", None, None);
+        let env = burst_env(&profile, "burst-claude", "flywheel");
         let argv = build_burst_argv(&profile, "line1\nline2").unwrap();
         let cmd = build_rex_burst_shell_cmd(&env, &argv, Path::new("/tmp/burst.log"));
         assert!(!cmd.contains('\n'));

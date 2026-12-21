@@ -2859,7 +2859,6 @@ pub(crate) fn cmd_internal_xproj_spawn(
                 counts: AgentCounts {
                     oc: Some(workers.max(1)),
                     pi: None,
-                    gk: None,
                 },
                 recipe: Some(recipe.to_string()),
                 no_focus: true,
@@ -5026,7 +5025,7 @@ mod respawn_binding_launch_tests {
     /// default: no model argv at all.
     #[test]
     fn a_binding_without_a_model_emits_no_model_flag() {
-        for harness in ["pi", "opencode", "grok", "claude"] {
+        for harness in ["pi", "opencode", "agy", "claude"] {
             let (args, pin) = super::binding_args(&seat(harness, None));
             assert!(
                 !args.iter().any(|a| a == "--model" || a.is_empty()),

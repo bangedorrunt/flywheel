@@ -124,14 +124,6 @@ pub const CLAUDE_EVENTS: &[&str] = &[
     "SubagentStart",
     "SubagentStop",
 ];
-/// Codex hook events (same names in ~/.codex/hooks.json).
-pub const CODEX_EVENTS: &[&str] = &[
-    "PreToolUse",
-    "SessionStart",
-    "UserPromptSubmit",
-    "Stop",
-    "PostToolUse",
-];
 
 #[cfg(test)]
 mod tests {
@@ -139,24 +131,24 @@ mod tests {
 
     #[test]
     fn trampoline_is_a_noop_outside_a_seat() {
-        assert!(!hook_allowed(false, "BlackRidge", "codex", Some("codex")));
-        assert!(!hook_allowed(true, "", "codex", Some("codex")));
-        assert!(!hook_allowed(true, "BlackRidge", "codex", Some("grok")));
-        assert!(!hook_allowed(true, "BlackRidge", "codex", None));
-        assert!(hook_allowed(true, "BlackRidge", "codex", Some("codex")));
+        assert!(!hook_allowed(false, "BlackRidge", "claude", Some("claude")));
+        assert!(!hook_allowed(true, "", "claude", Some("claude")));
+        assert!(!hook_allowed(true, "BlackRidge", "claude", Some("pi")));
+        assert!(!hook_allowed(true, "BlackRidge", "claude", None));
+        assert!(hook_allowed(true, "BlackRidge", "claude", Some("claude")));
     }
 
     #[test]
     fn one_harness_entry_serves_two_seat_pins() {
         let mut cfg = serde_json::json!({});
-        install_entries(&mut cfg, "codex", CODEX_EVENTS);
-        let a = status_of(&cfg, "codex", CODEX_EVENTS);
-        let b = status_of(&cfg, "codex", CODEX_EVENTS);
+        install_entries(&mut cfg, "claude", CLAUDE_EVENTS);
+        let a = status_of(&cfg, "claude", CLAUDE_EVENTS);
+        let b = status_of(&cfg, "claude", CLAUDE_EVENTS);
         assert_eq!(a, b);
         assert_eq!(a, InstallStatus::Current);
         // The runtime pin is not in the config; both seats match the harness.
-        assert!(hook_allowed(true, "PinA", "codex", Some("codex")));
-        assert!(hook_allowed(true, "PinB", "codex", Some("codex")));
+        assert!(hook_allowed(true, "PinA", "claude", Some("claude")));
+        assert!(hook_allowed(true, "PinB", "claude", Some("claude")));
     }
 
     #[test]
@@ -186,15 +178,15 @@ mod tests {
     #[test]
     fn status_detects_a_changed_trampoline() {
         let mut cfg = json!({});
-        install_entries(&mut cfg, "BlackRidge", CODEX_EVENTS);
+        install_entries(&mut cfg, "BlackRidge", CLAUDE_EVENTS);
         cfg["hooks"]["Stop"][0]["hooks"][0]["command"] =
             json!("flywheel __hook stop --agent BlackRidge");
         assert_eq!(
-            status_of(&cfg, "BlackRidge", CODEX_EVENTS),
+            status_of(&cfg, "BlackRidge", CLAUDE_EVENTS),
             InstallStatus::Stale
         );
         assert_eq!(
-            status_of(&cfg, "SomeoneElse", CODEX_EVENTS),
+            status_of(&cfg, "SomeoneElse", CLAUDE_EVENTS),
             InstallStatus::Missing
         );
     }

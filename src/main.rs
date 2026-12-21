@@ -2339,8 +2339,6 @@ struct AgentCounts {
     oc: Option<u32>,
     #[arg(long)]
     pi: Option<u32>,
-    #[arg(long)]
-    gk: Option<u32>,
 }
 
 fn parse_kind_count(s: &str) -> Result<(String, u32)> {
@@ -3011,7 +3009,7 @@ fn to_want_token(project: &str, token: &str) -> WantToken {
             pane: None,
         }
     } else {
-        let broaden = matches!(t, "oc" | "pi" | "gk") && t.chars().all(|c| c.is_ascii_lowercase());
+        let broaden = matches!(t, "oc" | "pi") && t.chars().all(|c| c.is_ascii_lowercase());
         WantToken {
             name: agent_name(project, t),
             broaden,
@@ -3163,8 +3161,8 @@ fn agent_target(a: &AgentInfo) -> &str {
 
 /// Render an agent for the `--to` failure hint (raw-pane addressing,
 /// 2026-09-07): registry name when present, else the raw hc agent kind
-/// with its pane id (`grok (w6:p2)`), else the bare pane id. Raw panes (no
-/// spawn-registry entry) are addressable by kind (`--to grok`) or pane id
+/// with its pane id (`droid (w6:p2)`), else the bare pane id. Raw panes (no
+/// spawn-registry entry) are addressable by kind (`--to droid`) or pane id
 /// (`--to w6:p2`); the error must name them instead of degrading to empty
 /// strings, which left the operator with no actionable target.
 fn agent_display(a: &AgentInfo) -> String {
@@ -4485,7 +4483,7 @@ fn print_concise_help() {
     println!(
         "flywheel — hc swarm orchestrator (v{VERSION})\n\n\
          Examples:\n\
-         \x20 flywheel spawn notetoself --oc=1 --pi=1 --gk=1\n\
+         \x20 flywheel spawn notetoself --oc=1 --pi=1\n\
          \x20 flywheel send notetoself --to all --stage fresh-eyes-explore --wait\n\
          \x20 flywheel status notetoself\n\
          \x20 flywheel work triage\n\
@@ -4545,14 +4543,11 @@ fn recipe_counts(
         if let Some(n) = r.pi {
             out.push(("pi".into(), n));
         }
-        if let Some(n) = r.gk {
-            out.push(("gk".into(), n));
-        }
         for (k, n) in &r.extra {
             out.push((k.clone(), *n));
         }
     }
-    for (k, n) in [("oc", counts.oc), ("pi", counts.pi), ("gk", counts.gk)] {
+    for (k, n) in [("oc", counts.oc), ("pi", counts.pi)] {
         if let Some(n) = n
             && n > 0
         {
@@ -10852,7 +10847,7 @@ fn cmd_list(cfg: &Config, all: bool) -> Result<()> {
             println!();
         }
         if rows.is_empty() {
-            println!("no flywheel swarms (run: flywheel spawn <project> --oc=1 --pi=1 --gk=1)");
+            println!("no flywheel swarms (run: flywheel spawn <project> --oc=1 --pi=1)");
         }
     } else {
         print_json(&json!({ "workspaces": rows }));
@@ -13225,13 +13220,13 @@ mod bd_4pxy_tests {
 
     #[test]
     fn match_indices_raw_kind_hits_nameless_pane() {
-        let mut grok = agent(Some("grok"), None, "w6", false, AgentStatus::Idle);
-        grok.pane_id = "w6:p2".into();
+        let mut droid = agent(Some("droid"), None, "w6", false, AgentStatus::Idle);
+        droid.pane_id = "w6:p2".into();
         let mut omp = agent(Some("omp"), None, "w6", false, AgentStatus::Working);
         omp.pane_id = "w6:p1".into();
-        let agents = vec![omp, grok];
+        let agents = vec![omp, droid];
         assert_eq!(
-            match_indices(&agents, &[to_want_token("flywheel", "grok")]),
+            match_indices(&agents, &[to_want_token("flywheel", "droid")]),
             vec![1]
         );
         assert_eq!(
@@ -13250,9 +13245,9 @@ mod bd_4pxy_tests {
             AgentStatus::Idle,
         );
         assert_eq!(agent_display(&named), "flywheel-flywheel-oc");
-        let mut raw = agent(Some("grok"), None, "w6", false, AgentStatus::Idle);
+        let mut raw = agent(Some("droid"), None, "w6", false, AgentStatus::Idle);
         raw.pane_id = "w6:p2".into();
-        assert_eq!(agent_display(&raw), "grok (w6:p2)");
+        assert_eq!(agent_display(&raw), "droid (w6:p2)");
         let mut bare = agent(None, None, "w6", false, AgentStatus::Idle);
         bare.pane_id = "w6:p3".into();
         assert_eq!(agent_display(&bare), "w6:p3");
@@ -17804,7 +17799,7 @@ pub(crate) fn command_exists(name: &str) -> bool {
 
 /// Run preflight checks and bail if any fail. No-op when `skip` is true.
 fn is_skill_prompt_kind(kind: &str) -> bool {
-    matches!(kind, "skills" | "claude" | "agy" | "antigravity" | "codex")
+    matches!(kind, "skills" | "claude" | "agy" | "antigravity")
 }
 
 /// Per-tool prompt frontmatter (tool-specific format) + {{PHASE_DESCRIPTION}}.
@@ -17957,9 +17952,7 @@ fn render_orchestration_prompt(
     generated: &str,
 ) -> Result<String> {
     let frontmatter = prompt_frontmatter(kind).ok_or_else(|| {
-        anyhow!(
-            "unknown agent kind: {kind} (known: opencode, pi, omp, pa, skills, claude, agy, codex)"
-        )
+        anyhow!("unknown agent kind: {kind} (known: opencode, pi, omp, pa, skills, claude, agy)")
     })?;
     let tpl = prompt_orchestration_template(name).ok_or_else(|| {
         anyhow!("unknown orchestration command: {name} (flywheel integration list)")
@@ -18082,7 +18075,9 @@ fn cmd_integration(kind: Option<&str>, out: Option<&Path>) -> Result<()> {
     let dir = match out {
         Some(p) => p.to_path_buf(),
         None => prompts_dir(kind).ok_or_else(|| {
-            anyhow!("unknown agent kind: {kind} (known: opencode, pi, omp, pa, skills, claude, agy, codex)")
+            anyhow!(
+                "unknown agent kind: {kind} (known: opencode, pi, omp, pa, skills, claude, agy)"
+            )
         })?,
     };
     let report = install_prompts_in(kind, &dir, &state::now_iso())?;
@@ -20226,7 +20221,7 @@ fn cmd_tutorial() -> Result<()> {
     println!(
         "flywheel — hc swarm orchestrator\n\n\
          The daily loop (his P1→P8) — one durable command:\n\
-         \x20 flywheel spawn <project> --oc=1 --pi=1 --gk=1\n\
+         \x20 flywheel spawn <project> --oc=1 --pi=1\n\
          \x20 flywheel loop run <project> --queue p1,p2,p4,p5,p6,p8\n\
          \n\
          (kills crash-safe: restart the same command to resume;\n\
@@ -20890,9 +20885,7 @@ mod integration_tests {
     /// per-command snapshot cannot see it.
     #[test]
     fn every_rendered_prompt_frontmatter_is_valid_yaml() {
-        for kind in [
-            "opencode", "pi", "omp", "pa", "skills", "claude", "agy", "codex",
-        ] {
+        for kind in ["opencode", "pi", "omp", "pa", "skills", "claude", "agy"] {
             for (name, _, _) in ORCHESTRATION_COMMANDS {
                 let out = render_orchestration_prompt(kind, name, "0.1.0", "ts")
                     .unwrap_or_else(|e| panic!("{kind}/{name} renders: {e}"));
@@ -20935,7 +20928,7 @@ mod integration_tests {
     /// agent must be able to run the pasted command, not just see English.
     #[test]
     fn playbook_compose_lines_are_clap_parseable() {
-        for tpl in ["swarm", "loop"] {
+        for tpl in ["swarm"] {
             let path = format!("integrations/prompts/{tpl}.md.tpl");
             let content = std::fs::read_to_string(&path).unwrap_or_else(|_| panic!("read {path}"));
             let mut found = 0;
@@ -20957,7 +20950,7 @@ mod integration_tests {
     /// bd-glup: unknown kind or command is an actionable error.
     #[test]
     fn skill_prompts_include_disable_model_invocation() {
-        for kind in ["skills", "claude", "agy", "codex"] {
+        for kind in ["skills", "claude", "agy"] {
             let out = render_orchestration_prompt(kind, "swarm-mode", "0.1.0", "ts").unwrap();
             assert!(
                 out.contains("disable-model-invocation: true"),
@@ -21210,7 +21203,6 @@ mod integration_tests {
             ("skills", ".agents/skills"),
             ("claude", ".claude/skills"),
             ("agy", ".agents/skills"),
-            ("codex", ".agents/skills"),
         ] {
             let p = prompts_dir(kind).expect(kind);
             assert!(

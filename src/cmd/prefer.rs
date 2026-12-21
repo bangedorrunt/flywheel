@@ -148,7 +148,7 @@ mod prefer_cli_tests {
         let recorded = cmd_prefer_at(
             &path,
             &|_| true,
-            Some("reviewer.harness=grok"),
+            Some("reviewer.harness=agy"),
             false,
             None,
             false,
@@ -159,7 +159,7 @@ mod prefer_cli_tests {
         let back = PreferenceSet::load(&path).expect("loads");
         assert_eq!(
             back.lookup("reviewer", crate::preferences::Field::Harness, None),
-            Some("grok")
+            Some("agy")
         );
     }
 

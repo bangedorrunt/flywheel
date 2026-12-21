@@ -117,7 +117,7 @@ fn every_captured_screen_classifies() {
 #[test]
 fn an_uncaptured_harness_is_unknown_and_does_not_block() {
     assert_eq!(
-        crate::pane_screen::input_line_for_with("codex", "anything at all", None, &[]),
+        crate::pane_screen::input_line_for_with("widget", "anything at all", None, &[]),
         InputLine::Unknown
     );
     assert!(may_inject(InputLine::Unknown));

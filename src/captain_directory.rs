@@ -441,8 +441,8 @@ mod tests {
     fn tier_turn_needs_hook_and_verified() {
         let s = snap_tier(false, false, true, true, true, false, true, true, false);
         assert_eq!(tier_of(&s), Tier::Turn);
-        let grok = snap_tier(false, false, false, false, true, false, true, true, false);
-        assert_ne!(tier_of(&grok), Tier::Turn);
+        let no_hook = snap_tier(false, false, false, false, true, false, true, true, false);
+        assert_ne!(tier_of(&no_hook), Tier::Turn);
         let half = snap_tier(false, false, true, false, true, false, true, true, false);
         assert_ne!(tier_of(&half), Tier::Turn);
     }
@@ -684,20 +684,20 @@ mod tests {
     #[test]
     fn session_keys_follow_table() {
         assert_eq!(
-            session_key(true, "Grok", None, None, Some("b1"), None, false),
-            "hosted:Grok"
+            session_key(true, "Hosted", None, None, Some("b1"), None, false),
+            "hosted:Hosted"
         );
         assert_eq!(
             session_key(
                 false,
                 "P",
-                Some("grok"),
+                Some("agy"),
                 Some("sess9"),
                 Some("b1"),
                 None,
                 false
             ),
-            "grok:sess9"
+            "agy:sess9"
         );
         assert_eq!(
             session_key(false, "P", None, None, Some("b1"), None, false),

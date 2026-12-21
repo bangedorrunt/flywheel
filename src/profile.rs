@@ -225,8 +225,8 @@ pub struct ResolvedProfile {
 /// generalization of the legacy `Recipe`). A squad spec maps profile name →
 /// how many of that profile to spawn (e.g. `{planner: 1, coder: 2}`).
 ///
-/// The legacy `Recipe{oc,pi,gk,extra}` maps onto a squad via
-/// [`Recipe::to_squad`] (the kind names `oc`/`pi`/`gk` become profile names);
+/// The legacy `Recipe{oc,pi,extra}` maps onto a squad via
+/// [`Recipe::to_squad`] (the kind names `oc`/`pi` become profile names);
 /// `Recipe` stays as a convenience alias with no forced migration.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Squad {
@@ -237,15 +237,11 @@ pub struct Squad {
 
 impl Squad {
     /// Build a squad from a legacy `Recipe` (P6.1). The recipe's named kinds
-    /// (`oc`/`pi`/`gk`) map 1:1 onto profile names; `extra` kinds map to their
+    /// (`oc`/`pi`) map 1:1 onto profile names; `extra` kinds map to their
     /// profile names directly. Zero counts are dropped.
     pub fn from_recipe(r: &crate::config::Recipe) -> Self {
         let mut counts = BTreeMap::new();
-        for (name, n) in [
-            ("oc", r.oc.unwrap_or(0)),
-            ("pi", r.pi.unwrap_or(0)),
-            ("gk", r.gk.unwrap_or(0)),
-        ] {
+        for (name, n) in [("oc", r.oc.unwrap_or(0)), ("pi", r.pi.unwrap_or(0))] {
             if n > 0 {
                 counts.insert(name.to_string(), n);
             }
@@ -371,7 +367,7 @@ impl ProfileCatalog {
         }
         let canonical = self.canonical_harness(kind).ok_or_else(|| {
             anyhow::anyhow!(
-                "--harness {kind:?} is not spawnable — known: {} (short aliases oc/gk are \
+                "--harness {kind:?} is not spawnable — known: {} (short aliases like oc are \
                  normalized); add `[harness.{kind}] spawn_cmd` for a custom harness",
                 self.known_harnesses().join(", ")
             )
@@ -413,7 +409,7 @@ impl ProfileCatalog {
                 .ok_or_else(|| anyhow::anyhow!("--role-harness needs ROLE=KIND, got {spec:?}"))?;
             let canonical = self.canonical_harness(kind).ok_or_else(|| {
                 anyhow::anyhow!(
-                    "--role-harness {kind:?} is not spawnable — known: {} (short aliases oc/gk are \
+                    "--role-harness {kind:?} is not spawnable — known: {} (short aliases like oc are \
                      normalized)",
                     self.known_harnesses().join(", ")
                 )
@@ -434,7 +430,7 @@ impl ProfileCatalog {
     /// bd-enov (F6): is `kind` a harness flywheel can actually spawn? True for
     /// an hc integration kind (`crate::hc::INTEGRATION_KINDS`) or a
     /// `[harness.<name>]` spawn recipe (compiled-in `pa`/`jcode` or a user
-    /// entry). Short aliases (`oc`, `gk`) are normalized FIRST so the caller
+    /// entry). Short aliases (`oc`) are normalized FIRST so the caller
     /// can persist the canonical kind. `None` = unknown (reject loudly at
     /// profile-create time instead of failing later at spawn).
     pub fn canonical_harness(&self, kind: &str) -> Option<String> {
@@ -1007,7 +1003,7 @@ fn every_harness_named_by_a_workflow_is_registered() {
 }
 
 /// The slot fallback chain is the other way a crew gets pinned to a harness:
-/// `[slots.premium] harness = "pi", fallback_harness = "grok"` routes a crew
+/// `[slots.premium] harness = "pi", fallback_harness = "opencode"` routes a crew
 /// through ONE of two harnesses. Both must be live registry entries, or a crew
 /// pinned to that slot spawns into a harness nobody has.
 #[test]
@@ -1306,12 +1302,11 @@ spawn_cmd = "hermes --project {project} --role {role}"
         );
     }
 
-    /// bd-enov (F6): `oc`/`gk` normalize to the hc kinds, and a written
+    /// bd-enov (F6): `oc` normalizes to the hc kind, and a written
     /// alias is repaired at load so an existing profile stops dying at spawn.
     #[test]
     fn harness_alias_normalizes_and_repairs_on_load() {
         assert_eq!(normalize_harness_alias("oc"), "opencode");
-        assert_eq!(normalize_harness_alias("cx"), "codex");
         assert_eq!(normalize_harness_alias("opencode"), "opencode");
         assert_eq!(
             normalize_harness_alias("pa"),
@@ -1621,7 +1616,6 @@ model = "deepseek-v4.1-flash"
         let r = Recipe {
             oc: Some(1),
             pi: Some(1),
-            gk: None,
             extra: {
                 let mut m = std::collections::BTreeMap::new();
                 m.insert("claude".into(), 2u32);
@@ -1644,7 +1638,6 @@ model = "deepseek-v4.1-flash"
             Some(&2),
             "extra kinds map to profile counts"
         );
-        assert_eq!(squad.counts.get("gk"), None, "zero gk dropped");
         let members: Vec<(&str, u32)> = squad.members();
         assert_eq!(
             members,

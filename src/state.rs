@@ -698,7 +698,7 @@ pub struct SpawnEntry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mail_identity: Option<String>,
     /// ADR-0019 D6: harness session id captured at register time (e.g.
-    /// `GROK_SESSION_ID` for the grok harness). `None` when the harness
+    /// a session env var). `None` when the harness
     /// exposed none — session_key then falls back to `block:<id>` / `pane:<id>`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub harness_session: Option<String>,

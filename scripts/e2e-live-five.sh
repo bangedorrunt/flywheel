@@ -422,7 +422,7 @@ CAPTAIN_PIN="${AGENT_NAME:-$PIN}"
 
 # bd-oo7zi: both live legs use a REAL opencode harness pane. The guard leg
 # clears its typed line on exit and the wake leg uses a short marker, so they
-# cannot contaminate each other. No pi, grok or antigravity seat is spawned.
+# cannot contaminate each other. No pi or antigravity seat is spawned.
 spawn_out="$("$FLYWHEEL_BIN" spawn "$PROJECT" --oc 1 --model "$FLYWHEEL_LIVE_MODEL" --escape --yes --retire-orphans 2>&1)" \
     || die "flywheel spawn failed: $spawn_out"
 # Read pins and panes from the spawn receipt, not swarm status: once kill

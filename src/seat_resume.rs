@@ -520,7 +520,6 @@ mod tests {
         assert!(resume_args("opencode", Some("  ")).is_err());
         assert!(resume_args("antigravity", None).is_err());
         assert!(resume_args("gemini", Some("x")).is_err());
-        assert!(resume_args("codex", Some("x")).is_err());
     }
 
     fn opencode_row(id: &str, title: &str, directory: &str) -> OpencodeSession {

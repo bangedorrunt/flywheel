@@ -420,7 +420,7 @@ mod preferences_tests {
         let path = dir.join("preferences.toml");
         let mut set = PreferenceSet::new();
         set.set(key("*.effort"), "low".into(), Scope::Always);
-        set.set(key("reviewer.harness"), "grok".into(), Scope::Always);
+        set.set(key("reviewer.harness"), "agy".into(), Scope::Always);
         set.set(
             key("coder.model"),
             "zai/glm-5.3".into(),

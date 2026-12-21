@@ -1148,7 +1148,7 @@ mod ready_wait_tests {
     fn login_wall_never_counts_as_ready() {
         let backend = backend_with(AgentStatus::Unknown);
         let wall = std::fs::read_to_string(format!(
-            "{}/tests/fixtures/ready-screens/grok-login-wall.txt",
+            "{}/tests/fixtures/ready-screens/login-wall.txt",
             env!("CARGO_MANIFEST_DIR")
         ))
         .expect("captured login wall");
@@ -5902,7 +5902,7 @@ mod tests {
         let e = resolve_pane_by_harness(&entries, "opencode").expect("opencode pane");
         assert_eq!(e.name, "crew-wf-scout");
         assert_eq!(e.harness.as_deref(), Some("opencode"));
-        assert!(resolve_pane_by_harness(&entries, "grok").is_none());
+        assert!(resolve_pane_by_harness(&entries, "agy").is_none());
         assert!(resolve_pane_by_harness(&entries, "").is_none());
     }
 
@@ -5980,7 +5980,7 @@ mod tests {
     #[test]
     fn harness_override_conflicts_only_when_different() {
         assert!(harness_override_conflicts("omp", Some("opencode")));
-        assert!(harness_override_conflicts("omp", Some("grok")));
+        assert!(harness_override_conflicts("omp", Some("agy")));
         assert!(!harness_override_conflicts("omp", Some("omp")));
         assert!(!harness_override_conflicts("omp", None));
         assert!(!harness_override_conflicts("omp", Some("")));
@@ -6887,7 +6887,7 @@ steps:
                 name: "crew-goal-reviewer-2".into(),
                 profile: Some("reviewer".into()),
                 harness: Some("pi".into()),
-                model: Some("grok/grok-4.5".into()),
+                model: Some("kimi/kimi-k3".into()),
                 model_pin: None,
                 effort: None,
                 mode: None,
@@ -6976,7 +6976,7 @@ mod pane_registry_fallback_tests {
 
     /// The routing table the rows resolve against: one model carrying a 429
     /// rung, one carrying none, and the rung target itself. The rung
-    /// mechanics (grok harness coupling, the injection form) are pinned in
+    /// mechanics (harness coupling, the injection form) are pinned in
     /// `models::tests::fallback_route_rows`; this file owns the GATE.
     fn routing() -> ModelRegistry {
         let mut r = ModelRegistry::default();
@@ -7007,14 +7007,14 @@ mod pane_registry_fallback_tests {
     }
 
     /// One row per decision the hop can reach: hop to the entry's rung, flip
-    /// the harness when the rung is grok-family, or stay put. `None` means
+    /// the harness when the rung is coupled, or stay put. `None` means
     /// "re-raise the original error" — the half of this function that is easy
     /// to get wrong, so it gets a row for each reason it can happen.
     #[test]
     fn registry_fallback_route_rows() {
         let rows = [
             RouteRow {
-                case: "rate-limit-hops-to-a-non-grok-rung",
+                case: "rate-limit-hops-to-an-uncoupled-rung",
                 error: "429 Too Many Requests",
                 profile_model: "fleet/claude-opus-4",
                 harness: "claude",
@@ -7155,14 +7155,14 @@ mod pane_registry_fallback_tests {
 
     /// The row names the harness the run is about to use, not the one the
     /// failed run used. The headless `model_fallback` rung journaled the
-    /// caller's harness while dispatching the grok-coupled one, so it recorded
+    /// caller's harness while dispatching the coupled one, so it recorded
     /// (and keyed) a route it never took.
     #[test]
     fn hop_row_records_the_harness_being_dispatched() {
         let route = FallbackRoute {
-            model_id: "grok/grok-4".into(),
-            harness: "grok".into(),
-            model: "grok-4".into(),
+            model_id: "claude/sonnet-x".into(),
+            harness: "claude".into(),
+            model: "sonnet-x".into(),
         };
         let intent = model_fallback_intent(
             "flywheel",
@@ -7175,10 +7175,10 @@ mod pane_registry_fallback_tests {
         );
         assert_eq!(intent.from.harness, "omp", "where the hop came from");
         assert_eq!(
-            intent.to.harness, "grok",
+            intent.to.harness, "claude",
             "where it is going, not where it was"
         );
-        assert_eq!(intent.to.model, "grok/grok-4", "the id that drove it");
+        assert_eq!(intent.to.model, "claude/sonnet-x", "the id that drove it");
     }
 
     /// The headless rung in `main.rs` now journals through this builder too.

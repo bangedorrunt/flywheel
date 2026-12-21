@@ -586,7 +586,7 @@ mod tests {
         ] {
             assert!(
                 matches!(
-                    field_status(false, from, "grok", "effort"),
+                    field_status(false, from, "claude", "effort"),
                     FieldStatus::Degraded { .. }
                 ),
                 "non-user ask must degrade (from={from:?})"
@@ -788,12 +788,12 @@ mod tests {
     }
 
     #[test]
-    fn mode_field_stage_readonly_on_codex_is_degraded() {
-        let f = mode_field("codex", Some(("read-only".to_string(), Provenance::Stage)))
+    fn mode_field_stage_readonly_on_claude_is_degraded() {
+        let f = mode_field("claude", Some(("read-only".to_string(), Provenance::Stage)))
             .expect("field present");
         assert!(
             matches!(f.status, FieldStatus::Degraded { .. }),
-            "stage read-only on codex degrades: {:?}",
+            "stage read-only on claude degrades: {:?}",
             f.status
         );
     }

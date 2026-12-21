@@ -220,7 +220,7 @@ mod tests {
         let idle = opencode_fixture("idle-fresh");
         defer_if_operator_typing(&Fixed(Ok(idle)), "opencode", "block:1", "read-probe")
             .expect("an empty box is promptable");
-        defer_if_operator_typing(&Fixed(Ok(String::new())), "codex", "block:1", "read-probe")
+        defer_if_operator_typing(&Fixed(Ok(String::new())), "widget", "block:1", "read-probe")
             .expect("an uncaptured harness never blocks");
     }
 

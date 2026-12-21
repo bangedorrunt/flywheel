@@ -227,7 +227,7 @@ pub fn capable(kind: &str) -> bool {
 
 /// The canonical row for a kind word. Aliases follow
 /// `pane_write::Harness::from_kind`: `oc`/`opencode`, `pi`,
-/// `omp`, `claude`/`claude-code`/`cc`, `codex`/`cx`, `fake`. A kind nobody
+/// `omp`, `claude`/`claude-code`/`cc`, `fake`. A kind nobody
 /// mapped has no row.
 pub fn row(kind: &str) -> Option<HarnessCaps> {
     // bd-6setu.1: the spelling vocabulary is the registry's (`canonical`), so
@@ -419,10 +419,10 @@ mod tests {
         ))
         .expect("captured agy ready screen");
         let wall = std::fs::read_to_string(format!(
-            "{}/tests/fixtures/ready-screens/grok-login-wall.txt",
+            "{}/tests/fixtures/ready-screens/login-wall.txt",
             env!("CARGO_MANIFEST_DIR")
         ))
-        .expect("captured grok login wall");
+        .expect("captured login wall");
         assert_eq!(
             super::ready_screen_marker("agy"),
             Some("? for shortcuts"),

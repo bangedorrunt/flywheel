@@ -2,7 +2,7 @@
 name = "flywheel"
 version = "0.10.6"
 edition = "2024"
-description = "Multi-agent swarm orchestrator on hc and rex (Superlogical) backends — NTM-parity daily loop for opencode/pi/grok"
+description = "Multi-agent swarm orchestrator on hc and rex (Superlogical) backends — NTM-parity daily loop for opencode/pi/claude/agy"
 license = "MIT"
 
 [workspace]

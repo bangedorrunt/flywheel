@@ -62,13 +62,13 @@ flywheel profile remove hachiko-researcher
 **Default role routing:** `oracle`/`planner`/`reviewer` = `claude`, `coder`/`housekeeper` = `opencode`, `scout` = `pi`; all six default to `model = "harness-default"`. Explicit model overrides are optional on open harnesses (`opencode`/`pi`/`omp`) via `profiles.toml` or `models.toml`. If a pinned harness has no pane, pane-mode dispatch falls back to the step's `@role` pane with a loud WARNING naming the downgrade; it bails only when no role pane exists either.
 
 **Key fields:**
-- `harness` — `pi | oc | omp | claude | codex | agy` (see `flywheel profile show --json` for the set this build knows).
+- `harness` — `pi | oc | omp | claude | agy` (see `flywheel profile show --json` for the set this build knows).
 - `model` — resolved against `~/.config/flywheel/models.toml`; injected into the spawn via the harness's model flag.
 - `behavior` — the system-prompt preamble. **Prepended to every dispatched prompt** — this is how the role "takes effect."
 - `role` — free-form label, NOT access control. Prompt-shaping only.
 - `exec` — `pane` (default; you observe) or `headless` (autonomous; logged; no pane).
 
-> **Harnesses:** `oc`/`pi`/`gk` are the legacy shorts (opencode/pi/grok). `omp` spawns directly
+> **Harnesses:** `oc` is the legacy short for opencode. `omp` spawns directly
 > (`hc run --bg --kind omp`). `pa` (prime-agent) is NOT yet an hc kind — defer until
 > hc lists it. Custom harnesses via `[harness.<name>] spawn_cmd` in `profiles.toml`.
 
@@ -342,7 +342,7 @@ flywheel model add <id> --provider anthropic --cost-in-per-mtok 3 --cost-out-per
 flywheel model remove <id>
 ```
 `Profile.model` resolves against this registry; the resolved model is injected at spawn via the
-harness's flag (omp `--model=`, opencode `-m`, pi `--model`, grok `-m`). Unknown model → warning
+harness's flag (omp `--model=`, opencode `-m`, pi `--model`). Unknown model → warning
 + pass-through (never blocks spawn). Per-step override: `workflow run --model <id>`.
 
 ---

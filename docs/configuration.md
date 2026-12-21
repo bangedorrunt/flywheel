@@ -71,9 +71,8 @@ see §3 and the [Jev enable guide](./guides/jev-w2-enable.mdx)).
 ```
 
 Compiled-in fleet: cheap=opencode/big-pickle, standard=pi/muse-spark-1.3
-(+`zai/glm-5.3-flash` model-fallback), premium=omp/zai/glm-5.3
-(+`fallback_harness = "grok"` — the grok harness runs its own default
-model, model-opaque, no `grok/*` key needed). Bare `[models.<id>]` keys
+(+`zai/glm-5.3-flash` model-fallback), premium=pi/zai/glm-5.3
+(+`opencode-go/gpt-6-luna` model-fallback, no harness swap). Bare `[models.<id>]` keys
 fail loudly; `flywheel model add <id> --provider <p>` is the fix.
 
 **A slot names a model, not a promise about every harness.** `big-pickle` is
@@ -86,7 +85,7 @@ registry pick that prefers the tier's own provider. The hop is *named* in
 the spawn ledger records which rung fired rather than leaving a substitution to
 infer.
 
-This applies to **Open-tier** harnesses only. `grok`, `codex` and `claude` are
+This applies to **Open-tier** harnesses only. `claude` and `agy` are
 frontier CLIs that run their own models and are never handed one, so a profile
 naming a tier still fails on them — loudly, and by design. If you want a role
 to crew one of those, the profile must name that harness.

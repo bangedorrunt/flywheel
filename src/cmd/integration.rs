@@ -10,9 +10,7 @@ use anyhow::{Result, bail};
 use clap::Subcommand;
 
 use crate::config::Config;
-use crate::integration::{
-    CLAUDE_EVENTS, CODEX_EVENTS, install_entries, status_of, uninstall_entries,
-};
+use crate::integration::{CLAUDE_EVENTS, install_entries, status_of, uninstall_entries};
 
 #[derive(clap::Args, Clone)]
 pub(crate) struct IntegrationArgs {
@@ -67,58 +65,14 @@ impl IntegrationCmd {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct IntegrationPaths {
     pub(crate) home: PathBuf,
-    pub(crate) codex_home: PathBuf,
 }
 
 impl IntegrationPaths {
     pub(crate) fn from_env() -> Self {
-        let home = PathBuf::from(std::env::var("HOME").unwrap_or_default());
-        let codex_home = std::env::var("CODEX_HOME")
-            .map(PathBuf::from)
-            .unwrap_or_else(|_| home.join(".codex"));
-        Self { home, codex_home }
-    }
-}
-
-fn codex_hooks(p: &IntegrationPaths) -> PathBuf {
-    p.codex_home.join("hooks.json")
-}
-
-fn codex_config(p: &IntegrationPaths) -> PathBuf {
-    p.codex_home.join("config.toml")
-}
-
-/// Pure TOML edit: make sure `[features] hooks = true` is present, preserving
-/// every other line. Codex needs this flag for its hook files to run.
-pub fn with_codex_hooks_flag(text: &str) -> String {
-    let mut in_features = false;
-    for line in text.lines() {
-        let t = line.trim();
-        if t.starts_with('[') {
-            in_features = t == "[features]";
-            continue;
-        }
-        if in_features
-            && t.starts_with("hooks")
-            && t.split('=')
-                .nth(1)
-                .is_some_and(|v| v.trim().trim_matches('"') == "true")
-        {
-            return text.to_string();
+        Self {
+            home: PathBuf::from(std::env::var("HOME").unwrap_or_default()),
         }
     }
-    let mut out = text.trim_end_matches('\n').to_string();
-    if let Some(at) = out.find("[features]") {
-        let after = at + "[features]".len();
-        out.insert_str(after, "\nhooks = true");
-    } else {
-        if !out.is_empty() {
-            out.push('\n');
-        }
-        out.push_str("[features]\nhooks = true");
-    }
-    out.push('\n');
-    out
 }
 
 fn agy_hooks(p: &IntegrationPaths) -> PathBuf {
@@ -159,7 +113,6 @@ fn target(kind: &str, p: &IntegrationPaths) -> Option<PathBuf> {
         // bd-9os20: the Claude plugin is delivered per seat with
         // `--plugin-dir` by stack.sh + spawn, not by editing ~/.claude.
         "claude" => None,
-        "codex" => Some(codex_hooks(p)),
         "antigravity" => Some(agy_hooks(p)),
         _ => None,
     }
@@ -206,13 +159,11 @@ fn events_for(kind: &str) -> &'static [&'static str] {
         // bd-edva3: antigravity learns the conversation id from a
         // PreInvocation hook report, not from the spawner's environment.
         "antigravity" => &["PreInvocation", "Stop", "PostToolUse"],
-        "codex" => CODEX_EVENTS,
         _ => CLAUDE_EVENTS,
     }
 }
 
-/// Write the trampoline entries for one hook harness; for codex also the
-/// `[features] hooks = true` flag. Returns the hooks file.
+/// Write the trampoline entries for one hook harness. Returns the hooks file.
 pub(crate) fn install_hooks(kind: &str, paths: &IntegrationPaths) -> Result<PathBuf> {
     let Some(path) = target(kind, paths) else {
         bail!("unsupported harness: {kind}");
@@ -225,15 +176,6 @@ pub(crate) fn install_hooks(kind: &str, paths: &IntegrationPaths) -> Result<Path
     };
     install_entries(&mut config, &canonical, events_for(kind));
     write_atomic(&path, &config)?;
-    if canonical == "codex" {
-        let cfg_path = codex_config(paths);
-        let raw = std::fs::read_to_string(&cfg_path).unwrap_or_default();
-        let wanted = with_codex_hooks_flag(&raw);
-        if wanted != raw {
-            backup_once(&cfg_path)?;
-            std::fs::write(&cfg_path, wanted)?;
-        }
-    }
     Ok(path)
 }
 
@@ -241,12 +183,11 @@ pub(crate) fn hooks_file(kind: &str, paths: &IntegrationPaths) -> Option<PathBuf
     target(kind, paths)
 }
 
-/// Current only when the trampoline entries match and codex has its flag.
+/// Current only when the trampoline entries match.
 pub(crate) fn hooks_state(
     kind: &str,
     paths: &IntegrationPaths,
 ) -> Result<crate::integration::InstallStatus> {
-    use crate::integration::InstallStatus;
     let Some(path) = target(kind, paths) else {
         bail!("unsupported harness: {kind}");
     };
@@ -256,14 +197,7 @@ pub(crate) fn hooks_state(
     } else {
         serde_json::Value::Null
     };
-    let state = status_of(&config, &canonical, events_for(kind));
-    if canonical == "codex" && state == InstallStatus::Current {
-        let raw = std::fs::read_to_string(codex_config(paths)).unwrap_or_default();
-        if with_codex_hooks_flag(&raw) != raw {
-            return Ok(InstallStatus::Stale);
-        }
-    }
-    Ok(state)
+    Ok(status_of(&config, &canonical, events_for(kind)))
 }
 
 pub fn cmd_integration(cfg: &Config, cmd: IntegrationCmd) -> Result<()> {
@@ -293,7 +227,7 @@ pub fn cmd_integration(cfg: &Config, cmd: IntegrationCmd) -> Result<()> {
         _ => {}
     }
     let harnesses: Vec<String> = if cmd.args().harness.is_empty() {
-        vec!["claude".into(), "codex".into(), "agy".into()]
+        vec!["claude".into(), "agy".into()]
     } else {
         cmd.args().harness.clone()
     };
@@ -413,20 +347,15 @@ mod tests {
     fn temp_paths(tag: &str) -> (std::path::PathBuf, IntegrationPaths) {
         let home = std::env::temp_dir().join(format!("integration-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&home);
-        let paths = IntegrationPaths {
-            home: home.clone(),
-            codex_home: home.join(".codex"),
-        };
+        let paths = IntegrationPaths { home: home.clone() };
         (home, paths)
     }
 
     #[test]
     fn install_writes_under_temp_home_and_is_idempotent() {
         let (home, paths) = temp_paths("install");
-        for dir in [".codex", ".gemini/config"] {
-            std::fs::create_dir_all(home.join(dir)).unwrap();
-        }
-        let harnesses = vec!["codex".into(), "agy".into()];
+        std::fs::create_dir_all(home.join(".gemini/config")).unwrap();
+        let harnesses = vec!["agy".into()];
         let install = IntegrationCmd::Install {
             args: IntegrationArgs {
                 harness: vec![],
@@ -437,12 +366,7 @@ mod tests {
             url: None,
         };
         apply_integration(&install, &harnesses, &paths).unwrap();
-        assert!(home.join(".codex/hooks.json").is_file());
         assert!(home.join(".gemini/config/hooks.json").is_file());
-        assert_eq!(
-            std::fs::read_to_string(codex_config(&paths)).unwrap(),
-            "[features]\nhooks = true\n"
-        );
         // Install twice changes nothing.
         let before: Vec<_> = harnesses
             .iter()
@@ -460,28 +384,28 @@ mod tests {
     #[test]
     fn install_refuses_when_the_config_dir_is_missing() {
         let (home, paths) = temp_paths("refuse");
-        // No .codex dir created: install must refuse, not mkdir it.
+        // No .gemini/config dir created: install must refuse, not mkdir it.
         let install = IntegrationCmd::Install {
             args: IntegrationArgs {
-                harness: vec!["codex".into()],
+                harness: vec!["agy".into()],
                 operator: false,
                 root: None,
             },
             all: false,
             url: None,
         };
-        assert!(apply_integration(&install, &["codex".into()], &paths).is_err());
-        assert!(!home.join(".codex/hooks.json").exists());
+        assert!(apply_integration(&install, &["agy".into()], &paths).is_err());
+        assert!(!home.join(".gemini/config/hooks.json").exists());
         let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]
     fn uninstall_restores_and_status_tracks() {
         let (home, paths) = temp_paths("uninstall");
-        std::fs::create_dir_all(home.join(".codex")).unwrap();
+        std::fs::create_dir_all(home.join(".gemini/config")).unwrap();
         let rex = serde_json::json!({"hooks": {"Stop": [{"hooks": [{"type": "command", "command": "rex session-start", "timeout": 5}]}]}});
-        std::fs::write(codex_hooks(&paths), rex.to_string()).unwrap();
-        let harnesses = vec!["codex".into()];
+        std::fs::write(agy_hooks(&paths), rex.to_string()).unwrap();
+        let harnesses = vec!["agy".into()];
         let install = IntegrationCmd::Install {
             args: IntegrationArgs {
                 harness: vec![],
@@ -509,36 +433,15 @@ mod tests {
         };
         apply_integration(&uninstall, &harnesses, &paths).unwrap();
         let restored: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(codex_hooks(&paths)).unwrap()).unwrap();
+            serde_json::from_slice(&std::fs::read(agy_hooks(&paths)).unwrap()).unwrap();
         assert_eq!(restored, rex, "rex entry survives byte-for-byte");
         let _ = std::fs::remove_dir_all(&home);
-    }
-
-    #[test]
-    fn codex_hooks_flag_is_added_once_and_preserves_other_config() {
-        let original = "[model]\nname = \"gpt\"\n";
-        let with = with_codex_hooks_flag(original);
-        assert!(with.contains("[features]\nhooks = true"));
-        assert!(with.contains("[model]\nname = \"gpt\""));
-        assert_eq!(
-            with_codex_hooks_flag(&with),
-            with,
-            "install twice is idempotent"
-        );
-    }
-
-    #[test]
-    fn codex_hooks_flag_uses_an_existing_features_section() {
-        let original = "[features]\nother = true\n";
-        let with = with_codex_hooks_flag(original);
-        assert_eq!(with, "[features]\nhooks = true\nother = true\n");
     }
 
     #[test]
     fn install_refreshes_prompts_when_parent_dirs_exist() {
         let (home, paths) = temp_paths("prompts");
         for dir in [
-            ".codex",
             ".gemini/config",
             ".config/opencode",
             ".pi/agent",
@@ -547,7 +450,7 @@ mod tests {
         ] {
             std::fs::create_dir_all(home.join(dir)).unwrap();
         }
-        let harnesses = vec!["codex".into(), "agy".into()];
+        let harnesses = vec!["agy".into()];
         let install = IntegrationCmd::Install {
             args: IntegrationArgs {
                 harness: vec![],

@@ -359,7 +359,7 @@ pub(crate) fn cmd_profile(cfg: &Config, cmd: &ProfileCmd) -> Result<()> {
                     Some(kind) => merged.harness = kind,
                     None => bail!(
                         "profile {name}: unknown harness {:?} — spawnable harnesses: {} \
-                         (short aliases oc/gk are normalized). For a custom harness add \
+                         (short aliases like oc are normalized). For a custom harness add \
                          `[harness.{}] spawn_cmd = \"...\"` to profiles.toml.",
                         merged.harness,
                         cat.known_harnesses().join(", "),
@@ -713,7 +713,6 @@ mod profile_cli_tests {
         let r = config::Recipe {
             oc: Some(2),
             pi: Some(1),
-            gk: None,
             extra: Default::default(),
         };
         let squad = profile::Squad::from_recipe(&r);

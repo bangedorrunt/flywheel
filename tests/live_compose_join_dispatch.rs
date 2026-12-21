@@ -139,7 +139,7 @@ fn composed_join_dispatches_the_bound_step_to_the_live_pin() {
         pin: None,
     };
 
-    // The runner's seats are harness-named ("opencode"/"grok"), which are not
+    // The runner's seats are harness-named ("opencode"/"pi"), which are not
     // profile catalog entries. Spawn one real coder seat so role:coder is both
     // a resolvable profile and a live join candidate.
     let spawned = run(

@@ -38,9 +38,9 @@ pub struct HarnessOutcome {
 /// bd-42fs) when an effort is given.
 ///
 /// Which harnesses degrade effort LOUDLY (no native effort flag): everything
-/// except the harnesses with one. pi wires `--thinking`, grok wires
-/// `--reasoning-effort`, agy wires `--effort`; opencode, fx, claude,
-/// codex (and unknown harnesses) emit nothing, so the stderr warning fires.
+/// except the harnesses with one. pi wires `--thinking`, agy wires
+/// `--effort`; opencode, claude (and unknown harnesses) emit nothing, so the
+/// stderr warning fires.
 pub fn effort_degraded(harness: &str) -> bool {
     crate::harness_registry::spec(&crate::harness_registry::canonical(harness))
         .is_none_or(|row| row.effort_flag.is_none())
@@ -103,7 +103,7 @@ pub enum ModeDelivery {
     Degraded { reason: String },
 }
 
-/// Mode argv for `mode: read-only` (verified `grok --help`, `agy --help`,
+/// Mode argv for `mode: read-only` (verified `agy --help`,
 /// `pi --help --tools`, `opencode run --help`).
 /// `workspace-write` and `isolated` emit nothing today (degraded).
 #[must_use]
@@ -218,7 +218,7 @@ impl HarnessOutcome {
 /// JSON stream (NDJSON message events) yield response + usage; anything else
 /// falls back to raw stdout as the response.
 ///
-/// Stream contract (verified against pi/omp/opencode/grok 2026-08-09): one
+/// Stream contract (verified against pi/omp/opencode 2026-08-09): one
 /// JSON object per line; the LAST assistant `message_end` carries
 /// `message.content[].text` + `message.usage.{input,output}` +
 /// `message.model`. Non-JSON lines (startup banners) are skipped; a stream
@@ -568,9 +568,9 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    /// One row per harness argv shape: pi/omp/opencode/grok differ only in
+    /// One row per harness argv shape: pi/omp/opencode differ only in
     /// their flags (pi `--mode json`, omp the `=` form, opencode `run
-    /// --format json`, grok `--single` + streaming-messages-json), and a
+    /// --format json`), and a
     /// `None` model drops the model flag entirely. Same argv as the five
     /// tests this replaces.
     #[test]
@@ -655,7 +655,7 @@ mod tests {
 
     /// ADR-0022 phase 2a (bd-adapters-model-effort-ptgf7): the adapter rows.
     /// agy takes `--model` + `--effort` (verified `agy --help`:
-    /// low|medium|high|xhigh|max). claude/codex stay flag-less by policy.
+    /// low|medium|high|xhigh|max). claude stays flag-less by policy.
     #[test]
     fn phase2a_adapter_rows_deliver_model_and_effort() {
         assert_eq!(
@@ -670,8 +670,7 @@ mod tests {
             );
         }
         assert!(model_args("claude", "x", None).is_empty());
-        assert!(model_args("codex", "x", None).is_empty());
-        for h in ["opencode", "claude", "codex"] {
+        for h in ["opencode", "claude"] {
             assert!(effort_degraded(h), "{h} has no effort flag");
         }
         for h in ["pi", "agy", "antigravity", "ag"] {
@@ -709,7 +708,7 @@ mod tests {
             );
             assert_eq!(delivery, ModeDelivery::Honored, "{harness}");
         }
-        for harness in ["claude", "codex"] {
+        for harness in ["claude"] {
             let (args, delivery) = mode_launch_args(harness, "read-only");
             assert!(args.is_empty(), "{harness}: no read-only flag");
             assert!(
@@ -743,17 +742,13 @@ mod tests {
     }
 
     /// P10.3 (bd-ghcj.1): the model-flag args are per-harness, shared with
-    /// the pane-runner spawn path (opencode/grok `-m`, omp `--model=`, pi
+    /// the pane-runner spawn path (opencode `-m`, omp `--model=`, pi
     /// `--model`). bd-42fs: omp carries `--thinking=<effort>` when given.
     #[test]
     fn model_args_follow_harness_forms() {
         assert_eq!(
             model_args("opencode", "claude-sonnet-4", None),
             vec!["--model", "claude-sonnet-4"]
-        );
-        assert!(
-            model_args("grok", "grok-4", None).is_empty(),
-            "grok is switched off"
         );
         assert_eq!(
             model_args("pi", "zai/glm-5.3", Some("max")),
@@ -1035,8 +1030,7 @@ mod tests {
         assert!(!argv.iter().any(|a| a.contains("plan")));
     }
 
-    /// bd-vbrj: every headless arm pushes the prompt last (grok, the one
-    /// arm that embedded it in `--single=`, is switched off). The phase
+    /// bd-vbrj: every headless arm pushes the prompt last. The phase
     /// splice relies on that shape; this asserts it about the REAL builder.
     #[test]
     fn every_headless_argv_ends_with_the_prompt() {
@@ -1051,9 +1045,8 @@ mod tests {
         }
     }
 
-    /// bd-vbrj: the insertion rule under both shapes. grok's arm reaches the
-    /// splice only once `phase_launch_args` grows a grok mechanic, so this tests
-    /// the rule directly — the splice must never land between a flag and its
+    /// bd-vbrj: the insertion rule under both shapes (prompt positional and
+    /// prompt inlined in a flag value), tested on the rule directly — the splice must never land between a flag and its
     /// value, whichever shape it is handed.
     #[test]
     fn phase_args_never_split_a_flag_from_its_value() {
@@ -1062,15 +1055,15 @@ mod tests {
         let oc = s(&["opencode", "run", "--agent", "plan", "PROMPT"]);
         assert_eq!(phase_argv_insert_at(&oc, "PROMPT"), oc.len() - 1);
 
-        let gk = s(&[
-            "grok",
+        let flagged = s(&[
+            "tool",
             "--single=PROMPT",
             "--output-format",
             "streaming-messages-json",
         ]);
-        assert_eq!(phase_argv_insert_at(&gk, "PROMPT"), gk.len());
+        assert_eq!(phase_argv_insert_at(&flagged, "PROMPT"), flagged.len());
 
-        let inline = s(&["grok", "--single=PROMPT"]);
+        let inline = s(&["tool", "--single=PROMPT"]);
         assert_eq!(phase_argv_insert_at(&inline, "PROMPT"), inline.len());
 
         assert_eq!(phase_argv_insert_at(&[], "PROMPT"), 0);
@@ -1134,12 +1127,10 @@ mod tests {
     /// ADR-0022 §3.2 R2: loud degradation. A (harness, phase) pair with no
     /// native mechanic returns empty args + degraded=true — the caller
     /// warns, tags the run log `phase_degraded`, and the dispatch proceeds
-    /// in prompt mode. Never a silent no-op, never a panic. Phase 2b wired
-    /// mechanics for grok plan, so grok left this list (grok is switched
-    /// off since 2026-12-15).
+    /// in prompt mode. Never a silent no-op, never a panic.
     #[test]
     fn phase_registry_degrades_loudly_without_mechanic() {
-        for harness in ["pi", "fx", "hermes-unknown"] {
+        for harness in ["pi", "hermes-unknown"] {
             let (args, degraded) = phase_launch_args(harness, "plan");
             assert!(args.is_empty(), "{harness}: no mechanic -> no args");
             assert!(degraded, "{harness}: plan must degrade");
@@ -1232,8 +1223,8 @@ mod tests {
     fn effective_step_harness_prefers_spec_then_profile() {
         assert_eq!(effective_step_harness(Some("opencode"), "pi"), "opencode");
         assert_eq!(effective_step_harness(Some("  "), "pi"), "pi");
-        assert_eq!(effective_step_harness(None, "grok"), "grok");
-        assert_eq!(effective_step_harness(Some(""), "fx"), "fx");
+        assert_eq!(effective_step_harness(None, "agy"), "agy");
+        assert_eq!(effective_step_harness(Some(""), "claude"), "claude");
     }
 
     /// bd-m7ac: `spec.task` (the inline mission) resolves from the dispatch
@@ -1496,7 +1487,7 @@ mod bd_crlx_interactive_model_tests {
     /// unchanged. That is the real invariant: the opencode carve-out must not
     /// become a second arg builder that can drift from the headless one.
     ///
-    /// `claude`/`codex` fall through `model_args`' `_ => vec![]` arm today, so
+    /// `claude` falls through `model_args`' `_ => vec![]` arm today, so
     /// they pin nothing — pre-existing, recorded on bd-crlx rather than
     /// silently changed here.
     #[test]
@@ -1505,7 +1496,6 @@ mod bd_crlx_interactive_model_tests {
             ("pi", "opencode-go/muse-spark-1.3-contributor"),
             ("agy", "agy/some-model"),
             ("claude", "anthropic/opus-5"),
-            ("codex", "openai/gpt-5.2"),
         ] {
             let plan = interactive_model_plan(harness, model, None);
             assert_eq!(

@@ -296,8 +296,4 @@ fn integration_status_names_harnesses_with_a_pre_edit_hook() {
         src.contains("pub const CLAUDE_EVENTS") && src.contains("\"PreToolUse\""),
         "claude must advertise the pre-edit hook event"
     );
-    assert!(
-        src.contains("pub const CODEX_EVENTS"),
-        "codex must advertise its hook events too"
-    );
 }

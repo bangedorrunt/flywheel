@@ -84,14 +84,6 @@ pub(crate) const TARGETS: &[Target] = &[
         hooks: true,
     },
     Target {
-        name: "codex",
-        cli: "codex",
-        config_dir: ".codex",
-        prompts: Some(("skills", ".agents/skills")),
-        mcp: false,
-        hooks: true,
-    },
-    Target {
         name: "omp",
         cli: "omp",
         config_dir: ".omp",
@@ -160,7 +152,6 @@ pub(crate) fn resolve_env(
     root: Option<&Path>,
     home: Option<&str>,
     xdg_data_home: Option<&str>,
-    codex_home: Option<&str>,
     temp_roots: &[PathBuf],
     url: Option<&str>,
 ) -> Result<Env> {
@@ -169,7 +160,6 @@ pub(crate) fn resolve_env(
         return Ok(Env {
             paths: IntegrationPaths {
                 home: root.to_path_buf(),
-                codex_home: root.join(".codex"),
             },
             data_home: root.join(".local/share"),
             url,
@@ -190,10 +180,7 @@ pub(crate) fn resolve_env(
     let nonempty = |v: Option<&str>| v.filter(|s| !s.is_empty()).map(PathBuf::from);
     Ok(Env {
         data_home: nonempty(xdg_data_home).unwrap_or_else(|| home.join(".local/share")),
-        paths: IntegrationPaths {
-            codex_home: nonempty(codex_home).unwrap_or_else(|| home.join(".codex")),
-            home,
-        },
+        paths: IntegrationPaths { home },
         url,
         on_path: Some(crate::command_exists),
         // Tests construct Env through here and set the flag explicitly;
@@ -216,7 +203,6 @@ pub(crate) fn env_from_process(root: Option<&Path>, url: Option<&str>) -> Result
         root,
         var("HOME").as_deref(),
         var("XDG_DATA_HOME").as_deref(),
-        var("CODEX_HOME").as_deref(),
         &temps,
         url,
     )?;
@@ -355,11 +341,7 @@ pub(crate) fn render_row(row: &Row, global: bool) -> String {
 }
 
 fn config_dir(t: &Target, env: &Env) -> PathBuf {
-    if t.name == "codex" {
-        env.paths.codex_home.clone()
-    } else {
-        env.paths.home.join(t.config_dir)
-    }
+    env.paths.home.join(t.config_dir)
 }
 
 fn mcp_path(name: &str, env: &Env) -> Option<PathBuf> {
@@ -902,7 +884,7 @@ mod tests {
             std::env::temp_dir().join(format!("integration-all-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
-        let env = resolve_env(Some(&root), None, None, None, &[], None).unwrap();
+        let env = resolve_env(Some(&root), None, None, &[], None).unwrap();
         (root, env)
     }
 
@@ -954,7 +936,6 @@ mod tests {
                 ".pi/agent",
                 ".claude",
                 ".gemini/config",
-                ".codex",
                 ".omp",
                 ".prime",
             ],
@@ -974,20 +955,10 @@ mod tests {
         assert!(is_temp_home(Path::new("/tmp/x/home"), &temps));
         assert!(is_temp_home(Path::new("/var/folders/ab/T/h"), &temps));
         assert!(!is_temp_home(Path::new("/Users/me"), &temps));
-        let err = resolve_env(None, Some("/tmp/x/home"), None, None, &temps, None).unwrap_err();
+        let err = resolve_env(None, Some("/tmp/x/home"), None, &temps, None).unwrap_err();
         assert!(err.to_string().contains("--root"), "{err}");
-        assert!(resolve_env(None, Some("/Users/me"), None, None, &temps, None).is_ok());
-        assert!(
-            resolve_env(
-                Some(Path::new("/tmp/x/home")),
-                None,
-                None,
-                None,
-                &temps,
-                None
-            )
-            .is_ok()
-        );
+        assert!(resolve_env(None, Some("/Users/me"), None, &temps, None).is_ok());
+        assert!(resolve_env(Some(Path::new("/tmp/x/home")), None, None, &temps, None).is_ok());
     }
 
     #[test]
@@ -1135,12 +1106,6 @@ mod tests {
             serde_json::from_slice(&std::fs::read(root.join(".pi/agent/mcp.json")).unwrap())
                 .unwrap();
         assert_eq!(pi["mcpServers"]["toron"]["protocol"], "2026-07-28");
-        assert!(root.join(".codex/hooks.json").is_file());
-        assert!(
-            std::fs::read_to_string(root.join(".codex/config.toml"))
-                .unwrap()
-                .contains("hooks = true")
-        );
         assert!(root.join(".gemini/config/hooks.json").is_file());
         assert!(
             root.join(".config/opencode/commands/open-mode.md")
@@ -1212,8 +1177,8 @@ mod tests {
         let pi = rows.iter().find(|r| r.name == "pi").unwrap();
         let parts: Vec<Part> = pi.parts.iter().map(|(p, _)| *p).collect();
         assert_eq!(parts, vec![Part::Plugin, Part::Mcp, Part::Prompts]);
-        let codex = rows.iter().find(|r| r.name == "codex").unwrap();
-        assert!(codex.parts.iter().any(|(p, _)| *p == Part::Hooks));
+        let agy = rows.iter().find(|r| r.name == "antigravity").unwrap();
+        assert!(agy.parts.iter().any(|(p, _)| *p == Part::Hooks));
 
         let lines = install_all(&env).unwrap();
         assert!(

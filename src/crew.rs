@@ -4231,7 +4231,7 @@ mod acceptance6_audit_binding {
         let seats = vec![
             seat("PlannerPin", "planner", "zai/glm-5.3"),
             seat("AuthorReviewer", "reviewer", "groq/llama-4"),
-            seat("CleanReviewer", "reviewer", "grok/grok-4.5"),
+            seat("CleanReviewer", "reviewer", "kimi/kimi-k3"),
         ];
         let need = StepNeed {
             step: "audit".to_string(),
@@ -4261,7 +4261,7 @@ mod acceptance6_audit_binding {
 
         // A registered different family beats the author's own.
         let mut models = std::collections::BTreeMap::new();
-        for id in ["zai/glm-5.3", "grok/grok-4.5"] {
+        for id in ["zai/glm-5.3", "kimi/kimi-k3"] {
             models.insert(id.to_string(), crate::models::ModelEntry::default());
         }
         let registry = crate::models::ModelRegistry {
@@ -4270,10 +4270,10 @@ mod acceptance6_audit_binding {
             user_keys: Default::default(),
             defaults: None,
         };
-        let picked = registry.verifier_for("zai/glm-5.3", &["zai/glm-5.3", "grok/grok-4.5"], None);
+        let picked = registry.verifier_for("zai/glm-5.3", &["zai/glm-5.3", "kimi/kimi-k3"], None);
         assert_eq!(
             picked.as_deref(),
-            Some("grok/grok-4.5"),
+            Some("kimi/kimi-k3"),
             "a different family is preferred over the author's own"
         );
     }

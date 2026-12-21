@@ -940,7 +940,7 @@ mod tests {
     fn v9_gen_live(n: usize, reverse: bool) -> Vec<LiveSeat> {
         const PINS: [&str; 8] = ["a", "b", "c", "d", "e", "f", "g", "h"];
         const ROLES: [&str; 3] = ["coder", "reviewer", "planner"];
-        const HARNESSES: [&str; 3] = ["pi", "opencode", "grok"];
+        const HARNESSES: [&str; 3] = ["pi", "opencode", "agy"];
         const MODELS: [Option<&str>; 3] = [None, Some("m1"), Some("m2")];
         const EFFORTS: [Option<&str>; 2] = [None, Some("max")];
         const MODES: [Option<&str>; 2] = [None, Some("read-only")];

@@ -2226,7 +2226,7 @@ mod tests {
             },
             DirPin {
                 pin: "HostedPin".to_string(),
-                harness: "grok".to_string(),
+                harness: "agy".to_string(),
                 harness_session: Some("sess-9".to_string()),
                 pane_id: None,
                 location_hosted: true,

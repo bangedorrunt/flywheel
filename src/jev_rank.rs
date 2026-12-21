@@ -350,7 +350,7 @@ mod tests {
         HarnessMenu {
             crew,
             options,
-            registered_unconfigured: vec!["codex".into()],
+            registered_unconfigured: vec!["agy".into()],
         }
     }
 
@@ -589,7 +589,7 @@ mod tests {
             vec![
                 opt("opencode", &["coder"]),
                 opt("pi", &["coder", "planner"]),
-                opt("codex", &[]),
+                opt("agy", &[]),
             ],
         );
         let before_set: BTreeSet<String> = m.options.iter().map(|o| o.harness.clone()).collect();
@@ -604,7 +604,7 @@ mod tests {
             &[
                 score("opencode", 2.9, 0.9),
                 score("pi", 0.1, 0.9),
-                score("codex", 1.5, 0.9),
+                score("agy", 1.5, 0.9),
             ],
         );
         assert!(matches!(out, Ranking::Reordered { .. }), "{out:?}");
@@ -612,7 +612,7 @@ mod tests {
         assert_eq!(ranked[0], "opencode", "the top score leads: {ranked:?}");
         assert_eq!(
             ranked,
-            vec!["opencode", "codex", "pi"],
+            vec!["opencode", "agy", "pi"],
             "scores, not role counts, decide the order"
         );
 
@@ -635,7 +635,7 @@ mod tests {
         }
         assert_eq!(
             m.registered_unconfigured,
-            vec!["codex".to_string()],
+            vec!["agy".to_string()],
             "the unconfigured remainder is not a ranking input"
         );
     }
@@ -701,8 +701,8 @@ mod tests {
                 options: vec![
                     opt("opencode", &["a", "b", "c", "d", "e"]),
                     opt("pi", &["f"]),
-                    opt("grok", &["g"]),
-                    opt("codex", &["h"]),
+                    opt("claude", &["g"]),
+                    opt("agy", &["h"]),
                 ],
                 registered_unconfigured: vec![],
             };
@@ -712,8 +712,8 @@ mod tests {
         let scores = vec![
             score("opencode", 2.0, 0.99),
             score("pi", 2.0, 0.99),
-            score("grok", 0.0, 0.99),
-            score("codex", 0.0, 0.99),
+            score("claude", 0.0, 0.99),
+            score("agy", 0.0, 0.99),
         ];
 
         let mut a = build();
@@ -749,11 +749,11 @@ mod tests {
             vec![
                 opt("pi", &["a"]),
                 opt("opencode", &["b"]),
-                opt("grok", &["c"]),
+                opt("claude", &["c"]),
             ],
         );
-        apply_scores(&mut m, &[score("grok", 2.0, 0.9)]);
-        assert_eq!(m.ranked()[0], "grok", "the only usable score leads");
+        apply_scores(&mut m, &[score("claude", 2.0, 0.9)]);
+        assert_eq!(m.ranked()[0], "claude", "the only usable score leads");
         let rest: BTreeSet<&str> = m.ranked()[1..].iter().copied().collect();
         assert_eq!(
             rest,

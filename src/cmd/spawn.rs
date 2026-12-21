@@ -141,12 +141,12 @@ mod retired_harness_tests {
         assert!(refuse_retired_plan(&[], id).is_ok());
     }
 
-    /// grok and fx are switched off until further notice (2026-12-15):
-    /// naming one refuses, with no successor to point at.
+    /// grok, fx and codex are switched off until further notice
+    /// (2026-12-15): naming one refuses, with no successor to point at.
     #[test]
     fn switched_off_kinds_refuse_without_a_successor() {
         let id = |s: &str| s.to_string();
-        for kind in ["grok", "gk", "fx"] {
+        for kind in ["grok", "gk", "fx", "codex", "cx"] {
             let err = refuse_retired_plan(&[(kind.into(), 1)], id).expect_err("switched off");
             let msg = format!("{err:#}");
             assert!(msg.contains(kind), "names the harness: {msg}");
@@ -657,10 +657,6 @@ pub(crate) fn cmd_add(cfg: &Config, project: &str, opts: AddOpts) -> Result<()> 
     let _ = &assign;
     // A mutating door must not pave over a corrupt fleet: refuse first.
     state::load_spawn_registry_strict(project).map_err(|e| anyhow!("{e}"))?;
-    // grok is switched off until further notice; `--gk N` refuses here.
-    if counts.gk.is_some_and(|n| n > 0) {
-        crate::harness_registry::refuse_retired_harness("--gk", "grok")?;
-    }
     // Retired harnesses never reach a pane (bd-xswbw).
     refuse_retired_plan(kinds, |s| cfg.resolve_kind(s))?;
     // One plane resolution for the whole door, with spawn's guard: a typo'd
@@ -2379,11 +2375,7 @@ pub(crate) fn default_crew_card_path() -> Option<std::path::PathBuf> {
 /// hint hands back what the operator asked for, never a guessed harness.
 pub(crate) fn requested_spawn_flags(opts: &SpawnOpts) -> String {
     let mut parts: Vec<String> = Vec::new();
-    for (flag, n) in [
-        ("--oc", opts.counts.oc),
-        ("--pi", opts.counts.pi),
-        ("--gk", opts.counts.gk),
-    ] {
+    for (flag, n) in [("--oc", opts.counts.oc), ("--pi", opts.counts.pi)] {
         if let Some(n) = n {
             parts.push(format!("{flag} {n}"));
         }
@@ -2662,10 +2654,9 @@ projects available: {}",
             "spawn: the rex pane plane needs the backend-superlogical feature (this is a lean hc-only build)"
         );
     }
-    let kind_count_escape =
-        opts.counts.oc.unwrap_or(0) + opts.counts.pi.unwrap_or(0) + opts.counts.gk.unwrap_or(0) > 0
-            || !opts.kinds.is_empty()
-            || !opts.bare_model.is_empty();
+    let kind_count_escape = opts.counts.oc.unwrap_or(0) + opts.counts.pi.unwrap_or(0) > 0
+        || !opts.kinds.is_empty()
+        || !opts.bare_model.is_empty();
     if kind_count_escape && !opts.escape {
         eprintln!(
             "flywheel: spawn with --oc/--model/--provider is the escape hatch; default multi-lane is `workflow compose --parts ce-wave --run`. Pass --escape to silence."
@@ -3739,10 +3730,9 @@ pub(crate) fn cmd_spawn_rex(
     state::load_spawn_registry_strict(project).map_err(|e| anyhow!("{e}"))?;
     let dir = project_dir(cfg, project);
     refuse_non_temp_seat_dir(project, &dir)?;
-    let kind_count_escape =
-        opts.counts.oc.unwrap_or(0) + opts.counts.pi.unwrap_or(0) + opts.counts.gk.unwrap_or(0) > 0
-            || !opts.kinds.is_empty()
-            || !opts.bare_model.is_empty();
+    let kind_count_escape = opts.counts.oc.unwrap_or(0) + opts.counts.pi.unwrap_or(0) > 0
+        || !opts.kinds.is_empty()
+        || !opts.bare_model.is_empty();
     if kind_count_escape && !opts.escape {
         eprintln!(
             "flywheel: spawn with --oc/--model/--provider is the escape hatch; default multi-lane is `workflow compose --parts ce-wave --run`. Pass --escape to silence."
@@ -4720,7 +4710,7 @@ mod spawn_profile_plan_tests {
     #[test]
     fn pi_seats_take_the_pi_style_events_bridge() {
         assert!(crate::harness_registry::is_pi_style_events("pi"));
-        for kind in ["opencode", "oc", "claude", "codex", "grok", ""] {
+        for kind in ["opencode", "oc", "claude", ""] {
             assert!(
                 !crate::harness_registry::is_pi_style_events(kind),
                 "{kind} keeps its own path"
@@ -4751,10 +4741,8 @@ mod spawn_profile_plan_tests {
                 "{kind} has an events door"
             );
         }
-        // codex has no adapter yet (toron types its wakes); grok and fx are
-        // switched off (2026-12-15); the rest are unknown names and must not
-        // be guessed into a door.
-        for kind in ["codex", "grok", "fx", "codex-unknown", "", "Muse"] {
+        // Unknown names must not be guessed into a door.
+        for kind in ["widget", "", "Muse"] {
             assert!(
                 !crate::harness_registry::has_events_door(kind),
                 "{kind} keeps typed wake notes"
@@ -9141,7 +9129,7 @@ mod plan_patch_spawn_tests {
     }
 
     /// A patched plan through the gate launches when nothing asks: the
-    /// codex base is blocked (codex carries no model argv), the pi-patched
+    /// claude base is blocked (claude carries no model argv), the pi-patched
     /// plan built from the same overrides launches.
     #[test]
     fn plan_patch_gated_after_apply() {
@@ -9154,7 +9142,7 @@ mod plan_patch_spawn_tests {
         let cfg = crate::config::Config::default();
         let catalog = crate::profile::ProfileCatalog::default();
         let prefs = crate::preferences::PreferenceSet::new();
-        let items = super::spawn_items_from_plan(vec![("codex".to_string(), 1)], None);
+        let items = super::spawn_items_from_plan(vec![("claude".to_string(), 1)], None);
         let base = super::build_dry_run_plan(
             &cfg,
             &catalog,
@@ -9171,9 +9159,9 @@ mod plan_patch_spawn_tests {
         .expect("plan builds");
         assert!(
             matches!(super::plan_gate(&base, false), super::PlanGate::Ask { .. }),
-            "codex base is blocked"
+            "claude base is blocked"
         );
-        let patches = vec![crate::swarm_plan::parse_patch("codex.harness=pi").expect("parses")];
+        let patches = vec![crate::swarm_plan::parse_patch("claude.harness=pi").expect("parses")];
         let overrides = super::patch_role_overrides(&patches);
         let patched = super::build_dry_run_plan(
             &cfg,
@@ -9249,7 +9237,7 @@ mod plan_patch_spawn_tests {
     }
 
     /// A harness patch re-filters the model through the real resolvers and
-    /// clears that consent entry: the codex base is blocked, patched to pi
+    /// clears that consent entry: the claude base is blocked, patched to pi
     /// the same user ask is honored and the gate launches.
     #[test]
     fn plan_patch_harness_refilters_model_and_clears_consent() {
@@ -9257,7 +9245,7 @@ mod plan_patch_spawn_tests {
         let cfg = crate::config::Config::default();
         let catalog = crate::profile::ProfileCatalog::default();
         let prefs = crate::preferences::PreferenceSet::new();
-        let items = super::spawn_items_from_plan(vec![("codex".to_string(), 1)], None);
+        let items = super::spawn_items_from_plan(vec![("claude".to_string(), 1)], None);
         let base = super::build_dry_run_plan(
             &cfg,
             &catalog,
@@ -9281,9 +9269,9 @@ mod plan_patch_spawn_tests {
         );
         assert!(
             matches!(bm.status, crate::swarm_plan::FieldStatus::Blocked { .. }),
-            "blocked on codex: {bm:?}"
+            "blocked on claude: {bm:?}"
         );
-        let patches = vec![crate::swarm_plan::parse_patch("codex.harness=pi").expect("parses")];
+        let patches = vec![crate::swarm_plan::parse_patch("claude.harness=pi").expect("parses")];
         let overrides = super::patch_role_overrides(&patches);
         let out = super::build_dry_run_plan(
             &cfg,
@@ -9377,7 +9365,7 @@ mod plan_patch_spawn_tests {
     }
 
     /// An invalid-for-harness model stays user-sourced and turns blocked:
-    /// patching pi to codex keeps the ask, names codex in the remedy, and
+    /// patching pi to claude keeps the ask, names claude in the remedy, and
     /// records blocked consent.
     #[test]
     fn plan_patch_invalid_stays_user_and_blocks() {
@@ -9386,7 +9374,7 @@ mod plan_patch_spawn_tests {
         let catalog = crate::profile::ProfileCatalog::default();
         let prefs = crate::preferences::PreferenceSet::new();
         let items = super::spawn_items_from_plan(vec![("pi".to_string(), 1)], None);
-        let patches = vec![crate::swarm_plan::parse_patch("pi.harness=codex").expect("parses")];
+        let patches = vec![crate::swarm_plan::parse_patch("pi.harness=claude").expect("parses")];
         let overrides = super::patch_role_overrides(&patches);
         let out = super::build_dry_run_plan(
             &cfg,
@@ -9402,14 +9390,14 @@ mod plan_patch_spawn_tests {
             },
         )
         .expect("patched plan builds");
-        assert_eq!(out.seats[0].harness, "codex");
+        assert_eq!(out.seats[0].harness, "claude");
         let m = out.seats[0].model.as_ref().expect("model field");
         assert_eq!(m.value, "a/m", "never silently swapped");
         assert_eq!(m.from, crate::swarm_plan::Provenance::User);
         match &m.status {
             crate::swarm_plan::FieldStatus::Blocked { remedy } => {
                 assert!(
-                    remedy.contains("codex"),
+                    remedy.contains("claude"),
                     "remedy names the harness: {remedy}"
                 );
             }
@@ -9488,10 +9476,10 @@ mod plan_patch_spawn_tests {
         let cfg = crate::config::Config::default();
         let catalog = crate::profile::ProfileCatalog::default();
         let prefs = crate::preferences::PreferenceSet::new();
-        let items = super::spawn_items_from_plan(vec![("codex".to_string(), 1)], None);
+        let items = super::spawn_items_from_plan(vec![("claude".to_string(), 1)], None);
         let patches = vec![
-            crate::swarm_plan::parse_patch("codex.harness=pi").expect("parses"),
-            crate::swarm_plan::parse_patch("codex.model=z").expect("parses"),
+            crate::swarm_plan::parse_patch("claude.harness=pi").expect("parses"),
+            crate::swarm_plan::parse_patch("claude.model=z").expect("parses"),
         ];
         let overrides = super::patch_role_overrides(&patches);
         let out = super::build_dry_run_plan(
@@ -9730,8 +9718,7 @@ mod resolver_property_tests {
     use crate::swarm_plan::{FieldStatus, Provenance};
     use std::collections::BTreeMap;
 
-    // grok and fx are switched off until further notice (2026-12-15).
-    const HARNESSES: [&str; 6] = ["opencode", "pi", "codex", "claude", "antigravity", "agy"];
+    const HARNESSES: [&str; 5] = ["opencode", "pi", "claude", "antigravity", "agy"];
 
     fn herm_registry(with_slot: bool) -> crate::models::ModelRegistry {
         let mut models = BTreeMap::new();

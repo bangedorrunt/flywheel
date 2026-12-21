@@ -7,8 +7,8 @@
 //!
 //! Everything here is DERIVED, never hardcoded. The option list comes from the
 //! harness registry, filtered by the profiles that are actually configured, so
-//! the menu cannot advertise a harness no profile can reach. `codex` is
-//! registered and tiered, and it appears under
+//! the menu cannot advertise a harness no profile can reach. A registered
+//! harness no profile uses appears under
 //! [`HarnessMenu::registered_unconfigured`] rather than as a default — it is
 //! real, and it is not pretending to be wired.
 //!
@@ -50,7 +50,7 @@ pub struct HarnessMenu {
     /// Ranked, best first. Deterministic for a given input.
     pub options: Vec<HarnessOption>,
     /// Registered harnesses no profile uses yet. Real, but not selectable
-    /// without a profile. Listing them is what makes `codex` discoverable
+    /// without a profile. Listing them is what makes such a harness discoverable
     /// instead of merely present.
     pub registered_unconfigured: Vec<String>,
 }
@@ -103,7 +103,7 @@ pub fn harness_menu(catalog: &ProfileCatalog, crew: u32) -> HarnessMenu {
     let mut by_harness: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for (name, profile) in &catalog.profiles {
         let raw = profile.harness.as_str();
-        // A retired harness (grok and fx, switched off 2026-12-15) is never
+        // A retired harness (switched off 2026-12-15) is never
         // offered, even when an old profile still names it.
         if raw.is_empty() || harness_registry::retired(raw).is_some() {
             continue;
@@ -254,8 +254,8 @@ mod tests {
         let m = harness_menu(&catalog(&[("coder", "opencode"), ("planner", "pi")]), 3);
         assert_eq!(m.ranked(), vec!["opencode", "pi"]);
         assert!(
-            m.registered_unconfigured.contains(&"codex".to_string()),
-            "codex must be DISCOVERABLE even though no profile uses it: registered is not \
+            m.registered_unconfigured.contains(&"claude".to_string()),
+            "claude must be DISCOVERABLE even though no profile uses it: registered is not \
              the same as wired, and hiding it makes the registry a secret"
         );
     }
@@ -289,17 +289,17 @@ mod tests {
     #[test]
     fn every_configured_harness_appears() {
         let m = harness_menu(
-            &catalog(&[("a", "oc"), ("b", "cx"), ("c", "pi"), ("d", "claude")]),
+            &catalog(&[("a", "oc"), ("b", "agy"), ("c", "pi"), ("d", "claude")]),
             2,
         );
-        for h in ["opencode", "codex", "pi", "claude"] {
+        for h in ["opencode", "antigravity", "pi", "claude"] {
             assert!(m.offers(h), "{h} is configured and must be offered");
         }
         // Switched off until further notice: an old profile naming one is
         // not offered.
-        let m = harness_menu(&catalog(&[("a", "oc"), ("b", "gk"), ("c", "fx")]), 2);
+        let m = harness_menu(&catalog(&[("a", "oc"), ("b", "gk"), ("c", "cx")]), 2);
         assert!(m.offers("opencode"));
-        assert!(!m.offers("grok") && !m.offers("gk") && !m.offers("fx"));
+        assert!(!m.offers("gk") && !m.offers("cx"));
     }
 
     /// An alias must be normalized: `oc` and `opencode` are ONE option, not two.
@@ -354,7 +354,7 @@ mod tests {
         let c = catalog(&[
             ("a", "opencode"),
             ("b", "pi"),
-            ("c", "codex"),
+            ("c", "agy"),
             ("d", "claude"),
         ]);
         let first: Vec<String> = harness_menu(&c, 4)

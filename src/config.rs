@@ -295,7 +295,7 @@ pub struct Config {
     pub toron_url: Option<String>,
     /// `[captain]` — what the captain hears without asking.
     pub captain: Option<CaptainSection>,
-    /// short name -> hc agent kind (default: oc=opencode, pi=pi, gk=grok)
+    /// short name -> hc agent kind (default: oc=opencode, pi=pi)
     pub kinds: Option<BTreeMap<String, String>>,
     /// durable-loop self-heal knobs (bd-event-self-heal-unknown)
     #[serde(default)]
@@ -864,7 +864,6 @@ pub fn state_dir() -> PathBuf {
 pub struct Recipe {
     pub oc: Option<u32>,
     pub pi: Option<u32>,
-    pub gk: Option<u32>,
     /// extra kinds: kind name -> count (e.g. claude = 1)
     #[serde(flatten)]
     pub extra: BTreeMap<String, u32>,
@@ -1078,7 +1077,6 @@ mod tests {
         let c = Config::default();
         assert_eq!(c.resolve_kind("oc"), "opencode");
         assert_eq!(c.resolve_kind("pi"), "pi");
-        assert_eq!(c.resolve_kind("cx"), "codex");
         assert_eq!(c.resolve_kind("claude"), "claude");
     }
 

@@ -4,8 +4,7 @@
 //! files: `profile.rs`, `config.rs`, `models.rs`, `briefing.rs` and three tables
 //! inside `headless.rs`. None of them knew the same set of names, so adding a
 //! harness meant finding all seven and there was no compiler help if you found
-//! six. `codex` was unreachable for exactly that reason, and `claude` and `fx`
-//! did not exist as far as four of the seven resolvers were concerned.
+//! six; a harness was unreachable for exactly that reason.
 //!
 //! The split this module draws is the one that actually changes behaviour:
 //!
@@ -53,7 +52,7 @@ impl HarnessTier {
 /// Slot names, spelled as the config uses them.
 pub const SLOT_CHEAP: &str = "cheap";
 pub const SLOT_STANDARD: &str = "standard";
-// "premium" had one row, grok, switched off 2026-12-15 (models::SLOT_PREMIUM stays).
+// No row implies "premium" (models::SLOT_PREMIUM stays).
 
 /// Real plugin config shape for a harness's MCP Events client.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -231,23 +230,6 @@ pub const REGISTRY: &[HarnessSpec] = &[
         events_client: EventsClient::Plugin(EventsPlugin::PiExtension),
     },
     HarnessSpec {
-        canonical: "codex",
-        session: SessionResume::Unsupported,
-        deprecated_for: None,
-        aliases: &["cx"],
-        tier: HarnessTier::Closed,
-        implied_slot: None,
-        coupled: true,
-        model_flag: None,
-        pane_model_by_env: false,
-        effort_flag: None,
-        read_only: (&[], Some("no read-only flag")),
-        hc_target: Some("codex"),
-        phase_plan: (&[], true),
-        phase_implement: (&[], false),
-        events_client: EventsClient::None,
-    },
-    HarnessSpec {
         canonical: "claude",
         session: SessionResume::ChosenId {
             start: "--session-id",
@@ -314,13 +296,13 @@ impl Retired {
 }
 
 /// Retired harnesses (bd-xswbw). The operator retired gemini; agy is its
-/// successor. The operator switched grok and fx off until further notice
-/// (2026-12-15): their rows are gone and naming one fails fast. The binaries
-/// themselves are untouched.
+/// successor. The operator switched grok, fx and codex off until further
+/// notice (2026-12-15): their rows are gone and naming one fails fast. The
+/// binaries themselves are untouched.
 pub fn retired(name: &str) -> Option<Retired> {
     match name.trim() {
         "gemini" | "gm" => Some(Retired::ReplacedBy("agy")),
-        "grok" | "gk" | "fx" => Some(Retired::Paused),
+        "grok" | "gk" | "fx" | "codex" | "cx" => Some(Retired::Paused),
         _ => None,
     }
 }
@@ -586,15 +568,6 @@ mod tests {
         assert!(implied_slot("brand-new-harness").is_none());
     }
 
-    /// bd-drlm: `codex` is the reason this module exists — it has to resolve
-    /// everywhere the old tables did, and be closed so no model is ever asked.
-    #[test]
-    fn codex_resolves_and_is_closed() {
-        assert_eq!(canonical("codex"), "codex");
-        assert_eq!(tier_of("codex"), Some(HarnessTier::Closed));
-        assert!(!tier_of("codex").unwrap().may_be_asked_for_a_model());
-    }
-
     /// bd-universal-harness-antigravity-mhp43: the frontier harness
     /// antigravity resolves (canonical + aliases), is Closed, and is never
     /// handed a model. bd-xswbw: gemini is retired — it resolves to no row
@@ -625,6 +598,8 @@ mod tests {
         assert_eq!(retired("grok"), Some(Retired::Paused));
         assert_eq!(retired("gk"), Some(Retired::Paused));
         assert_eq!(retired("fx"), Some(Retired::Paused));
+        assert_eq!(retired("codex"), Some(Retired::Paused));
+        assert!(spec("codex").is_none(), "no row, no route");
         assert_eq!(retired("opencode"), None);
         assert_eq!(retired("widget"), None);
         assert!(spec("gemini").is_none(), "no row, no route");
@@ -656,8 +631,8 @@ mod tests {
 
     /// The differential fence. The four legacy resolvers each held their own
     /// table and disagreed: `normalize_harness_alias` knew `gk`, `models.rs`
-    /// knew `gk` and `omp`, `briefing.rs` knew a third set, and NONE knew
-    /// `codex`, `claude` or `fx`. This pins every registered harness against
+    /// knew `gk` and `omp`, `briefing.rs` knew a third set, and none knew
+    /// `claude`. This pins every registered harness against
     /// the exact behaviour each table used to provide, so collapsing them into
     /// this module cannot quietly change a decision.
     #[test]
@@ -722,7 +697,7 @@ mod tests {
     #[test]
     fn the_registry_holds_exactly_the_named_harnesses() {
         let got: BTreeSet<&str> = REGISTRY.iter().map(|s| s.canonical).collect();
-        let want: BTreeSet<&str> = ["opencode", "pi", "codex", "claude", "antigravity"]
+        let want: BTreeSet<&str> = ["opencode", "pi", "claude", "antigravity"]
             .into_iter()
             .collect();
         assert_eq!(got, want);
@@ -740,7 +715,7 @@ mod tests {
             .collect();
         assert_eq!(
             coupled,
-            vec!["codex", "claude"],
+            vec!["claude"],
             "the coupled set is exactly the model-opaque CLIs"
         );
         for spec in REGISTRY {

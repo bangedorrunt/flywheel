@@ -25,7 +25,6 @@ pub enum Harness {
     Pi,
     Opencode,
     Claude,
-    Codex,
     Antigravity,
     Other,
 }
@@ -37,7 +36,6 @@ impl Harness {
             "pi" => Self::Pi,
             "opencode" | "oc" => Self::Opencode,
             "claude" | "claude-code" | "cc" => Self::Claude,
-            "codex" | "cx" => Self::Codex,
             "antigravity" | "agy" | "ag" => Self::Antigravity,
             _ => Self::Other,
         }
@@ -73,7 +71,6 @@ pub fn launch_bootstrap(harness: Harness) -> &'static str {
         Harness::Pi
         | Harness::Opencode
         | Harness::Claude
-        | Harness::Codex
         | Harness::Antigravity
         | Harness::Other => POINTER,
     }

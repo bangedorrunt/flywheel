@@ -2,7 +2,7 @@
 
 Multi-agent swarm orchestrator with **pluggable backends** (default: **rex** auto with **hc**
 fallback + **toron** coordination) — an NTM-parity daily loop for
-opencode, pi, claude, codex and agy seats. Spawn swarms, dispatch the daily-driver stages (P1→P8),
+opencode, pi, claude and agy seats. Spawn swarms, dispatch the daily-driver stages (P1→P8),
 monitor states, checkpoint progress. Tracker: **br/bv**.
 
 Three operating topologies, one engine:
