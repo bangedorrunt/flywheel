@@ -373,7 +373,7 @@ mod tests {
                 String::from_utf8_lossy(&out.stdout)
             ),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                eprintln!("spock binary not found; skipping spock trace check");
+                crate::testkit::spock_missing();
             }
             Err(e) => panic!("spock trace: {e}"),
         }

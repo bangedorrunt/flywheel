@@ -64,6 +64,17 @@ pub fn apply_test_env(cmd: &mut Command) -> &mut Command {
         .env_remove("TORON_MCP_URL")
 }
 
+/// A `spock trace` check found no `spock` binary. Locally that skips the
+/// check; CI sets `REQUIRE_SPOCK=1`, which makes a missing binary fail the
+/// test instead of passing it unchecked.
+pub fn spock_missing() {
+    assert!(
+        std::env::var("REQUIRE_SPOCK").as_deref() != Ok("1"),
+        "spock binary not found and REQUIRE_SPOCK=1 (install spock-cli 0.18.0 or set FLYWHEEL_SPOCK)"
+    );
+    eprintln!("spock binary not found; skipping spock trace check");
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

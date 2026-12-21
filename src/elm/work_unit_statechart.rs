@@ -487,7 +487,7 @@ mod tests {
             let out = match run(good) {
                 Ok(out) => out,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    eprintln!("spock binary not found; skipping spock trace check");
+                    crate::testkit::spock_missing();
                     return;
                 }
                 Err(e) => panic!("spock trace: {e}"),

@@ -1,6 +1,8 @@
 # Proof train (bd-7qhz0): the proof runs in CI, off the crew's critical path.
 #
-# One build, then parallel test shards and lints. `receipt` merges their
+# One build, then parallel test shards and lints. The br and toron CLIs are
+# built once (`clis`) and shared as an artifact; spock-cli is compiled only on
+# a cache miss (`prepare`). `receipt` merges their
 # results into the clean-proof shape so `flywheel ship land <bead> --sha` can
 # accept a green run without starting a local proof. Sibling revs come from
 # proof.toml, never from the operator's dirty working tree (bd-v6j35).
@@ -20,6 +22,9 @@ env:
   CARGO_BUILD_JOBS: 2
   CARGO_BIN: cargo
   GH_TOKEN: ${{ github.token }}
+  SPOCK_VERSION: 0.18.0
+  # A spock trace check that finds no spock binary fails instead of skipping.
+  REQUIRE_SPOCK: 1
 
 jobs:
   prepare:
@@ -42,6 +47,25 @@ jobs:
           mcp_events="$(awk '/^\[\[sibling\]\]/{n=""} /^path = /{n=$3} /^rev = /{if(n=="\"../mcp-events\""){gsub(/"/,"",$3); print $3}}' proof.toml)"
           [ -n "$mcp_events" ] || { echo "proof.toml mcp-events rev missing" >&2; exit 1; }
           echo "mcp_events=$mcp_events" >> "$GITHUB_OUTPUT"
+      # spock-cli for every later job, compiled only when the cache misses.
+      - name: Restore spock-cli
+        id: spock-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.spock
+          key: spock-cli-${{ env.SPOCK_VERSION }}-${{ runner.os }}-${{ runner.arch }}
+      - if: steps.spock-cache.outputs.cache-hit != 'true'
+        uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772
+        with: { toolchain: stable }
+      - name: Install spock-cli (cache miss only)
+        if: steps.spock-cache.outputs.cache-hit != 'true'
+        run: cargo +stable install --locked spock-cli --version "$SPOCK_VERSION" --root ~/.spock
+      - name: Save spock-cli
+        if: steps.spock-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.spock
+          key: ${{ steps.spock-cache.outputs.cache-primary-key }}
   macos:
     # The operator's machines are macOS; cfg(target_os = "macos") code is
     # invisible to the Linux jobs, so check both binaries on a Mac runner.
@@ -80,8 +104,34 @@ jobs:
         working-directory: flywheel
         run: cargo build --workspace --all-targets --locked
 
+  # br and toron, built once and handed to tests, integration and lints.
+  clis:
+    needs: prepare
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { repository: bangedorrunt/toron, path: toron, ref: '${{ needs.prepare.outputs.toron_rev }}', token: '${{ secrets.CI_TORON_TOKEN }}' }
+      - name: Checkout beads (br CLI, GS-025)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { repository: bangedorrunt/beads, path: beads }
+      - uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772
+        with: { toolchain: nightly }
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          workspaces: |
+            toron
+            beads
+      - name: Build br + toron CLIs
+        run: |
+          cargo build -p beads --bin br --manifest-path beads/Cargo.toml
+          cargo build -p toron-cli --bin toron --manifest-path toron/Cargo.toml
+          mkdir -p clis
+          cp beads/target/debug/br toron/target/debug/toron clis/
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with: { name: clis, path: clis/, retention-days: 1, if-no-files-found: error }
+
   tests:
-    needs: [prepare, build]
+    needs: [prepare, build, clis]
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -95,21 +145,25 @@ jobs:
         with: { toolchain: nightly }
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with: { workspaces: 'flywheel\ntoron' }
-      - name: Checkout beads (br CLI, GS-025)
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with: { repository: bangedorrunt/beads, path: beads }
       - name: Configure git identity for tests that commit
         run: |
           git config --global user.name "flywheel-ci"
           git config --global user.email "flywheel-ci@users.noreply.github.com"
-      - name: Build br + toron CLIs onto PATH
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with: { name: clis, path: clis }
+      - name: Restore spock-cli (cached by prepare)
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.spock
+          key: spock-cli-${{ env.SPOCK_VERSION }}-${{ runner.os }}-${{ runner.arch }}
+          fail-on-cache-miss: true
+      - name: br, toron and spock onto PATH
         run: |
-          cargo build -p beads --bin br --manifest-path beads/Cargo.toml
-          cargo build -p toron-cli --bin toron --manifest-path toron/Cargo.toml
-          echo "$GITHUB_WORKSPACE/beads/target/debug" >> "$GITHUB_PATH"
-          echo "$GITHUB_WORKSPACE/toron/target/debug" >> "$GITHUB_PATH"
-      - name: Verify br + toron on PATH
-        run: which br toron
+          chmod +x clis/br clis/toron
+          echo "$GITHUB_WORKSPACE/clis" >> "$GITHUB_PATH"
+          echo "$HOME/.spock/bin" >> "$GITHUB_PATH"
+      - name: Verify br, toron and spock on PATH
+        run: which br toron spock
       - uses: taiki-e/install-action@0e09747a63ae497bf945b3dcaf38fef0050d0109 # v2.62.0
         with: { tool: cargo-nextest }
       - name: Test shard ${{ matrix.shard }}/4
@@ -122,7 +176,7 @@ jobs:
   # the shell witnesses and the coverage ledger (tests/script_witnesses.rs),
   # and the sandbox crate. Live tests stay #[ignore]d.
   integration:
-    needs: [prepare, build]
+    needs: [prepare, build, clis]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -131,9 +185,6 @@ jobs:
         with: { repository: bangedorrunt/toron, path: toron, ref: '${{ needs.prepare.outputs.toron_rev }}', token: '${{ secrets.CI_TORON_TOKEN }}' }
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { repository: bangedorrunt/mcp-events, path: mcp-events, ref: '${{ needs.prepare.outputs.mcp_events_rev }}', fetch-depth: 0 }
-      - name: Checkout beads (br CLI, GS-025)
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with: { repository: bangedorrunt/beads, path: beads }
       - uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772
         with: { toolchain: nightly }
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
@@ -146,12 +197,19 @@ jobs:
         run: |
           git config --global user.name "flywheel-ci"
           git config --global user.email "flywheel-ci@users.noreply.github.com"
-      - name: Build br + toron CLIs onto PATH
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with: { name: clis, path: clis }
+      - name: Restore spock-cli (cached by prepare)
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.spock
+          key: spock-cli-${{ env.SPOCK_VERSION }}-${{ runner.os }}-${{ runner.arch }}
+          fail-on-cache-miss: true
+      - name: br, toron and spock onto PATH
         run: |
-          cargo build -p beads --bin br --manifest-path beads/Cargo.toml
-          cargo build -p toron-cli --bin toron --manifest-path toron/Cargo.toml
-          echo "$GITHUB_WORKSPACE/beads/target/debug" >> "$GITHUB_PATH"
-          echo "$GITHUB_WORKSPACE/toron/target/debug" >> "$GITHUB_PATH"
+          chmod +x clis/br clis/toron
+          echo "$GITHUB_WORKSPACE/clis" >> "$GITHUB_PATH"
+          echo "$HOME/.spock/bin" >> "$GITHUB_PATH"
       - uses: taiki-e/install-action@0e09747a63ae497bf945b3dcaf38fef0050d0109 # v2.62.0
         with: { tool: cargo-nextest }
       - name: Integration tests
@@ -162,7 +220,7 @@ jobs:
         run: cargo nextest run --no-fail-fast -p flywheel-test-sandbox
 
   lints:
-    needs: [prepare, build]
+    needs: [prepare, build, clis]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -175,21 +233,25 @@ jobs:
           components: "rustfmt, clippy"
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with: { workspaces: 'flywheel\ntoron' }
-      - name: Checkout beads (br CLI, GS-025)
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with: { repository: bangedorrunt/beads, path: beads }
       - name: Configure git identity for tests that commit
         run: |
           git config --global user.name "flywheel-ci"
           git config --global user.email "flywheel-ci@users.noreply.github.com"
-      - name: Build br + toron CLIs onto PATH
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with: { name: clis, path: clis }
+      - name: Restore spock-cli (cached by prepare)
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.spock
+          key: spock-cli-${{ env.SPOCK_VERSION }}-${{ runner.os }}-${{ runner.arch }}
+          fail-on-cache-miss: true
+      - name: br, toron and spock onto PATH
         run: |
-          cargo build -p beads --bin br --manifest-path beads/Cargo.toml
-          cargo build -p toron-cli --bin toron --manifest-path toron/Cargo.toml
-          echo "$GITHUB_WORKSPACE/beads/target/debug" >> "$GITHUB_PATH"
-          echo "$GITHUB_WORKSPACE/toron/target/debug" >> "$GITHUB_PATH"
-      - name: Verify br + toron on PATH
-        run: which br toron
+          chmod +x clis/br clis/toron
+          echo "$GITHUB_WORKSPACE/clis" >> "$GITHUB_PATH"
+          echo "$HOME/.spock/bin" >> "$GITHUB_PATH"
+      - name: Verify br, toron and spock on PATH
+        run: which br toron spock
       - name: Sandbox, clippy, fmt, jargon, ledger gates
         working-directory: flywheel
         run: |
@@ -199,6 +261,16 @@ jobs:
           cargo clippy -p flywheel --bin flywheel -- -D warnings
           cargo fmt --check
           cargo test -p flywheel --bin flywheel no_jargon_in_any_agent_facing_string
+      - name: Install z3 (spock's prover)
+        run: |
+          { sudo grep -rlZ packages.microsoft.com /etc/apt/sources.list.d || true; } | xargs -0r sudo rm -f
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends z3
+      # Every model and recorded trace. The mcp-events spec and its tear
+      # test run in mcp-events' own CI.
+      - name: Spock models and traces
+        working-directory: flywheel
+        env: { FLYWHEEL_SPOCK_SKIP_TEAR: 1 }
+        run: bash scripts/verify-spock.sh
 
   receipt:
     needs: [prepare, build, tests, integration, lints]
@@ -208,7 +280,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { path: flywheel, fetch-depth: 0 }
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
-        with: { path: /tmp/proof-parts }
+        with: { path: /tmp/proof-parts, pattern: 'proof-test-*' }
       - name: Merge fragments into the clean-proof receipt shape
         working-directory: flywheel
         env:

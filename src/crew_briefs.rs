@@ -509,7 +509,7 @@ mod tests {
         let ok = match run(&good) {
             Ok(out) => out,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                eprintln!("spock binary not found; skipping spock trace check");
+                crate::testkit::spock_missing();
                 let _ = std::fs::remove_dir_all(&dir);
                 return;
             }
