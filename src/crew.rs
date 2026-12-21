@@ -1759,7 +1759,7 @@ pub fn plan_crew_with(workflow: &Workflow, resolve: &dyn Fn(&str) -> Option<Work
 }
 
 /// Auto-infer the crew from the workflow's own steps/graph (zero-config:
-/// `flywheel workflow run debate` spawns reviewers + oracle automatically),
+/// `flywheel workflow run ce-review` spawns reviewers + oracle automatically),
 /// PLUS the roles of composed sub-workflows (bd-t86p — see
 /// [`plan_crew_with`]). Cycle-guarded via `visited`.
 fn infer_auto(

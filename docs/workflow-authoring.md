@@ -272,11 +272,9 @@ refuses to run.
 ### 3e. Built-in library + slash commands
 
 **Built-in workflows:** `ce-brainstorm` · `ce-plan` · `beads` · `debate` · `goal` ·
-`triage` + **`onboard`** (cold-start: read AGENTS.md + map structure + seed context + first task) +
-**`triage-deep`** (bv robot-triage → prioritize → assign → spawn) + **`weekly-review`** (the weekly
-self-improvement cron: scout-fanout → oracle → ONE follow-up bead; see §4) + **`ce-compound`** +
-**`ce-sweep`** (learnings capture + corpus maintenance — any topology). Zero-config:
-`flywheel workflow run debate --inputs '{"proposal":"..."}'` works on a fresh install.
+**`ce-triage`** (acknowledge, robot-triage, prioritize, assign) + **`ce-retro`** (the learning
+loop) + **`ce-compound`** (learnings capture, any topology). Zero-config:
+`flywheel workflow run ce-review --inputs '{"target":"..."}'` works on a fresh install.
 
 **Slash commands:** `flywheel integration <kind>` writes only the 3 operating-mode playbooks —
 `/open-mode`, `/swarm-mode`, `/loop-mode`. Catalog workflows

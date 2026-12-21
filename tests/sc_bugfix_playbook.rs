@@ -10,7 +10,7 @@
 //!    bug-fix-shaped graph whose `fix` does not reach `repro` through its
 //!    transitive `needs:` closure (ADR-0019 Spec 6 fix-root-causes); the
 //!    builtin passes. Proves a broken edge cannot ship.
-//! 3. **CLI control-flow** — `flywheel workflow run bug-fix --inputs ...`
+//! 3. **CLI control-flow** — `flywheel workflow run ce-debug --inputs ...`
 //!    (recording mode) exits 0 and reports repro + fix (recipe) + prove with the
 //!    expanded crew (scout + recipe coders + reviewers).
 //!
@@ -210,7 +210,7 @@ fn spawn_lock() -> std::sync::MutexGuard<'static, ()> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// CLI control-flow: `flywheel workflow run bug-fix` (recording mode, no
+/// CLI control-flow: `flywheel workflow run ce-debug` (recording mode, no
 /// --execute) exits 0, resolves the expanded crew (scout + recipe coders/reviewers),
 /// and reports repro + fix (recipe) + prove.
 #[test]
