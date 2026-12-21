@@ -429,7 +429,7 @@ impl StageLibrary {
             ),
             (
                 "ce-work",
-                "Build the TARGET until its VERIFY command passes. Run VERIFY at HEAD first: already green means already done, so say so and stop. TDD: write the failing test, make it pass, prove the test can fail (a mutation or a deliberate break you revert), then make one simplifying pass and re-run VERIFY. Trace the change from its production caller; code nothing calls is not done. Your crew rules cover leases, committing only your paths and mailing the captain. When a bead is bound, cite its id in the commit; the captain owns bead claims and lands it with `ship land`, so run 0 `br` commands yourself. Never self-answer an ask-user finding: restoring accepted behaviour proceeds, an expansion parks for the captain. Reply with ONLY {\"commit_sha\": \"...\", \"commit_message\": \"...\", \"bead\": \"bd-… or null\", \"gate\": {\"command\": \"<VERIFY>\", \"exit\": 0, \"output\": \"<tail>\"}}.",
+                "Build the TARGET until its VERIFY command passes. Run VERIFY at HEAD first: already green means already done, so say so and stop. Spec first: stateful work extends its Spock model and passes `spock check` before code, then tests and property tests; plain code gets tests. Prove each check can fail (a break you revert), simplify once, re-run VERIFY. Trace the change from its production caller; code nothing calls is not done. Your crew rules cover leases, committing only your paths and mailing the captain. When a bead is bound, cite its id in the commit; the captain owns bead claims and lands it with `ship land`, so run 0 `br` commands yourself. Never self-answer an ask-user finding: restoring accepted behaviour proceeds, an expansion parks for the captain. Reply with ONLY {\"commit_sha\": \"...\", \"commit_message\": \"...\", \"bead\": \"bd-… or null\", \"gate\": {\"command\": \"<VERIFY>\", \"exit\": 0, \"output\": \"<tail>\"}}.",
             ),
             (
                 "ce-review",
@@ -449,7 +449,7 @@ impl StageLibrary {
             ),
             (
                 "ce-explore",
-                "Explore the codebase with fresh eyes. Pick code files, trace their execution flow through what they import and what imports them, and learn what each does in the larger workflow. Then check critically for bugs, mistakes and wiring gaps: a function or flag nothing in production calls is a finding. Fix what you find under the repo's AGENTS.md rules, failing test first. Report each fix with its commit, and each unfixed problem with file:line evidence.",
+                "Explore the codebase with fresh eyes. Pick code files, trace their execution flow through what they import and what imports them, and learn what each does in the larger workflow. Then check critically for bugs, mistakes and wiring gaps: a function or flag nothing in production calls is a finding. Fix what you find under the repo's AGENTS.md rules, with a check that fails on the bug first. Report each fix with its commit, and each unfixed problem with file:line evidence.",
             ),
         ];
         let mut stages = BTreeMap::new();
@@ -1591,7 +1591,7 @@ mod tests {
         let work = lib.resolve("ce-work").expect("ce-work resolves");
         for needle in [
             "already green means already done",
-            "prove the test can fail",
+            "Prove each check can fail",
             "production caller",
         ] {
             assert!(work.contains(needle), "ce-work must carry {needle:?}");

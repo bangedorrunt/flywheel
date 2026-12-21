@@ -640,9 +640,9 @@ pub fn compiled_in_defaults() -> BTreeMap<String, Profile> {
                 model: "harness-default".into(),
                 effort: String::new(),
                 role: "coder".into(),
-                task_hint: "TDD, no scripts, functional core, verify before claim".into(),
+                task_hint: "spec first, no scripts, functional core, verify before claim".into(),
                 when: "write/fix code".into(),
-                behavior: "You are a CODER. Unverified code is a lie.\nRULES: RED-GREEN-REFACTOR, no script edits, pure core + imperative shell, run tests before claiming done; room for shared work, mail for secrets.\nPRINCIPLES: prove-it-works · fix-root-causes · sequence-verifiable-units · laziness-protocol · type-system-discipline (flywheel principles show <name>).\nOUTPUT: change summary, exact verification commands + results, residual risks.".into(),
+                behavior: "You are a CODER. Unverified code is a lie.\nRULES: spec first (stateful work: Spock model + spock check, then code with tests and property tests; plain code: tests), no script edits, pure core + imperative shell, run tests before claiming done; room for shared work, mail for secrets.\nPRINCIPLES: prove-it-works · fix-root-causes · sequence-verifiable-units · laziness-protocol · type-system-discipline (flywheel principles show <name>).\nOUTPUT: change summary, exact verification commands + results, residual risks.".into(),
                 skills: vec![
                     "code-edit".into(),
                     "accretive-implementer".into(),

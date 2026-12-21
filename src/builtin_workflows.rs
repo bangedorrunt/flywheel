@@ -68,7 +68,7 @@ steps:
 name: ce-lfg
 compose: true
 shape: pipeline
-description: "The light go loop: optional three-way ideation (explore=true), build with TDD, adversarial review, independent verify, hand-off to the captain. A planned multi-bead wave is ce-wave."
+description: "The light go loop: optional three-way ideation (explore=true), build spec first, adversarial review, independent verify, hand-off to the captain. A planned multi-bead wave is ce-wave."
 trigger:
   type: webhook
 crew: auto
@@ -113,7 +113,7 @@ steps:
       profile: "@coder"
       stage: "ce-work"
       plan: "{{steps.ideate}}"
-      task: 'Implement {{inputs.objective}}. TDD first.'
+      task: 'Implement {{inputs.objective}}. Spec first: stateful work extends its Spock model and passes spock check before the code; then tests and property tests.'
     on_error: fail_run
   - name: review
     action: dispatch_job
@@ -218,7 +218,7 @@ steps:
       spec:
         profile: "@coder"
         stage: "ce-work"
-        task: 'Wave bead {{item}} for {{inputs.objective}}: claim, build with TDD, commit with the bead id, and report the sha; the captain lands it.'
+        task: 'Wave bead {{item}} for {{inputs.objective}}: claim, build spec first, commit with the bead id, and report the sha; the captain lands it.'
       on_error: fail_run
   - name: execute-exit
     action: verify

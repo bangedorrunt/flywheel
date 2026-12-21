@@ -89,8 +89,10 @@ Only `tests/live_*.rs` (`#[ignore]`, `FLYWHEEL_LIVE_E2E`) is exempt.
   agents use `br --json` / `--robot-*`.
 - **Agent-facing text** lives in `src/crew_core/agent_text.rs`
   (jargon lint enforced).
-- **TDD. No script-based code edits. No file deletion without permission.**
-  Cite principles (`flywheel principles list`).
+- **Spec first.** Stateful work (a reducer, state machine, protocol, lease,
+  wake): write or extend its Spock model, `spock check`, then code with tests
+  and property tests. Plain code: tests. **No script-based code edits. No
+  file deletion without permission.** Cite principles (`flywheel principles list`).
 - **CLI change** -> `Commands` enum, `--robot-capabilities`, and the owning
   skill (`flywheel-captain` / `flywheel`).
 
@@ -99,7 +101,8 @@ Only `tests/live_*.rs` (`#[ignore]`, `FLYWHEEL_LIVE_E2E`) is exempt.
 Reducer tests feed one message log and assert model plus cmds; interpreter
 tests fake the clock and services; success, typed failure, defect and interrupt
 stay distinct; retry keeps the same effect key; terminal states emit no further
-cmds. Prove each test can fail: show it red on the unfixed code.
+cmds. Prove each check can fail: a bug model, planted bug or deliberate break
+must turn it red.
 
 ## Specs and model tests (spock + tear)
 
