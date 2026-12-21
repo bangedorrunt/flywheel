@@ -488,12 +488,6 @@ pub fn pick_workflow(
     if let Some(found) = merged.get(name) {
         return Ok(found.clone());
     }
-    // Old names resolve via aliases (one-release deprecation).
-    if let Some(target) = crate::builtin_workflows::resolve_workflow_alias(name)
-        && let Some(found) = merged.get(target)
-    {
-        return Ok(found.clone());
-    }
     let mut hits: Vec<String> = merged
         .keys()
         .filter(|k| k.starts_with(name))

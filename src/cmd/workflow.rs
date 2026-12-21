@@ -75,15 +75,14 @@ pub(crate) enum WorkflowCmd {
         json: bool,
     },
     /// Run a workflow by name through the unified engine (lint gate first).
-    /// Ordinary builtins (e.g. captain-audit): `workflow run <name> --execute`.
-    /// Compose tokens (`wave-swarm`, `repair-until-verified`,
-    /// `beads-lifecycle`): prefer
+    /// Ordinary builtins (e.g. ce-review): `workflow run <name> --execute`.
+    /// Compose tokens (`ce-wave`, `ce-lfg`): prefer
     /// `workflow compose … --parts <token> --run`; `workflow run <token>
-    /// --execute` is the legacy alias. Do NOT pass ordinary builtins as bare
+    /// --execute` also runs them. Do NOT pass ordinary builtins as bare
     /// `--parts`. Interactive TTY briefing when `--execute` (bd-nmzk): same
     /// skip matrix as `steer` — shared prompt module (`source = workflow`).
     Run {
-        /// workflow name (built-in or catalog); compose tokens accepted as legacy alias
+        /// workflow name (built-in or catalog); compose tokens accepted
         name: String,
         /// JSON inputs for the invoke path ({{inputs.x}})
         #[arg(long)]
@@ -160,8 +159,8 @@ pub(crate) enum WorkflowCmd {
         /// `phase:<phase>:<stage>`, compact `<role>:<stage>` / `<phase>:<stage>`,
         /// `workflow:<name>`, bare stage, or compose token. Control forms:
         /// `each:<param>:<part>`, `parallel:<param>:<part>`, `when:<guard>:<part>`,
-        /// `retry(n):<part>`. Tokens: wave-swarm / repair-until-verified /
-        /// beads-lifecycle. Preferred door for tokens: `compose … --parts <token> --run`.
+        /// `retry(n):<part>`. Tokens: ce-wave / ce-lfg. Preferred door for
+        /// tokens: `compose … --parts <token> --run`.
         #[arg(long, value_delimiter = ',')]
         parts: Vec<String>,
         /// planner arm: an agent authors the workflow from the target
@@ -344,7 +343,7 @@ pub(crate) enum WorkflowCmd {
     /// its goal. Guards count as enabled; no model checker runs. Optionally print topology-only TLA+.
     Verify {
         /// Chart or workflow name: P2PNegotiation, Seat, Plan, Brief, ResultMail, CaptainWatch, DeadlockWatch, WorkUnit, or a catalog
-        /// workflow (wave-swarm is verified as the workflow now). Omit for all.
+        /// workflow (ce-wave is verified as the workflow now). Omit for all.
         name: Option<String>,
         /// Export compiled TLA+ specification for each verified chart.
         #[arg(long)]

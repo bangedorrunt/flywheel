@@ -935,11 +935,7 @@ pub fn sticky_held_vehicle_announcement(invent_primitive: &str, held_topology: &
         "open" => "none: raw".into(),
         "loop" => {
             let invent = invent_primitive.trim();
-            if invent == "wave-swarm"
-                || invent == "join"
-                || invent == "repair-until-verified"
-                || invent == "beads-lifecycle"
-            {
+            if invent == "ce-wave" || invent == "join" {
                 vehicle_announcement("loop-work", "loop")
             } else {
                 vehicle_announcement(invent_primitive, held_topology)
@@ -3017,8 +3013,8 @@ mod gs048_reclassify_tests {
         assert_eq!(vehicle_announcement("none", "open"), "none: raw");
         assert_eq!(vehicle_announcement("", "open"), "none: raw");
         assert_eq!(
-            vehicle_announcement("wave-swarm", "swarm"),
-            "vehicle: wave-swarm (topology=swarm)"
+            vehicle_announcement("ce-wave", "swarm"),
+            "vehicle: ce-wave (topology=swarm)"
         );
     }
 
@@ -3062,10 +3058,10 @@ mod gs048_reclassify_tests {
             &m,
             &Msg::DecisionReady {
                 goal: "fan out a swarm".into(),
-                primitive: "wave-swarm".into(),
+                primitive: "ce-wave".into(),
                 topology: "swarm".into(),
                 argv: vec!["workflow".into(), "compose".into()],
-                decide_reason: "matched wave-swarm".into(),
+                decide_reason: "matched ce-wave".into(),
                 explicit_topology: None,
             },
         );
@@ -3085,8 +3081,8 @@ mod gs048_reclassify_tests {
             "expected sticky announce: {prompts:?}"
         );
         assert!(
-            prompts.iter().all(|l| !l.contains("wave-swarm")),
-            "announce must not name invent wave-swarm under open: {prompts:?}"
+            prompts.iter().all(|l| !l.contains("ce-wave")),
+            "announce must not name invent ce-wave under open: {prompts:?}"
         );
         assert!(
             prompts.iter().all(|l| is_urgent_line(l)),
@@ -3094,7 +3090,7 @@ mod gs048_reclassify_tests {
         );
     }
 
-    /// GS-049 airtight: loop sticky vs invent swarm announce — no wave-swarm name.
+    /// GS-049 airtight: loop sticky vs invent swarm announce — no ce-wave name.
     #[test]
     fn decision_ready_loop_sticky_vs_swarm_announces_loop_vehicle() {
         let mut m = idle_captain();
@@ -3103,10 +3099,10 @@ mod gs048_reclassify_tests {
             &m,
             &Msg::DecisionReady {
                 goal: "fan out a swarm".into(),
-                primitive: "wave-swarm".into(),
+                primitive: "ce-wave".into(),
                 topology: "swarm".into(),
                 argv: vec!["workflow".into(), "compose".into()],
-                decide_reason: "matched wave-swarm".into(),
+                decide_reason: "matched ce-wave".into(),
                 explicit_topology: None,
             },
         );
@@ -3130,15 +3126,15 @@ mod gs048_reclassify_tests {
             "{prompts:?}"
         );
         assert!(
-            prompts.iter().all(|l| !l.contains("wave-swarm")),
-            "must not name invent wave-swarm under held loop: {prompts:?}"
+            prompts.iter().all(|l| !l.contains("ce-wave")),
+            "must not name invent ce-wave under held loop: {prompts:?}"
         );
     }
 
     #[test]
     fn sticky_held_vehicle_announcement_open_is_none_raw() {
         assert_eq!(
-            sticky_held_vehicle_announcement("wave-swarm", "open"),
+            sticky_held_vehicle_announcement("ce-wave", "open"),
             "none: raw"
         );
         assert_eq!(
@@ -3146,7 +3142,7 @@ mod gs048_reclassify_tests {
             "none: raw"
         );
         assert_eq!(
-            sticky_held_vehicle_announcement("wave-swarm", "loop"),
+            sticky_held_vehicle_announcement("ce-wave", "loop"),
             "vehicle: loop-work (topology=loop)"
         );
     }
@@ -3159,7 +3155,7 @@ mod gs048_reclassify_tests {
             &m,
             &Msg::DecisionReady {
                 goal: "please swarm this".into(),
-                primitive: "wave-swarm".into(),
+                primitive: "ce-wave".into(),
                 topology: "swarm".into(),
                 argv: vec![],
                 decide_reason: "explicit".into(),
@@ -3524,7 +3520,7 @@ mod gs048_reclassify_tests {
                 "flywheel".into(),
                 "workflow".into(),
                 "compose".into(),
-                "wave-swarm".into(),
+                "ce-wave".into(),
             ],
             decide_reason: "test-swarm".into(),
             explicit_topology: reclass[0].3.clone(),

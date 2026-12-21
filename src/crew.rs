@@ -99,7 +99,7 @@ fn role_uses(action: &Action, inputs: &BTreeMap<String, String>, out: &mut Vec<S
             if let Some(p) = spec.profile.as_deref() {
                 // Resolve a declared input default before treating a profile as
                 // a role; an unresolved placeholder is not a role and must not
-                // seat a pane (bd-mb0z / repair-until-verified coder_profile).
+                // seat a pane (bd-mb0z / ce-debug coder_profile).
                 let resolved = p
                     .trim()
                     .strip_prefix("{{inputs.")
@@ -814,8 +814,8 @@ pub enum ComposePart {
         role: Option<String>,
         stage: String,
     },
-    /// ADR-0006 D3 + ADR-0008 §6.7: a compose token (`wave-swarm`,
-    /// `repair-until-verified`, `beads-lifecycle`) → its compiled-in
+    /// ADR-0006 D3 + ADR-0008 §6.7: a compose token (`ce-wave`, `ce-lfg`)
+    /// → its compiled-in
     /// multi-phase steps, expanded where the token sits.
     Recipe { name: String },
 }
@@ -1044,7 +1044,7 @@ pub fn compose_workflow(
 
 /// [`compose_workflow_with`] plus a compose-token resolver: the same
 /// catalog-first rule `workflow run <name>` follows (bd-qd87). A user or
-/// project override of a token (e.g. `wave-swarm`) now expands on compose
+/// project override of a token (e.g. `ce-wave`) now expands on compose
 /// exactly as it resolves on run — two paths, one truth. Pure over the
 /// injected resolver.
 pub fn compose_workflow_with_resolvers(
@@ -3566,7 +3566,7 @@ steps:
             packed.aliases
         );
         assert!(!packed.members.contains_key("housekeeper"));
-        let line = packed.announce("wave-swarm");
+        let line = packed.announce("ce-wave");
         assert!(line.contains("into 4 panes"), "{line}");
         assert!(line.contains("housekeeper → coder"), "{line}");
     }
@@ -4198,7 +4198,7 @@ mod acceptance6_audit_binding {
         }
     }
 
-    /// ADR-0022 acceptance 6 (bd-6setu.13): the beads-lifecycle audit is a fresh
+    /// ADR-0022 acceptance 6 (bd-6setu.13): the ce-wave audit is a fresh
     /// reviewer dispatch (never the planner that polished), the binder refuses an
     /// author that shares the reviewer role, and a registered different family is
     /// preferred over the author's own.

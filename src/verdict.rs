@@ -1049,7 +1049,7 @@ fn parse_recorded_at(s: &str) -> Option<DateTime<Utc>> {
 
 /// ADR-0006 VERIFY-stage piece (bd-principles-receipts-mmzc): the reusable
 /// close-reason check shared by `flywheel ledger receipt --close-reason` and
-/// the wave-swarm VERIFY stage. Pure — no IO, fixture-testable.
+/// the ce-wave VERIFY stage. Pure — no IO, fixture-testable.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CloseReasonCheck {
     /// The close reason carries the VERIFY tail (what was actually run).
@@ -1139,7 +1139,7 @@ pub fn check_close_reason(reason: &str) -> CloseReasonCheck {
     out
 }
 
-/// ADR-0006 D3 (bd-wave-swarm-recipe-wsot): the wave-swarm VERIFY stage's
+/// ADR-0006 D3 (bd-wave-swarm-recipe-wsot): the ce-wave VERIFY stage's
 /// HARD close-reason gate. `check_close_reason` stays advisory (receipt
 /// writes never fail on lint); the composed VERIFY stage needs a verdict —
 /// every advisory warning is a reject here. Pure; the fixture surface the

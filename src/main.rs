@@ -830,7 +830,7 @@ enum Commands {
     /// chiebukuro as the learning store) without spawning
     Init { project: String },
     /// Spawn a swarm (escape hatch). Default multi-lane is
-    /// `workflow compose --parts wave-swarm --run`.
+    /// `workflow compose --parts ce-wave --run`.
     Spawn {
         project: String,
         #[command(flatten)]
@@ -910,7 +910,7 @@ enum Commands {
         /// provider pin for --model's composite registry key
         #[arg(long, requires = "model")]
         provider: Option<String>,
-        /// Label this spawn as an escape from `workflow compose --parts wave-swarm`.
+        /// Label this spawn as an escape from `workflow compose --parts ce-wave`.
         /// Kind/count + --model/--provider without --escape prints a warning.
         #[arg(long)]
         escape: bool,
@@ -1633,8 +1633,8 @@ enum Commands {
         cmd: ProfileCmd,
     },
     /// Squads (ADR-0005 P6) — named groups of profiles = spawn shapes.
-    /// Vocabulary: say "squad" here. A compose token (`wave-swarm`,
-    /// `repair-until-verified`, `beads-lifecycle`) is a bare `--parts` name on
+    /// Vocabulary: say "squad" here. A compose token (`ce-wave`, `ce-lfg`)
+    /// is a bare `--parts` name on
     /// `workflow compose … --parts <token> --run` — not a squad.
     /// `recipes`/`template` were removed; say "squad" here.
     Squad {
@@ -3314,7 +3314,7 @@ fn main() {
             "daemon": "flywheel daemon start|stop|restart|status — supervised serve lifecycle (launchd/systemd/pidfile); restart verifies the new daemon answers; stop/refuse unmanaged port holders without --force",
             "stages": briefing::JOIN_STAGES,
             "stage_params": "send --stage NAME --param k=v (repeatable) substitutes {{k}} slots in the stage template; per-stage required slots, missing one exits non-zero naming the slot; zero --param is byte-identical to the unparameterized prompt (ADR-0006 D1)",
-            "workflows": "agent-native catalog (resolve order built-ins < user ~/.config/flywheel/workflows/*.yaml < project <p>/.flywheel/workflows/*.yaml; every catalog verb — list/show/lint/evaluate/verify/crew/run/compose/seed/drift — takes --project where applicable and layers the project tier): EVERY row of `workflow list --json` carries description + family + selection + run + compose_token + decide_trigger; `workflow list --brief` is the GS-052 HYBRID ONE contract: name + family + selection + run + topology + compose_token (sticky-open still sees topology); bare `workflow list --json` adds description + source/crew/inputs/decide_trigger (plus hybrid fields); `workflow show` emits name/source/description/run/compose_token/trigger/guard/crew/inputs/steps/graph/graph_nodes — not decide_trigger/family/selection/topology — select from brief, then bare list for decide_trigger or show for prose/graph detail, then run the row's run form. Compose tokens: wave-swarm, repair-until-verified, beads-lifecycle (bare --parts). `workflow seed` copies every builtin workflow and stage into the user tier without overwriting; the 8 canonical stages are ce-brainstorm, ce-plan, ce-work, ce-review, ce-verify, ce-compound, ce-debug, ce-explore (bd-ihiqo.4; old names resolve as aliases with a one-line deprecation notice for one release); `workflow drift` reports missing/current/stale/custom. Capture: ce-compound (standalone learning capture, any topology), ce-sweep (learnings maintenance). decide routes: debate, brainstorm->ce-brainstorm, bead-ready plan->ce-plan, ship the chain->ship, convert to beads->beads, plus the playbook needles (repro/refactor/prototype/arena/perf/hillclimb/forensic/babysit/pickup/pause/interrogate/feature/goal/triage/weekly-review/reflect/onboard).",
+            "workflows": "agent-native catalog (resolve order built-ins < user ~/.config/flywheel/workflows/*.yaml < project <p>/.flywheel/workflows/*.yaml; every catalog verb — list/show/lint/evaluate/verify/crew/run/compose/seed/drift — takes --project where applicable and layers the project tier): EVERY row of `workflow list --json` carries description + family + selection + run + compose_token + decide_trigger; `workflow list --brief` is the GS-052 HYBRID ONE contract: name + family + selection + run + topology + compose_token (sticky-open still sees topology); bare `workflow list --json` adds description + source/crew/inputs/decide_trigger (plus hybrid fields); `workflow show` emits name/source/description/run/compose_token/trigger/guard/crew/inputs/steps/graph/graph_nodes — not decide_trigger/family/selection/topology — select from brief, then bare list for decide_trigger or show for prose/graph detail, then run the row's run form. Compose tokens: ce-wave, ce-lfg (bare --parts). `workflow seed` copies every builtin workflow and stage into the user tier without overwriting; the 8 canonical stages are ce-brainstorm, ce-plan, ce-work, ce-review, ce-verify, ce-compound, ce-debug, ce-explore (bd-ihiqo.4); `workflow drift` reports missing/current/stale/custom. Capture: ce-compound (standalone learning capture, any topology), ce-sweep (learnings maintenance). decide routes: debate, brainstorm->ce-brainstorm, bead-ready plan->ce-plan, ship the chain->ship, convert to beads->beads, plus the playbook needles (repro/refactor/prototype/arena/perf/hillclimb/forensic/babysit/pickup/pause/interrogate/feature/goal/triage/weekly-review/reflect/onboard).",
             "catalog": {
                 "slots": "flywheel slot list/show/set/remove — cheap/standard/premium = harness+model; profiles alias @cheap/@standard/@premium (ADR-0007 D1)",
                 "models": "flywheel model list/show/add/set/remove — `set <id> --slot <s>` selects a model as a slot DEFAULT; registry ids are provider/model with tier cheap|standard|premium; compiled-ins are permanent",
@@ -3324,9 +3324,8 @@ fn main() {
             },
             "wave_dispatch": "loop run --work --wave-label wave-N scopes the ready set by the TYPED `wave` field (bd-wave-gate-typed-authority-27et; schema-18 has shipped — the legacy `wave-N` label is read only as the fallback, and br ready itself holds every higher wave until lower waves close) and holds (naming blockers) while any lower wave-M (M<N) is open/in_progress; default --work unchanged (ADR-0006 D2)",
             "loop_resume_window": "loop/loop-mode run --work (resume-window sweep, bead 4sa2): an in-progress bead resumes at most ONCE per (bead, pane) in a 15-min window (the watermark persists per project under the state dir, so it survives passes and processes — the in-memory `assigned` set does not); a peer-held bead (a DIFFERENT live pane's reservation reasons to it — a lane split, not a stall) draws NO resume; each pass releases leases whose reason bead is closed via the one pure rule durable::closed_reason_lease_ids. bd-loop-feeds-idle-panes-rh2z adds the idle-pane rotation: each IDLE pane takes ONE bead — its own stalled in-progress bead first, then a ready bead assigned to it, then an unowned ready bead, then any ready bead whose assignee is not a live pane — never a bead another live pane owns or a peer holds, never one already queued, and the picks go at the HEAD of the queue in fleet order (plan_actions pairs the k-th idle agent with the k-th item, so that order is what lands the pick on the pane the rotation chose). A tier-1 hit inside the window still defers for `resume_exempt_passes` consecutive starved passes (config [loop], default 2, counters persisted via state::load_pane_starvation/record_pane_starvation because loop-mode supervise runs each pass as a child process); from that pass the pick is marked window-exempt. Pure: durable::{within_resume_window, peer_held, should_resume_attempt, closed_reason_lease_ids, idle_pane_rotation}; fences: resume_window_dedupes_and_respects_peer_holds, loop_feeds_idle_panes_stalled_beads",
-            "wave_swarm_compose_token": "preferred: workflow compose \"<objective>\" --parts wave-swarm --run (compose token); legacy alias: workflow run wave-swarm --execute. Expands GATE/DISPATCH/EXECUTE/OBSERVE/REVIEW/VERIFY/COMPOUND/SIGNOFF; every seat dispatch is a dispatch_job with await: result (bounded by no_claim_timeout + result_timeout), and the runner writes the .flywheel/wave/<label>-<stage>.done compat sidecar after a witnessed exit (ADR-0021 D4.4) — no step writes or reads one. ADR-0009: REVIEW audits diffs pre-verify, COMPOUND captures learnings post-verify; SIGNOFF=request_approval (captain-only), announced by the compose approval drainer — resolve with `flywheel workflow approve`. Ordinary builtins (captain-audit): workflow run <name> --execute, NOT bare --parts. Outer bound: --timeout or FLYWHEEL_COMPOSE_MAX_SECONDS (ADR-0006 D3)",
+            "ce_wave_compose_token": "preferred: workflow compose \"<objective>\" --parts ce-wave --run (compose token); also: workflow run ce-wave --execute. Expands plan, polish, audit, approval gate, track, dispatch per bead, review, verify, hand-off; every seat dispatch is a dispatch_job with await: result (bounded by no_claim_timeout + result_timeout), and the runner writes the .flywheel/wave/<label>-<stage>.done compat sidecar after a witnessed exit (ADR-0021 D4.4) — no step writes or reads one. ADR-0009: REVIEW audits diffs pre-verify, COMPOUND captures learnings post-verify; SIGNOFF=request_approval (captain-only), announced by the compose approval drainer — resolve with `flywheel workflow approve`. Ordinary builtins (ce-review): workflow run <name> --execute, NOT bare --parts. Outer bound: --timeout or FLYWHEEL_COMPOSE_MAX_SECONDS (ADR-0006 D3)",
             "compose_join_live_fleet": "bd-3ann1: workflow compose \"<objective>\" --parts <token> --join [--dry-run] [--run --yes] binds each dispatch step to a live seat instead of spawning a full crew. A configured role map (crew→coder by default) matches step roles to live seats; review/verify stages need a fresh seat and never the step's author. Only roles no live seat can fill appear in `spawns`; the preview lists every binding before consent, and those new panes require --yes. The pure fold is compose_join::plan_join; nothing is dispatched by --dry-run.",
-            "beads_lifecycle_compose_token": "preferred: workflow compose \"<objective>\" --parts beads-lifecycle --run --project <p> (compose token); legacy alias: workflow run beads-lifecycle --execute. grill/create/review1/review2/integrate then implement=call_workflow wave-swarm (new graph) or babysit-bead (inputs.existing_bead / from=bead); verify; outer SIGNOFF. inputs.from=none|session|adr|bead; inputs.until early-exits SUCCESS after any phase; SIGNOFF outer-only (ADR-0008 6.7)",
             "exit_codes": { "0": "ok", "1": "hc/server error", "2": "usage error", "3": "captain watch --stall: fleet stalled (no pane working + no commit within threshold, work remaining)", "4": "captain watch --preflight: the project's preflight failed (the failing check is named; bd-captain-watch-preflight-arm-snak)" }
         }));
         return;
@@ -7220,7 +7219,7 @@ struct SpawnOpts {
     /// bd-j3so: bare harness+model override (kind/count spawns, no profile)
     bare_model: String,
     bare_provider: String,
-    /// Operator labeled this spawn as an escape from compose/wave-swarm.
+    /// Operator labeled this spawn as an escape from compose/ce-wave.
     escape: bool,
     /// Skip the pre-spawn model reconfirm (bd-ll3k). CLI `--yes` passes
     /// false-on-TTY (prompt); internal callers default true (never block).
@@ -19208,15 +19207,15 @@ mod run_ledger_truth_tests {
     /// a run nobody could vouch for.
     #[test]
     fn run_ledger_truth_list_row_never_invents_done() {
-        let bare = row_entry("flywheel", json!({ "workflow": "wave-swarm" }));
+        let bare = row_entry("flywheel", json!({ "workflow": "ce-wave" }));
         let row = run_list_row("flywheel", &bare);
         assert_eq!(row["state"], json!("unknown"), "raw state honest: {row}");
         assert_eq!(row["status"], json!("unknown"), "normalized honest: {row}");
-        assert_eq!(row["owner"], json!("wave-swarm"), "owner still read: {row}");
+        assert_eq!(row["owner"], json!("ce-wave"), "owner still read: {row}");
 
         let failed = row_entry(
             "flywheel",
-            json!({ "status": "failed", "workflow": "wave-swarm" }),
+            json!({ "status": "failed", "workflow": "ce-wave" }),
         );
         let row = run_list_row("flywheel", &failed);
         assert_eq!(row["state"], json!("failed"));

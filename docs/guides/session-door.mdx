@@ -42,7 +42,7 @@ flowchart TD
     B -->|yes| J["join it"]
     B -->|no| C{"what does the work look like?"}
     C -->|"ready beads, solo"| L["loop-work"]
-    C -->|"multi-lane"| W["wave-swarm"]
+    C -->|"multi-lane"| W["ce-wave"]
     C -->|"one lane, autonomous"| S["steer"]
     C -->|"multi-crew, shared files"| CO["coalition form"]
     C -->|"audit only"| CA["captain-audit (read-only)"]
@@ -53,7 +53,7 @@ Two hard rules:
 1. Do not invent a second selector. The classifier picks: spawn, join, loop, or open.
 2. Never decide "too small to dispatch" yourself. Executing the argv is the gate.
 
-On a `steer` verdict for a multi-lane target: multi-lane is wave-swarm regardless. On `steer`/`loop-work`/`captain-audit`: run as-is, never compose around it, never force-fit a goal onto the read-only audit.
+On a `steer` verdict for a multi-lane target: multi-lane is ce-wave regardless. On `steer`/`loop-work`/`ce-review`: run as-is, never compose around it, never force-fit a goal onto the read-only audit.
 
 ## When the verdict is wrong
 
@@ -69,7 +69,7 @@ Only the operator waives gates. Agents pass wrong gates loudly or not at all. A 
 
 ## Announce the vehicle
 
-Every dispatch carries its vehicle in the brief's first line: the stage name, the compose token (`wave-swarm`), or `none: raw`. Crews restate it in their reports. The trail records it (`flywheel timeline` shows `stage=`; compose runs write artifacts; "no artifacts" means no compose token ran).
+Every dispatch carries its vehicle in the brief's first line: the stage name, the compose token (`ce-wave`), or `none: raw`. Crews restate it in their reports. The trail records it (`flywheel timeline` shows `stage=`; compose runs write artifacts; "no artifacts" means no compose token ran).
 
 Escaping a spawn (`--escape`) forfeits SIGNOFF and artifacts. If you escape, you write the trail: timeline entries and beads, or it does not exist.
 

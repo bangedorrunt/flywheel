@@ -2668,7 +2668,7 @@ projects available: {}",
             || !opts.bare_model.is_empty();
     if kind_count_escape && !opts.escape {
         eprintln!(
-            "flywheel: spawn with --oc/--model/--provider is the escape hatch; default multi-lane is `workflow compose --parts wave-swarm --run`. Pass --escape to silence."
+            "flywheel: spawn with --oc/--model/--provider is the escape hatch; default multi-lane is `workflow compose --parts ce-wave --run`. Pass --escape to silence."
         );
     }
     let plan = match recipe_counts(opts.recipe.as_deref(), &opts.counts, &opts.kinds) {
@@ -3745,7 +3745,7 @@ pub(crate) fn cmd_spawn_rex(
             || !opts.bare_model.is_empty();
     if kind_count_escape && !opts.escape {
         eprintln!(
-            "flywheel: spawn with --oc/--model/--provider is the escape hatch; default multi-lane is `workflow compose --parts wave-swarm --run`. Pass --escape to silence."
+            "flywheel: spawn with --oc/--model/--provider is the escape hatch; default multi-lane is `workflow compose --parts ce-wave --run`. Pass --escape to silence."
         );
     }
     let plan = match recipe_counts(opts.recipe.as_deref(), &opts.counts, &opts.kinds) {

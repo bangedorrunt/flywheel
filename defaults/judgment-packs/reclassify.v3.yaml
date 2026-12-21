@@ -7,10 +7,10 @@ questions:
   - id: intent
     kind: choice
     instructions: "Which delivery lane does the goal text ask for: durable bead dispatch, multi-crew swarm, or current-pane work?"
-    options: [loop-work, wave-swarm, open]
+    options: [loop-work, ce-wave, open]
     criteria:
       - "loop-work: tracked bead work for the durable loop (fix, implement, babysit a bead)."
-      - "wave-swarm: multi-lane or multi-crew effort needing a composed pipeline."
+      - "ce-wave: multi-lane or multi-crew effort needing a composed pipeline."
       - "open: a one-line nudge, typo, or question for the current pane."
   - id: urgency
     kind: score

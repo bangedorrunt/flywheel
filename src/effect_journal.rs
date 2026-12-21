@@ -41,7 +41,7 @@ use toron_workflow::stamp_workflow_emitted;
 ///
 /// ONE bounded queue of journal futures, drained FIFO onto the executor.
 /// Every former per-leaf thread+runtime spawn submits here instead: under
-/// wave-swarm fanout this is a fixed 4 workers instead of one thread AND one
+/// ce-wave fanout this is a fixed 4 workers instead of one thread AND one
 /// runtime build per effectful leaf, and the bounded queue applies
 /// backpressure (loud saturation error) instead of spawning unbounded threads.
 ///

@@ -3291,7 +3291,7 @@ questions:
 
     #[test]
     fn merge_sticky_violation_escalates_with_loudmiss() {
-        let t = table("wave-swarm", "swarm");
+        let t = table("ce-wave", "swarm");
         let m = merge(
             &t,
             None,
@@ -3316,7 +3316,7 @@ questions:
 
     #[test]
     fn merge_explicit_topology_permits_change() {
-        let t = table("wave-swarm", "swarm");
+        let t = table("ce-wave", "swarm");
         let m = merge(
             &t,
             None,

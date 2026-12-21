@@ -240,13 +240,8 @@ fn default_n(unique: u32, cap: u32) -> u32 {
 /// Inputs a routed workflow cannot default. A run without them fails at render.
 pub fn required_inputs(primitive: &str) -> &'static [&'static str] {
     match primitive {
-        "bug-fix" => &["symptom", "repro", "verify"],
         "ce-debug" => &["verify"],
-        "repair-until-verified" => &["verify"],
-        "hillclimb" | "ce-measure" => &["metric", "target"],
-        "perf" => &["metric", "baseline_cmd", "budget"],
-        "prototype" | "arena" => &["question"],
-        "forensics" => &["symptom"],
+        "ce-measure" => &["metric", "target"],
         _ => &[],
     }
 }
@@ -497,9 +492,8 @@ pub fn assemble_with_catalog(
         .collect();
 
     let mut argv = decision.argv.clone();
-    // wave-swarm/beads-lifecycle alias ce-wave, so the primitive is not itself
-    // a compose token; detect the compose form from the argv so declared-input
-    // binding survives the alias.
+    // A routed `workflow compose` argv (compose-parts, compose-agent) binds
+    // declared inputs like a compose token does.
     let routed_compose = argv
         .windows(2)
         .any(|w| w[0] == "workflow" && w[1] == "compose");
@@ -567,7 +561,7 @@ pub fn assemble_with_catalog(
         },
         Alternative {
             topology: "swarm".into(),
-            workflow: Some("wave-swarm".into()),
+            workflow: Some("ce-wave".into()),
             when: "multi-lane and no live fleet to join".into(),
         },
     ];
@@ -582,19 +576,14 @@ pub fn assemble_with_catalog(
             when: "live fleet — join instead of spawning".into(),
         });
     }
-    if has_diagnose_then_fix(objective)
-        && matches!(
-            decision.primitive,
-            "bug-fix" | "repair-until-verified" | "ce-debug"
-        )
-    {
+    if has_diagnose_then_fix(objective) && decision.primitive == "ce-debug" {
         alternatives.push(Alternative {
             topology: "open".into(),
-            workflow: Some("forensics".into()),
-            when: "diagnosis first, then a second briefing for the fix".into(),
+            workflow: Some("ce-debug".into()),
+            when: "diagnose_only=true first, then a second briefing for the fix".into(),
         });
     }
-    if !matches!(decision.primitive, "loop-work" | "none" | "wave-swarm")
+    if !matches!(decision.primitive, "loop-work" | "none" | "ce-wave")
         && !alternatives
             .iter()
             .any(|a| a.workflow.as_deref() == Some(decision.primitive))
@@ -745,7 +734,7 @@ pub fn release_sticky_hold(b: &mut Briefing, session: &str, world: &World) {
 /// flip (open×loop|swarm|join|none, loop×swarm), clear invent workflow and
 /// rewrite argv so `--commit` cannot exec invent swarm/join/loop under an
 /// open/loop label (crew-confirm is skipped for open — invent headless
-/// `workflow run wave-swarm` would auto-dispatch).
+/// `workflow run ce-wave` would auto-dispatch).
 /// Ambient entry point: builds the user-tier catalog once and delegates to
 /// [`align_with_session_topology_with_catalog`]. Prefer the `_with_catalog`
 /// variant with an explicit catalog; this wrapper exists so `main.rs` needs
@@ -770,11 +759,7 @@ pub fn align_with_session_topology_with_catalog(
     let (session_topology, session_join) = split_topology(session);
     if b.proposal.topology == session_topology && b.proposal.join == session_join {
         if sticky_held {
-            if b.proposal.why.contains("wave-swarm")
-                || b.proposal.why.contains("repair-until-verified")
-                || b.proposal.why.contains("beads-lifecycle")
-                || !b.proposal.why.contains("sticky")
-            {
+            if b.proposal.why.contains("ce-wave") || !b.proposal.why.contains("sticky") {
                 b.proposal.why =
                     format!("session_topology={session} sticky-held — invent vehicle suppressed");
             }
@@ -836,7 +821,7 @@ fn is_invent_spawn_under_open(
 
 /// Rewrite commit argv to the held session vehicle; clear invent swarm surfaces.
 ///
-/// Sticky-open airtight: never keep invent `wave-swarm`/`join`/`loop-work`
+/// Sticky-open airtight: never keep invent `ce-wave`/`join`/`loop-work`
 /// workflow or `workflow run <invent> --mode headless` argv under an open
 /// label — crew-confirm is skipped for open, so that would invent-green spawn.
 /// Fail-closed: empty argv (commit bails) + workflow cleared to `none`.
@@ -1046,8 +1031,8 @@ fn rebuild_argv_for_topology(b: &mut Briefing, topology: &str) {
             b.proposal.why = "join (operator topology=join)".into();
         }
         "swarm" => {
-            b.proposal.workflow = "wave-swarm".into();
-            b.proposal.token = Some("wave-swarm".into());
+            b.proposal.workflow = "ce-wave".into();
+            b.proposal.token = Some("ce-wave".into());
             let n = if b.proposal.crew_total > 0 {
                 b.proposal.crew_total
             } else {
@@ -1065,7 +1050,7 @@ fn rebuild_argv_for_topology(b: &mut Briefing, topology: &str) {
                 "compose".into(),
                 b.objective.clone(),
                 "--parts".into(),
-                "wave-swarm".into(),
+                "ce-wave".into(),
                 "--run".into(),
                 "--project".into(),
                 b.world.project.clone(),
@@ -1073,12 +1058,12 @@ fn rebuild_argv_for_topology(b: &mut Briefing, topology: &str) {
                 n.to_string(),
             ];
             let underivable =
-                bind_declared_inputs(&mut argv, "wave-swarm", b.world.agent_pin.as_deref());
+                bind_declared_inputs(&mut argv, "ce-wave", b.world.agent_pin.as_deref());
             b.proposal.argv = argv;
-            b.proposal.why = "wave-swarm (operator topology=swarm)".into();
+            b.proposal.why = "ce-wave (operator topology=swarm)".into();
             if !underivable.is_empty() {
                 b.proposal.why = format!(
-                    "wave-swarm (operator topology=swarm) — Missing inputs: {}. Pass them via \
+                    "ce-wave (operator topology=swarm) — Missing inputs: {}. Pass them via \
                      --inputs before --commit (captain_pin targets escalations).",
                     underivable.join(", ")
                 );
@@ -1248,7 +1233,7 @@ mod tests {
 
     #[test]
     fn briefing_model_intent_never_splices_into_a_non_spawn_vehicle() {
-        let b = assemble("wave-swarm 3 crews with tests", &solo(), &[], 5, None);
+        let b = assemble("wave swarm 3 crews with tests", &solo(), &[], 5, None);
         assert!(
             !b.proposal.argv.iter().any(|a| a == "--model"),
             "a workflow vehicle must not carry a model ask: {:?}",
@@ -1360,7 +1345,7 @@ mod tests {
 
     /// bd-compose-plumbing-zdzi: an empty FLEET, not an anonymous caller —
     /// the fixture carries the arriving pin the way the CLI resolves it, so a
-    /// wave-swarm briefing in these tests emits a dispatchable argv. Tests
+    /// ce-wave briefing in these tests emits a dispatchable argv. Tests
     /// that need the underivable case build `World { agent_pin: None, .. }`.
     fn world_empty() -> World {
         World {
@@ -1390,11 +1375,11 @@ mod tests {
     #[test]
     fn join_is_a_swarm_option_and_no_briefing_names_a_join_topology() {
         for (world, objective) in [
-            (joinable(), "wave-swarm 3 crews"),
+            (joinable(), "wave swarm 3 crews"),
             (joinable(), "join the fleet"),
             (joinable(), "fix the login bug"),
             (solo(), "join the fleet"),
-            (solo(), "wave-swarm 3 crews"),
+            (solo(), "wave swarm 3 crews"),
             (solo(), "fix the login bug"),
         ] {
             let b = assemble(objective, &world, &["coder".into()], 5, None);
@@ -1441,8 +1426,8 @@ mod tests {
 
     #[test]
     fn join_does_not_default_the_wave_swarm_roles_into_the_crew() {
-        let j = assemble("wave-swarm 3 crews", &joinable(), &[], 5, None);
-        let s = assemble("wave-swarm 3 crews", &solo(), &[], 5, None);
+        let j = assemble("wave swarm 3 crews", &joinable(), &[], 5, None);
+        let s = assemble("wave swarm 3 crews", &solo(), &[], 5, None);
         assert!(j.proposal.join && !s.proposal.join);
         assert!(
             !s.proposal.crew.is_empty(),
@@ -1457,7 +1442,7 @@ mod tests {
 
     #[test]
     fn a_non_join_briefing_serialises_without_a_join_key() {
-        let b = assemble("wave-swarm 3 crews", &solo(), &["coder".into()], 5, None);
+        let b = assemble("wave swarm 3 crews", &solo(), &["coder".into()], 5, None);
         assert!(!b.proposal.join);
         let v = serde_json::to_value(&b).unwrap();
         assert!(
@@ -1471,7 +1456,7 @@ mod tests {
     #[test]
     fn the_crew_confirm_gate_ignores_join_exactly_as_the_old_join_topology_did() {
         let p = |t: &str, join: bool| {
-            let mut b = assemble("wave-swarm 3 crews", &solo(), &["coder".into()], 5, None);
+            let mut b = assemble("wave swarm 3 crews", &solo(), &["coder".into()], 5, None);
             b.proposal.topology = t.into();
             b.proposal.join = join;
             b.proposal
@@ -1483,7 +1468,7 @@ mod tests {
         assert!(!spawns_crew(&p("none", false)));
         assert!(!spawns_crew(&p("", false)));
         let joined = assemble(
-            "wave-swarm 3 crews",
+            "wave swarm 3 crews",
             &joinable(),
             &["coder".into()],
             5,
@@ -1497,7 +1482,7 @@ mod tests {
 
     #[test]
     fn the_join_alias_still_remixes_and_swarm_clears_it() {
-        let mut b = assemble("wave-swarm 3 crews", &solo(), &["coder".into()], 5, None);
+        let mut b = assemble("wave swarm 3 crews", &solo(), &["coder".into()], 5, None);
         apply_answers(&mut b, Some("join"), None, None).unwrap();
         assert_eq!(
             (b.proposal.topology.as_str(), b.proposal.join),
@@ -1519,7 +1504,7 @@ mod tests {
             (b.proposal.topology.as_str(), b.proposal.join),
             ("swarm", false)
         );
-        assert_eq!(b.proposal.workflow, "wave-swarm");
+        assert_eq!(b.proposal.workflow, "ce-wave");
         assert_ne!(b.proposal.argv.get(1).map(String::as_str), Some("arrive"));
         apply_answers(&mut b, Some("join"), None, None).unwrap();
         apply_answers(&mut b, Some("open"), None, None).unwrap();
@@ -1528,7 +1513,7 @@ mod tests {
         apply_answers(&mut b, Some("loop"), None, None).unwrap();
         assert!(!b.proposal.join && b.proposal.topology == "open");
         let mut j = assemble(
-            "wave-swarm 3 crews",
+            "wave swarm 3 crews",
             &joinable(),
             &["coder".into()],
             5,
@@ -1542,7 +1527,7 @@ mod tests {
 
     #[test]
     fn a_stored_session_topology_of_join_aligns_as_swarm_with_the_option() {
-        let mut b = assemble("wave-swarm 3 crews", &solo(), &["coder".into()], 5, None);
+        let mut b = assemble("wave swarm 3 crews", &solo(), &["coder".into()], 5, None);
         align_with_session_topology(&mut b, "join", false);
         assert_eq!(
             (b.proposal.topology.as_str(), b.proposal.join),
@@ -1554,7 +1539,7 @@ mod tests {
         align_with_session_topology(&mut b, "join", false);
         assert_eq!(b.proposal, before);
         let mut j = assemble(
-            "wave-swarm 3 crews",
+            "wave swarm 3 crews",
             &joinable(),
             &["coder".into()],
             5,
@@ -1576,7 +1561,7 @@ mod tests {
             coalition_id: Some("coal-1".into()),
             ..World::default()
         };
-        let b = assemble("wave-swarm 3 crews", &world, &["coder".into()], 5, None);
+        let b = assemble("wave swarm 3 crews", &world, &["coder".into()], 5, None);
         assert_eq!(b.schema, SCHEMA);
         assert_eq!(
             b.proposal.topology, "swarm",
@@ -1613,7 +1598,7 @@ mod tests {
             "reviewer".into(),
             "housekeeper".into(),
         ];
-        let b = assemble("wave-swarm the auth lanes", &world_empty(), &roles, 5, None);
+        let b = assemble("wave swarm the auth lanes", &world_empty(), &roles, 5, None);
         assert_eq!(b.proposal.topology, "swarm");
         assert_eq!(b.proposal.workflow, "ce-wave");
         assert_eq!(b.proposal.crew_total, 5);
@@ -1641,7 +1626,7 @@ mod tests {
 
     #[test]
     fn two_crews_packs_n_2_not_default_5() {
-        let b = assemble("wave-swarm with 2 crews", &world_empty(), &[], 5, None);
+        let b = assemble("wave swarm with 2 crews", &world_empty(), &[], 5, None);
         assert_eq!(b.proposal.topology, "swarm");
         assert_eq!(b.proposal.workflow, "ce-wave");
         assert_eq!(b.proposal.crew_total, 2);
@@ -1649,7 +1634,7 @@ mod tests {
 
     #[test]
     fn empty_unique_on_swarm_defaults_wave_roles() {
-        let b = assemble("wave-swarm the auth lanes", &world_empty(), &[], 5, None);
+        let b = assemble("wave swarm the auth lanes", &world_empty(), &[], 5, None);
         assert_eq!(b.proposal.topology, "swarm");
         assert_eq!(b.proposal.crew_total, 3);
         assert_eq!(
@@ -1699,7 +1684,7 @@ mod tests {
     fn sticky_held_suppresses_conflicting_swarm_proposal() {
         let world = world_empty();
         let mut b = assemble(
-            "wave-swarm the auth lanes",
+            "wave swarm the auth lanes",
             &world,
             &["coder".into()],
             5,
@@ -1741,12 +1726,12 @@ mod tests {
         );
         assert_eq!(
             b.proposal.workflow, "none",
-            "proposal.workflow must clear invent wave-swarm on align"
+            "proposal.workflow must clear invent ce-wave on align"
         );
         assert!(b.proposal.token.is_none(), "compose token cleared");
         assert!(
             !b.proposal.argv.iter().any(|a| a == "ce-wave"),
-            "argv must not name invent wave-swarm: {:?}",
+            "argv must not name invent ce-wave: {:?}",
             b.proposal.argv
         );
         assert_eq!(b.proposal.crew_total, 0);
@@ -1835,7 +1820,7 @@ mod tests {
             ..World::default()
         };
         let mut b = assemble(
-            "wave-swarm the auth lanes",
+            "wave swarm the auth lanes",
             &world,
             &["coder".into()],
             5,
@@ -1888,7 +1873,7 @@ mod tests {
             ),
         ] {
             let mut b = assemble(
-                "wave-swarm the auth lanes",
+                "wave swarm the auth lanes",
                 &world,
                 &["coder".into()],
                 5,
@@ -1938,7 +1923,7 @@ mod tests {
     fn sticky_held_loop_x_swarm_rewrites_to_loop_not_wave_swarm() {
         let world = world_empty();
         let mut b = assemble(
-            "wave-swarm the auth lanes",
+            "wave swarm the auth lanes",
             &world,
             &["coder".into()],
             5,
@@ -1969,7 +1954,7 @@ mod tests {
         assert_eq!(b.proposal.crew_total, 0);
         assert!(
             !b.proposal.why.contains("ce-wave"),
-            "why must not name invent wave-swarm: {}",
+            "why must not name invent ce-wave: {}",
             b.proposal.why
         );
     }
@@ -1980,12 +1965,12 @@ mod tests {
         assert_eq!(b.proposal.topology, "open");
         apply_answers(&mut b, Some("swarm"), Some("3"), Some("@cheap")).unwrap();
         assert_eq!(b.proposal.topology, "swarm");
-        assert_eq!(b.proposal.workflow, "wave-swarm");
+        assert_eq!(b.proposal.workflow, "ce-wave");
         assert!(
             b.proposal
                 .argv
                 .windows(2)
-                .any(|w| w == ["--parts", "wave-swarm"]),
+                .any(|w| w == ["--parts", "ce-wave"]),
             "{:?}",
             b.proposal.argv
         );
@@ -2006,7 +1991,7 @@ mod tests {
 
     #[test]
     fn apply_answers_topology_open_clears_swarm_argv() {
-        let mut b = assemble("wave-swarm the auth lanes", &world_empty(), &[], 5, None);
+        let mut b = assemble("wave swarm the auth lanes", &world_empty(), &[], 5, None);
         apply_answers(&mut b, Some("open"), None, None).unwrap();
         assert_eq!(b.proposal.topology, "open");
         assert_eq!(b.proposal.workflow, "none");
@@ -2024,7 +2009,7 @@ mod tests {
             agent_pin: Some("Buffy".into()),
             ..world_empty()
         };
-        let b = assemble("wave-swarm the auth lanes", &world, &[], 5, None);
+        let b = assemble("wave swarm the auth lanes", &world, &[], 5, None);
         assert_eq!(
             b.proposal.workflow, "ce-wave",
             "precondition: routed to the workflow: {:?}",
@@ -2049,7 +2034,7 @@ mod tests {
             agent_pin: None,
             ..world_empty()
         };
-        let b = assemble("wave-swarm the auth lanes", &world, &[], 5, None);
+        let b = assemble("wave swarm the auth lanes", &world, &[], 5, None);
         assert!(
             b.proposal.argv.is_empty(),
             "an underivable captain pin must not dispatch: {:?}",
@@ -2071,15 +2056,15 @@ mod tests {
 
     #[test]
     fn apply_answers_rejects_unknown() {
-        let mut b = assemble("wave-swarm the auth lanes", &world_empty(), &[], 5, None);
+        let mut b = assemble("wave swarm the auth lanes", &world_empty(), &[], 5, None);
         assert!(apply_answers(&mut b, Some("banana"), None, None).is_err());
         assert!(apply_answers(&mut b, None, None, Some("gpt-x")).is_err());
     }
 
     #[test]
-    fn apply_answers_same_topology_keeps_beads_lifecycle_token() {
+    fn apply_answers_same_topology_keeps_the_wave_token() {
         let mut b = assemble(
-            "beads-lifecycle for an existing open bead",
+            "wave swarm for an existing open bead",
             &world_empty(),
             &[],
             5,

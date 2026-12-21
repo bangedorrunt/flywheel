@@ -391,7 +391,7 @@ Headless run logs (`runs/*.jsonl`) feed this view; pane runs feed from the proje
 | Running an ordinary builtin | `workflow run <name> --execute` | — (never a bare `--parts`) | flywheel CLI |
 | In-graph verify evidence | workflow receipt (evidence, never a close) | — | engine `VerifySink` |
 | Bead close verdict | `command-verified` written by the loop's VERIFY | worker `br close` on a loop-owned bead is reopened | loop (`verdict.rs`) |
-| Failure meaning | classified `FailureKind` (rate_limit/timeout retry bounded; auth/billing/blocked/cancelled abort) | work-quality red (a failing test) is NOT a kind — it routes to `repair-until-verified` | engine + loop |
+| Failure meaning | classified `FailureKind` (rate_limit/timeout retry bounded; auth/billing/blocked/cancelled abort) | work-quality red (a failing test) is NOT a kind — it routes to the `ce-debug` repair loop | engine + loop |
 
 Failing steps never guess: `{ok:false, error, kind, retryable, resumable,
 disposition, retry_after_ms}`. Loop-mail kinds (not-ready / done /

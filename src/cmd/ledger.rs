@@ -43,7 +43,7 @@ pub(crate) enum LedgerCmd {
         #[arg(long)]
         sha: Option<String>,
         /// ADR-0006 VERIFY piece: the bead close reason to check for a
-        /// VERIFY tail + principles citations (reusable with the wave-swarm
+        /// VERIFY tail + principles citations (reusable with the ce-wave
         /// VERIFY stage). Advisory — findings print as lint warnings.
         #[arg(long)]
         close_reason: Option<String>,

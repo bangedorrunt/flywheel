@@ -1,52 +1,14 @@
 // governed-by: ADR-0024
 //! Compiled-in built-in workflows (ADR-0005 Spec 2b / P3.5).
 //!
-//! Zero-config: `flywheel workflow run debate --inputs '{proposal:"..."}'`
+//! Zero-config: `flywheel workflow run ce-review --inputs '{"target":"..."}'`
 //! works on a fresh install. Each built-in carries the EXACT YAML from ADR
 //! Spec 2b — purpose-named, composing profiles (Spec 1b) + stages (Spec 2a)
 //! + control-flow (Spec 4). The catalog loads these as the compiled-in
 //!   defaults, overridable by `~/.config/flywheel/workflows/*.yaml`.
 //!
-//! - `ce-brainstorm` — graph: parallel dispatch @oracle (over 3) → @planner
-//!   reduce via the ce-brainstorm stage (fail_run on reduce).
-//! - `ce-plan` — dispatch @planner stage:ce-plan (task carries
-//!   {{inputs.goal}}; fail_run on decompose) → request_approval gate.
-//! - `beads` — dispatch @planner stage:ce-plan (spec.plan carries
-//!   the plan; fail_run on create).
-//! - `debate` — graph: parallel dispatch @reviewer (over 2) → @oracle decide
-//!   (task consumes {{steps.briefs}}; fail_run on decide).
-//! - `goal` — meta: call_workflow ce-brainstorm→plan→beads→dispatch @coder
-//!   stage:ce-work→@reviewer stage:ce-review→@housekeeper hand-off to
-//!   the captain; each dispatch carries the prior step's output via
-//!   spec.plan, each fails the run on error.
-//! - `triage` — the canonical message_posted reactive workflow (payload
-//!   fields only: {{trigger.content}} / {{trigger.id}} — no subject).
-//! - `onboard` / `triage-deep` — cold-start + deep-backlog chains; each step
-//!   consumes the prior step's output via spec.plan, fail_run on every step.
-//! - `captain-audit` — read-only analysis (bd-wsui): scout → oracle →
-//!   reviewer graph, no beads, no repo edits, report written to
-//!   `{{inputs.report_path}}`.
-//! - `interrogate` — adversarial N-model review (bd-w2-review-s6ij): N
-//!   reviewers (default 2) on DIFFERENT model families, same rubric,
-//!   READONLY; the oracle parent synthesizes Act-on / Consider / Noted /
-//!   Dismissed. Extends, does not delete, `debate`.
-//! - `forensics` — diagnosis-only (bd-w2-review-s6ij): diagnose @scout —
-//!   instrument or read the artifact; the deliverable is the DIAGNOSIS. NO
-//!   fix step (lint-enforced); a fix is a separate bug-fix.
-//! - `figure-it-out` — decide-only, no builtin YAML (bd-w2-review-s6ij): `figure it out` → `workflow compose --agent` (planner authors YAML, lint is the gate; the captain executes via --execute).
-//! - `beads-lifecycle` — compose token (ADR-0008 §6.7, bd-adr0008-token-yaml-kimg):
-//!   grill → create → review1 → review2 → integrate → implement → verify →
-//!   outer SIGNOFF; `inputs.until` early-exit + `gate_before_implement` outer
-//!   gate; nests ordinary builtins via call_workflow, never bare `--parts`.
-//! - `babysit-bead` / `ship-beads` / `autonomous-work` / `pickup` / `pause`
-//!   — the operations playbooks (ADR-0019 Spec 7.2, bd-w2-ops-szky):
-//!   babysit drives ONE bead to a legal ledger row; ship-beads gates on the
-//!   ship predicate (no ready beads, claim-watch empty, closed beads
-//!   ledger-legal) then commits+pushes (p8); autonomous-work runs the REAL
-//!   loop (`loop run --work --on-blocked mail`) then ship-beads; pickup
-//!   resumes stranded/exhausted work + ledger gaps; pause checkpoints +
-//!   writes a standing handoff (kills nothing working without
-//!   --force-working).
+//! The built-ins are the ten `ce-*` workflows below; `ce-wave` and `ce-lfg`
+//! are compose tokens (`compose: true`), legal as a bare `--parts` name.
 //!
 //! governed-by: ADR-0005 Spec 2b, P3.5
 
@@ -61,7 +23,7 @@ pub const BUILTIN_WORKFLOWS_YAML: &[(&str, &str)] = &[
         "ce-compound",
         r#"
 name: ce-compound
-description: "The learning gate (compound + sweep + reflect): capture the durable learning from a verified bead/wave/session into chiebukuro, sweep recorded lessons, and reflect on the run. Folds ce-sweep and reflect. One learning per run; clean_skip is a success."
+description: "The learning gate (compound + sweep + reflect): capture the durable learning from a verified bead/wave/session into chiebukuro, sweep recorded lessons, and reflect on the run. One learning per run; clean_skip is a success."
 trigger:
   type: webhook
 crew: auto
@@ -106,7 +68,7 @@ steps:
 name: ce-lfg
 compose: true
 shape: pipeline
-description: "The light go loop: optional three-way ideation (explore=true), build with TDD, adversarial review, independent verify, hand-off to the captain. A planned multi-bead wave is ce-wave. Replaces goal-direct and feature."
+description: "The light go loop: optional three-way ideation (explore=true), build with TDD, adversarial review, independent verify, hand-off to the captain. A planned multi-bead wave is ce-wave."
 trigger:
   type: webhook
 crew: auto
@@ -185,7 +147,7 @@ steps:
 name: ce-wave
 compose: true
 shape: pipeline
-description: "The planned wave: plan → polish until coverage → fresh audit → approval gate → track beads → one dispatch per bead → exit only when every wave bead is landed → review → verify → hand-off. Replaces goal, ship, the phase-* chain, plan-direct, ce-plan(+review), beads, beads-lifecycle and wave-swarm."
+description: "The planned wave: plan → polish until coverage → fresh audit → approval gate → track beads → one dispatch per bead → exit only when every wave bead is landed → review → verify → hand-off."
 trigger:
   type: webhook
 crew: auto
@@ -292,7 +254,7 @@ steps:
         "ce-debug",
         r#"
 name: ce-debug
-description: "Fix path: diagnose first, then repair-until-verified loop with independent proof. --diagnose-only stops at the diagnosis. Replaces bug-fix, forensics and repair-until-verified."
+description: "Fix path: diagnose first, then a repair loop until verify passes, with independent proof. --diagnose-only stops at the diagnosis."
 trigger:
   type: webhook
 crew: auto
@@ -359,7 +321,7 @@ steps:
         "ce-bakeoff",
         r#"
 name: ce-bakeoff
-description: "Design bake-off: N arms run the SAME brief — sketch arms in parallel, compile arms one at a time under the build slot — then an @oracle judge picks ONE per the up-front selection rule. Replaces prototype and arena."
+description: "Design bake-off: N arms run the SAME brief — sketch arms in parallel, compile arms one at a time under the build slot — then an @oracle judge picks ONE per the up-front selection rule."
 trigger:
   type: webhook
 crew: auto
@@ -414,7 +376,7 @@ steps:
         "ce-review",
         r#"
 name: ce-review
-description: "N-model review (--models N): independent reviewers brief the target, synthesize, adjudicate. Replaces interrogate, debate and captain-audit."
+description: "N-model review (--models N): independent reviewers brief the target, synthesize, adjudicate."
 trigger:
   type: webhook
 crew: auto
@@ -452,7 +414,7 @@ steps:
         "ce-measure",
         r#"
 name: ce-measure
-description: "Measured improvement: baseline → ONE change → measure → KEEP (commit) or DISCARD; loop while improving, capped. Replaces perf, hillclimb and refactoring."
+description: "Measured improvement: baseline → ONE change → measure → KEEP (commit) or DISCARD; loop while improving, capped."
 trigger:
   type: webhook
 crew: auto
@@ -496,7 +458,7 @@ steps:
         "ce-triage",
         r##"
 name: ce-triage
-description: "Triage inbound work: acknowledge, robot-triage the backlog, prioritize and assign (deep), or quick-triage and hand off. Replaces triage and triage-deep."
+description: "Triage inbound work: acknowledge, robot-triage the backlog, prioritize and assign (deep), or quick-triage and hand off."
 trigger:
   type: message_posted
   channel: "#support"
@@ -525,7 +487,7 @@ steps:
         "ce-resume",
         r#"
 name: ce-resume
-description: "Resume, babysit, or pause: pick up stranded work, drive one bead, or checkpoint and stop. Replaces pickup, pause, babysit-bead and autonomous-work."
+description: "Resume, babysit, or pause: pick up stranded work, drive one bead, or checkpoint and stop."
 trigger:
   type: webhook
 crew: auto
@@ -549,7 +511,7 @@ steps:
         "ce-retro",
         r#"
 name: ce-retro
-description: "The learning loop (cadence daily/weekly): recall chiebukuro, promote durable learnings, forget expired ones, reinforce re-verified ones. Folds weekly-review, awareness-digest, ce-sweep and reflect."
+description: "The learning loop (cadence daily/weekly): recall chiebukuro, promote durable learnings, forget expired ones, reinforce re-verified ones."
 trigger:
   type: schedule
   cron: "0 4 * * 0"
@@ -695,75 +657,7 @@ pub fn workflow_guidance(name: &str) -> Option<(&'static str, &'static str)> {
 /// (the token expands where it sits; its `inputs:` declarations merge
 /// into the composed workflow so template refs lint clean). Pure.
 pub fn builtin_recipe(name: &str) -> Option<Workflow> {
-    if let Some(wf) = builtin_workflows().remove(name) {
-        return Some(wf);
-    }
-    // Old names resolve via aliases (one-release deprecation).
-    if let Some(target) = resolve_workflow_alias(name) {
-        return builtin_workflows().remove(target);
-    }
-    None
-}
-
-/// Old workflow names (pre-merge) map to their replacement ce-* workflow.
-/// Aliases print one deprecation line for one release; a follow-up bead deletes them.
-/// Maps every absorbed name: the 16 folded into ce-lfg, 3 into ce-debug, 2 into
-/// ce-bakeoff, 3 into ce-review, 3 into ce-measure, 2 into ce-triage, 5 into
-/// ce-resume, 3 into ce-compound (incl. ce-sweep/reflect), 2 into ce-retro.
-pub const WORKFLOW_ALIASES: &[(&str, &str)] = &[
-    ("goal", "ce-wave"),
-    ("goal-direct", "ce-lfg"),
-    ("ship", "ce-wave"),
-    ("phase-resolve", "ce-wave"),
-    ("phase-plan", "ce-wave"),
-    ("phase-implement", "ce-wave"),
-    ("phase-review", "ce-wave"),
-    ("phase-verify", "ce-wave"),
-    ("plan-direct", "ce-wave"),
-    ("ce-plan", "ce-wave"),
-    ("ce-plan-review", "ce-wave"),
-    ("beads", "ce-wave"),
-    ("beads-lifecycle", "ce-wave"),
-    ("wave-swarm", "ce-wave"),
-    ("feature", "ce-lfg"),
-    ("ce-brainstorm", "ce-lfg"),
-    ("bug-fix", "ce-debug"),
-    ("forensics", "ce-debug"),
-    ("repair-until-verified", "ce-debug"),
-    ("arena", "ce-bakeoff"),
-    ("prototype", "ce-bakeoff"),
-    ("interrogate", "ce-review"),
-    ("debate", "ce-review"),
-    ("captain-audit", "ce-review"),
-    ("perf", "ce-measure"),
-    ("hillclimb", "ce-measure"),
-    ("refactoring", "ce-measure"),
-    ("triage", "ce-triage"),
-    ("triage-deep", "ce-triage"),
-    ("pickup", "ce-resume"),
-    ("pause", "ce-resume"),
-    ("babysit-bead", "ce-resume"),
-    ("autonomous-work", "ce-resume"),
-    ("ship-beads", "ce-resume"),
-    ("ce-sweep", "ce-compound"),
-    ("reflect", "ce-compound"),
-    ("weekly-review", "ce-retro"),
-    ("awareness-digest", "ce-retro"),
-    ("onboard", "ce-lfg"),
-];
-
-/// Resolve an old workflow name to its replacement, printing one deprecation line.
-/// Returns None if the name is not an alias.
-pub fn resolve_workflow_alias(name: &str) -> Option<&'static str> {
-    WORKFLOW_ALIASES
-        .iter()
-        .find(|(old, _)| *old == name)
-        .map(|(_, new)| {
-            eprintln!(
-                "flywheel: deprecated workflow '{name}' — use '{new}' instead (old names will be removed)"
-            );
-            *new
-        })
+    builtin_workflows().remove(name)
 }
 
 #[cfg(test)]
@@ -900,7 +794,7 @@ mod tests {
     /// nine rewired playbooks (the stage list in the bead); ship-beads is
     /// NOT in scope — it pre-existed with a `stage` + `task` pair where the
     /// inline task wins by design (bd-m7ac).
-    /// ADR-0024 Scenario B: bug-fix fix path via repair-until-verified (verify + max_iterations 3)
+    /// ADR-0024 Scenario B: ce-debug fix path via its repair loop (verify + max_iterations 3)
     /// Every built-in lints clean (the lint gate over all compiled-in
     /// workflows — ADR-0005 Lint-time checks).
     #[test]
@@ -1222,8 +1116,7 @@ graph:
     /// trigger.subject/id which do not exist on the invoke path).
     /// bd-adv4: compose tokens route the implement profile through the
     /// `coder_profile` input (default @coder) so the profile-pick
-    /// suggestion applies without editing YAML; beads-lifecycle forwards
-    /// it to wave-swarm.
+    /// suggestion applies without editing YAML.
     /// No step reads a completion marker: awaits are `dispatch_job`
     /// `await: result` now, and `.done` files are write-only compat
     /// sidecars. Any `test -f` read is a D4.4 regression.

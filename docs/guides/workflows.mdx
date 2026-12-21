@@ -12,7 +12,7 @@ Every full `workflow list --json` row carries `description`, `family`, `selectio
 ## The --parts grammar
 
 ```bash
-flywheel workflow compose "<target>" --parts wave-swarm --run --crew 3
+flywheel workflow compose "<target>" --parts ce-wave --run --crew 3
 flywheel workflow compose "<t>" --parts "role:coder:ce-work" --parts "retry(2):each:lane" --run
 ```
 
@@ -37,7 +37,7 @@ a looser form.
 | `phase:<phase>:<stage>` | carry a lifecycle phase explicitly |
 | `<phase>:<stage>` | compact phase form, where `<phase>` is one of `resolve`, `plan`, `implement`, `review`, `verify`, `compound` |
 | `workflow:<name>` | splice a builtin's steps |
-| compose token | expand `wave-swarm`, `repair-until-verified`, or `beads-lifecycle` |
+| compose token | expand `ce-wave` or `ce-lfg` |
 | `each:<param>:<part>` / `parallel:<param>:<part>` / `when:<guard>:<part>` / `retry(n):<part>` | operators over another part |
 
 Use the explicit `role:` and `phase:` forms when a role or phase name could be
@@ -52,11 +52,10 @@ still be refused by workflow lint for a real contract requirement.
 
 | Token | Shape |
 |---|---|
-| `wave-swarm` | eight phases: GATE, DISPATCH, EXECUTE, OBSERVE, REVIEW, VERIFY, COMPOUND, SIGNOFF. REVIEW audits diffs pre-verify; COMPOUND captures learnings post-verify. Requires ready beads — beadless goals route to spawn-send, never here. |
-| `repair-until-verified` | crew coder:1 + reviewer:1, uses fresh-context `ce-evaluate` before each VERIFY, and loops until the VERIFY fence passes, never auto-balloons. |
-| `beads-lifecycle` | grill, create, review1, review2, integrate, implement, verify, outer SIGNOFF; nests builtins via `call_workflow`; `inputs.until` early-exits SUCCESS after any phase. After integrate, hand off to wave-swarm, never merge. |
+| `ce-wave` | the planned wave: plan, polish until coverage, fresh audit, approval gate, track beads, one dispatch per bead, exit once every wave bead is landed, review, verify, hand-off. |
+| `ce-lfg` | the light go loop: optional three-way ideation, build, adversarial review, independent verify, hand-off. |
 
-Legacy alias: `workflow run <token> --execute` still runs tokens; the preferred door is `workflow compose --parts <token> --run`.
+`workflow run <token> --execute` also runs a token; the preferred door is `workflow compose --parts <token> --run`. The bounded repair loop is the `ce-debug` workflow (`workflow run ce-debug --execute`), not a token.
 
 ## Catalog overlays and coordination
 
@@ -89,7 +88,7 @@ Actions: `spawn` (the workhorse: `profile`, `stage`, `await`, per-step `harness`
 
 **`delay` vs `park`.** `delay { secs }` sleeps a relative span inside one process and dies with it. `park { until_ms, max_wait_secs, reason }` waits to an absolute wake time and survives a crash: the engine journals the intent before waiting, so a later run re-drives it under the same key. Reach for `park` when the wait must outlive the process — a busy-owner fence handing back "park until T" is exactly that case. Reach for `delay` when a plain in-run pause is enough.
 
-A step fails when its value is `{ok:false}` or `{status:failed}`. `{skipped:true}` is not a failure. `repair-until-verified` is one `loop` (`max` from `inputs.max_iterations`, `until` on `steps_verify_ok == true`), not an unrolled `repair-1..3` graph. `hillclimb` is the same shape capped by `inputs.max_iters`, and it stops only when the reply JSON has `improved: true`.
+A step fails when its value is `{ok:false}` or `{status:failed}`. `{skipped:true}` is not a failure. `ce-debug`'s repair step is one `loop` (`max` from `inputs.max_iterations`, `until` on `steps_verify_ok == true`), not an unrolled `repair-1..3` graph. `ce-measure` is the same shape capped by `inputs.max_iters`, and it stops only when the reply JSON has `improved: true`.
 
 Step policies: `on_error: continue` (default) or `fail_run` (the step's failure fails the run, kind-46012 `status=failed`); `await: true` blocks for the agent's result. Role conditioning is always on: every spawn and dispatch prompt is prepended with the profile's behavior preamble, which is how a role takes effect at runtime.
 

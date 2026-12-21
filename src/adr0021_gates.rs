@@ -57,7 +57,7 @@ mod tests {
     }
 
     /// D3.1: a stage whose `reads` the workflow cannot supply is a lint issue
-    /// (the `judge-arms` class in beads-lifecycle).
+    /// (the `judge-arms` class in ce-wave).
     #[test]
     fn adr0021_reads_lint_refuses_a_missing_read() {
         use toron_workflow::schema::parse_workflow;

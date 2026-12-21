@@ -2,7 +2,7 @@
 //!
 //! ADR-0019 vision test: 'if the target is a bug, the crew is FORCED through
 //! repro -> repair loop -> ledger row.' ADR-0024 Scenario B wires the fix
-//! path through the repair-until-verified recipe (unrolled repair-N/evaluate-N/verify-N).
+//! path through the ce-debug repair loop (unrolled repair-N/evaluate-N/verify-N).
 //!
 //! 1. **Node ORDER** — check the builtin `bug-fix` graph has repro BEFORE
 //!    fix (call_workflow) BEFORE prove, with the `needs:` edges intact.

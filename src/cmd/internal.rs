@@ -1642,7 +1642,7 @@ mod headless_dispatch_args_tests {
         let argv = headless_leaf_argv(&HeadlessLeafArgs {
             profile_name: "reviewer",
             prompt: "do it",
-            workflow: "wave-swarm",
+            workflow: "ce-wave",
             stage: None,
             json: true,
             harness: None,
@@ -1693,7 +1693,7 @@ mod headless_dispatch_args_tests {
         let argv = headless_leaf_argv(&HeadlessLeafArgs {
             profile_name: "coder",
             prompt: "do it",
-            workflow: "wave-swarm",
+            workflow: "ce-wave",
             stage: None,
             json: true,
             harness: None,
@@ -1726,7 +1726,7 @@ mod headless_dispatch_args_tests {
         let argv = headless_leaf_argv(&HeadlessLeafArgs {
             profile_name: "coder",
             prompt: "do it",
-            workflow: "wave-swarm",
+            workflow: "ce-wave",
             stage: None,
             json: true,
             harness: None,

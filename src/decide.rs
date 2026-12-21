@@ -101,10 +101,7 @@ fn apply_crew_budget(d: &mut Decision, target: &str) {
     if d.argv.iter().any(|a| a == "--crew") {
         return;
     }
-    if matches!(
-        d.primitive,
-        "wave-swarm" | "repair-until-verified" | "beads-lifecycle"
-    ) {
+    if matches!(d.primitive, "ce-wave" | "ce-lfg") {
         d.argv.push("--crew".into());
         d.argv.push(n.to_string());
     }
@@ -408,7 +405,6 @@ pub static ROUTING_TABLE: &[RouteEntry] = &[
     RouteEntry {
         primitive: "ce-debug",
         matchers: &[
-            "repair-until-verified",
             "repair until verified",
             "repair until",
             "until green",
@@ -419,10 +415,8 @@ pub static ROUTING_TABLE: &[RouteEntry] = &[
         ],
         topology: "swarm",
         gate: RouteGate::Always,
-        argv: RouteArgv::ComposeToken {
-            token: "repair-until-verified",
-        },
-        reason: "repair-until-verified — compose --parts repair-until-verified --run",
+        argv: RouteArgv::WorkflowRun { mode: "pane" },
+        reason: "ce-debug — repair until the verify command passes",
     },
     RouteEntry {
         primitive: "loop-work",
@@ -598,21 +592,12 @@ pub static DELIVERY_TRIGGERS: &[DeliveryTrigger] = &[
     },
     DeliveryTrigger {
         shape: DeliveryShape::Wave,
-        matchers: &["wave-swarm", "wave swarm"],
+        matchers: &["wave swarm"],
         gate: RouteGate::Always,
         topology_override: None,
         primitive_override: None,
         argv_override: Some(RouteArgv::ComposeToken { token: "ce-wave" }),
         reason: "ce-wave — planned wave (plan -> polish -> audit -> gate -> track -> dispatch -> exit on landed)",
-    },
-    DeliveryTrigger {
-        shape: DeliveryShape::Wave,
-        matchers: &["beads-lifecycle", "beads lifecycle"],
-        gate: RouteGate::Always,
-        topology_override: None,
-        primitive_override: None,
-        argv_override: Some(RouteArgv::ComposeToken { token: "ce-wave" }),
-        reason: "beads-lifecycle — compose --parts ce-wave --run",
     },
     DeliveryTrigger {
         shape: DeliveryShape::Reviewed,
@@ -1486,8 +1471,8 @@ mod tests {
     }
 
     #[test]
-    fn leftover_ready_beads_do_not_steal_beads_lifecycle_token() {
-        let d = decide("beads-lifecycle for an existing open bead", &with_beads(3));
+    fn leftover_ready_beads_do_not_steal_the_wave_token() {
+        let d = decide("wave swarm for an existing open bead", &with_beads(3));
         assert_eq!(d.primitive, "ce-wave", "argv: {:?}", d.argv);
         assert!(
             d.argv.windows(2).any(|w| w == ["--parts", "ce-wave"]),
@@ -1528,12 +1513,12 @@ mod tests {
 
     #[test]
     fn beadless_profile_only_is_not_wave_swarm() {
-        for t in ["spawn --profile coder", "wave-swarm --profile coder"] {
+        for t in ["spawn --profile coder", "wave swarm --profile coder"] {
             let d = decide(t, &with_beads(0));
             assert_eq!(d.primitive, "spawn-send", "target: {t} argv: {:?}", d.argv);
             assert_eq!(d.topology, "open", "target: {t}");
         }
-        let d = decide("wave-swarm --profile coder", &with_beads(3));
+        let d = decide("wave swarm --profile coder", &with_beads(3));
         assert_eq!(
             d.primitive, "ce-wave",
             "declared trigger with beads still routes: {:?}",
@@ -1559,7 +1544,7 @@ mod tests {
     #[test]
     fn parse_budget_n_examples() {
         assert_eq!(parse_budget_n("swarm with 2 crews"), Some(2));
-        assert_eq!(parse_budget_n("wave-swarm 3 crews"), Some(3));
+        assert_eq!(parse_budget_n("wave swarm 3 crews"), Some(3));
         assert_eq!(parse_budget_n("coder:4"), Some(4));
         assert_eq!(parse_budget_n("work the ready beads"), None);
     }
@@ -1613,11 +1598,11 @@ mod tests {
 
     #[test]
     fn repair_until_verified_routes_to_recipe() {
-        for t in ["repair until verified", "repair-until-verified the panic"] {
+        for t in ["repair until verified", "keep repairing the panic"] {
             let d = decide(t, &snap());
             assert_eq!(d.primitive, "ce-debug", "target: {t}");
             assert!(
-                d.argv.contains(&"compose".to_string()),
+                d.argv.windows(2).any(|w| w == ["run", "ce-debug"]),
                 "argv: {:?}",
                 d.argv
             );
@@ -2078,9 +2063,6 @@ mod tests {
         assert_eq!(decide_trigger_for("ce-retro"), Some("weekly-review"));
         assert_eq!(decide_trigger_for("plan-review"), None);
         assert_eq!(decide_trigger_for("phase-resolve"), None);
-        assert_eq!(decide_trigger_for("wave-swarm"), None);
-        assert_eq!(decide_trigger_for("repair-until-verified"), None);
-        assert_eq!(decide_trigger_for("beads-lifecycle"), None);
     }
 
     #[test]
@@ -2186,9 +2168,9 @@ mod decide_router_tests {
             "waves of review",
         ] {
             let d = decide(t, &snap());
-            assert_ne!(d.primitive, "wave-swarm", "target: {t}");
+            assert_ne!(d.primitive, "ce-wave", "target: {t}");
         }
-        let d = decide("wave-swarm with 2 crews", &snap());
+        let d = decide("wave swarm with 2 crews", &snap());
         assert_eq!(d.primitive, "ce-wave", "declared trigger still routes");
     }
 
@@ -2442,7 +2424,7 @@ mod decide_router_tests {
     #[test]
     fn every_routing_table_row_maps_to_delivery_shape_or_kept_primitive() {
         assert_eq!(ROUTING_TABLE.len(), 31);
-        assert_eq!(DELIVERY_TRIGGERS.len(), 13);
+        assert_eq!(DELIVERY_TRIGGERS.len(), 12);
         assert_eq!(DELIVERY_SHAPE_TABLE.len(), 3);
         assert_eq!(KEPT_NON_DELIVERY_PRIMITIVES.len(), 17);
         for row in ROUTING_TABLE {

@@ -11,10 +11,10 @@ Three operating topologies, one engine:
 |------|----------|--------------|
 | **open-mode** | Direct. Current pane. No crew, no loop, no graph. | Your harness tools. If the task needs durability or lanes, stop and name loop or swarm. |
 | **loop-mode** | Durable solo execution. Crash-resume. | `--work`: beads from `br ready`. A bead may name a workflow (`## WORKFLOW <builtin>`), which the loop runs through the engine. |
-| **swarm-mode** | Captain + crews + waves. | `flywheel workflow compose --parts wave-swarm --run --mode pane` — the playbook *is* the compose token (GATE→DISPATCH→EXECUTE→OBSERVE→VERIFY→SIGNOFF). Manual `spawn` + `send` lanes are the escape. |
+| **swarm-mode** | Captain + crews + waves. | `flywheel workflow compose "<objective>" --parts ce-wave --run` — the playbook *is* the compose token (plan → audit → approval → dispatch per bead → review → verify → hand-off). Manual `spawn` + `send` lanes are the escape. |
 
 `flywheel decide "<target>"` classifies a target and prints the exact argv.
-37 built-in workflows, 24 seed stages, and the compose grammar
+10 built-in workflows, 24 seed stages, and the compose grammar
 (`--parts`, `--from-yaml`, `--agent`) are reachable from every door.
 
 ## Vocabulary
@@ -41,9 +41,8 @@ fallback) — `flywheel deps` checks everything.
 flowchart TB
     target["captain target"] --> decide{"flywheel decide"}
 
-    decide -->|"playbook phrase (13 rows: bug-fix, prototype, arena, perf,
-    hillclimb, forensics, interrogate, babysit-bead, pickup, pause,
-    ship-beads, refactoring, captain-audit)"| run["workflow run <builtin>
+    decide -->|"playbook phrase (repro, prototype, perf, babysit,
+    triage, review, reflect ...)"| run["workflow run ce-* builtin
     --execute --mode pane|headless"]
 
     decide -->|"implement + tracker"| steer["steer → goal / goal-direct
@@ -80,7 +79,7 @@ graph:
     repro:      { action: dispatch_job, spec: {...}, on_error: fail_run }
     fix:
       action: call_workflow
-      workflow: repair-until-verified
+      workflow: ce-debug
       needs: [repro]
       inputs: { verify: "cargo test -p crate", max_iterations: 3 }
     prove:
@@ -100,7 +99,7 @@ Failure is classified, never guessed. A failing step returns
 | `blocked` | reservation/slot held | abort — repair cannot unblock a HARD hold |
 | `cancelled`, `unknown` | operator / unclassified | abort |
 
-Work-quality failure (a red test) is **not** a kind. It routes to repair-until-verified:
+Work-quality failure (a red test) is **not** a kind. It routes to the ce-debug repair loop:
 `repair-N` (fresh-context worker) → `evaluate-N` (independent
 evaluator returning `{done, remaining_work, failures, validation_evidence}`)
 → `verify-N` (the `VerifySink` runs your VERIFY command under the cargo slot
@@ -229,9 +228,9 @@ Safe set, read or append only: `supervisor fact`, `supervisor steer`, `superviso
 
 ## Scenarios
 
-**Red verify does not kill the run.** `workflow run bug-fix --execute --mode
-pane --inputs '{"symptom": "...", "repro": "..."}'`: repro fails loudly,
-`tdd`/`fix` run through `repair-until-verified`; a red verify unrolls
+**Red verify does not kill the run.** `workflow run ce-debug --execute --mode
+pane --inputs '{"symptom": "...", "repro": "...", "verify": "..."}'`: repro
+fails loudly, `fix` runs in the repair loop; a red verify unrolls
 `repair-2` with a fresh-context worker and an independent evaluator instead of
 aborting; `prove` is a different-model reviewer.
 
