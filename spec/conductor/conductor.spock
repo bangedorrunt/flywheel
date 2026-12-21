@@ -1,0 +1,2059 @@
+// The conductor's pure core (redesign phase 2): one reducer for every task,
+// N worktree slots, path claims, the merge queue into fw/next with a single
+// holder, gate fencing by (head, gen), the batch proof that moves main, red
+// batch rollback with a culprit, conductor restarts, usage caps, pauses, the
+// inbox (turn-boundary delivery, --now steer) and cross-review before merge.
+//
+// Source: /mnt/project-files/toron-stack/redesign/conductor-core/src/lib.rs
+// (the prototype reducer) and tests/props.rs (its invariants as code). Each
+// world action below is one prototype `Event`; the conductor's reaction,
+// including its `finish` (advance the queue, launch into free slots, start a
+// batch proof, return messages of finished tasks), happens in the same step,
+// exactly as `step(state, event)` does. Effects are applied to the world in
+// that step too, so the world fields record what really happened:
+//
+//   Launch       sess Down -> Working, inbox rides in the prompt
+//   Deliver      sess Boundary -> Working (a Stop hook hands messages over)
+//   Interrupt    the process is stopped; the session will end its turn early
+//   EndProcess   sess -> Ending; a later process_exited brings it Down
+//   RunGate      a pending gate request (task, head, gen)
+//   RunReview    a pending review request (task, head)
+//   RunBatch     a pending batch proof (upto, gen)
+//   MergeFF      fw/next gets one more merge (gen and wgen bump)
+//   ResetNext    fw/next is cut back to its first `keep` merges
+//   Bounce       a message goes back to its sender
+//
+// The world may answer any pending request, replay any old answer (a late
+// duplicate), lose every in-flight run on a restart, and drop exit events of
+// processes that ended while the conductor was down.
+//
+// Bounds: 2 tasks, 2 messages (0 is the answer to a `fw need`, 1 is a send
+// or a review agenda), one each of restart, cap, crash, pause and ask. The
+// models at the end pick the limits and search bounds (`explore`); the
+// liveness models run unconstrained with one head per task. The `bug_*`
+// models are the fixtures, one reducer mutation each.
+//
+// Trace format and harness: spec/conductor/README.md.
+
+type Bug =
+    | NoBug
+    // slots and launches
+    | DoubleProcess
+    | LaunchPaused
+    | IgnoreSlots
+    | NoPathClaim
+    | MergedFreesPaths
+    // gate, queue and merge
+    | MergeStaleGate
+    | TrustDone
+    | QueueJump
+    | MergeNoGenBump
+    | ConflictKeepsHolder
+    | GateFailKeepsQueue
+    | ReviewingKeepsQueue
+    | CapCostsAttempt
+    | NoRetryLimit
+    | NoConflictLimit
+    // batch proof and rollback
+    | RedBatchAdvances
+    | StaleBatchTrusted
+    | RollbackNoGenBump
+    | CulpritKeptTailDropped
+    | RollbackForgetsTail
+    | RollbackDropsMain
+    | NoBatchAfterRollback
+    // restart
+    | RestartForgetsGates
+    | RestartForgetsBatch
+    | RestartTrustsLiveFlags
+    | RestartForgetsReviews
+    // messages and review
+    | TypedMidTurn
+    | DoneTurnSkipsUnread
+    | SteerCostsAttempt
+    | LaunchDropsMessages
+    | DeliverKeepsInbox
+    | FinishedKeepsMessages
+    | SendToFinishedDropped
+    | AnswerNeverDelivered
+    | ReviewSkipped
+    | StaleApprovalTrusted
+
+const BUG: Bug;
+const N: Int;
+
+type Task = 0..N;
+
+// Worktree slots: at most this many harness processes at once.
+const SLOTS: Int;
+// Every pair of tasks has overlapping `touches:` paths (else all disjoint).
+const OVERLAP: Bool;
+// Tasks whose recipe asks for a cross-review before merge.
+const REVIEWED: Set<Task>;
+// Message ids. Message 0 is reserved for the answer to a `fw need`.
+const M: Int;
+
+type Msg = 0..M;
+
+const ANSWER: Int = 0;
+const MAX_ATTEMPTS: Int;
+const MAX_CONFLICTS: Int;
+const MAX_REVIEWS: Int;
+const MAX_HEAD: Int;
+// Adversary budget: how many of each the world may do in one behavior.
+const MAX_RESTARTS: Int;
+const MAX_CAPS: Int;
+const MAX_CRASHES: Int;
+const MAX_PAUSES: Int;
+const MAX_ASKS: Int;
+// Search bounds for exhaustive checks: states past them are checked but not
+// explored. `spock trace` ignores constraints, so traces may go further.
+const GEN_BOUND: Int;
+const HEAD_BOUND: Int;
+
+type Phase =
+    | Absent
+    | Ready
+    | Building
+    | Gating
+    // gate passed; a reviewer in a fresh context reads the diff
+    | Reviewing
+    | Queued
+    // in fw/next, waiting for a batch proof
+    | Merged
+    // covered by a passing batch proof: main has it
+    | Done
+    | Blocked
+
+// The harness process of one task's session, as the world sees it.
+type Sess =
+    | Down
+    | Working
+    // the turn ended (fw done, empty turn, fw need) and the process waits
+    | Boundary
+    // the conductor ended the process; its exit event is pending
+    | Ending
+
+struct Stamp {
+    head: 0..=3,
+    gen: 0..=15,
+}
+
+struct Merge {
+    task: Task,
+    head: 0..=3,
+    gen: 0..=15,
+}
+
+struct GateReq {
+    task: Task,
+    head: 0..=3,
+    gen: 0..=15,
+}
+
+type Verdict =
+    | Pass
+    | Fail
+
+struct GateAns {
+    req: GateReq,
+    verdict: Verdict,
+}
+
+struct BatchReq {
+    upto: 0..=4,
+    gen: 0..=15,
+}
+
+struct BatchAns {
+    req: BatchReq,
+    pass: Bool,
+    culprit: 0..=1,
+}
+
+struct ReviewReq {
+    task: Task,
+    head: 0..=3,
+}
+
+struct ReviewAns {
+    req: ReviewReq,
+    approve: Bool,
+    agenda: Msg,
+}
+
+// The conductor's record of one task (prototype `Task`, minus the constant
+// paths and review flag, which are model constants here).
+struct T {
+    phase: Phase,
+    attempts: 0..=3,
+    conflicts: 0..=3,
+    reviews: 0..=3,
+    live: Bool,
+    paused: Bool,
+    idle: Bool,
+    head: 0..=3,
+    gated: Option<Stamp>,
+    gate_for: Option<0..=15>,
+    approved: Option<0..=3>,
+    review_for: Option<0..=3>,
+    inbox: Set<Msg>,
+}
+
+struct State {
+    // conductor
+    tasks: Map<Task, T>,
+    queue: Seq<Task>,
+    holder: Option<Task>,
+    merged: Seq<Merge>,
+    gen: 0..=15,
+    green: 0..=4,
+    batch: Option<BatchReq>,
+    // world
+    sess: Map<Task, Sess>,
+    stopped: Set<Task>,
+    gates: Set<GateReq>,
+    gate_log: Set<GateAns>,
+    batches: Set<BatchReq>,
+    batch_log: Set<BatchAns>,
+    reviews: Set<ReviewReq>,
+    review_log: Set<ReviewAns>,
+    wgen: 0..=15,
+    reset_at: 0..=15,
+    sent: Set<Msg>,
+    out: Map<Msg, 0..=3>,
+    must_read: Set<Msg>,
+    bounced: Set<Msg>,
+    // merges a red batch proof of the current fw/next named as the culprit
+    blamed: Set<Merge>,
+    askers: Set<Task>,
+    restarts: 0..=1,
+    caps: 0..=1,
+    crashes: 0..=1,
+    pauses: 0..=1,
+    asks: 0..=1,
+    // ghosts: something the world could see go wrong
+    double: Bool,
+    paused_launch: Bool,
+    mid_turn: Bool,
+}
+
+fn fresh_task() -> T {
+    T {
+        phase: Absent,
+        attempts: 0,
+        conflicts: 0,
+        reviews: 0,
+        live: false,
+        paused: false,
+        idle: false,
+        head: 0,
+        gated: None,
+        gate_for: None,
+        approved: None,
+        review_for: None,
+        inbox: {},
+    }
+}
+
+fn without(q: Seq<Task>, i: Task) -> Seq<Task> {
+    if q.len() == 0 {
+        q
+    } else if q.head() == i {
+        without(q.tail(), i)
+    } else {
+        [q.head()] ++ without(q.tail(), i)
+    }
+}
+
+fn prefix(s: Seq<Merge>, n: Int) -> Seq<Merge> {
+    if n <= 0 || s.len() == 0 { [] } else { [s.head()] ++ prefix(s.tail(), n - 1) }
+}
+
+fn suffix(s: Seq<Merge>, n: Int) -> Seq<Merge> {
+    if n <= 0 || s.len() == 0 { s } else { suffix(s.tail(), n - 1) }
+}
+
+fn finished(p: Phase) -> Bool {
+    p == Done || p == Blocked
+}
+
+impl State {
+    action init() -> State {
+        State {
+            tasks: {i -> fresh_task() for i: Task},
+            queue: [],
+            holder: None,
+            merged: [],
+            gen: 0,
+            green: 0,
+            batch: None,
+            sess: {i -> Down for i: Task},
+            stopped: {},
+            gates: {},
+            gate_log: {},
+            batches: {},
+            batch_log: {},
+            reviews: {},
+            review_log: {},
+            wgen: 0,
+            reset_at: 0,
+            sent: {},
+            out: {m -> 0 for m: Msg},
+            must_read: {},
+            bounced: {},
+            blamed: {},
+            askers: {},
+            restarts: 0,
+            caps: 0,
+            crashes: 0,
+            pauses: 0,
+            asks: 0,
+            double: false,
+            paused_launch: false,
+            mid_turn: false,
+        }
+    }
+
+    // ---------------------------------------------------------------- helpers
+
+    fn set(self, i: Task, t: T) -> State {
+        Self {
+            ..self,
+            tasks: self.tasks.update(i, t),
+        }
+    }
+
+    fn active(self, i: Task) -> Bool {
+        let p = self.tasks[i].phase;
+        p == Building
+        || p == Gating
+        || p == Reviewing
+        || p == Queued
+        || (p == Merged && BUG != MergedFreesPaths)
+    }
+
+    // A ready task may start only if no active task claims its paths.
+    fn claimed(self, i: Task) -> Bool {
+        BUG != NoPathClaim
+        && OVERLAP
+        && exists u: Task {
+            u != i && self.active(u)
+        }
+    }
+
+    fn live_builder(self, i: Task) -> Bool {
+        self.tasks[i].phase == Building && self.tasks[i].live
+    }
+
+    fn in_queue(self, i: Task) -> Bool {
+        exists k in 0..self.queue.len() {
+            self.queue[k] == i
+        }
+    }
+
+    fn current(self, i: Task) -> Bool {
+        self.tasks[i].gated == Some(Stamp { head: self.tasks[i].head, gen: self.gen })
+    }
+
+    fn enqueue(self, i: Task) -> State {
+        if self.in_queue(i) {
+            self
+        } else {
+            Self {
+                ..self,
+                queue: self.queue.push(i),
+            }
+        }
+    }
+
+    fn leave_queue(self, i: Task) -> State {
+        Self {
+            ..self,
+            queue: without(self.queue, i),
+            holder: if self.holder == Some(i) { None } else { self.holder },
+        }
+    }
+
+    fn count_out(self, ms: Set<Msg>) -> Map<Msg, 0..=3> {
+        {m -> if m in ms { self.out[m] + 1 } else { self.out[m] } for m: Msg}
+    }
+
+    // ---------------------------------------------------------------- effects
+
+    // EndProcess: the process is asked to stop; its exit event comes later.
+    fn end_process(self, i: Task) -> State {
+        if self.sess[i] == Down {
+            self
+        } else {
+            Self {
+                ..self,
+                sess: self.sess.update(i, Ending),
+                stopped: self.stopped - {i},
+            }
+        }
+    }
+
+    // Deliver: a Stop hook hands the inbox over and the session keeps going.
+    fn deliver(self, i: Task) -> State {
+        let t = self.tasks[i];
+        let at_boundary = self.sess[i] == Boundary;
+        Self {
+            ..self,
+            tasks:
+                self.tasks.update(
+                    i,
+                    T {
+                        ..t,
+                        inbox: if BUG == DeliverKeepsInbox { t.inbox } else { {} },
+                        idle: false,
+                    }
+                ),
+            out: self.count_out(t.inbox),
+            sess: if at_boundary { self.sess.update(i, Working) } else { self.sess },
+            mid_turn: self.mid_turn || !at_boundary,
+        }
+    }
+
+    // Interrupt (fw send --now): stop the process; the turn ends early and the
+    // session resumes with the message first.
+    fn interrupt(self, i: Task) -> State {
+        Self {
+            ..self,
+            stopped: if self.sess[i] == Working { self.stopped | {i} } else { self.stopped },
+            mid_turn: self.mid_turn || self.sess[i] == Down,
+        }
+    }
+
+    fn bounce(self, ms: Set<Msg>) -> State {
+        Self {
+            ..self,
+            out: self.count_out(ms),
+            bounced: self.bounced | ms,
+        }
+    }
+
+    fn run_gate(self, i: Task) -> State {
+        Self {
+            ..self,
+            gates: self.gates | {GateReq { task: i, head: self.tasks[i].head, gen: self.gen }},
+        }
+    }
+
+    fn run_review(self, i: Task) -> State {
+        Self {
+            ..self,
+            reviews: self.reviews | {ReviewReq { task: i, head: self.tasks[i].head }},
+        }
+    }
+
+    // ------------------------------------------------------------ conductor
+
+    fn fail_attempt(self, i: Task) -> State {
+        let t = self.tasks[i];
+        let a = t.attempts + 1;
+        let s = if t.live { self.end_process(i) } else { self };
+        let blocked = BUG != NoRetryLimit && a >= MAX_ATTEMPTS;
+        s.set(
+            i,
+            T {
+                ..t,
+                attempts: a,
+                phase: if blocked { Blocked } else { Building },
+            }
+        )
+    }
+
+    // MergeFastForward: fw/next gets the task's head; the generation bumps.
+    fn merge(self, i: Task) -> State {
+        let t = self.tasks[i];
+        let s = Self {
+            ..self,
+            merged: self.merged.push(Merge { task: i, head: t.head, gen: self.gen }),
+            gen: if BUG == MergeNoGenBump { self.gen } else { self.gen + 1 },
+            wgen: self.wgen + 1,
+        };
+        s.set(
+            i,
+            T {
+                ..t,
+                phase: Merged,
+            }
+        ).leave_queue(i)
+    }
+
+    // The queue's head re-gates on the current fw/next while it holds the
+    // queue; a task whose gate is current merges at once.
+    fn advance(self) -> State {
+        match self.holder {
+            Some(h) => {
+                if self.tasks[h].phase == Queued && self.current(h) {
+                    self.merge(h).advance()
+                } else if BUG == QueueJump
+                && exists x: Task {
+                    x != h && self.in_queue(x) && self.tasks[x].phase == Queued && self.current(x)
+                } {
+                    let x = choose x in 0..N {
+                        x != h
+                        && self.in_queue(x)
+                        && self.tasks[x].phase == Queued
+                        && self.current(x)
+                    };
+                    self.merge(x).advance()
+                } else {
+                    self
+                }
+            },
+            None => {
+                if self.queue.len() == 0 {
+                    self
+                } else {
+                    let f = self.queue.head();
+                    let t = self.tasks[f];
+                    if t.phase != Queued {
+                        Self {
+                            ..self,
+                            queue: self.queue.tail(),
+                        }.advance()
+                    } else if self.current(f) || (BUG == MergeStaleGate && t.gated != None) {
+                        self.merge(f).advance()
+                    } else {
+                        let s = Self {
+                            ..self,
+                            holder: Some(f),
+                        }.set(
+                            f,
+                            T {
+                                ..t,
+                                phase: Gating,
+                                gate_for: Some(self.gen),
+                            }
+                        );
+                        s.run_gate(f)
+                    }
+                }
+            },
+        }
+    }
+
+    // Launch: start or resume the session; waiting messages ride in the prompt.
+    fn launch(self, i: Task) -> State {
+        let t = self.tasks[i];
+        let msgs = if BUG == LaunchDropsMessages { {} } else { t.inbox };
+        Self {
+            ..self,
+            sess: self.sess.update(i, Working),
+            stopped: self.stopped - {i},
+            out: self.count_out(msgs),
+            double: self.double || self.sess[i] != Down,
+            paused_launch: self.paused_launch || t.paused,
+        }.set(
+            i,
+            T {
+                ..t,
+                phase: Building,
+                live: true,
+                idle: false,
+                inbox: {},
+            }
+        )
+    }
+
+    fn launch_from(self, i: Int, free: Int) -> State {
+        if i >= N || (free <= 0 && BUG != IgnoreSlots) {
+            self
+        } else {
+            let t = self.tasks[i];
+            let skip = (t.live && BUG != DoubleProcess) || (t.paused && BUG != LaunchPaused);
+            let wants = t.phase == Building || (t.phase == Ready && !self.claimed(i));
+            if !skip && wants {
+                self.launch(i).launch_from(i + 1, free - 1)
+            } else {
+                self.launch_from(i + 1, free)
+            }
+        }
+    }
+
+    fn live_count(self) -> Int {
+        {i for i in 0..N if self.tasks[i].live}.len()
+    }
+
+    // Work that ended for good returns its unread messages.
+    fn return_finished(self) -> State {
+        if BUG == FinishedKeepsMessages {
+            self
+        } else {
+            let gone = {
+                m for m: Msg if exists i: Task {
+                    finished(self.tasks[i].phase) && m in self.tasks[i].inbox
+                }
+            };
+            Self {
+                ..self,
+                tasks:
+                    {
+                        i -> if finished(self.tasks[i].phase) {
+                            T {
+                                ..self.tasks[i],
+                                inbox: {},
+                            }
+                        } else {
+                            self.tasks[i]
+                        } for i: Task
+                    },
+            }.bounce(gone)
+        }
+    }
+
+    fn finish(self, rolled: Bool) -> State {
+        let s1 = self.advance();
+        let s2 = s1.launch_from(0, SLOTS - s1.live_count());
+        let wants_batch = s2.batch == None
+        && s2.merged.len() > s2.green
+        && !(BUG == NoBatchAfterRollback && rolled);
+        let s3 = if wants_batch {
+            let r = BatchReq { upto: s2.merged.len(), gen: s2.gen };
+            Self {
+                ..s2,
+                batch: Some(r),
+                batches: s2.batches | {r},
+            }
+        } else {
+            s2
+        };
+        s3.return_finished()
+    }
+
+    // The gate result is the one gate run we wait for: same head, same gen.
+    fn awaited(self, i: Task, head: Int, g: Int) -> Bool {
+        let t = self.tasks[i];
+        t.phase == Gating && t.gate_for == Some(g) && (head < 0 || t.head == head)
+    }
+
+    fn on_gate(self, r: GateReq, pass: Bool) -> State {
+        let i = r.task;
+        if !self.awaited(i, r.head, r.gen) {
+            self
+        } else {
+            let t = T {
+                ..self.tasks[i],
+                gate_for: None,
+            };
+            if r.gen != self.gen {
+                // fw/next moved while the gate ran: the result proves nothing.
+                self.set(
+                    i,
+                    T {
+                        ..t,
+                        gated: None,
+                        phase: Queued,
+                    }
+                ).enqueue(i)
+            } else if pass {
+                let g = T {
+                    ..t,
+                    gated: Some(Stamp { head: r.head, gen: r.gen }),
+                };
+                if i in REVIEWED && t.approved != Some(r.head) && BUG != ReviewSkipped {
+                    let s = self.set(
+                        i,
+                        T {
+                            ..g,
+                            phase: Reviewing,
+                            review_for: Some(r.head),
+                        }
+                    ).run_review(i);
+                    // A review takes minutes: free the queue meanwhile.
+                    if BUG == ReviewingKeepsQueue { s } else { s.leave_queue(i) }
+                } else {
+                    self.set(
+                        i,
+                        T {
+                            ..g,
+                            phase: Queued,
+                        }
+                    ).enqueue(i)
+                }
+            } else {
+                let s = self.set(
+                    i,
+                    T {
+                        ..t,
+                        gated: None,
+                    }
+                ).fail_attempt(i);
+                if BUG == GateFailKeepsQueue { s } else { s.leave_queue(i) }
+            }
+        }
+    }
+
+    // Drop the culprit and everything merged after it from fw/next. The
+    // culprit loses an attempt; the others re-enter the queue to re-gate.
+    fn requeue_tail(self, tail: Seq<Merge>, first: Bool) -> State {
+        if tail.len() == 0 {
+            self
+        } else {
+            let i = tail.head().task;
+            let s = self.set(
+                i,
+                T {
+                    ..self.tasks[i],
+                    gated: None,
+                    gate_for: None,
+                }
+            );
+            let s2 = if first {
+                s.fail_attempt(i)
+            } else if BUG == RollbackForgetsTail {
+                s
+            } else {
+                s.set(
+                    i,
+                    T {
+                        ..s.tasks[i],
+                        phase: Queued,
+                    }
+                ).enqueue(i)
+            };
+            s2.requeue_tail(tail.tail(), false)
+        }
+    }
+
+    fn roll_back(self, at: Int) -> State {
+        let cut = if BUG == CulpritKeptTailDropped { at + 1 } else { at };
+        let v = self.wgen + 1;
+        let s = Self {
+            ..self,
+            merged: prefix(self.merged, cut),
+            gen: if BUG == RollbackNoGenBump { self.gen } else { self.gen + 1 },
+            wgen: v,
+            reset_at: v,
+        }.requeue_tail(suffix(self.merged, cut), true);
+        // Gates in flight ran on the old fw/next; tasks still gating re-run.
+        Self {
+            ..s,
+            tasks:
+                {
+                    i -> if s.tasks[i].phase == Gating {
+                        T {
+                            ..s.tasks[i],
+                            gate_for: Some(s.gen),
+                        }
+                    } else {
+                        s.tasks[i]
+                    } for i: Task
+                },
+            gates:
+                s.gates | {
+                    GateReq { task: i, head: s.tasks[i].head, gen: s.gen } for i: Task if s.tasks[
+                        i
+                    ].phase == Gating
+                },
+        }
+    }
+
+    // AdvanceMain: main moves to the first `upto` merges of fw/next.
+    fn advance_main(self, upto: Int) -> State {
+        Self {
+            ..self,
+            tasks:
+                {
+                    i -> if exists k in self.green..upto {
+                        self.merged[k].task == i
+                    } {
+                        T {
+                            ..self.tasks[i],
+                            phase: Done,
+                        }
+                    } else {
+                        self.tasks[i]
+                    } for i: Task
+                },
+            green: upto,
+        }
+    }
+
+    // ------------------------------------------------------ world: the events
+
+    action bead_ready(self, i: Task) -> State {
+        require self.tasks[i].phase == Absent;
+        self.set(
+            i,
+            T {
+                ..self.tasks[i],
+                phase: Ready,
+            }
+        ).finish(false)
+    }
+
+    // An exit event: of a process the conductor ended, or a crash (pane lost).
+    action process_exited(self, i: Task) -> State {
+        require self.sess[i] != Down;
+        require self.sess[i] == Ending || self.crashes < MAX_CRASHES;
+        let s = Self {
+            ..self,
+            sess: self.sess.update(i, Down),
+            stopped: self.stopped - {i},
+            crashes: if self.sess[i] == Ending { self.crashes } else { self.crashes + 1 },
+        };
+        s.set(
+            i,
+            T {
+                ..s.tasks[i],
+                live: false,
+                idle: false,
+            }
+        ).finish(false)
+    }
+
+    // The turn ends with fw done: the worker committed a new head.
+    action turn_done(self, i: Task) -> State {
+        require self.sess[i] == Working;
+        require self.tasks[i].head < MAX_HEAD;
+        let s = Self {
+            ..self,
+            sess: self.sess.update(i, Boundary),
+            stopped: self.stopped - {i},
+        };
+        let next = if s.live_builder(i) {
+            let t = T {
+                ..s.tasks[i],
+                head: s.tasks[i].head + 1,
+            };
+            // Gate runs and answers for the old head are inert for every
+            // reducer here (each checks the head), so the world forgets them.
+            let s = Self {
+                ..s,
+                gates: {r for r in s.gates if r.task != i},
+                gate_log: {a for a in s.gate_log if a.req.task != i},
+            };
+            if t.inbox != {} && BUG != DoneTurnSkipsUnread {
+                // Messages arrived during the turn: hand them over and go on.
+                s.set(i, t).deliver(i)
+            } else if BUG == TrustDone {
+                s.set(
+                    i,
+                    T {
+                        ..t,
+                        phase: Queued,
+                        gated: Some(Stamp { head: t.head, gen: s.gen }),
+                    }
+                ).end_process(i).enqueue(i)
+            } else {
+                s.set(
+                    i,
+                    T {
+                        ..t,
+                        phase: Gating,
+                        gate_for: Some(s.gen),
+                    }
+                ).end_process(i).run_gate(i)
+            }
+        } else {
+            s
+        };
+        next.finish(false)
+    }
+
+    // The turn ends with no result: a failed attempt, unless a message (a
+    // steer's interrupt, or one that arrived mid-turn) ended it.
+    action turn_empty(self, i: Task) -> State {
+        require self.sess[i] == Working;
+        let s = Self {
+            ..self,
+            sess: self.sess.update(i, Boundary),
+            stopped: self.stopped - {i},
+        };
+        let next = if s.live_builder(i) {
+            if s.tasks[i].inbox == {} || BUG == SteerCostsAttempt {
+                s.fail_attempt(i)
+            } else {
+                s.deliver(i)
+            }
+        } else {
+            s
+        };
+        next.finish(false)
+    }
+
+    // A usage cap: end the process and move to another profile, no attempt.
+    action capped(self, i: Task) -> State {
+        require self.sess[i] == Working;
+        require self.caps < MAX_CAPS;
+        let s = Self {
+            ..self,
+            caps: self.caps + 1,
+        };
+        let next = if s.live_builder(i) {
+            let e = s.end_process(i);
+            if BUG == CapCostsAttempt {
+                e.set(
+                    i,
+                    T {
+                        ..e.tasks[i],
+                        attempts: e.tasks[i].attempts + 1,
+                    }
+                )
+            } else {
+                e
+            }
+        } else {
+            s
+        };
+        next.finish(false)
+    }
+
+    // fw need: the session ends its turn to wait for an answer.
+    action asked(self, i: Task) -> State {
+        require self.sess[i] == Working;
+        require self.asks < MAX_ASKS;
+        let s = Self {
+            ..self,
+            sess: self.sess.update(i, Boundary),
+            stopped: self.stopped - {i},
+            asks: self.asks + 1,
+            askers: self.askers | {i},
+        };
+        let next = if s.live_builder(i) {
+            if s.tasks[i].inbox == {} {
+                s.set(
+                    i,
+                    T {
+                        ..s.tasks[i],
+                        idle: true,
+                    }
+                )
+            } else {
+                s.deliver(i)
+            }
+        } else {
+            s
+        };
+        next.finish(false)
+    }
+
+    // A gate result: a pending run's answer, or a late duplicate of an old one.
+    action gate_result(self, r: GateReq, pass: Bool) -> State {
+        let a = GateAns { req: r, verdict: if pass { Pass } else { Fail } };
+        require r in self.gates || a in self.gate_log;
+        Self {
+            ..self,
+            gates: self.gates - {r},
+            gate_log: self.gate_log | {a},
+        }.on_gate(r, pass).finish(false)
+    }
+
+    // Rebasing onto fw/next before the gate hit a conflict.
+    action rebase_conflict(self, r: GateReq) -> State {
+        require r in self.gates;
+        let s = Self {
+            ..self,
+            gates: self.gates - {r},
+        };
+        let i = r.task;
+        let next = if s.awaited(i, -1, r.gen) {
+            let t = s.tasks[i];
+            let c = t.conflicts + 1;
+            let blocked = BUG != NoConflictLimit && c > MAX_CONFLICTS;
+            // The same session resumes with the conflict to resolve.
+            let u = s.set(
+                i,
+                T {
+                    ..t,
+                    gate_for: None,
+                    gated: None,
+                    conflicts: c,
+                    phase: if blocked { Blocked } else { Building },
+                }
+            );
+            if BUG == ConflictKeepsHolder { u } else { u.leave_queue(i) }
+        } else {
+            s
+        };
+        next.finish(false)
+    }
+
+    action pause(self, i: Task) -> State {
+        require self.tasks[i].phase != Absent && !self.tasks[i].paused;
+        require self.pauses < MAX_PAUSES;
+        Self {
+            ..self,
+            pauses: self.pauses + 1,
+        }.set(
+            i,
+            T {
+                ..self.tasks[i],
+                paused: true,
+            }
+        ).finish(false)
+    }
+
+    action resume(self, i: Task) -> State {
+        require self.tasks[i].paused;
+        self.set(
+            i,
+            T {
+                ..self.tasks[i],
+                paused: false,
+            }
+        ).finish(false)
+    }
+
+    // The conductor restarts: gate, batch and review runs die with it; live
+    // harnesses are adopted. With `lose`, processes that ended while it was
+    // down never send their exit events.
+    action restart(self, lose: Bool) -> State {
+        require self.restarts < MAX_RESTARTS;
+        let sess = {
+            i -> if lose && self.sess[i] == Ending { Down } else { self.sess[i] } for i: Task
+        };
+        let s = Self {
+            ..self,
+            restarts: self.restarts + 1,
+            sess: sess,
+            stopped: {i for i in self.stopped if sess[i] != Down},
+            gates: {},
+            batches: {},
+            reviews: {},
+            batch: if BUG == RestartForgetsBatch { self.batch } else { None },
+        };
+        let adopted = {
+            i -> T {
+                ..s.tasks[i],
+                live: if BUG == RestartTrustsLiveFlags { s.tasks[i].live } else { sess[i] != Down },
+                idle: s.tasks[i].idle && (BUG == RestartTrustsLiveFlags || sess[i] != Down),
+                gate_for:
+                    if s.tasks[i].phase == Gating && BUG != RestartForgetsGates {
+                        Some(s.gen)
+                    } else {
+                        s.tasks[i].gate_for
+                    },
+                review_for:
+                    if s.tasks[i].phase == Reviewing && BUG != RestartForgetsReviews {
+                        Some(s.tasks[i].head)
+                    } else {
+                        s.tasks[i].review_for
+                    },
+            } for i: Task
+        };
+        Self {
+            ..s,
+            tasks: adopted,
+            gates:
+                if BUG == RestartForgetsGates {
+                    {}
+                } else {
+                    {
+                        GateReq {
+                            task: i,
+                            head: s.tasks[i].head,
+                            gen: s.gen,
+                        } for i: Task if s.tasks[i].phase == Gating
+                    }
+                },
+            reviews:
+                if BUG == RestartForgetsReviews {
+                    {}
+                } else {
+                    {
+                        ReviewReq { task: i, head: s.tasks[i].head } for i: Task if s.tasks[
+                            i
+                        ].phase == Reviewing
+                    }
+                },
+        }.finish(false)
+    }
+
+    // The full proof on fw/next up to `upto` merges; on red, the culprit is
+    // found from each bead's own light gate.
+    action batch_result(self, r: BatchReq, pass: Bool, culprit: 0..=1) -> State {
+        let a = BatchAns { req: r, pass: pass, culprit: culprit };
+        require r in self.batches || a in self.batch_log;
+        // A red proof names the culprit merge, if the prefix it ran on is
+        // still fw/next's (no rollback since it was asked for).
+        let fresh_code = r.gen >= self.reset_at
+        && r.upto > self.green
+        && r.upto <= self.merged.len();
+        let blamed = if !pass && fresh_code {
+            self.blamed | {self.merged[self.green + culprit % (r.upto - self.green)]}
+        } else {
+            self.blamed
+        };
+        let s = Self {
+            ..self,
+            batches: self.batches - {r},
+            batch_log: self.batch_log | {a},
+            blamed: blamed,
+        };
+        let accepted = match s.batch {
+            Some(b) => b == r || (BUG == StaleBatchTrusted && b.upto == r.upto),
+            None => false,
+        };
+        if !accepted {
+            s.finish(false)
+        } else if pass || BUG == RedBatchAdvances {
+            Self {
+                ..s,
+                batch: None,
+            }.advance_main(r.upto).finish(false)
+        } else {
+            let span = r.upto - s.green;
+            let at = if BUG == RollbackDropsMain {
+                culprit % r.upto
+            } else {
+                s.green + culprit % span
+            };
+            Self {
+                ..s,
+                batch: None,
+            }.roll_back(at).finish(true)
+        }
+    }
+
+    // fw send: a consult, an answer or a captain's steer addressed to a task.
+    // `now` stops the process; the session resumes with the message first.
+    action send(self, m: Msg, i: Task, now: Bool) -> State {
+        require !(m in self.sent);
+        // The answer to a fw need goes to the asker.
+        require m != ANSWER || i in self.askers;
+        let t = self.tasks[i];
+        let s = Self {
+            ..self,
+            sent: self.sent | {m},
+            must_read: if t.phase == Building { self.must_read | {m} } else { self.must_read },
+            askers: if m == ANSWER { self.askers - {i} } else { self.askers },
+        };
+        let next = if t.phase != Absent && !finished(t.phase) {
+            let q = s.set(
+                i,
+                T {
+                    ..t,
+                    inbox: t.inbox | {m},
+                }
+            );
+            if t.phase == Building && t.live {
+                if (t.idle && BUG != AnswerNeverDelivered) || BUG == TypedMidTurn {
+                    q.deliver(i)
+                } else if now {
+                    q.interrupt(i)
+                } else {
+                    q
+                }
+            } else {
+                q
+            }
+        } else if BUG == SendToFinishedDropped {
+            s
+        } else {
+            s.bounce({m})
+        };
+        next.finish(false)
+    }
+
+    // A reviewer's verdict on (task, head): approve, or changes with an agenda.
+    action review_result(self, r: ReviewReq, approve: Bool, agenda: Msg) -> State {
+        let a = ReviewAns { req: r, approve: approve, agenda: agenda };
+        require (
+            r in self.reviews
+            && (if approve { agenda == ANSWER } else { agenda != ANSWER && !(agenda in self.sent) })
+        )
+        || a in self.review_log;
+        let s = Self {
+            ..self,
+            reviews: self.reviews - {r},
+            review_log: self.review_log | {a},
+        };
+        let i = r.task;
+        let t = s.tasks[i];
+        let fresh = t.phase == Reviewing
+        && (BUG == StaleApprovalTrusted || (t.review_for == Some(r.head) && t.head == r.head));
+        let next = if !fresh {
+            s
+        } else if approve {
+            s.set(
+                i,
+                T {
+                    ..t,
+                    review_for: None,
+                    approved: Some(r.head),
+                    phase: Queued,
+                }
+            ).enqueue(i)
+        } else {
+            let n = t.reviews + 1;
+            if n > MAX_REVIEWS {
+                // Reviewer and author still disagree: the captain judges.
+                s.set(
+                    i,
+                    T {
+                        ..t,
+                        review_for: None,
+                        reviews: n,
+                        gated: None,
+                        phase: Blocked,
+                    }
+                )
+            } else {
+                // The author resumes with the reviewer's agenda.
+                Self {
+                    ..s,
+                    sent: s.sent | {agenda},
+                    must_read: s.must_read | {agenda},
+                }.set(
+                    i,
+                    T {
+                        ..t,
+                        review_for: None,
+                        reviews: n,
+                        gated: None,
+                        phase: Building,
+                        inbox: t.inbox | {agenda},
+                    }
+                )
+            }
+        };
+        next.finish(false)
+    }
+
+    // ------------------------------------------------- kind-world helpers
+    // (named for fairness; each step is reported as the action it reaches)
+
+    action exit_ending(self, i: Task) -> State {
+        require self.sess[i] == Ending;
+        self.process_exited(i)
+    }
+
+    action turn_end(self, i: Task) -> State {
+        any { self.turn_done(i), self.turn_empty(i) }
+    }
+
+    action answer_gate(self) -> State {
+        any r in self.gates {
+            self.gate_result(r, true)
+        }
+    }
+
+    action answer_batch(self) -> State {
+        any r in self.batches {
+            self.batch_result(r, true, 0)
+        }
+    }
+
+    action answer_review(self) -> State {
+        any r in self.reviews {
+            self.review_result(r, true, 0)
+        }
+    }
+
+    action answer_ask(self, i: Task) -> State {
+        self.send(0, i, false)
+    }
+
+    action next(self) -> State {
+        any {
+            any i: Task {
+                self.bead_ready(i),
+                self.process_exited(i),
+                self.turn_done(i),
+                self.turn_empty(i),
+                self.capped(i),
+                self.asked(i),
+                self.pause(i),
+                self.resume(i),
+            },
+            any r in self.gates | {a.req for a in self.gate_log},
+            pass: Bool {
+                self.gate_result(r, pass)
+            },
+            any r in self.gates {
+                self.rebase_conflict(r)
+            },
+            any lose: Bool {
+                self.restart(lose)
+            },
+            any r in self.batches | {a.req for a in self.batch_log},
+            pass: Bool,
+            c in 0..2 {
+                self.batch_result(r, pass, c)
+            },
+            any m: Msg,
+            i: Task,
+            now: Bool {
+                self.send(m, i, now)
+            },
+            any r in self.reviews | {a.req for a in self.review_log},
+            approve: Bool,
+            ag: Msg {
+                self.review_result(r, approve, ag)
+            },
+        }
+    }
+
+    // ------------------------------------------------------------ invariants
+
+    // Never two harness processes on one task's session.
+    fn one_process(self) -> Bool {
+        !self.double
+    }
+
+    // Never more harness processes than slots (an ending one still holds its slot).
+    fn procs_within_slots(self) -> Bool {
+        {i for i in 0..N if self.sess[i] != Down}.len() <= SLOTS
+    }
+
+    // A paused task (you took over its pane) is never launched.
+    fn no_paused_launch(self) -> Bool {
+        !self.paused_launch
+    }
+
+    // Never two active beads claiming the same paths; a merged bead keeps its
+    // claim until main has it.
+    fn path_claims_disjoint(self) -> Bool {
+        !OVERLAP
+        || all a: Task {
+            all b: Task {
+                a == b || !(self.active_phase(a) && self.active_phase(b))
+            }
+        }
+    }
+
+    fn active_phase(self, i: Task) -> Bool {
+        let p = self.tasks[i].phase;
+        p == Building || p == Gating || p == Reviewing || p == Queued || p == Merged
+    }
+
+    // Every merge into fw/next is on a gate that passed for that exact head
+    // and fw/next generation.
+    fn merge_on_passed_gate(self) -> Bool {
+        all k in 0..self.merged.len() {
+            GateAns {
+                req:
+                    GateReq {
+                        task: self.merged[k].task,
+                        head: self.merged[k].head,
+                        gen: self.merged[k].gen,
+                    },
+                verdict: Pass,
+            } in self.gate_log
+        }
+    }
+
+    // Merges are in strict order: no two share a fw/next generation.
+    fn merges_in_order(self) -> Bool {
+        all k in 1..self.merged.len() {
+            self.merged[k - 1].gen < self.merged[k].gen
+        }
+    }
+
+    // The fencing token changes with every change to fw/next.
+    fn gen_tracks_next(self) -> Bool {
+        self.gen == self.wgen
+    }
+
+    // The queue's holder keeps fw/next only while it gates (or merges).
+    fn holder_only_while_gating(self) -> Bool {
+        match self.holder {
+            Some(h) => self.tasks[h].phase == Gating || self.tasks[h].phase == Queued,
+            None => true,
+        }
+    }
+
+    // fw/next never moves under the holder's gate run.
+    fn queue_hold(self) -> Bool {
+        match self.holder {
+            Some(h) => self.tasks[h].phase != Gating || self.tasks[h].gate_for == Some(self.gen),
+            None => true,
+        }
+    }
+
+    // A rollback never drops work main already holds: main is a prefix of
+    // fw/next, and every done task is in it.
+    fn main_kept(self) -> Bool {
+        self.green <= self.merged.len()
+        && all i: Task {
+            self.tasks[i].phase != Done
+            || exists k in 0..self.green {
+                self.merged[k].task == i
+            }
+        }
+    }
+
+    // Main never holds a merge that a red batch proof named as the culprit.
+    fn main_never_holds_blamed(self) -> Bool {
+        all k in 0..self.green {
+            !(self.merged[k] in self.blamed)
+        }
+    }
+
+    // fw/next holds exactly the merged and done tasks, each once; the merged
+    // ones wait past main.
+    fn next_consistent(self) -> Bool {
+        all i: Task {
+            let n = {k for k in 0..self.merged.len() if self.merged[k].task == i}.len();
+            let p = self.tasks[i].phase;
+            if p == Merged {
+                n == 1
+                && exists k in self.green..self.merged.len() {
+                    self.merged[k].task == i
+                }
+            } else if p == Done {
+                n == 1
+            } else {
+                n == 0
+            }
+        }
+    }
+
+    // Attempts, conflicts and review rounds are bounded.
+    fn bounded(self) -> Bool {
+        all i: Task {
+            self.tasks[i].attempts <= MAX_ATTEMPTS
+            && self.tasks[i].conflicts <= MAX_CONFLICTS + 1
+            && self.tasks[i].reviews <= MAX_REVIEWS + 1
+        }
+    }
+
+    // A message reaches a session only at a turn boundary or in its launch
+    // prompt, never mid-turn; an interrupt only goes to a live process.
+    fn turn_boundary_only(self) -> Bool {
+        !self.mid_turn
+    }
+
+    // Every message is delivered or returned at most once, and a message the
+    // session got is no longer waiting in any inbox.
+    fn delivered_once(self) -> Bool {
+        all m: Msg {
+            self.out[m] <= 1
+            && (
+                self.out[m] == 0
+                || all i: Task {
+                    !(m in self.tasks[i].inbox)
+                }
+            )
+            && {i for i in 0..N if m in self.tasks[i].inbox}.len() <= 1
+        }
+    }
+
+    // No sent message is lost: it waits in an inbox or reached its end.
+    fn no_message_lost(self) -> Bool {
+        all m in self.sent {
+            self.out[m] >= 1
+            || exists i: Task {
+                m in self.tasks[i].inbox
+            }
+        }
+    }
+
+    // A message sent to a bead that is still building is never returned unread.
+    fn building_msgs_read(self) -> Bool {
+        (self.must_read & self.bounced) == {}
+    }
+
+    // No task ends holding unread messages.
+    fn finished_inbox_empty(self) -> Bool {
+        all i: Task {
+            !finished(self.tasks[i].phase) || self.tasks[i].inbox == {}
+        }
+    }
+
+    // A session waiting on an answer never holds a message it has not been given.
+    fn waiting_gets_answer(self) -> Bool {
+        all i: Task {
+            !(self.tasks[i].idle && self.live_builder(i)) || self.tasks[i].inbox == {}
+        }
+    }
+
+    // A bead whose recipe asks for review merges only with an approval of
+    // that exact head.
+    fn review_before_merge(self) -> Bool {
+        all k in 0..self.merged.len() {
+            !(self.merged[k].task in REVIEWED)
+            || ReviewAns {
+                req: ReviewReq { task: self.merged[k].task, head: self.merged[k].head },
+                approve: true,
+                agenda: 0,
+            } in self.review_log
+        }
+    }
+
+    // ------------------------------------------------------- step properties
+
+    // A usage cap never costs an attempt.
+    fn cap_costs_no_attempt(self, next: State) -> Bool {
+        next.caps == self.caps
+        || all i: Task {
+            next.tasks[i].attempts == self.tasks[i].attempts
+        }
+    }
+
+    // A steer interrupt (stop + resume) never costs an attempt.
+    fn steer_costs_no_attempt(self, next: State) -> Bool {
+        all i in self.stopped {
+            next.tasks[i].attempts == self.tasks[i].attempts
+        }
+    }
+
+    // Main only moves over merges that a batch proof passed on unchanged code:
+    // a pass for (upto, gen) with no rollback since gen.
+    fn main_moves_on_proof(self, next: State) -> Bool {
+        next.green <= self.green
+        || exists a in next.batch_log {
+            a.pass
+            && a.req.upto == next.green
+            && a.req.gen >= next.reset_at
+            && a.req.gen <= next.gen
+        }
+    }
+
+    // fw/next is rolled back only on a red proof of the batch we wait for.
+    fn rollback_on_red(self, next: State) -> Bool {
+        next.reset_at == self.reset_at
+        || exists a in next.batch_log {
+            !a.pass && Some(a.req) == self.batch
+        }
+    }
+
+    // ------------------------------------------------------------ liveness
+
+    // Every task ends merged into main or blocked with a notice.
+    fn all_settle() -> Temporal {
+        eventually(
+            fn(s: State) {
+                all i: Task {
+                    finished(s.tasks[i].phase)
+                }
+            }
+        )
+    }
+
+    // Every sent message is eventually delivered or returned.
+    fn messages_settle() -> Temporal {
+        all m: Msg {
+            leads_to(fn(s: State) { m in s.sent }, fn(s: State) { s.out[m] >= 1 })
+        }
+    }
+
+    // fw/next work past main always gets a batch proof that is really running
+    // (after a rollback and after a restart too).
+    fn proof_in_flight(self) -> Bool {
+        match self.batch {
+            Some(b) => b in self.batches,
+            None => false,
+        }
+    }
+
+    fn batch_runs() -> Temporal {
+        leads_to(
+            fn(s: State) {
+                s.merged.len() > s.green
+            },
+            fn(s: State) {
+                s.proof_in_flight() || s.merged.len() <= s.green
+            }
+        )
+    }
+
+    // ------------------------------------------------------------ bounds
+
+    fn explore(self) -> Bool {
+        self.gen <= GEN_BOUND
+        && all i: Task {
+            self.tasks[i].head <= HEAD_BOUND
+        }
+    }
+}
+
+// The reference model: every feature on, the prototype's own limits (3
+// attempts, 2 conflicts, 2 review rounds), two disjoint tasks, one slot, task
+// 0 reviewed. Recorded traces of the prototype are checked against it
+// (`spock trace` ignores `explore`); its exhaustive check stops at the first
+// merge and one head per task.
+model fixed {
+    const BUG = NoBug;
+    const N = 2;
+    const SLOTS = 1;
+    const OVERLAP = false;
+    const REVIEWED = {0};
+    const M = 2;
+    const MAX_ATTEMPTS = 3;
+    const MAX_CONFLICTS = 2;
+    const MAX_REVIEWS = 2;
+    const MAX_HEAD = 3;
+    const MAX_RESTARTS = 1;
+    const MAX_CAPS = 1;
+    const MAX_CRASHES = 1;
+    const MAX_PAUSES = 1;
+    const MAX_ASKS = 1;
+    const GEN_BOUND = 0;
+    const HEAD_BOUND = 1;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::one_process,
+        State::procs_within_slots,
+        State::no_paused_launch,
+        State::path_claims_disjoint,
+        State::merge_on_passed_gate,
+        State::merges_in_order,
+        State::gen_tracks_next,
+        State::holder_only_while_gating,
+        State::queue_hold,
+        State::main_kept,
+        State::main_never_holds_blamed,
+        State::next_consistent,
+        State::bounded,
+        State::turn_boundary_only,
+        State::delivered_once,
+        State::no_message_lost,
+        State::building_msgs_read,
+        State::finished_inbox_empty,
+        State::waiting_gets_answer,
+        State::review_before_merge,
+    ];
+    step_properties = [
+        State::cap_costs_no_attempt,
+        State::steer_costs_no_attempt,
+        State::main_moves_on_proof,
+        State::rollback_on_red,
+    ];
+    constraints = [State::explore];
+    deadlock = false;
+}
+
+// The same with one less of each limit: a base that the models after it
+// inherit from, each widening one area and setting its own bounds. Its own
+// check only covers the first turn of each task.
+model small {
+    ..fixed;
+    const MAX_ATTEMPTS = 2;
+    const MAX_CONFLICTS = 1;
+    const MAX_REVIEWS = 1;
+    const HEAD_BOUND = 0;
+}
+
+// Merge queue, fencing, batch proof, rollback and restart: three merges deep.
+// Message 0 is never sent (no asks), so reviews can only approve.
+model queue {
+    ..small;
+    const M = 1;
+    const MAX_CAPS = 0;
+    const MAX_CRASHES = 0;
+    const MAX_PAUSES = 0;
+    const MAX_ASKS = 0;
+    const GEN_BOUND = 3;
+    const HEAD_BOUND = 1;
+}
+
+// Processes and slots: caps, crashes, pauses and restarts that lose exits.
+model slots {
+    ..small;
+    const M = 1;
+    const REVIEWED = {};
+    const HEAD_BOUND = 1;
+    const MAX_ASKS = 0;
+}
+
+// Messages: consults, answers, --now steers and review agendas, two heads.
+model messages {
+    ..small;
+    const MAX_PAUSES = 0;
+    const GEN_BOUND = 0;
+    const HEAD_BOUND = 2;
+}
+
+// Review: approvals of exact heads, rejected heads, late duplicate verdicts.
+model review {
+    ..small;
+    const MAX_CAPS = 0;
+    const MAX_CRASHES = 0;
+    const MAX_PAUSES = 0;
+    const MAX_ASKS = 0;
+    const GEN_BOUND = 2;
+    const HEAD_BOUND = 2;
+}
+
+// Path claims: every pair of tasks overlaps, two slots.
+model claims {
+    ..small;
+    const SLOTS = 2;
+    const OVERLAP = true;
+    const M = 1;
+    const REVIEWED = {};
+    const HEAD_BOUND = 1;
+    const MAX_ASKS = 0;
+    const GEN_BOUND = 2;
+}
+
+// Liveness: with a kind world (exits, turn ends, gate, batch and review
+// answers, answers to fw need, resumes and new beads all eventually happen)
+// and a bounded adversary, every task settles, every message reaches its end
+// and work past main always gets a batch proof. One head per task bounds the
+// run without a constraint. `settle` covers the queue, batch proof, rollback,
+// restarts, caps and pauses; `settle_messages` covers the inbox.
+model settle {
+    ..small;
+    const M = 1;
+    const MAX_HEAD = 1;
+    const MAX_CRASHES = 0;
+    const MAX_ASKS = 0;
+    constraints = [];
+    properties = [
+        State::all_settle,
+        State::batch_runs,
+    ];
+    fairness = [
+        all i: Task {
+            weakly_fair(fn(s: State) { s.bead_ready(i) })
+        },
+        all i: Task {
+            weakly_fair(fn(s: State) { s.exit_ending(i) })
+        },
+        all i: Task {
+            weakly_fair(fn(s: State) { s.turn_end(i) })
+        },
+        all i: Task {
+            weakly_fair(fn(s: State) { s.resume(i) })
+        },
+        all i: Task {
+            weakly_fair(fn(s: State) { s.answer_ask(i) })
+        },
+        weakly_fair(fn(s: State) { s.answer_gate() }),
+        weakly_fair(fn(s: State) { s.answer_batch() }),
+        weakly_fair(fn(s: State) { s.answer_review() }),
+    ];
+}
+
+model settle_messages {
+    ..settle;
+    const M = 2;
+    const REVIEWED = {};
+    const MAX_RESTARTS = 0;
+    const MAX_CAPS = 0;
+    const MAX_PAUSES = 0;
+    const MAX_ASKS = 1;
+    properties = [
+        State::all_settle,
+        State::messages_settle,
+    ];
+}
+
+// ---------------------------------------------------------------- fixtures
+// One minimal mutation of the reducer per invariant; each must be rejected
+// by the invariant it names (only that one is checked). Mirrors mutants.sh.
+
+model bug_double_process {
+    ..slots;
+    const SLOTS = 2;
+    const BUG = DoubleProcess;
+    invariants = [State::one_process];
+    step_properties = [];
+    expect = invariant(State::one_process);
+}
+
+model bug_ignore_slots {
+    ..slots;
+    const BUG = IgnoreSlots;
+    invariants = [State::procs_within_slots];
+    step_properties = [];
+    expect = invariant(State::procs_within_slots);
+}
+
+model bug_launch_paused {
+    ..slots;
+    const BUG = LaunchPaused;
+    invariants = [State::no_paused_launch];
+    step_properties = [];
+    expect = invariant(State::no_paused_launch);
+}
+
+model bug_no_path_claim {
+    ..claims;
+    const BUG = NoPathClaim;
+    invariants = [State::path_claims_disjoint];
+    step_properties = [];
+    expect = invariant(State::path_claims_disjoint);
+}
+
+model bug_merged_frees_paths {
+    ..claims;
+    const BUG = MergedFreesPaths;
+    invariants = [State::path_claims_disjoint];
+    step_properties = [];
+    expect = invariant(State::path_claims_disjoint);
+}
+
+model bug_merge_stale_gate {
+    ..queue;
+    const BUG = MergeStaleGate;
+    invariants = [State::merge_on_passed_gate];
+    step_properties = [];
+    expect = invariant(State::merge_on_passed_gate);
+}
+
+model bug_trust_done {
+    ..queue;
+    const BUG = TrustDone;
+    invariants = [State::merge_on_passed_gate];
+    step_properties = [];
+    expect = invariant(State::merge_on_passed_gate);
+}
+
+model bug_merge_no_gen_bump {
+    ..queue;
+    const BUG = MergeNoGenBump;
+    invariants = [State::merges_in_order];
+    step_properties = [];
+    expect = invariant(State::merges_in_order);
+}
+
+model bug_rollback_no_gen_bump {
+    ..queue;
+    const BUG = RollbackNoGenBump;
+    invariants = [State::gen_tracks_next];
+    step_properties = [];
+    expect = invariant(State::gen_tracks_next);
+}
+
+model bug_conflict_keeps_holder {
+    ..queue;
+    const BUG = ConflictKeepsHolder;
+    invariants = [State::holder_only_while_gating];
+    step_properties = [];
+    expect = invariant(State::holder_only_while_gating);
+}
+
+model bug_gate_fail_keeps_queue {
+    ..queue;
+    const BUG = GateFailKeepsQueue;
+    invariants = [State::holder_only_while_gating];
+    step_properties = [];
+    expect = invariant(State::holder_only_while_gating);
+}
+
+model bug_reviewing_keeps_queue {
+    ..queue;
+    const BUG = ReviewingKeepsQueue;
+    invariants = [State::holder_only_while_gating];
+    step_properties = [];
+    expect = invariant(State::holder_only_while_gating);
+}
+
+model bug_queue_jump {
+    ..queue;
+    const HEAD_BOUND = 2;
+    const BUG = QueueJump;
+    invariants = [State::queue_hold];
+    step_properties = [];
+    expect = invariant(State::queue_hold);
+}
+
+model bug_rollback_drops_main {
+    ..queue;
+    const BUG = RollbackDropsMain;
+    invariants = [State::main_kept];
+    step_properties = [];
+    expect = invariant(State::main_kept);
+}
+
+model bug_culprit_kept_tail_dropped {
+    ..queue;
+    const BUG = CulpritKeptTailDropped;
+    invariants = [State::main_never_holds_blamed];
+    step_properties = [];
+    expect = invariant(State::main_never_holds_blamed);
+}
+
+model bug_rollback_forgets_tail {
+    ..queue;
+    const BUG = RollbackForgetsTail;
+    invariants = [State::next_consistent];
+    step_properties = [];
+    expect = invariant(State::next_consistent);
+}
+
+model bug_no_retry_limit {
+    ..slots;
+    const BUG = NoRetryLimit;
+    invariants = [State::bounded];
+    step_properties = [];
+    expect = invariant(State::bounded);
+}
+
+model bug_no_conflict_limit {
+    ..queue;
+    const HEAD_BOUND = 3;
+    const BUG = NoConflictLimit;
+    invariants = [State::bounded];
+    step_properties = [];
+    expect = invariant(State::bounded);
+}
+
+model bug_typed_mid_turn {
+    ..messages;
+    const BUG = TypedMidTurn;
+    invariants = [State::turn_boundary_only];
+    step_properties = [];
+    expect = invariant(State::turn_boundary_only);
+}
+
+model bug_deliver_keeps_inbox {
+    ..messages;
+    const BUG = DeliverKeepsInbox;
+    invariants = [State::delivered_once];
+    step_properties = [];
+    expect = invariant(State::delivered_once);
+}
+
+model bug_launch_drops_messages {
+    ..messages;
+    const BUG = LaunchDropsMessages;
+    invariants = [State::no_message_lost];
+    step_properties = [];
+    expect = invariant(State::no_message_lost);
+}
+
+model bug_send_to_finished_dropped {
+    ..messages;
+    const BUG = SendToFinishedDropped;
+    invariants = [State::no_message_lost];
+    step_properties = [];
+    expect = invariant(State::no_message_lost);
+}
+
+model bug_done_turn_skips_unread {
+    ..messages;
+    const BUG = DoneTurnSkipsUnread;
+    invariants = [State::building_msgs_read];
+    step_properties = [];
+    expect = invariant(State::building_msgs_read);
+}
+
+model bug_finished_keeps_messages {
+    ..messages;
+    const BUG = FinishedKeepsMessages;
+    invariants = [State::finished_inbox_empty];
+    step_properties = [];
+    expect = invariant(State::finished_inbox_empty);
+}
+
+model bug_answer_never_delivered {
+    ..messages;
+    const BUG = AnswerNeverDelivered;
+    invariants = [State::waiting_gets_answer];
+    step_properties = [];
+    expect = invariant(State::waiting_gets_answer);
+}
+
+model bug_review_skipped {
+    ..review;
+    const BUG = ReviewSkipped;
+    invariants = [State::review_before_merge];
+    step_properties = [];
+    expect = invariant(State::review_before_merge);
+}
+
+model bug_stale_approval_trusted {
+    ..review;
+    const BUG = StaleApprovalTrusted;
+    invariants = [State::review_before_merge];
+    step_properties = [];
+    expect = invariant(State::review_before_merge);
+}
+
+model bug_cap_costs_attempt {
+    ..slots;
+    const BUG = CapCostsAttempt;
+    invariants = [];
+    step_properties = [State::cap_costs_no_attempt];
+    expect = step_property(State::cap_costs_no_attempt);
+}
+
+model bug_steer_costs_attempt {
+    ..messages;
+    const BUG = SteerCostsAttempt;
+    invariants = [];
+    step_properties = [State::steer_costs_no_attempt];
+    expect = step_property(State::steer_costs_no_attempt);
+}
+
+model bug_red_batch_advances {
+    ..queue;
+    const BUG = RedBatchAdvances;
+    invariants = [];
+    step_properties = [State::main_moves_on_proof];
+    expect = step_property(State::main_moves_on_proof);
+}
+
+model bug_stale_batch_trusted {
+    ..queue;
+    const BUG = StaleBatchTrusted;
+    invariants = [];
+    step_properties = [State::rollback_on_red];
+    expect = step_property(State::rollback_on_red);
+}
+
+// Liveness fixtures: safety holds, but something waits forever.
+
+model bug_restart_forgets_gates {
+    ..settle;
+    const MAX_CAPS = 0;
+    const MAX_PAUSES = 0;
+    const BUG = RestartForgetsGates;
+    invariants = [];
+    step_properties = [];
+    properties = [State::all_settle];
+    expect = property(State::all_settle);
+}
+
+model bug_restart_forgets_reviews {
+    ..settle;
+    const MAX_CAPS = 0;
+    const MAX_PAUSES = 0;
+    const BUG = RestartForgetsReviews;
+    invariants = [];
+    step_properties = [];
+    properties = [State::all_settle];
+    expect = property(State::all_settle);
+}
+
+model bug_restart_trusts_live_flags {
+    ..settle;
+    const MAX_CAPS = 0;
+    const MAX_PAUSES = 0;
+    const BUG = RestartTrustsLiveFlags;
+    invariants = [];
+    step_properties = [];
+    properties = [State::all_settle];
+    expect = property(State::all_settle);
+}
+
+model bug_restart_forgets_batch {
+    ..settle;
+    const MAX_CAPS = 0;
+    const MAX_PAUSES = 0;
+    const BUG = RestartForgetsBatch;
+    invariants = [];
+    step_properties = [];
+    properties = [State::batch_runs];
+    expect = property(State::batch_runs);
+}
+
+model bug_no_batch_after_rollback {
+    ..settle;
+    const MAX_CAPS = 0;
+    const MAX_PAUSES = 0;
+    const BUG = NoBatchAfterRollback;
+    invariants = [];
+    step_properties = [];
+    properties = [State::batch_runs];
+    expect = property(State::batch_runs);
+}
+
+model bug_answer_never_delivered_live {
+    ..settle_messages;
+    const BUG = AnswerNeverDelivered;
+    invariants = [];
+    step_properties = [];
+    properties = [State::messages_settle];
+    expect = property(State::messages_settle);
+}

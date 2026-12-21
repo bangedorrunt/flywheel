@@ -1,0 +1,10 @@
+# The conductor prototype's reducer (copied unchanged from the redesign's
+# conductor-core/src/lib.rs) and a test that records its runs as traces of
+# spec/conductor/conductor.spock. See spec/conductor/README.md.
+[package]
+name = "conductor-core"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[workspace]
