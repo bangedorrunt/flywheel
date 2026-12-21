@@ -240,6 +240,7 @@ fn cmd_work_close(
                 }
             };
             let actor = std::env::var("AGENT_NAME").unwrap_or_else(|_| "assistant".into());
+            let route = crate::verdict::producer_route(&repo, &id, &actor);
             crate::br::run_br(
                 Some(&repo),
                 &[
@@ -255,7 +256,7 @@ fn cmd_work_close(
                     "--to",
                     "closed",
                     "--note",
-                    &format!("task={id} verdict={gate} sha={sha} closed by work close"),
+                    &format!("task={id} verdict={gate} sha={sha} {route} closed by work close"),
                 ],
             )?;
             let closed = crate::br::run_br(

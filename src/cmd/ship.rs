@@ -719,9 +719,9 @@ fn is_ancestor(dir: &Path, ancestor: &str, descendant: &str) -> bool {
 /// `note_binding` reads that token, and `ledger check` keys the whole verdict on
 /// it — then records the sha the receipt actually proved, so a reader can see
 /// both halves of a descendant landing.
-fn gate_note(sha: &str, proved: &str, cmd: &str, receipt: &Path) -> String {
+fn gate_note(sha: &str, proved: &str, route: &str, cmd: &str, receipt: &Path) -> String {
     format!(
-        "sha={sha} proved={proved} cmd={cmd} exit=0 tail={} receipt={}",
+        "sha={sha} proved={proved} {route} cmd={cmd} exit=0 tail={} receipt={}",
         receipt.display(),
         receipt.display()
     )
@@ -981,7 +981,8 @@ pub(crate) fn ship_land(args: LandArgs<'_>) -> Result<()> {
             let legal = legal_gates(&dir, &plan.bead)?;
             let gate = gate_for(&legal);
             let proved = receipt_proven_sha(&plan.receipt).unwrap_or_else(|| plan.sha.clone());
-            let note = gate_note(&plan.sha, &proved, &cmd, &plan.receipt);
+            let route = crate::verdict::producer_route(&dir, &plan.bead, &plan.pin);
+            let note = gate_note(&plan.sha, &proved, &route, &cmd, &plan.receipt);
             run_tool(
                 &dir,
                 "br",
@@ -1319,6 +1320,7 @@ live-verified. Record one BEFORE closing."#;
         let note = super::gate_note(
             &citing,
             &proven,
+            "harness=pi model=zai/glm-5.3",
             "cargo_test",
             std::path::Path::new("/r.json"),
         );
@@ -1327,6 +1329,7 @@ live-verified. Record one BEFORE closing."#;
             "the note must LEAD with the citing sha: {note}"
         );
         assert!(note.contains(&format!("proved={proven}")), "{note}");
+        assert!(note.contains("harness=pi model=zai/glm-5.3"), "{note}");
         assert!(note.contains("cmd=cargo_test exit=0"), "{note}");
         assert_eq!(
             crate::verdict::note_binding(&note),

@@ -354,8 +354,50 @@ pub struct GateList {
     pub history: Vec<GateRow>,
 }
 
+/// `harness=<h> model=<m>` for one crew seat, read from its spawn row: the
+/// canonical harness and the resolved model pin (else the recorded model).
+/// A field the row does not hold, or a missing row, reads `unknown`.
+pub(crate) fn route_tokens(seat: Option<&crate::state::SpawnEntry>) -> String {
+    let token = |v: Option<&str>| {
+        v.map(str::trim).filter(|v| !v.is_empty()).map_or_else(
+            || "unknown".to_string(),
+            |v| v.replace(char::is_whitespace, "_"),
+        )
+    };
+    let harness = seat
+        .and_then(|s| s.harness.as_deref())
+        .map(crate::harness_registry::canonical);
+    let model = seat.and_then(|s| s.model_pin.as_deref().or(s.model.as_deref()));
+    format!(
+        "harness={} model={}",
+        token(harness.as_deref()),
+        token(model)
+    )
+}
+
+/// [`route_tokens`] for the crew that produced the work on `bead_id`: the
+/// bead's assignee in br, else `fallback` (the pin that is landing it).
+pub(crate) fn producer_route(cwd: &Path, bead_id: &str, fallback: &str) -> String {
+    let assignee = crate::br::run_br(Some(cwd), &["show", bead_id, "--json"])
+        .ok()
+        .and_then(|out| serde_json::from_str::<serde_json::Value>(out.trim()).ok())
+        .and_then(|v| {
+            let row = if v.is_array() { v[0].clone() } else { v };
+            row["assignee"].as_str().map(str::to_string)
+        })
+        .filter(|pin| !pin.trim().is_empty());
+    let pin = assignee.as_deref().unwrap_or(fallback);
+    route_tokens(
+        crate::state::find_seat_by_pin(pin)
+            .map(|(_, seat)| seat)
+            .as_ref(),
+    )
+}
+
 /// Record a PASS verdict (ADR-0019 Spec 1): `br gate report <id> --gate
-/// <kind> --provider <actor> --status pass --note "sha=<sha> receipt=<path>"`.
+/// <kind> --provider <actor> --status pass --note "sha=<sha> harness=<h>
+/// model=<m> receipt=<path>"`. `harness`/`model` name the crew that produced
+/// the work ([`producer_route`]).
 /// For the three command-verified kinds the note also carries `exit=0
 /// tail=<path> cmd=<verify command>` (bd-3unc).
 ///
@@ -385,18 +427,19 @@ pub fn report_pass(cwd: &Path, verdict: &Verdict) -> anyhow::Result<()> {
         );
     }
     let gate = verdict.kind.gate_name();
+    let route = producer_route(cwd, &verdict.bead_id, verdict.actor.as_str());
     let note = match verdict.kind {
         VerdictKind::CommandVerified
         | VerdictKind::UnitTestVerified
         | VerdictKind::LiveVerified => format!(
-            "sha={} receipt={} exit=0 tail={} cmd={}",
+            "sha={} {route} receipt={} exit=0 tail={} cmd={}",
             verdict.sha,
             verdict.receipt_path.display(),
             verdict.receipt_path.display(),
             verdict.verify_cmd,
         ),
         _ => format!(
-            "sha={} receipt={}",
+            "sha={} {route} receipt={}",
             verdict.sha,
             verdict.receipt_path.display()
         ),
@@ -2025,6 +2068,26 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A gate row names the producing crew's harness and model; a seat with
+    /// no row, or a row that records neither, reads `unknown`, never blank.
+    #[test]
+    fn route_tokens_name_harness_and_model_or_unknown() {
+        assert_eq!(route_tokens(None), "harness=unknown model=unknown");
+        let mut seat = crate::state::SpawnEntry::legacy("block:2", "crew-x");
+        assert_eq!(route_tokens(Some(&seat)), "harness=unknown model=unknown");
+        seat.harness = Some("agy".into());
+        seat.model = Some("google/gemini 3".into());
+        assert_eq!(
+            route_tokens(Some(&seat)),
+            "harness=antigravity model=google/gemini_3"
+        );
+        seat.model_pin = Some("google/gemini-3-pro".into());
+        assert_eq!(
+            route_tokens(Some(&seat)),
+            "harness=antigravity model=google/gemini-3-pro"
+        );
+    }
+
     /// Acceptance round-trip: `br gate report` then ledger check legal on the
     /// same bead — plus the loop-only reporter guard on both paths
     /// (worker-invoked report blocked, loop path accepted).
@@ -2058,9 +2121,22 @@ mod tests {
         arm_loop_reporter();
         std::fs::create_dir_all(dir.join(".flywheel/receipts")).unwrap();
         std::fs::write(dir.join(".flywheel/receipts/x.txt"), "cargo test ... ok\n").unwrap();
+        // The crew that did the work: the bead's assignee, with a spawn row.
+        crate::br::run_br(Some(&dir), &["update", &bead_id, "--assignee", "AmberCrew"])
+            .expect("br update --assignee");
+        let mut seat =
+            crate::state::SpawnEntry::with_mail_identity("block:1", "crew-coder-1", "AmberCrew");
+        seat.harness = Some("oc".into());
+        seat.model_pin = Some("opencode-go/deepseek-v4.1-flash".into());
+        crate::state::save_spawn_registry("gate-roundtrip", &[seat]).unwrap();
         report_pass(&dir, &v).unwrap();
         let list = list_gates(&dir, &bead_id).unwrap();
         assert_eq!(list.history.len(), 1);
+        let note = list.history[0].note.as_deref().unwrap_or("");
+        assert!(
+            note.contains("harness=opencode model=opencode-go/deepseek-v4.1-flash"),
+            "the gate row names the crew's harness and model: {note}"
+        );
         assert!(list.history[0].passed);
         assert_eq!(list.history[0].gate, "command-verified");
         assert!(
