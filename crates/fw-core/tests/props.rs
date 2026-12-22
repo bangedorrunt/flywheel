@@ -858,6 +858,32 @@ fn a_long_turn_is_reported_stalled_once() {
     );
 }
 
+/// Tree mode: a session whose work the tree landed is done at once, its
+/// process ends, an open need is dropped, and main holds it; a repeat
+/// changes nothing.
+#[test]
+fn a_landed_session_is_done_and_ends() {
+    let mut w = World::new(2, 253, 0, disjoint_plan(2));
+    assert_eq!(working(&w), [0, 1]);
+    let fx = w.feed(Event::Landed { task: 1 });
+    assert!(fx.contains(&Effect::EndProcess { task: 1 }), "{fx:?}");
+    assert_eq!(w.s.tasks[1].phase, Phase::Done);
+    assert_eq!((w.s.green, w.s.merged.len()), (1, 1));
+    w.exit(1);
+    let msg = w.fresh_msg();
+    w.feed(Event::Need {
+        task: 0,
+        kind: NeedKind::Help,
+        msg,
+    });
+    assert_eq!(w.s.needs.len(), 1);
+    w.feed(Event::Landed { task: 0 });
+    assert!(w.s.needs.is_empty() && w.s.finished());
+    assert_eq!(w.s.green, 2);
+    assert!(w.feed(Event::Landed { task: 0 }).is_empty());
+    assert_eq!(w.s.green, 2);
+}
+
 fn disjoint_plan(n: usize) -> Vec<TaskSpec> {
     (0..n)
         .map(|i| {

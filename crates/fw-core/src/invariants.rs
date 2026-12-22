@@ -189,6 +189,17 @@ impl Ledger {
                         .insert(before.merged[self.main + culprit % (upto - self.main)]);
                 }
             }
+            // Tree mode: the tree gated the session's work and put it on
+            // main, past what main held.
+            Event::Landed { task } if before.task(*task).is_some_and(|t| !t.phase.finished()) => {
+                let head = before.tasks[*task as usize].head;
+                self.gate_passes
+                    .insert((*task, head, before.generation + 1));
+                self.next.insert(self.main, *task);
+                self.wgen += 1;
+                self.main += 1;
+                self.working.remove(task);
+            }
             Event::Send { to, msg, .. }
                 if before.task(*to).is_some_and(|t| t.phase == Phase::Building) =>
             {

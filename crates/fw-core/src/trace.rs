@@ -168,7 +168,8 @@ impl Recorder {
             | Event::Frozen { .. }
             | Event::Reopen { .. }
             | Event::Tick { .. }
-            | Event::Amend { .. } => {
+            | Event::Amend { .. }
+            | Event::Landed { .. } => {
                 return Err(format!("not in the model: {ev:?}"));
             }
         })

@@ -26,8 +26,9 @@
 //!   handles the runtime maps to shas; message ids are the runtime's.
 //! - [`Event`]: what happened (process exits, turn ends with typed returns,
 //!   caps, gate / review / batch results, rebase conflicts, pause, resume,
-//!   restart, sends, needs, freezes, reopens, ticks, plan additions and
-//!   amendments, checked first by [`State::amend_refused`]).
+//!   restart, sends, needs, freezes, reopens, ticks, tree mode's landings,
+//!   plan additions and amendments, checked first by
+//!   [`State::amend_refused`]).
 //! - [`Effect`]: what to do (launch with messages and a model tier, deliver at
 //!   a turn boundary, interrupt, bounce, run gate / review / batch, end a
 //!   process, fast-forward `fw/next`, advance main, reset `fw/next`,

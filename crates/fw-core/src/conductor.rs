@@ -310,6 +310,11 @@ pub enum Event {
         from: Party,
         msg: MsgId,
     },
+    /// Tree mode: the one tree landed the session's work on main, past every
+    /// gate. Main has it: the task is done and its session ends.
+    Landed {
+        task: TaskId,
+    },
 }
 
 /// What `fw amend` changes; `None` keeps the plan's value.
@@ -811,6 +816,30 @@ pub fn step(mut s: State, ev: &Event) -> (State, Vec<Effect>) {
         }
         Event::Reopen { contract, msg } => reopen(&mut s, *contract, *msg),
         Event::Tick { now_ms } => tick(&mut s, *now_ms, &mut fx),
+        Event::Landed { task } => {
+            if let Some(t) = s.tasks.get_mut(ix(*task))
+                && !t.phase.finished()
+            {
+                t.phase = Phase::Done;
+                t.turn_since = None;
+                if let Some(n) = t.parked.take() {
+                    s.needs.remove(&n);
+                }
+                let head = t.head;
+                end_process(t, *task, &mut fx);
+                // Main has it: a merge main already holds, and main changed.
+                s.generation += 1;
+                s.merged.insert(
+                    s.green,
+                    Merge {
+                        task: *task,
+                        head,
+                        generation: s.generation,
+                    },
+                );
+                s.green += 1;
+            }
+        }
         Event::Amend {
             task,
             change,
