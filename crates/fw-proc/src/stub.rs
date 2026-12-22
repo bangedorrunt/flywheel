@@ -1,7 +1,10 @@
 //! The scripted harness for fault tests. A script is a list of turns; each
 //! runs shell commands in the slot, then one action, through the same `fw`
 //! verbs and turn-end hook a real crew uses. The turn reached is saved, so a
-//! resumed stub carries on where the killed one stopped.
+//! resumed stub carries on where the killed one stopped. A turn's commands
+//! see the prompt that started it (the hook's last block reason) in
+//! `FW_PROMPT`. With `linger`, the stub acts as an interactive harness: once
+//! the hook lets a turn end it waits at its prompt until it is ended.
 //!
 //! ```json
 //! {"turns": [
@@ -24,6 +27,8 @@ use crate::hook::{HookEvent, run_hook, stop_payload};
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct Script {
     pub turns: Vec<Turn>,
+    #[serde(default)]
+    pub linger: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -57,12 +62,17 @@ pub enum Action {
     End,
 }
 
-/// Run `cmd` in `cwd`, copy its output to `out`, fail on a non-zero exit.
-fn sh(cmd: &[String], cwd: &Path, out: &mut impl Write) -> io::Result<()> {
+/// Run `cmd` in `cwd` with `FW_PROMPT` set, copy its output to `out`, fail
+/// on a non-zero exit.
+fn sh(cmd: &[String], cwd: &Path, prompt: &str, out: &mut impl Write) -> io::Result<()> {
     let (bin, args) = cmd
         .split_first()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "empty command"))?;
-    let res = Command::new(bin).args(args).current_dir(cwd).output()?;
+    let res = Command::new(bin)
+        .args(args)
+        .current_dir(cwd)
+        .env("FW_PROMPT", prompt)
+        .output()?;
     out.write_all(&res.stdout)?;
     out.write_all(&res.stderr)?;
     if !res.status.success() {
@@ -97,24 +107,28 @@ pub fn run(
             .collect()
     };
     let mut blocked = false;
+    let mut prompt = String::new();
     while let Some(turn) = script.turns.get(pos) {
         pos += 1;
         std::fs::write(pos_file, pos.to_string())?;
         writeln!(out, "[stub {session}] turn {pos}")?;
         for cmd in &turn.run {
-            sh(&["sh".into(), "-c".into(), cmd.clone()], cwd, out)?;
+            sh(&["sh".into(), "-c".into(), cmd.clone()], cwd, &prompt, out)?;
         }
         match &turn.then {
             Action::Exit(code) => return Ok(*code),
-            Action::Hang => loop {
-                std::thread::sleep(std::time::Duration::from_secs(3600));
-            },
+            Action::Hang => idle(),
             Action::Cap => {
                 let payload = json!({ "session_id": session, "error": "rate_limit" });
                 run_hook(fw, HookEvent::Failure, Some("rate_limit"), &payload)?;
                 return Ok(1);
             }
-            Action::Done(value) => sh(&verb(&["done", "--json", &value.to_string()]), cwd, out)?,
+            Action::Done(value) => sh(
+                &verb(&["done", "--json", &value.to_string()]),
+                cwd,
+                &prompt,
+                out,
+            )?,
             Action::Need {
                 kind,
                 contract,
@@ -123,7 +137,7 @@ pub fn run(
                 let mut args = vec!["need", kind.as_str()];
                 args.extend(contract.as_deref());
                 args.push(text);
-                sh(&verb(&args), cwd, out)?;
+                sh(&verb(&args), cwd, &prompt, out)?;
             }
             Action::End => {}
         }
@@ -136,9 +150,18 @@ pub fn run(
             Some(reason) => {
                 writeln!(out, "[stub {session}] blocked: {reason}")?;
                 blocked = true;
+                prompt = reason;
             }
+            None if script.linger => idle(),
             None => return Ok(0),
         }
     }
     Ok(0)
+}
+
+/// Wait until ended.
+fn idle() -> ! {
+    loop {
+        std::thread::sleep(std::time::Duration::from_secs(3600));
+    }
 }
