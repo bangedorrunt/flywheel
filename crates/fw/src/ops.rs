@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use fw_core::weave;
 use fw_git::gate::{self, Exec, Gate, TestCounter};
 use fw_proc::harness::{Claude, Harness};
-use fw_proc::pane::{PaneBackend, Tmux};
+use fw_proc::pane::{PaneBackend, REX_MIN_API, Rex, Tmux};
 use serde_json::Value;
 
 use crate::config::{Config, HarnessKind, PaneKind};
@@ -161,11 +161,12 @@ fn conductor_up(sock: &Path) -> bool {
     call(sock, &Request::Status, Duration::from_millis(200)).is_ok()
 }
 
-/// A tmux window to open: name, argv, env.
+/// A pane to open: name, argv, env.
 type Window = (String, Vec<String>, Vec<(String, String)>);
 
-/// Start the conductor (unless one runs) and, with tmux, the session: the
-/// lead pane, the watch pane and an idle pane per slot until a crew takes it.
+/// Start the conductor (unless one runs) and, with tmux or rex, the session:
+/// the lead pane, the watch pane and a finished placeholder per slot until a
+/// crew takes it.
 pub fn up(cfg_path: &Path, fw: &Path) -> Result<u8, String> {
     let cfg = Config::load(cfg_path)?;
     slots_resolve(&cfg)?;
@@ -194,23 +195,24 @@ pub fn up(cfg_path: &Path, fw: &Path) -> Result<u8, String> {
             std::thread::sleep(Duration::from_millis(200));
         }
     }
-    if cfg.pane == PaneKind::Headless {
-        println!("conductor running (headless); `fw watch` shows it");
-        return Ok(0);
-    }
-    let tmux = Tmux::for_state_dir(&cfg.state);
-    let have = Command::new("tmux")
-        .args([
-            "list-windows",
-            "-t",
-            &format!("={}", tmux.session),
-            "-F",
-            "#{window_name}",
-        ])
-        .output()
-        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
-        .unwrap_or_default();
-    let have: Vec<&str> = have.lines().collect();
+    let (backend, have, session): (Box<dyn PaneBackend>, Vec<String>, String) = match cfg.pane {
+        PaneKind::Headless => {
+            println!("conductor running (headless); `fw watch` shows it");
+            return Ok(0);
+        }
+        PaneKind::Tmux => {
+            let tmux = Tmux::for_state_dir(&cfg.state);
+            let (have, session) = (tmux.names(), tmux.session.clone());
+            (Box::new(tmux), have, session)
+        }
+        PaneKind::Rex => {
+            let rex = Rex::for_state_dir(&cfg.state);
+            let have = rex.blocks().map_err(|e| format!("rex: {e}"))?;
+            let have = have.into_iter().map(|(_, label)| label).collect();
+            let session = rex.session.clone();
+            (Box::new(rex), have, session)
+        }
+    };
     let state = cfg.state.display().to_string();
     let repo = &cfg.repos[0].path;
     let fw_s = fw.display().to_string();
@@ -241,24 +243,28 @@ pub fn up(cfg_path: &Path, fw: &Path) -> Result<u8, String> {
         Vec::new(),
     ));
     for n in 0..cfg.worktrees() {
-        windows.push((
-            format!("slot-{n}"),
-            vec!["tail".into(), "-f".into(), "/dev/null".into()],
-            Vec::new(),
-        ));
+        let name = format!("slot-{n}");
+        let idle = format!("{name}: idle until a crew takes it");
+        windows.push((name, vec!["echo".into(), idle], Vec::new()));
     }
     for (name, argv, env) in windows {
-        if !have.contains(&name.as_str()) {
-            tmux.open(&name, repo, &argv, &env)
-                .map_err(|e| format!("tmux {name}: {e}"))?;
+        if !have.contains(&name) {
+            backend
+                .open(&name, repo, &argv, &env)
+                .map_err(|e| format!("pane {name}: {e}"))?;
         }
     }
-    let target = format!("={}", tmux.session);
+    if cfg.pane == PaneKind::Rex {
+        println!("rex session ready: {session} (open it in the Rex app)");
+        return Ok(0);
+    }
     if std::io::stdin().is_terminal() && std::env::var_os("TMUX").is_none() {
-        let err = Command::new("tmux").args(["attach", "-t", &target]).exec();
+        let err = Command::new("tmux")
+            .args(["attach", "-t", &format!("={session}")])
+            .exec();
         return Err(format!("tmux attach: {err}"));
     }
-    println!("tmux session ready: tmux attach -t {}", tmux.session);
+    println!("tmux session ready: tmux attach -t {session}");
     Ok(0)
 }
 
@@ -344,8 +350,21 @@ pub fn doctor(cli: &Cli) -> u8 {
             format!("{o}; list that repo as a [[repo]] in fw.toml"),
         );
     }
-    if cfg.pane == PaneKind::Tmux {
-        line(tool("tmux", &["-V"]), true, "tmux".into());
+    match cfg.pane {
+        PaneKind::Tmux => line(tool("tmux", &["-V"]), true, "tmux".into()),
+        PaneKind::Rex => {
+            line(on_path("rex"), true, "rex on PATH".into());
+            let rev = Rex::for_state_dir(&cfg.state).api_revision();
+            line(rev.is_ok(), true, "rex server answers".into());
+            if let Ok(rev) = rev {
+                line(
+                    rev >= REX_MIN_API,
+                    true,
+                    format!("rex API revision {rev} (fw needs {REX_MIN_API} or later)"),
+                );
+            }
+        }
+        PaneKind::Headless => {}
     }
     for rung in cfg.roles.build.iter().chain(&cfg.roles.review) {
         if matches!(rung.harness, HarnessKind::Claude | HarnessKind::Pi) {

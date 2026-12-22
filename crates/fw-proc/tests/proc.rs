@@ -337,7 +337,13 @@ fn rex_panes() {
     );
     assert!(rex.alive(&next).unwrap());
 
-    for pane in [&crew, &next] {
+    // A slot's next launch closes its finished block, never a live one.
+    let again = rex.open("slot-1", cwd, &s(&["sleep", "30"]), &[]).unwrap();
+    assert_eq!(rex.status(&crew).unwrap(), PaneStatus::Gone);
+    let beside = rex.open("slot-2", cwd, &s(&["sleep", "30"]), &[]).unwrap();
+    assert!(rex.alive(&next).unwrap() && rex.alive(&beside).unwrap());
+
+    for pane in [&crew, &next, &again, &beside] {
         rex.close(pane).unwrap();
         assert_eq!(rex.status(pane).unwrap(), PaneStatus::Gone);
         rex.close(pane).unwrap();

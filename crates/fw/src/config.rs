@@ -4,7 +4,7 @@
 //! state = ".fw"              # conductor state: fw.db, fw.sock, slots, logs
 //! slots = 2                # harness processes at once
 //! spare_worktrees = 1        # worktrees beyond `slots`: a parked task keeps its diff
-//! pane = "tmux"              # or "headless"
+//! pane = "tmux"              # or "rex", or "headless"
 //! verify = "cargo test"      # for plan tasks with no verify of their own
 //! proof = "cargo test --workspace"
 //! gate_timeout = 900         # seconds
@@ -37,6 +37,7 @@ pub const FILE: &str = "fw.toml";
 #[serde(rename_all = "lowercase")]
 pub enum PaneKind {
     Tmux,
+    Rex,
     Headless,
 }
 

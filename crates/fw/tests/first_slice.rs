@@ -1,7 +1,7 @@
 //! The first slice's pass checks (phase3-design.md "First-slice pass
 //! checks"), each on real processes: a temp git repo holding a tiny cargo
-//! project, `fw run` on 2 slots (tmux panes where a check is about panes,
-//! headless elsewhere), crews played by the stub harness and a reviewer by
+//! project, `fw run` on 2 slots (tmux and rex panes where a check is about
+//! panes, headless elsewhere), crews played by the stub harness and a reviewer by
 //! the relay harness driven from the test. Every check reads `fw status
 //! --json`, the store's tables and the git refs, never the conductor's
 //! insides.
@@ -22,7 +22,52 @@ const FW: &str = env!("CARGO_BIN_EXE_fw");
 #[derive(Clone, Copy, PartialEq)]
 enum Pane {
     Tmux,
+    Rex,
     Headless,
+}
+
+impl Pane {
+    fn name(self) -> &'static str {
+        match self {
+            Pane::Tmux => "tmux",
+            Pane::Rex => "rex",
+            Pane::Headless => "headless",
+        }
+    }
+}
+
+/// The running rex server: the binary on PATH and the server's endpoint, so
+/// a sandboxed conductor (whose HOME holds no server) reaches it.
+fn rex_server() -> Option<(PathBuf, String)> {
+    let bin = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+        .map(|d| d.join("rex"))
+        .find(|p| p.is_file())?;
+    let out = Command::new(&bin)
+        .args(["--autostart=false", "api", "call", "server.status"])
+        .output()
+        .ok()?;
+    let status: Value = serde_json::from_slice(&out.stdout).ok()?;
+    let endpoint = status["listeners"]
+        .as_array()?
+        .iter()
+        .find(|l| l["primary"] == true)?["endpoint"]
+        .as_str()?
+        .to_string();
+    Some((bin, endpoint))
+}
+
+/// Whether a rex variant runs: with `REQUIRE_REX=1` a missing rex server
+/// fails the test; otherwise it is skipped with a line.
+fn rex_or_skip(test: &str) -> bool {
+    if rex_server().is_some() {
+        return true;
+    }
+    assert!(
+        std::env::var("REQUIRE_REX").as_deref() != Ok("1"),
+        "REQUIRE_REX=1 but no rex server answers"
+    );
+    println!("{test}: skipped (no rex server answers)");
+    false
 }
 
 struct Setup<'a> {
@@ -53,6 +98,8 @@ struct Fw {
     conductor: Option<Child>,
     runs: usize,
     pane: Pane,
+    /// The real rex and its server's endpoint, for a rex run.
+    rex: Option<(PathBuf, String)>,
 }
 
 #[derive(Debug, Clone)]
@@ -108,6 +155,7 @@ impl Fw {
             conductor: None,
             runs: 0,
             pane: setup.pane,
+            rex: (setup.pane == Pane::Rex).then(|| rex_server().expect("a rex server")),
         };
         for dir in ["flags", "seen", "tmux"] {
             std::fs::create_dir_all(fw.root.join(dir)).unwrap();
@@ -123,6 +171,19 @@ impl Fw {
         );
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // So is every rex call.
+        if let Some((rex, _)) = &fw.rex {
+            let shim = fw.sandbox.bin_dir().join("rex");
+            write(
+                &shim,
+                &format!(
+                    "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nexec '{}' \"$@\"\n",
+                    fw.root.join("rex.log").display(),
+                    rex.display()
+                ),
+            );
+            std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
 
         let repo = fw.root.join("repo");
         write(
@@ -139,10 +200,7 @@ impl Fw {
         fw.git(&["config", "user.email", "fw-test@example.com"]);
         fw.git(&["add", "."]);
         fw.git(&["commit", "-qm", "init"]);
-        let pane = match setup.pane {
-            Pane::Tmux => "tmux",
-            Pane::Headless => "headless",
-        };
+        let pane = setup.pane.name();
         let proof = setup.proof.unwrap_or("cargo test");
         let ladder = (0..3)
             .map(|t| format!("\"stub:scripts/t{t}/{{task}}.json\""))
@@ -176,7 +234,64 @@ impl Fw {
             )
             .env("TMUX_TMPDIR", self.root.join("tmux"))
             .current_dir(&self.root);
+        if let Some((_, endpoint)) = &self.rex {
+            cmd.env("REX_SERVER", endpoint)
+                .env("REX_AUTOSTART", "false");
+        }
         cmd
+    }
+
+    /// The real rex, on the run's server.
+    fn rex(&self, args: &[&str]) -> Output {
+        let (bin, endpoint) = self.rex.as_ref().expect("a rex run");
+        Command::new(bin)
+            .env("REX_SERVER", endpoint)
+            .env("REX_AUTOSTART", "false")
+            .args(args)
+            .output()
+            .unwrap()
+    }
+
+    /// The conductor's rex session, one per state dir.
+    fn rex_session(&self) -> String {
+        let state = self.root.canonicalize().unwrap().join(".fw");
+        fw_proc::pane::Rex::for_state_dir(&state).session
+    }
+
+    /// The labels of the rex session's blocks, in order.
+    fn rex_labels(&self) -> Vec<String> {
+        let out = self.rex(&["block", "ls", "-s", &self.rex_session(), "--json"]);
+        let list: Value = serde_json::from_slice(&out.stdout).unwrap_or_default();
+        list["blocks"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|b| b["label"].as_str().map(str::to_string))
+            .collect()
+    }
+
+    /// With rex, a slot's next launch closed its previous finished block: no
+    /// label is on two blocks.
+    fn assert_one_block_per_slot(&self) {
+        if self.pane != Pane::Rex {
+            return;
+        }
+        let labels = self.rex_labels();
+        let unique: BTreeSet<&String> = labels.iter().collect();
+        assert_eq!(unique.len(), labels.len(), "{labels:?}");
+    }
+
+    /// Nothing was ever typed into a pane.
+    fn assert_nothing_typed(&self) {
+        let log = |name: &str| std::fs::read_to_string(self.root.join(name)).unwrap_or_default();
+        let tmux = log("tmux.log");
+        assert!(!tmux.contains("send-keys"), "{tmux}");
+        let rex = log("rex.log");
+        assert!(
+            !rex.lines()
+                .any(|l| l.split(' ').any(|w| w == "send" || w == "send-key")),
+            "{rex}"
+        );
     }
 
     fn git(&self, args: &[&str]) -> String {
@@ -584,8 +699,10 @@ impl Drop for Fw {
                 }
             }
         }
-        if self.pane == Pane::Tmux {
-            let _ = self.cmd("tmux").arg("kill-server").output();
+        match self.pane {
+            Pane::Tmux => drop(self.cmd("tmux").arg("kill-server").output()),
+            Pane::Rex => drop(self.rex(&["kill", &self.rex_session()])),
+            Pane::Headless => {}
         }
     }
 }
@@ -668,7 +785,7 @@ struct Sample {
     pids: BTreeMap<String, BTreeSet<i32>>,
     most_per_task: usize,
     most: usize,
-    /// Running crews checked against their tmux pane, and the violations of
+    /// Running crews checked against their pane, and the violations of
     /// "a running crew's pane is alive and runs it".
     pane_checks: usize,
     pane_faults: Vec<String>,
@@ -678,17 +795,40 @@ impl Sampler {
     fn start(fw: &Fw) -> Sampler {
         let stop = Arc::new(AtomicBool::new(false));
         let seen = Arc::new(Mutex::new(Sample::default()));
-        let (root, tmux) = (fw.root.clone(), fw.pane == Pane::Tmux);
-        let probe = tmux.then(|| {
-            let mut cmd = fw.cmd("tmux");
-            cmd.args([
-                "list-panes",
-                "-a",
-                "-F",
-                "#{pane_id} #{pane_dead} #{pane_pid}",
-            ]);
-            cmd
-        });
+        let root = fw.root.clone();
+        let probe: Option<Probe> = match fw.pane {
+            Pane::Tmux => {
+                let mut cmd = fw.cmd("tmux");
+                cmd.args([
+                    "list-panes",
+                    "-a",
+                    "-F",
+                    "#{pane_id} #{pane_dead} #{pane_pid}",
+                ]);
+                Some(Box::new(move |pane: &Value| {
+                    let list = String::from_utf8(cmd.output().ok()?.stdout).ok()?;
+                    let id = pane["pane"].as_str()?;
+                    let line = list.lines().find(|l| l.split(' ').next() == Some(id))?;
+                    let f: Vec<&str> = line.split(' ').collect();
+                    Some((f[1] != "0", f[2].parse().unwrap_or(0)))
+                }))
+            }
+            Pane::Rex => {
+                let (bin, endpoint) = fw.rex.clone().unwrap();
+                Some(Box::new(move |pane: &Value| {
+                    let out = Command::new(&bin)
+                        .env("REX_SERVER", &endpoint)
+                        .env("REX_AUTOSTART", "false")
+                        .args(["block", "call", "-s", pane["session"].as_str()?])
+                        .args(["-b", pane["block"].as_str()?, "process"])
+                        .output()
+                        .ok()?;
+                    let v: Value = serde_json::from_slice(&out.stdout).ok()?;
+                    Some((!v["last_exit"].is_null(), v["child"]["pid"].as_i64()?))
+                }))
+            }
+            Pane::Headless => None,
+        };
         let db = root.join(".fw/fw.db");
         let thread = {
             let (stop, seen) = (stop.clone(), seen.clone());
@@ -732,9 +872,13 @@ impl Sampler {
     }
 }
 
-/// For each build crew whose process runs (pid alive): its tmux pane is
-/// alive and is the parent of `fw exec`'s harness.
-fn pane_faults(probe: &mut Command, db: &Path) -> (usize, Vec<String>) {
+/// A pane's state, read from its multiplexer: (exited, the pid it runs);
+/// `None` when there is no such pane.
+type Probe = Box<dyn FnMut(&Value) -> Option<(bool, i64)> + Send>;
+
+/// For each build crew whose process runs (pid alive): its pane is alive and
+/// is the parent of `fw exec`'s harness.
+fn pane_faults(probe: &mut Probe, db: &Path) -> (usize, Vec<String>) {
     let Ok(conn) = Connection::open(db) else {
         return (0, Vec::new());
     };
@@ -745,10 +889,6 @@ fn pane_faults(probe: &mut Command, db: &Path) -> (usize, Vec<String>) {
                 .map(|rows| rows.flatten().collect())
         })
         .unwrap_or_default();
-    let Ok(out) = probe.output() else {
-        return (0, Vec::new());
-    };
-    let list = String::from_utf8_lossy(&out.stdout).into_owned();
     let (mut checked, mut faults) = (0, Vec::new());
     for (task, pid, pane) in rows {
         let (Some(pid), Some(pane)) = (pid, pane) else {
@@ -759,21 +899,18 @@ fn pane_faults(probe: &mut Command, db: &Path) -> (usize, Vec<String>) {
         }
         checked += 1;
         let pane: Value = serde_json::from_str(&pane).unwrap();
-        let id = pane["pane"].as_str().unwrap_or_default();
-        let line = list.lines().find(|l| l.split(' ').next() == Some(id));
-        match line.map(|l| l.split(' ').collect::<Vec<_>>()) {
-            Some(f) if f[1] == "0" => {
-                let pane_pid: i64 = f[2].parse().unwrap_or(0);
+        match probe(&pane) {
+            Some((false, pane_pid)) => {
                 // The pane runs `fw exec`; the harness is its child. A
                 // harness that just exited may already be reparented.
                 if alive(pid) && ppid(pid) != Some(pane_pid) && alive(pane_pid) {
-                    faults.push(format!("{task}: harness {pid} is not run by pane {id}"));
+                    faults.push(format!("{task}: harness {pid} is not run by pane {pane}"));
                 }
             }
             other => {
                 if alive(pid) {
                     faults.push(format!(
-                        "{task}: pane {id} not alive ({other:?}) while {pid} runs"
+                        "{task}: pane {pane} not alive ({other:?}) while {pid} runs"
                     ));
                 }
             }
@@ -885,8 +1022,20 @@ fn three_tasks_run_unattended_on_two_slots() {
 /// done` would do both, until `fw resume`.
 #[test]
 fn crews_live_in_tmux_panes_and_pause_leaves_one_alone() {
+    crews_live_in_panes(Pane::Tmux);
+}
+
+/// Check 2 in rex blocks.
+#[test]
+fn crews_live_in_rex_panes_and_pause_leaves_one_alone() {
+    if rex_or_skip("crews_live_in_rex_panes_and_pause_leaves_one_alone") {
+        crews_live_in_panes(Pane::Rex);
+    }
+}
+
+fn crews_live_in_panes(pane: Pane) {
     let mut fw = Fw::new(&Setup {
-        pane: Pane::Tmux,
+        pane,
         plan: "plan panes\nstage 1\n  task a touches tests/a.rs review never\n  \
                task b touches tests/b.rs review never\n",
         ..Setup::default()
@@ -946,10 +1095,10 @@ fn crews_live_in_tmux_panes_and_pause_leaves_one_alone() {
     );
     assert_eq!(sample.pids.get("b").map(BTreeSet::len), Some(1));
     for p in fw.panes() {
-        assert_eq!(p.pane.as_ref().unwrap()["backend"], "tmux", "{p:?}");
+        assert_eq!(p.pane.as_ref().unwrap()["backend"], pane.name(), "{p:?}");
     }
-    let tmux = std::fs::read_to_string(fw.root.join("tmux.log")).unwrap();
-    assert!(!tmux.contains("send-keys"), "{tmux}");
+    fw.assert_nothing_typed();
+    fw.assert_one_block_per_slot();
     fw.stop();
 }
 
@@ -958,8 +1107,20 @@ fn crews_live_in_tmux_panes_and_pause_leaves_one_alone() {
 /// and every task finishes.
 #[test]
 fn a_killed_conductor_adopts_live_panes() {
+    adopts_live_panes(Pane::Tmux);
+}
+
+/// Check 3 in rex blocks.
+#[test]
+fn a_killed_conductor_adopts_live_rex_panes() {
+    if rex_or_skip("a_killed_conductor_adopts_live_rex_panes") {
+        adopts_live_panes(Pane::Rex);
+    }
+}
+
+fn adopts_live_panes(pane: Pane) {
     let mut fw = Fw::new(&Setup {
-        pane: Pane::Tmux,
+        pane,
         plan: "plan restart\nstage 1\n  task a touches tests/a.rs review never\n  \
                task b touches tests/b.rs review never\n  task c touches tests/c.rs review never\n",
         ..Setup::default()
@@ -1025,7 +1186,67 @@ fn a_killed_conductor_adopts_live_panes() {
         .find_map(|e| e.get("Restart").cloned())
         .expect("a Restart event");
     assert_eq!(restart["running"], json!([0, 1]), "{restart}");
+    fw.assert_nothing_typed();
+    fw.assert_one_block_per_slot();
     fw.stop();
+}
+
+/// `fw up` with rex opens the lead, watch and slot blocks once, and `fw
+/// doctor` checks the server.
+#[test]
+fn fw_up_opens_the_rex_session_once() {
+    if !rex_or_skip("fw_up_opens_the_rex_session_once") {
+        return;
+    }
+    let fw = Fw::new(&Setup {
+        pane: Pane::Rex,
+        plan: "plan up\nstage 1\n  task a touches tests/a.rs review never\n",
+        ..Setup::default()
+    });
+    let up = fw.fw(&["up"]);
+    assert!(up.status.success(), "{up:?}");
+    let text = String::from_utf8_lossy(&up.stdout);
+    assert!(text.contains(&fw.rex_session()), "{text}");
+    let want = ["lead", "watch", "slot-0", "slot-1", "slot-2"];
+    assert_eq!(fw.rex_labels(), want);
+    fw.ok(&["up"]);
+    assert_eq!(fw.rex_labels(), want, "a second `fw up` opened blocks");
+    let doctor = fw.fw(&["doctor"]);
+    let text = String::from_utf8_lossy(&doctor.stdout);
+    for line in [
+        "ok   rex on PATH",
+        "ok   rex server answers",
+        "ok   rex API revision 64",
+    ] {
+        assert!(text.contains(line), "{text}");
+    }
+
+    // A crew takes its slot's placeholder block's place and stays readable
+    // once it has finished.
+    fw.script(
+        "a",
+        &json!({"turns": [turn(&[passing("a"), commit("a")], done("a"))]}),
+    );
+    fw.plan();
+    fw.phase_is(&fw.finished(120), "a", "Done");
+    let mut labels = fw.rex_labels();
+    labels.sort();
+    assert_eq!(labels, ["lead", "slot-0", "slot-1", "slot-2", "watch"]);
+    let crew = fw.pane("a", "build").unwrap().pane.unwrap();
+    let block = crew["block"].as_str().unwrap();
+    let process = fw.rex(&[
+        "block",
+        "call",
+        "-s",
+        &fw.rex_session(),
+        "-b",
+        block,
+        "process",
+    ]);
+    let process: Value = serde_json::from_slice(&process.stdout).unwrap();
+    assert!(process["last_exit"].is_object(), "{process}");
+    fw.assert_nothing_typed();
+    fw.ok(&["stop"]);
 }
 
 /// Check 4 (and 8): a planted failing verify turns the gate red; the same

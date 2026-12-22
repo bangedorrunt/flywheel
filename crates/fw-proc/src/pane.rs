@@ -96,21 +96,34 @@ pub struct Tmux {
     pub session: String,
 }
 
+/// The one session for a conductor state dir: `fw-<FNV-1a of the path>`,
+/// stable across restarts and builds, so live panes are re-adopted.
+fn state_session(state: &Path) -> String {
+    let hash = state
+        .as_os_str()
+        .as_encoded_bytes()
+        .iter()
+        .fold(0x811c_9dc5_u32, |h, b| {
+            (h ^ u32::from(*b)).wrapping_mul(0x0100_0193)
+        });
+    format!("fw-{hash:08x}")
+}
+
 impl Tmux {
-    /// The one session for a conductor state dir: `fw-<FNV-1a of the path>`,
-    /// stable across restarts and builds, so live panes are re-adopted.
     #[must_use]
     pub fn for_state_dir(state: &Path) -> Self {
-        let hash = state
-            .as_os_str()
-            .as_encoded_bytes()
-            .iter()
-            .fold(0x811c_9dc5_u32, |h, b| {
-                (h ^ u32::from(*b)).wrapping_mul(0x0100_0193)
-            });
         Self {
-            session: format!("fw-{hash:08x}"),
+            session: state_session(state),
         }
+    }
+
+    /// The session's window names; none when it does not exist.
+    #[must_use]
+    pub fn names(&self) -> Vec<String> {
+        let target = format!("={}", self.session);
+        Self::tmux(&["list-windows", "-t", &target, "-F", "#{window_name}"])
+            .map(|out| out.lines().map(str::to_string).collect())
+            .unwrap_or_default()
     }
 
     fn tmux(args: &[&str]) -> io::Result<String> {
@@ -228,8 +241,9 @@ fn parse_tmux_status(list: &str, id: &str) -> PaneStatus {
     }
 }
 
-/// rex, the real pane plane: one session per conductor, one `--keep-open`
-/// block per pane, so a finished crew stays readable.
+/// rex, the real pane plane: one session per conductor state dir, one
+/// `--keep-open` block per pane, so a finished crew stays readable until its
+/// slot takes the next launch.
 #[derive(Debug, Clone)]
 pub struct Rex {
     pub bin: PathBuf,
@@ -241,8 +255,60 @@ pub struct Rex {
 pub const REX_MIN_API: u64 = 64;
 
 impl Rex {
+    /// The `rex` on PATH, in the state dir's session.
+    #[must_use]
+    pub fn for_state_dir(state: &Path) -> Self {
+        Self {
+            bin: "rex".into(),
+            session: state_session(state),
+        }
+    }
+
     fn rex(&self, args: &[String]) -> io::Result<String> {
         run(&self.bin, args)
+    }
+
+    /// The server's control API revision. Never starts a server: a missing
+    /// one is an error.
+    pub fn api_revision(&self) -> io::Result<u64> {
+        let out = self.rex(&strings(&[
+            "--autostart=false",
+            "api",
+            "call",
+            "server.status",
+        ]))?;
+        json(&out)?["api_revision"]
+            .as_u64()
+            .ok_or_else(|| io::Error::other(format!("rex server.status has no revision: {out}")))
+    }
+
+    /// The session's blocks as (block id, label); none when it does not exist.
+    pub fn blocks(&self) -> io::Result<Vec<(String, String)>> {
+        let out = match self.rex(&strings(&["block", "ls", "-s", &self.session, "--json"])) {
+            Ok(out) => out,
+            Err(e) if not_found(&e) => return Ok(Vec::new()),
+            Err(e) => return Err(e),
+        };
+        Ok(rex_blocks(&json(&out)?))
+    }
+
+    /// Close the finished blocks labelled `name` other than `keep`: a slot's
+    /// previous crew, once the slot takes its next launch. A live block is
+    /// never closed.
+    fn close_finished(&self, name: &str, keep: &str) -> io::Result<()> {
+        for (block, label) in self.blocks()? {
+            if label != name || block == keep {
+                continue;
+            }
+            let pane = PaneRef::Rex {
+                session: self.session.clone(),
+                block,
+            };
+            if matches!(self.status(&pane), Ok(PaneStatus::Exited { .. })) {
+                self.close(&pane)?;
+            }
+        }
+        Ok(())
     }
 
     /// `rex run` into the existing session; the block does not take focus.
@@ -302,12 +368,10 @@ impl Rex {
     }
 
     fn check_api(&self) -> io::Result<()> {
-        let out = self.rex(&strings(&["api", "call", "server.status"]))?;
-        let rev = json(&out)?["api_revision"].as_u64();
-        match rev {
-            Some(r) if r >= REX_MIN_API => Ok(()),
-            _ => Err(io::Error::other(format!(
-                "rex API revision {rev:?}; fw needs {REX_MIN_API} or later"
+        match self.api_revision()? {
+            r if r >= REX_MIN_API => Ok(()),
+            r => Err(io::Error::other(format!(
+                "rex API revision {r}; fw needs {REX_MIN_API} or later"
             ))),
         }
     }
@@ -336,6 +400,21 @@ fn rex_block_id(v: &Value) -> Option<String> {
         .as_str()
         .or_else(|| v["initial_windows"][0]["block_ids"][0].as_str())
         .map(str::to_string)
+}
+
+/// (block id, label) of each block in a `rex block ls --json` reply.
+fn rex_blocks(v: &Value) -> Vec<(String, String)> {
+    v["blocks"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|b| {
+            Some((
+                b["block_id"].as_str()?.to_string(),
+                b["label"].as_str().unwrap_or_default().to_string(),
+            ))
+        })
+        .collect()
 }
 
 /// A terminal block's `process` reply: `last_exit` is null while the command
@@ -388,6 +467,9 @@ impl PaneBackend for Rex {
                 &block,
                 name,
             ]))?;
+        } else {
+            // The crew runs either way; a block left over is only clutter.
+            let _ = self.close_finished(name, &block);
         }
         Ok(PaneRef::Rex {
             session: self.session.clone(),
@@ -591,6 +673,15 @@ mod tests {
             Some("block:01a29d86-253b-7f4d-a145-d14eec0e9850")
         );
         assert_eq!(rex_block_id(&json!({})), None);
+        assert_eq!(
+            rex_blocks(&fixture("block-ls")),
+            [
+                ("block:01a29db7-3a5f-795e-bf41-31452a00b27c", "shell"),
+                ("block:01a29db7-3a7d-764a-b786-fa159fa59c3e", "slot-1"),
+            ]
+            .map(|(b, l)| (b.to_string(), l.to_string()))
+        );
+        assert!(rex_blocks(&json!({})).is_empty());
         assert_eq!(fixture("server-status")["api_revision"], REX_MIN_API);
         // A `bash -c` script runs with bash itself as the child.
         assert_eq!(
@@ -633,7 +724,7 @@ mod tests {
     }
 
     #[test]
-    fn tmux_session_per_state_dir() {
+    fn one_session_per_state_dir() {
         let a = Tmux::for_state_dir(Path::new("/w/state"));
         assert_eq!(
             a.session,
@@ -644,6 +735,7 @@ mod tests {
             Tmux::for_state_dir(Path::new("/w/other")).session
         );
         assert_eq!(Tmux::for_state_dir(Path::new("")).session, "fw-811c9dc5");
+        assert_eq!(Rex::for_state_dir(Path::new("/w/state")).session, a.session);
     }
 
     #[test]

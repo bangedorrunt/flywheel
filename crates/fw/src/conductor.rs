@@ -706,10 +706,10 @@ impl Conductor {
         ]
     }
 
-    /// tmux keeps one window per slot; headless names a log per launch.
+    /// tmux and rex keep one pane per slot; headless names a log per launch.
     fn pane_name(&self, base: &str, task: &str, launch: u64) -> String {
         match self.cfg.pane {
-            PaneKind::Tmux => base.to_string(),
+            PaneKind::Tmux | PaneKind::Rex => base.to_string(),
             PaneKind::Headless => format!("{base}.{task}.{launch}"),
         }
     }
@@ -2092,6 +2092,7 @@ pub fn run(cfg: Config) -> Result<(), String> {
     );
     let backend: Backend = match cfg.pane {
         PaneKind::Tmux => Arc::new(fw_proc::pane::Tmux::for_state_dir(&cfg.state)),
+        PaneKind::Rex => Arc::new(fw_proc::pane::Rex::for_state_dir(&cfg.state)),
         PaneKind::Headless => Arc::new(fw_proc::pane::Headless::new(cfg.state.join("logs"))),
     };
     let (tx, rx) = mpsc::channel::<Msg>();

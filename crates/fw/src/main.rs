@@ -102,7 +102,7 @@ enum Cmd {
         #[arg(long)]
         verify: Option<String>,
     },
-    /// Start the conductor and the tmux session: lead, watch and one pane per slot.
+    /// Start the conductor and the tmux or rex session: lead, watch and one pane per slot.
     Up,
     /// Check a Weave plan and add it to the run.
     Plan {
