@@ -6,7 +6,6 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Instant;
 
 use fw_core::{
     Effect, Event, Head, MsgId, NeedKind, Notice, Party, Phase, State, TaskId, Why, step, weave,
@@ -49,14 +48,6 @@ struct Turn {
     settled: bool,
 }
 
-/// The attempt a build session is on, for its result row.
-struct Attempt {
-    rung: Rung,
-    started: Instant,
-    tokens_in: u64,
-    tokens_out: u64,
-}
-
 enum Role {
     Build(TaskId),
     Review(TaskId),
@@ -80,7 +71,6 @@ pub struct Conductor {
     /// Tasks whose process the conductor asked to end.
     stopping: BTreeSet<TaskId>,
     turns: BTreeMap<String, Turn>,
-    attempts: BTreeMap<TaskId, Attempt>,
     goals: BTreeMap<String, String>,
     /// Review sessions waiting for a verdict.
     reviews: BTreeMap<String, (TaskId, Head)>,
@@ -214,7 +204,6 @@ impl Conductor {
             deferred: VecDeque::new(),
             stopping: BTreeSet::new(),
             turns: BTreeMap::new(),
-            attempts: BTreeMap::new(),
             goals,
             reviews: BTreeMap::new(),
             pending: VecDeque::new(),
@@ -509,18 +498,11 @@ impl Conductor {
             harness: rung.harness_name().into(),
             model: rung.model.clone(),
             exited: false,
+            started_ms: now_ms(),
+            tokens: (0, 0),
         };
         self.put_pane(row);
         self.turns.insert(session.clone(), Turn::default());
-        self.attempts.insert(
-            t,
-            Attempt {
-                rung,
-                started: Instant::now(),
-                tokens_in: 0,
-                tokens_out: 0,
-            },
-        );
         let env = self.pane_env(&name, &session);
         let cwd = self.worktree(slot);
         self.lanes.proc(ProcJob::Launch(LaunchJob {
@@ -704,6 +686,8 @@ impl Conductor {
             harness: reviewer.harness_name().into(),
             model: reviewer.model.clone(),
             exited: false,
+            started_ms: now_ms(),
+            tokens: (0, 0),
         });
         self.turns.insert(session.clone(), Turn::default());
         self.reviews.insert(session.clone(), (t, head));
@@ -941,20 +925,23 @@ impl Conductor {
 
     fn result_row(&mut self, t: TaskId, outcome: &str, reason: &str, gate: Option<&GateRow>) {
         let name = self.name(t);
-        let attempt = self.attempts.get_mut(&t);
-        let (harness, model, secs, tin, tout) = match attempt {
-            Some(a) => (
-                a.rung.harness_name().to_string(),
-                a.rung.model.clone(),
-                a.started.elapsed().as_secs_f64(),
-                std::mem::take(&mut a.tokens_in),
-                std::mem::take(&mut a.tokens_out),
+        // The attempt's tokens live on its pane row until a result takes them.
+        let mut pane = self.panes.get(&(name.clone(), BUILD.into())).cloned();
+        let (harness, model, secs, (tin, tout)) = match &mut pane {
+            Some(p) => (
+                p.harness.clone(),
+                p.model.clone(),
+                now_ms().saturating_sub(p.started_ms) as f64 / 1000.0,
+                std::mem::take(&mut p.tokens),
             ),
             None => {
                 let rung = self.cfg.rung(self.s.tasks[t as usize].tier);
-                (rung.harness_name().into(), rung.model.clone(), 0.0, 0, 0)
+                (rung.harness_name().into(), rung.model.clone(), 0.0, (0, 0))
             }
         };
+        if let Some(p) = pane {
+            self.put_pane(p);
+        }
         let row = ResultRow {
             attempt: u32::from(self.s.tasks[t as usize].attempts) + 1,
             harness,
@@ -1225,6 +1212,18 @@ impl Conductor {
         self.store.head(&sha).or_die()
     }
 
+    fn add_tokens(&mut self, t: TaskId, v: &Value) {
+        let (tin, tout) = tokens(v);
+        if tin + tout == 0 {
+            return;
+        }
+        if let Some(mut p) = self.panes.get(&(self.name(t), BUILD.into())).cloned() {
+            p.tokens.0 += tin;
+            p.tokens.1 += tout;
+            self.put_pane(p);
+        }
+    }
+
     fn settle(&mut self, session: &str) {
         self.turns.entry(session.to_string()).or_default().settled = true;
     }
@@ -1232,11 +1231,7 @@ impl Conductor {
     fn done(&mut self, session: &str, result: Value) -> Response {
         match self.role(session) {
             Some(Role::Build(t)) => {
-                let (tin, tout) = tokens(&result);
-                if let Some(a) = self.attempts.get_mut(&t) {
-                    a.tokens_in += tin;
-                    a.tokens_out += tout;
-                }
+                self.add_tokens(t, &result);
                 let head = self.head_of(t);
                 self.settle(session);
                 self.post(Event::TurnDone {
@@ -1346,11 +1341,7 @@ impl Conductor {
     fn hook(&mut self, session: &str, call: &HookCall) -> Decision {
         match self.role(session) {
             Some(Role::Build(t)) => {
-                let (tin, tout) = tokens(&call.payload);
-                if let Some(a) = self.attempts.get_mut(&t) {
-                    a.tokens_in += tin;
-                    a.tokens_out += tout;
-                }
+                self.add_tokens(t, &call.payload);
                 match call.event {
                     HookEvent::TurnEnd => self.turn_end(session, t),
                     HookEvent::Failure => {
@@ -1807,7 +1798,7 @@ mod tests {
         assert_eq!(a.files[0].0, BRIEF_PATH);
         assert!(a.files[0].1.contains("# Task `a`"));
         assert_eq!(&a.argv[..3], ["/fw", "exec", "--task"]);
-        assert!(a.argv.contains(&"stub-harness".to_string()));
+        assert!(a.argv.iter().any(|w| w == "stub-harness"));
         assert!(a.env.contains(&("FW_SESSION".into(), a.session.clone())));
         let (sa, sb) = (launched[0].0.clone(), launched[1].0.clone());
 

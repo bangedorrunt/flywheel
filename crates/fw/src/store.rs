@@ -26,7 +26,8 @@ CREATE TABLE IF NOT EXISTS messages(id INTEGER PRIMARY KEY, "from" TEXT NOT NULL
   body TEXT NOT NULL, state TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS panes(task TEXT NOT NULL, role TEXT NOT NULL, session TEXT NOT NULL,
   launch INTEGER NOT NULL, slot INTEGER NOT NULL, backend TEXT, ref TEXT, pid INTEGER,
-  harness TEXT NOT NULL, model TEXT NOT NULL, exited INTEGER NOT NULL, PRIMARY KEY(task, role));
+  harness TEXT NOT NULL, model TEXT NOT NULL, exited INTEGER NOT NULL, started INTEGER NOT NULL,
+  tokens_in INTEGER NOT NULL, tokens_out INTEGER NOT NULL, PRIMARY KEY(task, role));
 CREATE TABLE IF NOT EXISTS sha_map(handle INTEGER PRIMARY KEY, sha TEXT NOT NULL UNIQUE);
 CREATE TABLE IF NOT EXISTS next_gen(generation INTEGER PRIMARY KEY, sha TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS gates(task TEXT NOT NULL, head INTEGER NOT NULL, generation INTEGER NOT NULL,
@@ -56,7 +57,8 @@ pub struct Message {
 }
 
 /// The pane of a task's build or review session, one row per (task, role);
-/// each launch replaces it and bumps `launch`.
+/// each launch replaces it and bumps `launch`. It also carries the running
+/// attempt's start and token tally until a result row takes them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Pane {
     pub task: String,
@@ -70,6 +72,8 @@ pub struct Pane {
     pub harness: String,
     pub model: String,
     pub exited: bool,
+    pub started_ms: u64,
+    pub tokens: (u64, u64),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -111,6 +115,10 @@ pub struct Store {
 
 fn handle(v: i64) -> Head {
     Head::try_from(v).unwrap_or(Head::MAX)
+}
+
+fn u(v: i64) -> u64 {
+    u64::try_from(v).unwrap_or(0)
 }
 
 fn i(v: u64) -> i64 {
@@ -201,7 +209,8 @@ impl Store {
             .map(|r| serde_json::to_string(r).expect("pane refs serialize"));
         self.conn.execute(
             "INSERT OR REPLACE INTO panes(task, role, session, launch, slot, backend, ref, pid, \
-             harness, model, exited) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+             harness, model, exited, started, tokens_in, tokens_out) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
             params![
                 p.task,
                 p.role,
@@ -213,7 +222,10 @@ impl Store {
                 p.pid,
                 p.harness,
                 p.model,
-                p.exited
+                p.exited,
+                i(p.started_ms),
+                i(p.tokens.0),
+                i(p.tokens.1)
             ],
         )?;
         Ok(())
@@ -221,7 +233,8 @@ impl Store {
 
     pub fn panes(&self) -> Result<Vec<Pane>> {
         let mut stmt = self.conn.prepare(
-            "SELECT task, role, session, launch, slot, ref, pid, harness, model, exited FROM panes",
+            "SELECT task, role, session, launch, slot, ref, pid, harness, model, exited, started, \
+             tokens_in, tokens_out FROM panes",
         )?;
         let rows = stmt.query_map([], |r| {
             let pane: Option<String> = r.get(5)?;
@@ -236,6 +249,8 @@ impl Store {
                 harness: r.get(7)?,
                 model: r.get(8)?,
                 exited: r.get(9)?,
+                started_ms: u(r.get(10)?),
+                tokens: (u(r.get(11)?), u(r.get(12)?)),
             })
         })?;
         rows.collect()
@@ -505,6 +520,8 @@ mod tests {
             harness: "stub".into(),
             model: "m".into(),
             exited: false,
+            started_ms: 5,
+            tokens: (1, 2),
         };
         store.put_pane(&pane).unwrap();
         assert_eq!(store.panes().unwrap(), vec![pane]);
