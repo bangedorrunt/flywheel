@@ -473,6 +473,60 @@ fn three_programs_land_in_one_group() {
     run.stop();
 }
 
+/// Small tasks share one session (the packer's default: about 450 lines),
+/// whose brief lists them in order; one program lands both, its result row
+/// carrying the calls the crew reported. `fw status` shows the crew's state
+/// and the tree's stage.
+#[test]
+fn small_tasks_share_one_session_and_report_calls() {
+    let mut run = Run::new(
+        Pane::Headless,
+        2,
+        "plan small\nstage 1\n  task p touches tests/p.rs\n  task q touches tests/q.rs\n",
+    );
+    write(&run.root.join("p.md"), "Add test p.\n");
+    let program = format!(
+        "{}{}",
+        new_file("tests/p.rs", &passing("p")),
+        new_file("tests/q.rs", &passing("q"))
+    );
+    write(&run.root.join("pq.program"), &program);
+    let brief = format!("cat .fw/briefs/p+q.md > {}", run.seen("brief").display());
+    let send = format!(
+        "fw try --calls 4 {} > {}",
+        run.root.join("pq.program").display(),
+        run.seen("answer").display()
+    );
+    run.script("p+q", &[turn(&[brief, send], json!("end"))]);
+    run.start();
+    run.plan();
+    let s = run.finished(120);
+    let tasks = s["tasks"].as_array().unwrap();
+    assert_eq!(tasks.len(), 1, "{s:#}");
+    assert_eq!(tasks[0]["tasks"], json!(["p", "q"]));
+    assert_eq!(s["tree"]["stage"], "idle");
+    let brief = std::fs::read_to_string(run.seen("brief")).unwrap();
+    assert!(brief.contains("# Session `p+q`: 2 tasks"), "{brief}");
+    assert!(brief.contains("Add test p.") && brief.find("## Task `p`") < brief.find("## Task `q`"));
+    assert!(brief.contains("fw try <<'PROGRAM'"), "{brief}");
+    let calls: Option<i64> = run
+        .db()
+        .query_row(
+            "SELECT calls FROM results WHERE outcome = 'landed'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(calls, Some(4));
+    let text = String::from_utf8(run.fw(&["status"]).stdout).unwrap();
+    assert!(
+        text.contains("tree idle") && text.contains("Landed"),
+        "{text}"
+    );
+    run.landings();
+    run.stop();
+}
+
 /// A program whose anchor is not in main comes back with the nearest
 /// current text and keeps its edits that fit; the correction alone lands
 /// both. Before it, `fw run` answers with the command's output on main plus

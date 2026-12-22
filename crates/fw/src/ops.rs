@@ -51,14 +51,40 @@ pub fn check_plan(
 }
 
 pub fn print_status(v: &Value) {
-    println!(
-        "main {}  fw/next {}  merged {} (main has {})",
-        short(&v["main"]),
-        short(&v["next"]),
-        v["merged"],
-        v["green"]
-    );
+    let tree = &v["tree"];
+    if tree.is_object() {
+        println!(
+            "main {}  tree {} (group {}, {} waiting)  main has group {}",
+            short(&v["main"]),
+            tree["stage"].as_str().unwrap_or(""),
+            tree["group"],
+            tree["queue"],
+            tree["main_group"]
+        );
+    } else {
+        println!(
+            "main {}  fw/next {}  merged {} (main has {})",
+            short(&v["main"]),
+            short(&v["next"]),
+            v["merged"],
+            v["green"]
+        );
+    }
     for t in v["tasks"].as_array().into_iter().flatten() {
+        if tree.is_object() {
+            println!(
+                "{:<16} {:<8} {:<8} launch {} returns {} {}:{} tasks {}",
+                t["id"].as_str().unwrap_or(""),
+                t["phase"].as_str().unwrap_or(""),
+                t["at"].as_str().unwrap_or("-"),
+                t["epoch"],
+                t["returns"],
+                t["harness"].as_str().unwrap_or(""),
+                t["model"].as_str().unwrap_or(""),
+                t["tasks"]
+            );
+            continue;
+        }
         let mut flags = Vec::new();
         for f in ["live", "paused", "parked"] {
             if t[f] == true {

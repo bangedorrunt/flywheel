@@ -52,9 +52,14 @@ pub fn lane(
         lint,
         test,
         tests,
+        // The tree is the only build folder: its build output stays beside
+        // it, whatever the environment says.
         exec: fw_git::gate::Exec {
             timeout: cfg.gate_timeout(),
-            env: Vec::new(),
+            env: vec![(
+                "CARGO_TARGET_DIR".into(),
+                cfg.state.join("tree").join("target").display().to_string(),
+            )],
             log: Some(cfg.state.join("logs").join("tree.log")),
             cancel: None,
         },
