@@ -5,8 +5,8 @@
 //! checks every rule after each step.
 
 use crate::conductor::{
-    Effect, Event, Head, MAX_CONFLICTS, MAX_REVIEWS, MsgId, NEED_RUNG_MS, NeedKind, Notice, Party,
-    Phase, State, TaskId,
+    Effect, Event, Head, MAX_CONFLICTS, MAX_REVIEWS, Merge, MsgId, NEED_RUNG_MS, NeedKind, Notice,
+    Party, Phase, State, TaskId,
 };
 use crate::weave::Review;
 use std::collections::{BTreeMap, BTreeSet};
@@ -24,6 +24,8 @@ pub struct Ledger {
     pub must_review: BTreeSet<(TaskId, Head)>,
     pub approvals: BTreeSet<(TaskId, Head)>,
     pub batch_passes: BTreeSet<(usize, Head)>,
+    /// Merges a red proof of unchanged code named as the culprit.
+    pub blamed: BTreeSet<Merge>,
     /// `fw/next` as the world holds it, its change count, the count just
     /// after the last rollback, and how much of it main holds.
     pub next: Vec<TaskId>,
@@ -93,7 +95,7 @@ impl Ledger {
             self.seen
                 .extend(t.inbox.iter().map(|(m, _)| (*m, i as TaskId)));
         }
-        let rules: [(&str, bool); 18] = [
+        let rules: [(&str, bool); 19] = [
             ("procs_within_slots", procs_within_slots(self, after)),
             ("path_claims_disjoint", path_claims_disjoint(after)),
             ("merge_on_passed_gate", merge_on_passed_gate(self, after)),
@@ -102,6 +104,10 @@ impl Ledger {
             ("holder_only_while_gating", holder_only_while_gating(after)),
             ("queue_hold", queue_hold(after)),
             ("main_kept", main_kept(after)),
+            (
+                "main_never_holds_blamed",
+                main_never_holds_blamed(self, after),
+            ),
             ("next_consistent", next_consistent(self, after)),
             ("bounded", bounded(after)),
             ("delivered_once", delivered_once(self, after)),
@@ -157,10 +163,18 @@ impl Ledger {
             Event::BatchResult {
                 upto,
                 generation,
-                pass: true,
-                ..
+                pass,
+                culprit,
             } => {
-                self.batch_passes.insert((*upto, *generation));
+                if *pass {
+                    self.batch_passes.insert((*upto, *generation));
+                } else if *generation >= self.reset_at
+                    && *upto > self.main
+                    && *upto <= before.merged.len()
+                {
+                    self.blamed
+                        .insert(before.merged[self.main + culprit % (upto - self.main)]);
+                }
             }
             Event::Send { to, msg, .. }
                 if before.task(*to).is_some_and(|t| t.phase == Phase::Building) =>
@@ -431,6 +445,12 @@ pub fn main_kept(s: &State) -> bool {
         && s.tasks.iter().enumerate().all(|(i, t)| {
             t.phase != Phase::Done || s.merged[..s.green].iter().any(|m| m.task as usize == i)
         })
+}
+
+/// Main never holds a merge that a red batch proof named as the culprit.
+#[must_use]
+pub fn main_never_holds_blamed(l: &Ledger, s: &State) -> bool {
+    s.merged[..s.green].iter().all(|m| !l.blamed.contains(m))
 }
 
 /// `fw/next` holds exactly the merged and done tasks, each once, the merged
