@@ -1761,8 +1761,12 @@ impl Conductor {
         }
         match self.role(session) {
             Some(Role::Build(t)) => {
+                // The tokens commit with what the hook writes (a delivery, a
+                // result row and its event), so a hook retried after a kill
+                // counts them once.
+                self.store.hold().or_die();
                 self.add_tokens(t, &call.payload);
-                match call.event {
+                let d = match call.event {
                     HookEvent::TurnEnd => self.turn_end(session, t),
                     HookEvent::Failure => {
                         let rung = self.cfg.rung(self.s.tasks[t as usize].tier);
@@ -1787,7 +1791,9 @@ impl Conductor {
                         Decision::Allow
                     }
                     _ => Decision::Allow,
-                }
+                };
+                self.store.release().or_die();
+                d
             }
             Some(Role::Review(_)) if call.event == HookEvent::TurnEnd => {
                 let turn = self.turns.entry(session.to_string()).or_default();
@@ -3477,5 +3483,34 @@ mod tests {
         let (head, main) = gate_of(fake.take(), 0);
         green(&mut c, head, &main);
         assert_eq!(spent(&c), [("green".to_string(), 7, 3)]);
+    }
+
+    #[test]
+    fn a_hook_retried_after_a_kill_counts_its_tokens_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = Fake::default();
+        let mut c = conductor(dir.path(), &fake);
+        c.start();
+        let sa = a_running(&mut c, &fake);
+        let hook = || Request::Hook {
+            session: sa.clone(),
+            event: "failure".into(),
+            arg: Some("rate_limit".into()),
+            payload: json!({
+                "error": "rate_limit",
+                "reset_at": now_ms() + 60_000,
+                "tokens_in": 7,
+                "tokens_out": 3,
+            }),
+        };
+        killed(dir.path(), "events", "NEW.json LIKE '%Capped%'", c, |c| {
+            c.request(hook());
+        });
+
+        // The hook runs again against the restarted conductor.
+        let mut c = reopen(dir.path(), &fake);
+        c.start();
+        ok(&mut c, hook());
+        assert_eq!(spent(&c), [("capped".to_string(), 7, 3)]);
     }
 }
