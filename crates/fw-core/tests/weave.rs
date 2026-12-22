@@ -33,6 +33,7 @@ fn the_proposal_example_parses_and_checks() {
     assert_eq!(caller.touches, ["flywheel/src/lease.rs"]);
     assert_eq!(docs.after, ["cli", "caller"]);
     assert_eq!((docs.budget, docs.returns.as_deref()), (1, Some("summary")));
+    assert_eq!((docs.size, store.size), (Some(40), None));
     assert_eq!(docs.stage, 1);
     check(&plan).unwrap();
 }
@@ -87,6 +88,7 @@ fn parse_errors_name_the_line() {
     assert_eq!(parse("stage x\n").unwrap_err().line, 1);
     assert_eq!(parse("task\n").unwrap_err().line, 1);
     assert_eq!(parse("task a budget many\n").unwrap_err().line, 1);
+    assert_eq!(parse("task a size big\n").unwrap_err().line, 1);
 }
 
 /// Raw plans of up to 6 tasks over 4 contracts; `acyclic` only lets edges

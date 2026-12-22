@@ -63,7 +63,7 @@ try "main moves before the gate" $t $'                    fx.push(Effect::Gate {
 try "a smaller group is gated on the bigger tree" $t $'                self.reopen();\n                self.compose(keep, fx);' $'                let (group, all) = self.open.take().expect("open");\n                for id in all.iter().rev().filter(|id| !keep.contains(id)) {\n                    self.queue.push_front(*id);\n                }\n                self.open = Some((group, keep));\n                let job = self.next_job();\n                fx.push(Effect::Gate { job, group });\n                self.stage = Stage::Gating;'
 try "groups reuse a number" $t "        self.groups += 1;" "        self.groups = self.groups.max(1);"
 try "left-out members are lost" $t $'                self.reopen();\n                self.compose(keep, fx);' $'                self.compose(keep, fx);'
-try "landed is said before main moves" $t $'        fx.push(Effect::Advance { job, group, from: self.main });\n        self.stage = Stage::Advancing;' $'        self.landed(group, fx);\n        fx.push(Effect::Advance { job, group, from: self.main });\n        self.stage = Stage::Advancing;'
+try "landed is said before main moves" $t $'        });\n        self.stage = Stage::Advancing;' $'        });\n        self.landed(group, fx);\n        self.stage = Stage::Advancing;'
 # Packer
 try "a pack goes over the limit" $p ".filter(|p| p.lines + size(t) <= limit)" ".filter(|p| p.lines <= limit)"
 try "every task gets its own crew" $p ".filter(|p| p.lines + size(t) <= limit)" ".filter(|p| p.lines + size(t) <= limit && limit == 0)"
@@ -73,7 +73,7 @@ try "a red test blames without a rerun" $t "                if tests.is_empty() 
 try "a stale result is trusted" $t "if Self::result_job(ev).is_some_and(|j| j != self.job || self.stage == Stage::Idle) {" "if Self::result_job(ev).is_some_and(|_| self.stage == Stage::Idle) {"
 try "a launch during advance stops the round" $t $'        if self.in_open(crew) && matches!(self.stage, Stage::Advancing | Stage::Probing) {\n            self.deferred.insert(crew);\n            return;\n        }\n' ""
 try "a deferred launch is lost" $t "for crew in std::mem::take(&mut self.deferred) {" "for crew in std::mem::take(&mut self.deferred).into_iter().filter(|_| false) {"
-try "advance skips the compare-and-swap" $t "fx.push(Effect::Advance { job, group, from: self.main });" "fx.push(Effect::Advance { job, group, from: None });"
+try "advance skips the compare-and-swap" $t $'            from: self.main,\n' $'            from: None,\n'
 try "a chain does not follow its first task" $p "(!pre.is_empty() && packs[at].lines + size(t) <= limit).then_some((at, *t))" "None::<(usize, &TaskSpec)>.filter(|_| at > 0)"
 
 echo "$caught of $total caught"

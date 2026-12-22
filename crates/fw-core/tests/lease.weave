@@ -11,7 +11,7 @@ stage 1
                verify "cargo test -p toron-core lease"
   task cli     needs lease_api  touches toron/crates/toron-cli/src/lease.rs
   task caller  needs lease_api  touches flywheel/src/lease.rs  review always
-  task docs    after cli caller touches toron/docs/lease.md  budget 1 returns summary
+  task docs    after cli caller touches toron/docs/lease.md  budget 1 size 40 returns summary
 
 on gate.red          escalate model
 on gate.red x3       block, notify captain

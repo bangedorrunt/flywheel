@@ -572,7 +572,7 @@ fn runs(names_nobody: bool, flaky: u32, steps: Vec<Do>) -> Run {
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(cases(20_000)))]
+    #![proptest_config(ProptestConfig::with_cases(cases(50_000)))]
     #[test]
     fn every_answer_is_true_and_main_is_always_green(
         nobody in any::<bool>(),
@@ -819,6 +819,8 @@ fn an_older_conductor_is_fenced() {
         vec![Effect::Fenced]
     );
     assert_eq!(write(&mut log, 1, Event::Opened), vec![Effect::Fenced]);
+    // Two processes that took the same number: the second is refused.
+    assert_eq!(write(&mut log, 2, Event::Opened), vec![Effect::Fenced]);
     let fx = write(&mut log, 2, send);
     assert!(matches!(
         fx.as_slice(),
