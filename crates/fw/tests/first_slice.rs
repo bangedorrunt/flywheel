@@ -1163,6 +1163,79 @@ fn a_need_waits_for_the_owner_turn_end_and_now_steers() {
     fw.stop();
 }
 
+/// Two crews parked on `fw need` keep their worktrees while their processes
+/// end: on 2 slots with the default spare worktree a third task starts in
+/// the spare, a fourth waits for a worktree, the answered askers resume in
+/// their own worktrees (their stub turn sees the resume prompt) and every
+/// task merges. Never more crews than slots.
+#[test]
+fn parked_crews_keep_their_worktrees_and_the_run_finishes() {
+    let mut fw = Fw::new(&Setup {
+        plan: "plan park\nstage 1\n  task a touches tests/a.rs review never\n  \
+               task b touches tests/b.rs review never\n  \
+               task c touches tests/c.rs review never\n  \
+               task d touches tests/d.rs review never\n",
+        ..Setup::default()
+    });
+    for t in ["a", "b"] {
+        fw.script(
+            t,
+            &json!({"turns": [
+                turn(&[passing(t), commit(t)], json!({"need": {"kind": "help", "text": format!("{t} asks")}})),
+                turn(&[fw.log_prompt(t), fw.log_resume(&format!("{t}-resume"))], done(t)),
+            ]}),
+        );
+    }
+    fw.script(
+        "c",
+        &json!({"turns": [turn(&[fw.wait_flag("c-go"), passing("c"), commit("c")], done("c"))]}),
+    );
+    fw.script(
+        "d",
+        &json!({"turns": [turn(&[passing("d"), commit("d")], done("d"))]}),
+    );
+    let start = fw.git(&["rev-parse", "main"]);
+    fw.start();
+    let sampler = Sampler::start(&fw);
+    fw.plan();
+    let s = fw.wait("a and b parked, c in the spare worktree", 60, |s| {
+        task(s, "a")["parked"] == true
+            && task(s, "b")["parked"] == true
+            && task(s, "c")["pid"].is_u64()
+    });
+    assert_eq!(task(&s, "c")["slot"], 2);
+    fw.phase_is(&s, "d", "Ready");
+    assert_eq!(s["needs"][0]["rung"], "captain");
+    assert!(
+        s["needs"][0]["moves_in_s"]
+            .as_u64()
+            .is_some_and(|m| m <= 600)
+    );
+
+    fw.ok(&["send", "a", "answer for a"]);
+    fw.until("a to resume with its answer", 30, || {
+        fw.seen("a-resume").contains("answer for a")
+    });
+    assert!(
+        fw.seen("a").contains("Read .fw/resume.md and continue."),
+        "{}",
+        fw.seen("a")
+    );
+    fw.phase_is(&fw.status().unwrap(), "d", "Ready");
+    fw.ok(&["send", "b", "answer for b"]);
+    fw.touch("c-go");
+    let s = fw.finished(180);
+    let sample = sampler.finish();
+    for t in ["a", "b", "c", "d"] {
+        fw.phase_is(&s, t, "Done");
+    }
+    assert!(sample.most <= 2, "more crews than slots: {sample:?}");
+    assert_eq!(fw.assert_main_gated(&start).len(), 4);
+    assert!(fw.seen("b-resume").contains("answer for b"));
+    fw.assert_results(&s);
+    fw.stop();
+}
+
 /// Check 7: a contract's two consumers launch once the owner freezes it,
 /// before the owner finishes; all three merge, the owner first.
 #[test]

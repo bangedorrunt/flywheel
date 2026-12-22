@@ -16,7 +16,8 @@
 //!   graph, or a task with no verify, budget or touches.
 //! - [`Plan`], [`TaskSpec`], [`Role`], [`Review`]: the plan as data;
 //!   [`Plan::top_tier`] is the build ladder's last rung.
-//! - [`State::new`]`(slots, top_tier)`: an empty run. Tasks arrive with
+//! - [`State::new`]`(slots, spare, top_tier)`: an empty run with `slots`
+//!   process slots and `slots + spare` worktrees. Tasks arrive with
 //!   [`Event::PlanAdded`] (the first stage and any later addition; the whole
 //!   plan is re-checked and a refused addition changes nothing).
 //! - [`step`]`(State, &Event) -> (State, Vec<Effect>)`: the reducer. Task ids

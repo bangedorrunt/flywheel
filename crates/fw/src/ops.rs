@@ -239,7 +239,7 @@ pub fn up(cfg_path: &Path, fw: &Path) -> Result<u8, String> {
         vec![fw_s, "--config".into(), cfg_s, "watch".into()],
         Vec::new(),
     ));
-    for n in 0..cfg.slots {
+    for n in 0..cfg.worktrees() {
         windows.push((
             format!("slot-{n}"),
             vec!["tail".into(), "-f".into(), "/dev/null".into()],
@@ -310,7 +310,15 @@ pub fn doctor(cli: &Cli) -> u8 {
     line(tool("git", &["--version"]), true, "git".into());
     let cfg = match cli.load() {
         Ok(cfg) => {
-            line(true, true, format!("config ({} slots)", cfg.slots));
+            line(
+                true,
+                true,
+                format!(
+                    "config ({} slots, {} worktrees)",
+                    cfg.slots,
+                    cfg.worktrees()
+                ),
+            );
             cfg
         }
         Err(e) => {

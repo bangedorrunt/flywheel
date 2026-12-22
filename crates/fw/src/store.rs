@@ -477,7 +477,7 @@ mod tests {
             Event::Pause { task: 1 },
             Event::Tick { now_ms: 2_000 },
         ];
-        let mut live = State::new(2, 1);
+        let mut live = State::new(2, 1, 1);
         {
             let store = Store::open(&path).unwrap();
             for ev in &events {
@@ -490,7 +490,7 @@ mod tests {
             .events()
             .unwrap()
             .iter()
-            .fold(State::new(2, 1), |s, ev| step(s, ev).0);
+            .fold(State::new(2, 1, 1), |s, ev| step(s, ev).0);
         assert_eq!(replayed, live);
         assert_eq!(store.events().unwrap(), events);
         assert_eq!(live.tasks[0].attempts, 1);

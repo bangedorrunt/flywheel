@@ -120,9 +120,9 @@ struct World {
 }
 
 impl World {
-    fn new(slots: u8, top: u8, plan: Vec<TaskSpec>) -> Self {
+    fn new(slots: u8, spare: u8, top: u8, plan: Vec<TaskSpec>) -> Self {
         let mut w = Self {
-            s: State::new(slots, top),
+            s: State::new(slots, spare, top),
             l: Ledger::default(),
             exits: vec![],
             gates: vec![],
@@ -523,8 +523,14 @@ impl World {
 
 type Script = Vec<(u8, u8, bool)>;
 
-fn run(slots: u8, top: u8, plan: Vec<TaskSpec>, script: Script) -> Result<World, TestCaseError> {
-    let mut w = World::new(slots, top, plan);
+fn run(
+    slots: u8,
+    spare: u8,
+    top: u8,
+    plan: Vec<TaskSpec>,
+    script: Script,
+) -> Result<World, TestCaseError> {
+    let mut w = World::new(slots, spare, top, plan);
     for (k, i, f) in script {
         w.act(k, i, f);
     }
@@ -539,10 +545,11 @@ fn script() -> impl Strategy<Value = Script> {
 
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(6000))]
-    /// Broad: overlapping path claims, contracts and chains, any slot count.
+    /// Broad: overlapping path claims, contracts and chains, any slot count,
+    /// no spare worktree up to two.
     #[test]
-    fn conductor_invariants(slots in 1u8..4, top in 0u8..3, plan in plans(false), script in script()) {
-        run(slots, top, plan, script)?;
+    fn conductor_invariants(slots in 1u8..4, spare in 0u8..3, top in 0u8..3, plan in plans(false), script in script()) {
+        run(slots, spare, top, plan, script)?;
     }
 }
 
@@ -550,8 +557,8 @@ proptest! {
     #![proptest_config(ProptestConfig::with_cases(20_000))]
     /// Parallel-heavy: disjoint paths and 3 slots, so the merge queue fills.
     #[test]
-    fn conductor_invariants_parallel(top in 0u8..3, plan in plans(true), script in script()) {
-        run(3, top, plan, script)?;
+    fn conductor_invariants_parallel(spare in 0u8..2, top in 0u8..3, plan in plans(true), script in script()) {
+        run(3, spare, top, plan, script)?;
     }
 }
 
@@ -565,7 +572,7 @@ proptest! {
         for i in 1..=consumers {
             plan.push(spec(i, vec![], vec!["c0".into()], vec![], 3, 2, BTreeSet::from([format!("p{i}")])));
         }
-        let mut w = World::new(slots, 2, plan);
+        let mut w = World::new(slots, 1, 2, plan);
         for (k, i, f) in script {
             let asker = w.l.working.iter().copied().find(|t| *t != 0);
             if k % 4 == 0 && let Some(task) = asker {
@@ -592,13 +599,14 @@ fn coverage() {
     let strat = (
         1u8..4,
         0u8..3,
+        0u8..3,
         prop_oneof![plans(false), plans(true)],
         script(),
     );
     let mut c = Count::default();
     for _ in 0..1500 {
-        let (slots, top, plan, script) = strat.new_tree(&mut runner).unwrap().current();
-        let w = run(slots, top, plan, script).unwrap();
+        let (slots, spare, top, plan, script) = strat.new_tree(&mut runner).unwrap().current();
+        let w = run(slots, spare, top, plan, script).unwrap();
         c.merges += w.c.merges;
         c.held += w.c.held;
         c.peer_needs += w.c.peer_needs;
@@ -637,7 +645,7 @@ fn lease_plan_runs_contract_first() {
     for t in &mut plan.tasks {
         t.paths = t.touches.iter().cloned().collect();
     }
-    let mut w = World::new(3, plan.top_tier(), plan.tasks.clone());
+    let mut w = World::new(3, 1, plan.top_tier(), plan.tasks.clone());
     let id = |w: &World, s: &str| w.s.task_id(s).unwrap();
     let (store, cli, caller, docs) = (
         id(&w, "store"),
@@ -752,6 +760,7 @@ impl World {
 fn a_long_turn_is_reported_stalled_once() {
     let mut w = World::new(
         1,
+        1,
         0,
         vec![spec(0, vec![], vec![], vec![], 1, 2, BTreeSet::new())],
     );
@@ -783,4 +792,81 @@ fn a_long_turn_is_reported_stalled_once() {
         })),
         0
     );
+}
+
+fn disjoint_plan(n: usize) -> Vec<TaskSpec> {
+    (0..n)
+        .map(|i| {
+            spec(
+                i,
+                vec![],
+                vec![],
+                vec![],
+                3,
+                2,
+                BTreeSet::from([format!("p{i}")]),
+            )
+        })
+        .collect()
+}
+
+fn working(w: &World) -> Vec<TaskId> {
+    w.l.working.iter().copied().collect()
+}
+
+/// Two tasks parked on a need keep their worktrees (their diffs) while their
+/// processes end: with 2 process slots and 1 spare worktree a third task
+/// starts, a fourth waits for a worktree though a process slot is free, and
+/// an answered asker resumes before the fourth starts.
+#[test]
+fn parked_tasks_keep_their_worktrees_and_resume_first() {
+    let mut w = World::new(2, 1, 0, disjoint_plan(4));
+    assert_eq!(working(&w), [0, 1]);
+    for task in [0, 1] {
+        let msg = w.fresh_msg();
+        w.feed(Event::Need {
+            task,
+            kind: NeedKind::Help,
+            msg,
+        });
+        w.exit(task);
+    }
+    assert_eq!(working(&w), [2], "the spare worktree takes one new task");
+    assert_eq!(w.s.tasks[3].phase, Phase::Ready, "no worktree for a fourth");
+    assert_eq!(w.s.tasks.iter().filter(|t| t.holds_worktree()).count(), 3);
+    let need = w.s.needs.values().find(|n| n.from == 0).cloned().unwrap();
+    let msg = w.fresh_msg();
+    let fx = w.feed(Event::Send {
+        from: need.to,
+        to: 0,
+        msg,
+        now: false,
+    });
+    assert!(fx.contains(&Effect::Launch {
+        task: 0,
+        resume: true,
+        msgs: vec![msg],
+        tier: 0,
+        freeze_first: false,
+    }));
+    assert_eq!(w.s.tasks[3].phase, Phase::Ready);
+    // Task 2 lands: its worktree frees once main has it, and the fourth starts.
+    w.head += 1;
+    w.feed(Event::TurnDone {
+        task: 2,
+        head: w.head,
+        returns: None,
+    });
+    w.drain_gates();
+    let batch = w.batches.pop().unwrap();
+    w.feed(Event::BatchResult {
+        upto: batch.0,
+        generation: batch.1,
+        pass: true,
+        culprit: 0,
+    });
+    assert_eq!(w.s.tasks[2].phase, Phase::Done);
+    assert!(working(&w).contains(&3));
+    w.drain();
+    w.settled().unwrap();
 }

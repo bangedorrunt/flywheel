@@ -150,6 +150,14 @@ pub struct Task {
     pub returns: Option<serde_json::Value>,
 }
 
+impl Task {
+    /// Its worktree holds work main lacks, or its process still runs there.
+    #[must_use]
+    pub fn holds_worktree(&self) -> bool {
+        self.phase.active() || self.live
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct Merge {
     pub task: TaskId,
@@ -159,7 +167,11 @@ pub struct Merge {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct State {
+    /// Harness processes that may run at once.
     pub slots: u8,
+    /// Slot worktrees: `slots` plus spares, so a task parked on a need keeps
+    /// its diff while a new task builds beside it.
+    pub worktrees: u8,
     pub top_tier: u8,
     /// Latest time seen (ms), from `Tick`.
     pub now: u64,
@@ -350,10 +362,12 @@ fn ix(id: TaskId) -> usize {
 }
 
 impl State {
+    /// An empty run with `slots` process slots and `slots + spare` worktrees.
     #[must_use]
-    pub fn new(slots: u8, top_tier: u8) -> Self {
+    pub fn new(slots: u8, spare: u8, top_tier: u8) -> Self {
         Self {
             slots,
+            worktrees: slots.saturating_add(spare),
             top_tier,
             ..Self::default()
         }
@@ -1087,10 +1101,13 @@ fn advance_queue(s: &mut State, fx: &mut Vec<Effect>) -> bool {
 }
 
 /// Answered and failed tasks resume before anything new starts; new tasks
-/// start most-unblocking first.
+/// start most-unblocking first. A resume needs a process slot (its worktree
+/// is its own); a start needs a process slot and a free worktree.
 fn launch_ready(s: &mut State, fx: &mut Vec<Effect>) {
     let live = s.tasks.iter().filter(|t| t.live).count();
-    let mut free = usize::from(s.slots).saturating_sub(live);
+    let held = s.tasks.iter().filter(|t| t.holds_worktree()).count();
+    let mut procs = usize::from(s.slots).saturating_sub(live);
+    let mut trees = usize::from(s.worktrees).saturating_sub(held);
     let mut order: Vec<TaskId> = (0..s.tasks.len() as TaskId).collect();
     order.sort_by_key(|id| {
         (
@@ -1100,12 +1117,12 @@ fn launch_ready(s: &mut State, fx: &mut Vec<Effect>) {
         )
     });
     for id in order {
-        if free == 0 {
+        if procs == 0 {
             return;
         }
         let t = &s.tasks[ix(id)];
         let resume = t.phase == Phase::Building && !t.live && !t.paused && t.parked.is_none();
-        if !resume && !s.startable(id) {
+        if !resume && (trees == 0 || !s.startable(id)) {
             continue;
         }
         let freeze_first = t.gives.iter().any(|c| !s.frozen.contains_key(c));
@@ -1114,7 +1131,10 @@ fn launch_ready(s: &mut State, fx: &mut Vec<Effect>) {
         t.phase = Phase::Building;
         t.live = true;
         t.turn_since = Some(now);
-        free -= 1;
+        procs -= 1;
+        if !resume {
+            trees -= 1;
+        }
         let msgs = t.inbox.drain(..).map(|(m, _)| m).collect();
         fx.push(Effect::Launch {
             task: id,

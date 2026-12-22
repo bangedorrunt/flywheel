@@ -2,7 +2,8 @@
 //!
 //! ```toml
 //! state = ".fw"              # conductor state: fw.db, fw.sock, slots, logs
-//! slots = 2
+//! slots = 2                # harness processes at once
+//! spare_worktrees = 1        # worktrees beyond `slots`: a parked task keeps its diff
 //! pane = "tmux"              # or "headless"
 //! verify = "cargo test"      # for plan tasks with no verify of their own
 //! proof = "cargo test --workspace"
@@ -118,6 +119,8 @@ pub struct Config {
     pub state: PathBuf,
     #[serde(default = "default_slots")]
     pub slots: u8,
+    #[serde(default = "default_spare")]
+    pub spare_worktrees: u8,
     #[serde(default = "default_pane")]
     pub pane: PaneKind,
     pub verify: Option<String>,
@@ -145,6 +148,9 @@ fn default_state() -> PathBuf {
 }
 fn default_slots() -> u8 {
     2
+}
+fn default_spare() -> u8 {
+    1
 }
 fn default_pane() -> PaneKind {
     PaneKind::Tmux
@@ -202,6 +208,11 @@ impl Config {
             .ancestors()
             .map(|d| d.join(FILE))
             .find(|p| p.is_file())
+    }
+
+    /// The slot worktree pool: process slots plus spares.
+    pub fn worktrees(&self) -> u8 {
+        self.slots.saturating_add(self.spare_worktrees)
     }
 
     pub fn top_tier(&self) -> u8 {
@@ -360,6 +371,7 @@ mod tests {
         assert_eq!(cfg.state, root.join(".fw"));
         assert_eq!(cfg.repos[0].path, root.join("."));
         assert_eq!(cfg.top_tier(), 1);
+        assert_eq!(cfg.worktrees(), 4);
         assert_eq!(cfg.rung(5).model, "sonnet");
         assert_eq!(cfg.reviewer(cfg.rung(0)).unwrap().model, "haiku");
         assert_eq!(cfg.reviewer(cfg.rung(1)).unwrap().model, "flash");

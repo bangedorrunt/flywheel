@@ -62,9 +62,10 @@ pub struct Conductor {
     fw_bin: PathBuf,
     /// The panes table, by (task, role).
     panes: BTreeMap<(String, String), Pane>,
-    /// Slot -> the task whose work it holds until main has it or it blocked.
+    /// Slot worktree -> the task whose work it holds until main has it or it
+    /// blocked (the reducer starts a task only when one is free).
     bound: Vec<Option<TaskId>>,
-    /// Launches waiting for a slot to free.
+    /// Launches waiting for a worktree to free or a usage cap to reset.
     deferred: VecDeque<Effect>,
     /// Tasks whose process the conductor asked to end: their exit is no
     /// crash. Rebuilt from the log's effects, so a restart keeps them.
@@ -175,9 +176,9 @@ impl Conductor {
             })
             .collect();
         let mut stopping = BTreeSet::new();
-        let s = events
-            .iter()
-            .fold(State::new(cfg.slots, cfg.top_tier()), |s, ev| {
+        let s = events.iter().fold(
+            State::new(cfg.slots, cfg.spare_worktrees, cfg.top_tier()),
+            |s, ev| {
                 if let Event::ProcessExited { task } = ev {
                     stopping.remove(task);
                 }
@@ -194,14 +195,15 @@ impl Conductor {
                     }
                 }
                 s
-            });
+            },
+        );
         let panes: BTreeMap<_, _> = store
             .panes()
             .or_die()
             .into_iter()
             .map(|p| ((p.task.clone(), p.role.clone()), p))
             .collect();
-        let mut bound = vec![None; usize::from(cfg.slots)];
+        let mut bound = vec![None; usize::from(cfg.worktrees())];
         for p in panes.values().filter(|p| p.role == BUILD) {
             if let Some(t) = s.task_id(&p.task)
                 && !s.tasks[t as usize].phase.finished()
@@ -1738,8 +1740,9 @@ pub fn run(cfg: Config) -> Result<(), String> {
             path: r.path.clone(),
         })
         .collect();
-    let pool =
-        Arc::new(Pool::open(&cfg.state, repos, usize::from(cfg.slots)).map_err(|e| e.to_string())?);
+    let pool = Arc::new(
+        Pool::open(&cfg.state, repos, usize::from(cfg.worktrees())).map_err(|e| e.to_string())?,
+    );
     let queue = fw_git::queue::Queue::open(
         &cfg.repos[0].path,
         &cfg.state,
@@ -1876,7 +1879,7 @@ mod tests {
             name: "app".into(),
             path: cfg.repos[0].path.clone(),
         }];
-        let pool = Arc::new(Pool::open(&cfg.state, repos, 2).unwrap());
+        let pool = Arc::new(Pool::open(&cfg.state, repos, cfg.worktrees().into()).unwrap());
         (cfg, pool)
     }
 
@@ -1903,7 +1906,7 @@ mod tests {
             name: "app".into(),
             path: cfg.repos[0].path.clone(),
         }];
-        let pool = Arc::new(Pool::open(&cfg.state, repos, 2).unwrap());
+        let pool = Arc::new(Pool::open(&cfg.state, repos, cfg.worktrees().into()).unwrap());
         let store = Store::open(&dir.join("fw.db")).unwrap();
         let backend: Backend = Arc::new(fw_proc::pane::Headless::new(dir.join("logs")));
         Conductor::new(
@@ -2392,5 +2395,128 @@ mod tests {
         );
         assert!(ask(Request::Stop).ok);
         assert_eq!(server.join().unwrap(), 2);
+    }
+
+    fn plan(c: &mut Conductor, text: &str) {
+        ok(
+            c,
+            Request::Plan {
+                text: text.into(),
+                goals: BTreeMap::new(),
+            },
+        );
+    }
+
+    fn started(c: &mut Conductor, session: &str, launch: u64, pid: u32) {
+        let report = ExecReport::Started { pid };
+        ok(
+            c,
+            Request::Exec {
+                session: session.into(),
+                launch,
+                report,
+            },
+        );
+    }
+
+    fn exited(c: &mut Conductor, session: &str, launch: u64) {
+        let report = ExecReport::Exited {
+            code: Some(0),
+            signal: None,
+        };
+        ok(
+            c,
+            Request::Exec {
+                session: session.into(),
+                launch,
+                report,
+            },
+        );
+    }
+
+    fn launches(jobs: Vec<Job>) -> Vec<LaunchJob> {
+        jobs.into_iter()
+            .filter_map(|j| match j {
+                Job::Proc(ProcJob::Launch(l)) => Some(l),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Two crews parked on a need keep their worktrees: with 2 process slots
+    /// and the default spare worktree a third task launches into the spare,
+    /// a fourth waits, and the answered asker resumes in its own worktree
+    /// first. `fw status` shows each need's rung and when it moves next.
+    #[test]
+    fn parked_crews_keep_their_worktrees_and_a_spare_takes_a_new_task() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = Fake::default();
+        let mut c = conductor(dir.path(), &fake);
+        c.start();
+        assert_eq!(c.pool.size(), 3);
+        plan(
+            &mut c,
+            "plan p\nstage 1\n  task a touches a.txt review never\n  task b touches b.txt review never\n  \
+             task c touches c.txt review never\n  task d touches d.txt review never\n",
+        );
+        let first = launches(fake.take());
+        let slots: Vec<(String, usize)> =
+            first.iter().map(|l| (l.session.clone(), l.slot)).collect();
+        assert_eq!(slots.iter().map(|s| s.1).collect::<Vec<_>>(), [0, 1]);
+        for (i, (session, _)) in slots.iter().enumerate() {
+            started(&mut c, session, 1, 4_100_000 + i as u32);
+            let need = Request::Need {
+                session: session.clone(),
+                kind: "help".into(),
+                contract: None,
+                text: format!("question {i}"),
+            };
+            ok(&mut c, need);
+            exited(&mut c, session, 1);
+        }
+        let third = launches(fake.take());
+        assert_eq!(third.len(), 1, "one new task, into the spare worktree");
+        assert_eq!(
+            (
+                third[0].slot,
+                third[0].prepare.as_ref().map(|p| p.0.as_str())
+            ),
+            (2, Some("c"))
+        );
+        let status = c.status();
+        assert_eq!(status["tasks"][3]["phase"], "Ready");
+        let need = &status["needs"][0];
+        assert_eq!(
+            (
+                need["from"].as_str(),
+                need["rung"].as_str(),
+                need["next"].as_str()
+            ),
+            (Some("a"), Some("captain"), Some("you"))
+        );
+        let secs = need["moves_in_s"].as_u64().unwrap();
+        assert!((590..=600).contains(&secs), "{need}");
+        assert!(crate::ops::routing(need).starts_with("to captain (captain rung; to you in 9m"));
+
+        // The captain answers a: it resumes in slot 0 before d starts.
+        ok(
+            &mut c,
+            Request::Send {
+                session: Some(CAPTAIN.into()),
+                to: "a".into(),
+                text: "use u32".into(),
+                now: false,
+            },
+        );
+        let resumed = launches(fake.take());
+        assert_eq!(resumed.len(), 1);
+        assert_eq!(
+            (resumed[0].session.as_str(), resumed[0].slot),
+            (slots[0].0.as_str(), 0)
+        );
+        assert_eq!(resumed[0].prepare, None);
+        assert!(resumed[0].files[0].1.contains("use u32"));
+        assert_eq!(c.status()["tasks"][3]["phase"], "Ready");
+        assert!(c.deferred.is_empty(), "no launch waits for a worktree");
     }
 }

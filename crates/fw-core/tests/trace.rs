@@ -28,7 +28,7 @@ struct Run(Recorder);
 
 impl Run {
     fn new() -> Self {
-        let mut r = Self(Recorder::new(State::new(1, 2)).unwrap());
+        let mut r = Self(Recorder::new(State::new(1, 1, 2)).unwrap());
         r.ev(Event::PlanAdded {
             tasks: vec![task("a", Review::Always)],
         });
@@ -211,7 +211,7 @@ fn traces_match_the_model() {
 
 #[test]
 fn events_outside_the_model_are_refused() {
-    let mut r = Recorder::new(State::new(1, 2)).unwrap();
+    let mut r = Recorder::new(State::new(1, 1, 2)).unwrap();
     let mut contract = task("a", Review::Never);
     contract.gives = vec!["api".into()];
     assert!(

@@ -15,6 +15,9 @@ use std::collections::{BTreeMap, BTreeSet};
 pub struct Ledger {
     /// Harness processes alive (one asked to end still holds its slot).
     pub live: BTreeSet<TaskId>,
+    /// Tasks holding a slot worktree: from their first launch until they
+    /// finished and their process exited.
+    pub trees: BTreeSet<TaskId>,
     /// Processes in the middle of a turn.
     pub working: BTreeSet<TaskId>,
     /// Turns interrupted by a steer that have not ended yet.
@@ -52,7 +55,7 @@ impl Ledger {
         fx: &[Effect],
     ) -> Result<(), String> {
         let fail = |rule: &str| Err(format!("{rule} broken by {ev:?}"));
-        let steps: [(&str, bool); 6] = [
+        let steps: [(&str, bool); 7] = [
             (
                 "cap_costs_no_attempt",
                 cap_costs_no_attempt(before, ev, after),
@@ -71,6 +74,7 @@ impl Ledger {
                 "reopen_reaches_consumers",
                 reopen_reaches_consumers(before, ev, after, fx),
             ),
+            ("resume_before_start", resume_before_start(after, fx)),
         ];
         if let Some((rule, _)) = steps.iter().find(|(_, ok)| !ok) {
             return fail(rule);
@@ -95,8 +99,12 @@ impl Ledger {
             self.seen
                 .extend(t.inbox.iter().map(|(m, _)| (*m, i as TaskId)));
         }
-        let rules: [(&str, bool); 19] = [
+        let live = &self.live;
+        self.trees
+            .retain(|t| !after.tasks[*t as usize].phase.finished() || live.contains(t));
+        let rules: [(&str, bool); 20] = [
             ("procs_within_slots", procs_within_slots(self, after)),
+            ("worktrees_within_pool", worktrees_within_pool(self, after)),
             ("path_claims_disjoint", path_claims_disjoint(after)),
             ("merge_on_passed_gate", merge_on_passed_gate(self, after)),
             ("merges_in_order", merges_in_order(after)),
@@ -192,6 +200,7 @@ impl Ledger {
                 msgs.iter().for_each(|m| hand(*m, *task));
                 self.live.insert(*task);
                 self.working.insert(*task);
+                self.trees.insert(*task);
             }
             Effect::Deliver { task, msgs } => {
                 msgs.iter().for_each(|m| hand(*m, *task));
@@ -337,6 +346,20 @@ pub fn start_after_chains_and_freeze(after: &State, fx: &[Effect]) -> bool {
     })
 }
 
+/// Weave: a task parked on a need that was answered (or any task waiting to
+/// resume) launches before a new task starts.
+#[must_use]
+pub fn resume_before_start(after: &State, fx: &[Effect]) -> bool {
+    let starts = fx
+        .iter()
+        .any(|e| matches!(e, Effect::Launch { resume: false, .. }));
+    !starts
+        || after
+            .tasks
+            .iter()
+            .all(|t| !(t.phase == Phase::Building && !t.live && !t.paused && t.parked.is_none()))
+}
+
 /// Weave: a reopen while the owner builds unfreezes the contract, and reaches
 /// every consumer that started: each hears what changed, and none keeps a
 /// gate or review against the old version.
@@ -382,6 +405,14 @@ pub fn reopen_reaches_consumers(before: &State, ev: &Event, after: &State, fx: &
 pub fn procs_within_slots(l: &Ledger, s: &State) -> bool {
     l.live.len() <= usize::from(s.slots)
         && s.tasks.iter().filter(|t| t.live).count() <= usize::from(s.slots)
+}
+
+/// Never more tasks holding a slot worktree than the pool has: a parked task
+/// keeps its worktree (and its diff) while its process slot runs another.
+#[must_use]
+pub fn worktrees_within_pool(l: &Ledger, s: &State) -> bool {
+    l.trees.len() <= usize::from(s.worktrees)
+        && s.tasks.iter().filter(|t| t.holds_worktree()).count() <= usize::from(s.worktrees)
 }
 
 /// Never two active tasks claiming the same paths; a merged task keeps its
