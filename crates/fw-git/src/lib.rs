@@ -1,5 +1,6 @@
 //! Git and process plumbing for the `fw` conductor: slot worktrees, the lean
-//! gate build environment, the gate runner and the merge queue.
+//! gate build environment, the gate runner and the merge queue; for the one
+//! tree, edit programs, the build tree and the crews' read-only checkout.
 //!
 //! Synchronous and reducer-agnostic: plain types in, plain results out. Every
 //! git operation shells out to `git`.
@@ -8,11 +9,15 @@ use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::SystemTime;
 
 pub mod env;
 pub mod gate;
+pub mod program;
 pub mod queue;
+pub mod reader;
 pub mod slots;
+pub mod tree;
 
 /// The branch that only ever moves to a proven commit.
 pub const MAIN: &str = "main";
@@ -210,4 +215,27 @@ pub fn landing(dir: &Path, base: &str, head: &str) -> Result<String> {
 /// Whether `ancestor` is an ancestor of (or equal to) `descendant`.
 pub(crate) fn is_ancestor(dir: &Path, ancestor: &str, descendant: &str) -> Result<bool> {
     git_ok(dir, &["merge-base", "--is-ancestor", ancestor, descendant])
+}
+
+/// The worktree of `repo` that has `branch` checked out, if any.
+pub(crate) fn checked_out(repo: &Path, branch: &str) -> Result<Option<PathBuf>> {
+    let list = git(repo, &["worktree", "list", "--porcelain"])?;
+    Ok(list.split("\n\n").find_map(|entry| {
+        let path = entry.lines().find_map(|l| l.strip_prefix("worktree "))?;
+        entry
+            .lines()
+            .any(|l| l == format!("branch refs/heads/{branch}"))
+            .then(|| PathBuf::from(path))
+    }))
+}
+
+/// Cargo judges freshness by mtime: stamp `files` under `dir` with now.
+pub(crate) fn touch<S: AsRef<str>>(dir: &Path, files: &[S]) -> Result<()> {
+    let now = SystemTime::now();
+    for file in files {
+        if let Ok(f) = std::fs::File::open(dir.join(file.as_ref())) {
+            f.set_modified(now)?;
+        }
+    }
+    Ok(())
 }

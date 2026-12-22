@@ -184,7 +184,7 @@ pub fn checks(worktree: &Path, base: &str, claim: &BTreeSet<String>) -> Result<O
     if !outside.is_empty() {
         return Ok(Some(Refusal::OutsideClaim(outside)));
     }
-    let removed = tests_removed(worktree, base)?;
+    let removed = tests_removed(worktree, base, "HEAD")?;
     if removed.is_empty() || has_test_change_trailer(worktree, base)? {
         return Ok(None);
     }
@@ -237,6 +237,16 @@ pub fn run(
     exec: &Exec,
     tests: Option<&TestCounter>,
 ) -> Result<RunSummary> {
+    run_output(dir, script, exec, tests).map(|(summary, _)| summary)
+}
+
+/// [`run`], also returning the whole output.
+pub fn run_output(
+    dir: &Path,
+    script: &str,
+    exec: &Exec,
+    tests: Option<&TestCounter>,
+) -> Result<(RunSummary, String)> {
     let start = Instant::now();
     let mut child = Command::new("sh")
         .arg("-c")
@@ -285,7 +295,7 @@ pub fn run(
     if let Some(log) = &exec.log {
         append_log(log, dir, script, &output, &summary)?;
     }
-    Ok(summary)
+    Ok((summary, output))
 }
 
 /// Appends one run to `log`: the command and folder, its whole output, how it ended.
@@ -349,9 +359,9 @@ fn is_test_path(path: &str) -> bool {
             .any(|m| name.contains(m))
 }
 
-/// Deleted test files, then files whose diff removes more test markers or
-/// assert lines than it adds.
-fn tests_removed(worktree: &Path, base: &str) -> Result<Vec<String>> {
+/// Deleted test files, then files whose diff `base..head` removes more test
+/// markers or assert lines than it adds.
+pub(crate) fn tests_removed(worktree: &Path, base: &str, head: &str) -> Result<Vec<String>> {
     let deleted = git(
         worktree,
         &[
@@ -360,7 +370,7 @@ fn tests_removed(worktree: &Path, base: &str) -> Result<Vec<String>> {
             "--no-renames",
             "--diff-filter=D",
             base,
-            "HEAD",
+            head,
         ],
     )?;
     let mut flagged: Vec<String> = lines(&deleted)
@@ -369,7 +379,7 @@ fn tests_removed(worktree: &Path, base: &str) -> Result<Vec<String>> {
         .collect();
     let marker = Regex::new(r"#\[(\w+::)*test\b|\bfn test_|\bdef test_").expect("valid regex");
     let assert = Regex::new(r"\bassert").expect("valid regex");
-    let diff = git(worktree, &["diff", "-U0", "--no-renames", base, "HEAD"])?;
+    let diff = git(worktree, &["diff", "-U0", "--no-renames", base, head])?;
     // (file, net markers, net asserts) per file section
     let mut file: Option<(String, i64, i64)> = None;
     let mut in_header = false;
