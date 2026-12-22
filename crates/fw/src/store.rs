@@ -38,7 +38,7 @@ CREATE TABLE IF NOT EXISTS messages(id INTEGER PRIMARY KEY, "from" TEXT NOT NULL
 CREATE TABLE IF NOT EXISTS panes(task TEXT NOT NULL, role TEXT NOT NULL, session TEXT NOT NULL,
   launch INTEGER NOT NULL, slot INTEGER NOT NULL, backend TEXT, ref TEXT, pid INTEGER,
   harness TEXT NOT NULL, model TEXT NOT NULL, exited INTEGER NOT NULL, started INTEGER NOT NULL,
-  tokens_in INTEGER NOT NULL, tokens_out INTEGER NOT NULL, PRIMARY KEY(task, role));
+  tokens_in INTEGER NOT NULL, tokens_out INTEGER NOT NULL, native TEXT, PRIMARY KEY(task, role));
 CREATE TABLE IF NOT EXISTS sha_map(handle INTEGER PRIMARY KEY, sha TEXT NOT NULL UNIQUE);
 CREATE TABLE IF NOT EXISTS next_gen(generation INTEGER PRIMARY KEY, sha TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS gates(task TEXT NOT NULL, head INTEGER NOT NULL, generation INTEGER NOT NULL,
@@ -61,6 +61,7 @@ const ADDED: &[(&str, &str, &str)] = &[
     ("results", "log", "TEXT NOT NULL DEFAULT ''"),
     ("results", "grp", "INTEGER"),
     ("results", "calls", "INTEGER"),
+    ("panes", "native", "TEXT"),
 ];
 
 pub fn now_ms() -> u64 {
@@ -171,6 +172,9 @@ pub struct Pane {
     pub exited: bool,
     pub started_ms: u64,
     pub tokens: (u64, u64),
+    /// The harness's own session id, for a harness that names its sessions
+    /// (opencode): reported by its hooks, passed back on a resume.
+    pub native: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -520,8 +524,8 @@ impl Store {
             .map(|r| serde_json::to_string(r).expect("pane refs serialize"));
         self.conn.execute(
             "INSERT OR REPLACE INTO panes(task, role, session, launch, slot, backend, ref, pid, \
-             harness, model, exited, started, tokens_in, tokens_out) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+             harness, model, exited, started, tokens_in, tokens_out, native) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
             params![
                 p.task,
                 p.role,
@@ -536,7 +540,8 @@ impl Store {
                 p.exited,
                 i(p.started_ms),
                 i(p.tokens.0),
-                i(p.tokens.1)
+                i(p.tokens.1),
+                p.native
             ],
         )?;
         Ok(())
@@ -545,7 +550,7 @@ impl Store {
     pub fn panes(&self) -> Result<Vec<Pane>> {
         let mut stmt = self.conn.prepare(
             "SELECT task, role, session, launch, slot, ref, pid, harness, model, exited, started, \
-             tokens_in, tokens_out FROM panes",
+             tokens_in, tokens_out, native FROM panes",
         )?;
         let rows = stmt.query_map([], |r| {
             let pane: Option<String> = r.get(5)?;
@@ -562,6 +567,7 @@ impl Store {
                 exited: r.get(9)?,
                 started_ms: u(r.get(10)?),
                 tokens: (u(r.get(11)?), u(r.get(12)?)),
+                native: r.get(13)?,
             })
         })?;
         rows.collect()
@@ -994,6 +1000,7 @@ mod tests {
             exited: false,
             started_ms: 5,
             tokens: (1, 2),
+            native: Some("ses_1".into()),
         };
         store.put_pane(&pane).unwrap();
         assert_eq!(store.panes().unwrap(), vec![pane]);

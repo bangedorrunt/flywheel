@@ -23,7 +23,7 @@
 //! path = "."
 //!
 //! [roles]
-//! build = ["pi:deepseek-v4.1-flash", "claude:sonnet"]
+//! build = ["opencode:opencode/deepseek-v4.1-flash-free", "pi:deepseek-v4.1-flash", "claude:sonnet"]
 //! review = ["claude:haiku", "pi:deepseek-v4.1-flash"]
 //!
 //! [families]                 # optional: model id -> family, overrides the id rule
@@ -62,6 +62,7 @@ pub enum Mode {
 pub enum HarnessKind {
     Claude,
     Pi,
+    Opencode,
     Relay,
     Stub,
 }
@@ -80,6 +81,7 @@ impl Rung {
         match self.harness {
             HarnessKind::Claude => "claude",
             HarnessKind::Pi => "pi",
+            HarnessKind::Opencode => "opencode",
             HarnessKind::Relay => "relay",
             HarnessKind::Stub => "stub",
         }
@@ -96,6 +98,7 @@ impl FromStr for Rung {
         let harness = match h {
             "claude" => HarnessKind::Claude,
             "pi" => HarnessKind::Pi,
+            "opencode" => HarnessKind::Opencode,
             "relay" => HarnessKind::Relay,
             "stub" => HarnessKind::Stub,
             _ => return Err(format!("unknown harness `{h}` in `{s}`")),
@@ -427,6 +430,8 @@ pub fn family_of(model: &str) -> &str {
         ("kimi-", "moonshot"),
         ("glm-", "zhipu"),
     ];
+    // `provider/model` (opencode) names the model last.
+    let model = model.rsplit('/').next().unwrap_or(model);
     RULES
         .iter()
         .find(|(prefix, _)| model.starts_with(prefix))
@@ -457,6 +462,15 @@ mod tests {
         assert_eq!(cfg.reviewer(cfg.rung(0)).unwrap().model, "haiku");
         assert_eq!(cfg.reviewer(cfg.rung(1)).unwrap().model, "flash");
         assert!("nope:x".parse::<Rung>().is_err());
+        let oc: Rung = "opencode:opencode/glm-5.3-flash-free".parse().unwrap();
+        assert_eq!(
+            (oc.harness, oc.harness_name(), oc.model.as_str()),
+            (
+                HarnessKind::Opencode,
+                "opencode",
+                "opencode/glm-5.3-flash-free"
+            )
+        );
         assert_eq!(Config::find(&root.join("a/b")), Some(root.join(FILE)));
         assert_eq!(cfg.mode, Mode::Slots);
     }
@@ -595,6 +609,8 @@ mod tests {
             ("gpt-5", "openai"),
             ("o3-mini", "openai"),
             ("kimi-k2", "moonshot"),
+            ("opencode/deepseek-v4.1-flash-free", "deepseek"),
+            ("openrouter/anthropic/claude-sonnet-4", "anthropic"),
             ("glm-5", "zhipu"),
             ("mystery", "mystery"),
         ] {

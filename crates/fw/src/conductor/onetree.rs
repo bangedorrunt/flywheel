@@ -26,7 +26,7 @@ use fw_proc::brief::{TreeBrief, TreeTask};
 use fw_proc::harness::Launch;
 use serde_json::{Value, json};
 
-use super::{BUILD, CAPTAIN, Conductor, LEFT_OFF, MESSAGES, OrDie, Turn, harness, new_session};
+use super::{BUILD, CAPTAIN, Conductor, LEFT_OFF, MESSAGES, OrDie, Turn, build_session, harness};
 use crate::config::{Config, HarnessKind};
 use crate::lanes::{LaneDone, LaunchJob, ProcJob};
 use crate::proto::Response;
@@ -546,14 +546,9 @@ impl Conductor {
                 .remove(&t)
                 .unwrap_or((false, Vec::new(), tier));
         let rung = self.cfg.rung(tier).clone();
+        let h = harness(&self.cfg, &rung, &name, &self.fw_bin);
         let prev = self.panes.get(&(name.clone(), BUILD.into())).cloned();
-        let same = prev
-            .as_ref()
-            .filter(|p| p.harness == rung.harness_name())
-            .map(|p| p.session.clone());
-        let session = same.clone().unwrap_or_else(new_session);
-        let resume_session =
-            resume && same.is_some() && prev.as_ref().is_some_and(|p| p.pid.is_some());
+        let (session, native, resume_session) = build_session(prev.as_ref(), &rung, &*h, resume);
         let notes = self.tree_notes(t, &msgs);
         let files = if resume_session {
             vec![(TreeBrief::resume_path(&name), notes)]
@@ -573,11 +568,10 @@ impl Conductor {
         } else {
             TreeBrief::first_prompt(&name)
         };
-        let h = harness(&self.cfg, &rung, &name, &self.fw_bin);
         let model = (rung.harness != HarnessKind::Stub).then_some(rung.model.as_str());
         let mut argv = self.exec_argv(&name, &session, epoch);
         argv.extend(h.launch_argv(&Launch {
-            session: &session,
+            session: native.as_deref().unwrap_or(&session),
             model,
             resume: resume_session,
             first_prompt: &first_prompt,
@@ -597,6 +591,7 @@ impl Conductor {
             exited: false,
             started_ms: now_ms(),
             tokens: (0, 0),
+            native,
         };
         self.put_pane(row);
         self.turns.insert(session.clone(), Turn::default());

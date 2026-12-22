@@ -210,12 +210,35 @@ fn tokens(v: &Value) -> (u64, u64) {
     )
 }
 
+/// A build launch's session: fw's id (kept on the same harness, else new),
+/// the harness's own id a resume passes (for one that names its sessions),
+/// and whether it resumes. A resume needs a session that started on the same
+/// harness and, where the harness names its sessions, the id its hooks
+/// reported; otherwise it starts over.
+fn build_session(
+    prev: Option<&Pane>,
+    rung: &Rung,
+    h: &dyn Harness,
+    resume: bool,
+) -> (String, Option<String>, bool) {
+    let same = prev.filter(|p| p.harness == rung.harness_name());
+    let session = same.map_or_else(new_session, |p| p.session.clone());
+    let native = same.and_then(|p| p.native.clone());
+    let resume = resume
+        && same.is_some_and(|p| p.pid.is_some())
+        && (native.is_some() || !h.names_own_session());
+    (session, native.filter(|_| resume), resume)
+}
+
 pub fn harness(cfg: &Config, rung: &Rung, task: &str, fw_bin: &Path) -> Box<dyn Harness + Send> {
     match rung.harness {
         HarnessKind::Claude => Box::new(harness::Claude {
             bin: "claude".into(),
         }),
         HarnessKind::Pi => Box::new(harness::Pi { bin: "pi".into() }),
+        HarnessKind::Opencode => Box::new(harness::Opencode {
+            bin: "opencode".into(),
+        }),
         HarnessKind::Relay => Box::new(harness::Relay {
             fw_bin: fw_bin.to_owned(),
         }),
@@ -675,15 +698,9 @@ impl Conductor {
         self.stopping.remove(&t);
         let name = self.name(t);
         let rung = self.cfg.rung(tier).clone();
+        let h = harness(&self.cfg, &rung, &name, &self.fw_bin);
         let prev = self.panes.get(&(name.clone(), BUILD.into())).cloned();
-        let same = prev
-            .as_ref()
-            .filter(|p| p.harness == rung.harness_name())
-            .map(|p| p.session.clone());
-        let session = same.clone().unwrap_or_else(new_session);
-        // A resume needs a session that started; a new harness starts over.
-        let resume_session =
-            resume && same.is_some() && prev.as_ref().is_some_and(|p| p.pid.is_some());
+        let (session, native, resume_session) = build_session(prev.as_ref(), &rung, &*h, resume);
         let prepare = (self.slot_of(t) != Some(slot)).then(|| {
             let base = if prev.is_some() {
                 format!("fw/{name}")
@@ -708,7 +725,6 @@ impl Conductor {
             files.push((BRIEF_PATH.to_string(), brief));
         }
         let launch = prev.as_ref().map_or(1, |p| p.launch + 1);
-        let h = harness(&self.cfg, &rung, &name, &self.fw_bin);
         let model = (rung.harness != HarnessKind::Stub).then_some(rung.model.as_str());
         let first_prompt = if resume_session {
             RESUME_PROMPT
@@ -717,7 +733,7 @@ impl Conductor {
         };
         let mut argv = self.exec_argv(&name, &session, launch);
         argv.extend(h.launch_argv(&Launch {
-            session: &session,
+            session: native.as_deref().unwrap_or(&session),
             model,
             resume: resume_session,
             first_prompt,
@@ -738,6 +754,7 @@ impl Conductor {
             exited: false,
             started_ms: now_ms(),
             tokens: (0, 0),
+            native,
         };
         self.put_pane(row);
         self.turns.insert(session.clone(), Turn::default());
@@ -934,6 +951,7 @@ impl Conductor {
             exited: false,
             started_ms: now_ms(),
             tokens: (0, 0),
+            native: None,
         });
         self.turns.insert(session.clone(), Turn::default());
         self.reviews.insert(session.clone(), (t, head));
@@ -1866,6 +1884,7 @@ impl Conductor {
     }
 
     fn hook(&mut self, session: &str, call: &HookCall) -> Decision {
+        self.note_own_session(session, call);
         if call.event == HookEvent::ToolEnd {
             // Recorded for now; shared facts and steering answer here later.
             if let Some(row) = self.row(session) {
@@ -1942,6 +1961,22 @@ impl Conductor {
                 }
             }
             _ => Decision::Allow,
+        }
+    }
+
+    /// Record the harness's own session id once its hooks report it (or
+    /// report a new one): a resume of that session passes it back.
+    fn note_own_session(&mut self, session: &str, call: &HookCall) {
+        let Some(mut row) = self.row(session) else {
+            return;
+        };
+        let Ok(rung) = format!("{}:{}", row.harness, row.model).parse::<Rung>() else {
+            return;
+        };
+        let own = harness(&self.cfg, &rung, &row.task, &self.fw_bin).own_session(call);
+        if own.is_some() && own != row.native {
+            row.native = own;
+            self.put_pane(row);
         }
     }
 
@@ -3405,6 +3440,103 @@ mod tests {
         };
         assert_eq!(tools, [want("Bash"), want("edit")]);
         assert!(fake.take().is_empty(), "a tool end acts on nothing");
+    }
+
+    /// opencode names its own sessions: a launch starts without one, the
+    /// hooks' payloads report it, and a resume passes it back. A session
+    /// whose id never came starts over from its brief.
+    #[test]
+    fn an_opencode_session_resumes_the_id_its_hooks_reported() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = Fake::default();
+        setup(dir.path());
+        let toml = dir.path().join(crate::config::FILE);
+        let text = std::fs::read_to_string(&toml)
+            .unwrap()
+            .replace("stub:{task}.json", "opencode:opencode/glm-5.3-flash-free");
+        std::fs::write(&toml, text).unwrap();
+        let mut c = reopen(dir.path(), &fake);
+        c.start();
+        fake.take();
+        plan(&mut c, PLAN);
+        let first = launches(fake.take());
+        let fresh = |argv: &[String]| {
+            let at = argv.iter().position(|w| w == "env").unwrap();
+            assert_eq!(
+                argv[at..],
+                [
+                    "env",
+                    "OPENCODE_CONFIG=.fw/opencode.json",
+                    "opencode",
+                    "--model",
+                    "opencode/glm-5.3-flash-free",
+                    "--prompt",
+                    FIRST_PROMPT
+                ]
+            );
+        };
+        fresh(&first[0].argv);
+        fresh(&first[1].argv);
+        let (sa, sb) = (first[0].session.clone(), first[1].session.clone());
+        started(&mut c, &sa, 1, 4_000_001);
+        started(&mut c, &sb, 1, 4_000_002);
+        let hook = Request::Hook {
+            session: sa.clone(),
+            event: "tool-end".into(),
+            arg: None,
+            payload: json!({"sessionID": "ses_a1", "tool_name": "bash"}),
+        };
+        ok(&mut c, hook);
+        let row = c.row(&sa).unwrap();
+        assert_eq!(row.native.as_deref(), Some("ses_a1"));
+        let mut again = Vec::new();
+        for (to, session, pid) in [("a", &sa, 4_000_001), ("b", &sb, 4_000_002)] {
+            let steer = Request::Send {
+                session: None,
+                to: to.into(),
+                text: "use the log".into(),
+                now: true,
+                seen: None,
+            };
+            ok(&mut c, steer);
+            assert!(matches!(
+                fake.take()[..],
+                [Job::Proc(ProcJob::Stop { pgid: Some(p), .. })] if p == pid
+            ));
+            exited(&mut c, session, 1);
+            again.extend(launches(fake.take()));
+        }
+        let (a, b) = (&again[0], &again[1]);
+        assert_eq!(
+            (a.session.as_str(), b.session.as_str()),
+            (sa.as_str(), sb.as_str())
+        );
+        assert_eq!(a.files[0].0, RESUME_PATH);
+        assert_eq!(
+            a.argv[a.argv.len() - 6..],
+            [
+                "--session",
+                "ses_a1",
+                "--model",
+                "opencode/glm-5.3-flash-free",
+                "--prompt",
+                RESUME_PROMPT
+            ]
+        );
+        assert_eq!(c.row(&sa).unwrap().native.as_deref(), Some("ses_a1"));
+        assert_eq!(b.files[0].0, BRIEF_PATH);
+        fresh(&b.argv);
+        assert_eq!(c.row(&sb).unwrap().native, None);
+        drop(c);
+        assert_eq!(
+            reopen(dir.path(), &Fake::default())
+                .row(&sa)
+                .unwrap()
+                .native
+                .as_deref(),
+            Some("ses_a1"),
+            "the id survives a restart"
+        );
     }
 
     /// The resume notes after any failure carry its kind, reason and output:

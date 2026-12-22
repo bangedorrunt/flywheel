@@ -401,7 +401,10 @@ pub fn doctor(cli: &Cli) -> u8 {
         PaneKind::Headless => {}
     }
     for rung in cfg.roles.build.iter().chain(&cfg.roles.review) {
-        if matches!(rung.harness, HarnessKind::Claude | HarnessKind::Pi) {
+        if matches!(
+            rung.harness,
+            HarnessKind::Claude | HarnessKind::Pi | HarnessKind::Opencode
+        ) {
             let bin = rung.harness_name();
             line(on_path(bin), true, format!("harness `{bin}` on PATH"));
         }
