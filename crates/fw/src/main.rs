@@ -150,7 +150,9 @@ enum Cmd {
         #[arg(long)]
         model: Option<String>,
     },
-    /// The relay driver's side: `next` and `end-turn`.
+    /// The relay driver's side: `next` (a prompt, or `[ended]` with exit 3
+    /// when no harness lives) and `end-turn` (the next prompt, or `[ended]`
+    /// with exit 0 once the harness ended).
     #[command(hide = true)]
     Relay {
         #[command(subcommand)]
@@ -464,9 +466,11 @@ fn dispatch(cli: &Cli) -> Result<u8, String> {
             .map_err(|e| e.to_string())?;
             match next {
                 Next::Prompt(p) => println!("{p}"),
+                // The turn ended and the harness with it: a normal end of
+                // `end-turn`; `next` found no harness to work for.
                 Next::Ended => {
                     println!("[ended]");
-                    return Ok(3);
+                    return Ok(if end { 0 } else { 3 });
                 }
             }
         }

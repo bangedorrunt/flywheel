@@ -1543,10 +1543,12 @@ fn reviewer(
                     let verdict = verdict(handled.len()).to_string();
                     let out = run(&session, &["done", "--json", &verdict]);
                     assert!(out.status.success(), "verdict: {out:?}");
-                    let _ = run(
+                    let end = run(
                         &session,
                         &["relay", "end-turn", "--session", &session, "--timeout", "5"],
                     );
+                    assert!(end.status.success(), "relay end-turn: {end:?}");
+                    assert_eq!(String::from_utf8_lossy(&end.stdout), "[ended]\n");
                 }
                 std::thread::sleep(Duration::from_millis(100));
             }
