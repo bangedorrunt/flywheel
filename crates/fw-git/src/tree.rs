@@ -14,7 +14,7 @@ use std::process::Command;
 
 use regex_lite::Regex;
 
-use crate::gate::{Exec, RunSummary, TestCounter, dirty, run_output, tests_removed};
+use crate::gate::{Cancel, Exec, RunSummary, TestCounter, dirty, run_output, tests_removed};
 use crate::program::{Edit, Fit, apply_with};
 use crate::slots::Repo;
 use crate::{
@@ -124,6 +124,12 @@ impl Tree {
             ensure_worktree(&repo.path, &dir.join(&repo.name), MAIN)?;
         }
         Ok(Tree { dir, repos, checks })
+    }
+
+    /// What cancels the commands of the job that runs next (a newer job
+    /// makes it stale).
+    pub fn set_cancel(&mut self, cancel: Option<Cancel>) {
+        self.checks.exec.cancel = cancel;
     }
 
     /// The first repo's worktree, where programs apply and checks run.

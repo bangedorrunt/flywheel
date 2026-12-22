@@ -6,6 +6,8 @@ use std::io::{Read, Write};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -16,13 +18,29 @@ use crate::{Error, Result, git, lines, rev};
 /// Output lines kept in a run summary.
 pub const TAIL_LINES: usize = 80;
 
-/// How to run a command: its time limit, extra environment, and the file
-/// each run's full output is appended to.
+/// How to run a command: its time limit, extra environment, the file each
+/// run's full output is appended to, and what cancels it.
 #[derive(Clone, Debug)]
 pub struct Exec {
     pub timeout: Duration,
     pub env: Vec<(String, String)>,
     pub log: Option<PathBuf>,
+    pub cancel: Option<Cancel>,
+}
+
+/// Cancels the runs of job `job` once `upto` reaches it: whoever hands out
+/// jobs raises `upto` to drop the ones a newer job made stale. A cancelled
+/// run ends like a timed-out one.
+#[derive(Clone, Debug)]
+pub struct Cancel {
+    pub upto: Arc<AtomicU64>,
+    pub job: u64,
+}
+
+impl Cancel {
+    pub fn cancelled(&self) -> bool {
+        self.upto.load(Ordering::SeqCst) >= self.job
+    }
 }
 
 /// Counts the tests a run reports: the sum of capture group 1 over all lines.
@@ -267,7 +285,7 @@ pub fn run_output(
         if let Some(status) = child.try_wait()? {
             break Some(status);
         }
-        if start.elapsed() >= exec.timeout {
+        if start.elapsed() >= exec.timeout || exec.cancel.as_ref().is_some_and(Cancel::cancelled) {
             break None;
         }
         thread::sleep(Duration::from_millis(10));

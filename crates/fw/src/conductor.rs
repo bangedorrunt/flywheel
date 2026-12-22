@@ -477,6 +477,7 @@ impl Conductor {
             timeout: self.cfg.gate_timeout(),
             env: Vec::new(),
             log: Some(log),
+            cancel: None,
         }
     }
 

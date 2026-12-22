@@ -134,6 +134,7 @@ pub fn open_gate(cfg: Option<Config>, base: &str, verify: Option<&str>) -> Resul
             .map_or(Duration::from_secs(900), Config::gate_timeout),
         env: Vec::new(),
         log: None,
+        cancel: None,
     };
     let g = Gate {
         verify: &verify,

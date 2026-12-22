@@ -8,7 +8,9 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant, SystemTime};
 
-use fw_git::gate::{Exec, Gate, GateResult, Refusal, TestCounter, expand_globs, gate};
+use fw_git::gate::{
+    Cancel, Exec, Gate, GateResult, Refusal, TestCounter, expand_globs, gate, run_output,
+};
 use fw_git::queue::{Batch, Merged, Queue, Rebase};
 use fw_git::slots::{Pool, Repo};
 use fw_git::{Error, MAIN, NEXT, env};
@@ -80,7 +82,35 @@ fn exec(timeout: Duration) -> Exec {
         timeout,
         env: Vec::new(),
         log: None,
+        cancel: None,
     }
+}
+
+/// A run whose job a newer one made stale ends at once, like a timed-out
+/// run; one of the newer job runs on.
+#[test]
+fn a_cancelled_run_ends_early() {
+    let tmp = TempDir::new().unwrap();
+    let upto = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let job = |job| Exec {
+        cancel: Some(Cancel {
+            upto: upto.clone(),
+            job,
+        }),
+        ..exec(Duration::from_secs(30))
+    };
+    let raise = upto.clone();
+    let canceller = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(300));
+        raise.store(1, std::sync::atomic::Ordering::SeqCst);
+    });
+    let start = Instant::now();
+    let (run, _) = run_output(tmp.path(), "sleep 20", &job(1), None).unwrap();
+    canceller.join().unwrap();
+    assert!(run.timed_out && run.exit.is_none(), "{run:?}");
+    assert!(start.elapsed() < Duration::from_secs(10));
+    let (run, out) = run_output(tmp.path(), "echo on", &job(2), None).unwrap();
+    assert!(run.ok() && out.contains("on"), "{run:?}");
 }
 
 fn claim(paths: &[&str]) -> BTreeSet<String> {
@@ -902,6 +932,7 @@ fn cargo_gate_in_a_slot_with_the_lean_env() {
         timeout: Duration::from_secs(120),
         env: env::lean(&pool.target_dir(0), &pool.build_dir(), env::nightly(&wt)),
         log: None,
+        cancel: None,
     };
     let claimed = expand_globs(&wt, &["src/**"]).unwrap();
     let counter = TestCounter::cargo();

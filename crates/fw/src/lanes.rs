@@ -441,6 +441,7 @@ mod tests {
                 timeout: Duration::from_secs(20),
                 env: Vec::new(),
                 log: None,
+                cancel: None,
             },
             tests: TestCounter::regex(r"(\d+) passed").unwrap(),
         }

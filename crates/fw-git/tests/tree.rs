@@ -87,6 +87,7 @@ fn setup() -> (TempDir, PathBuf, Tree) {
                 tmp.path().join("target").display().to_string(),
             )],
             log: None,
+            cancel: None,
         },
     };
     let repos = vec![Repo {
