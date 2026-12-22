@@ -3,7 +3,8 @@
 //! Worker verbs run inside a crew's pane (`FW_SESSION`, `FW_STATE` set):
 //! `brief`, `done`, `need`, `freeze`, `send`, `inbox`, and `gate` for
 //! open-mode without a conductor. Operator verbs: `up`, `plan`, `amend`,
-//! `run`, `status`, `watch`, `pause`, `resume`, `stop`, `retry`, `doctor`. Internal:
+//! `run`, `status`, `watch`, `events`, `pause`, `resume`, `stop`, `retry`,
+//! `doctor`. Internal:
 //! `hook`, `exec`, `relay-harness`, `relay`, `stub-harness`.
 
 mod conductor;
@@ -107,6 +108,15 @@ enum Cmd {
     },
     /// The watch pane: needs first, then running crews, then done today.
     Watch,
+    /// The event log from sequence `--from` on, one JSON line per entry
+    /// (`{"seq", "ts", "entry"}`); `--follow` streams new entries as they
+    /// are written.
+    Events {
+        #[arg(long, default_value_t = 1)]
+        from: u64,
+        #[arg(long)]
+        follow: bool,
+    },
     /// Leave a task's process alone until `resume`.
     Pause {
         task: String,
@@ -382,6 +392,7 @@ fn dispatch(cli: &Cli) -> Result<u8, String> {
             }
         }
         Cmd::Watch => watch::run(&cli.sock()?)?,
+        Cmd::Events { from, follow } => events(&cli.state()?, *from, *follow)?,
         Cmd::Pause { task } => {
             ask(
                 &cli.sock()?,
@@ -502,6 +513,31 @@ fn dispatch(cli: &Cli) -> Result<u8, String> {
         }
     }
     Ok(0)
+}
+
+/// How often `fw events --follow` looks for new entries.
+const FOLLOW_POLL: Duration = Duration::from_millis(100);
+
+/// `fw events`: read the log straight from the store, beside the conductor.
+/// A reader that goes away (a closed pipe) ends it quietly.
+fn events(state: &Path, from: u64, follow: bool) -> Result<(), String> {
+    use std::io::Write;
+    let db = state.join("fw.db");
+    let store = store::Store::open_read(&db).map_err(|e| format!("{}: {e}", db.display()))?;
+    let mut after = from.saturating_sub(1);
+    let mut out = std::io::stdout().lock();
+    loop {
+        for (seq, ts, entry) in store.raw_since(after).map_err(|e| e.to_string())? {
+            if writeln!(out, r#"{{"seq":{seq},"ts":{ts},"entry":{entry}}}"#).is_err() {
+                return Ok(());
+            }
+            after = seq;
+        }
+        if out.flush().is_err() || !follow {
+            return Ok(());
+        }
+        std::thread::sleep(FOLLOW_POLL);
+    }
 }
 
 /// `fw exec`: run the harness, reporting its start and exit to the conductor

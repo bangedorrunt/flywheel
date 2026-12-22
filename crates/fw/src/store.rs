@@ -13,7 +13,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use fw_core::{Event, Head, MsgId};
 use fw_proc::pane::PaneRef;
-use rusqlite::{Connection, OptionalExtension, Row, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, params};
 use serde::{Deserialize, Serialize};
 
 pub type Result<T> = rusqlite::Result<T>;
@@ -217,6 +217,14 @@ impl Store {
                 conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {decl}"))?;
             }
         }
+        Ok(Store { conn })
+    }
+
+    /// Opens an existing store to read only (`fw events`), beside a running
+    /// conductor.
+    pub fn open_read(path: &Path) -> Result<Store> {
+        let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
         Ok(Store { conn })
     }
 

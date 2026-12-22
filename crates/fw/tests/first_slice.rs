@@ -1939,3 +1939,63 @@ fn a_red_proof_no_verify_explains_charges_no_one_until_retry() {
     assert_eq!(rows, ["green"], "no one was charged");
     fw.stop();
 }
+
+/// `fw events` prints the log as JSON lines from a sequence on, the same
+/// entries the store holds; `--follow` streams each new one as it lands.
+#[test]
+fn events_stream_the_log_as_json_lines() {
+    use std::io::{BufRead, BufReader};
+    let mut fw = Fw::new(&Setup {
+        plan: "plan e\nstage 1\n  task e touches tests/e.rs review never\n",
+        ..Setup::default()
+    });
+    fw.start();
+    fw.ok(&["send", "captain", "first"]);
+    let out = fw.fw(&["events", "--from", "1"]);
+    assert!(out.status.success(), "{out:?}");
+    let lines: Vec<Value> = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let entries: Vec<Value> = lines.iter().map(|l| l["entry"].clone()).collect();
+    assert_eq!(entries[..], fw.events()[..entries.len()]);
+    let seqs: Vec<u64> = lines.iter().map(|l| l["seq"].as_u64().unwrap()).collect();
+    assert_eq!(seqs, (1..=seqs.len() as u64).collect::<Vec<_>>());
+    let last = *seqs.last().unwrap();
+    assert!(entries.iter().any(|e| e["Mail"]["body"] == "first"));
+    let tail = fw.fw(&["events", "--from", &last.to_string()]);
+    assert_eq!(String::from_utf8_lossy(&tail.stdout).lines().count(), 1);
+
+    let mut follow = fw
+        .cmd(FW)
+        .arg("--config")
+        .arg(fw.root.join("fw.toml"))
+        .args(["events", "--follow", "--from", &(last + 1).to_string()])
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let stdout = follow.stdout.take().unwrap();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines() {
+            if tx.send(line.unwrap()).is_err() {
+                return;
+            }
+        }
+    });
+    fw.ok(&["send", "captain", "second"]);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut seen = Vec::new();
+    while !seen
+        .iter()
+        .any(|l: &Value| l["entry"]["Mail"]["body"] == "second")
+    {
+        let wait = deadline.saturating_duration_since(Instant::now());
+        let line = rx.recv_timeout(wait).expect("a followed entry");
+        seen.push(serde_json::from_str(&line).unwrap());
+    }
+    assert!(seen.iter().all(|l| l["seq"].as_u64().unwrap() > last));
+    follow.kill().unwrap();
+    follow.wait().unwrap();
+    fw.stop();
+}
