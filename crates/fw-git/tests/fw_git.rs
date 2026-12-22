@@ -593,6 +593,33 @@ fn slot_rebase_replays_only_the_tasks_own_commits_and_lands_them_as_one() {
     );
 }
 
+/// A rebase git refuses before it starts (a dirty tree, a bad target) is
+/// git's own refusal: no `rebase --abort` runs, nothing is left in progress
+/// and the branch stays where it was.
+#[test]
+fn a_rebase_that_never_started_is_never_aborted() {
+    let tmp = TempDir::new().unwrap();
+    let repos = pool_repos(tmp.path());
+    let pool = Pool::open(&tmp.path().join("state"), repos.clone(), 1).unwrap();
+    let other = branch_commit(&repos[1].path, "other", "src/other.rs", "o\n");
+    pool.prepare(0, "t", &bases(&repos, MAIN)).unwrap();
+    let wt = pool.worktree(0, "toron");
+    let head = commit(&wt, "src/t1.rs", "1\n", "t one");
+    write(&wt, "src/t1.rs", "edited\n");
+    for (onto, why) in [(other.as_str(), "unstaged changes"), ("no-such-ref", "")] {
+        let Err(Error::Git { args, stderr, .. }) = pool.rebase(0, "toron", onto) else {
+            panic!("rebase onto {onto} did not fail as git's refusal");
+        };
+        assert!(
+            args.starts_with("rebase ") && !args.contains("--abort"),
+            "{args}"
+        );
+        assert!(stderr.contains(why), "{stderr}");
+        assert!(!sh(&wt, "git status").contains("rebase in progress"));
+        assert_eq!(sh(&wt, "git rev-parse HEAD"), head);
+    }
+}
+
 /// Rebases `base..head` onto fw/next and fast-forwards; returns the new tip.
 fn merge(queue: &Queue, base: &str, head: &str) -> String {
     let Rebase::Clean { onto, head } = queue.rebase(base, head).unwrap() else {
