@@ -352,8 +352,25 @@ impl Conductor {
         });
         if !fresh {
             let running = self.running();
+            // A crew found dead has ended here: an exit it reports late is stale.
+            let dead: Vec<Pane> = self
+                .panes
+                .values()
+                .filter(|p| p.role == BUILD && !p.exited)
+                .filter(|p| {
+                    self.s
+                        .task_id(&p.task)
+                        .is_none_or(|t| !running.contains(&t))
+                })
+                .cloned()
+                .collect();
+            for mut p in dead {
+                p.exited = true;
+                self.put_pane(p);
+            }
             // An end asked for before the restart may never have been sent.
-            let ending: Vec<TaskId> = self.stopping.intersection(&running).copied().collect();
+            self.stopping.retain(|t| running.contains(t));
+            let ending: Vec<TaskId> = self.stopping.iter().copied().collect();
             self.post(Event::Restart { running });
             for t in ending {
                 if self.s.tasks[t as usize].live {
@@ -1873,8 +1890,9 @@ impl Conductor {
         let Some(mut row) = self.row(session) else {
             return;
         };
-        if row.launch != launch {
-            // A process from an older launch: never two at once.
+        if row.launch != launch || row.exited {
+            // A process from an older launch, or one already counted ended:
+            // never two at once.
             if let ExecReport::Started { pid } = report {
                 self.lanes.proc(ProcJob::Stop {
                     pgid: Some(pid),
@@ -2702,6 +2720,73 @@ mod tests {
             "relaunched inside its cap"
         );
         assert_eq!(c.store.results().unwrap().len(), 1);
+    }
+
+    /// A capped crew that died while the conductor was down: the restart
+    /// already counts it ended, so its exit report arriving afterwards adds
+    /// no second launch once the cap resets.
+    #[test]
+    fn an_exit_reported_after_a_restart_launches_nothing_more() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = Fake::default();
+        let mut c = conductor(dir.path(), &fake);
+        c.start();
+        ok(
+            &mut c,
+            Request::Plan {
+                text: PLAN.into(),
+                goals: BTreeMap::new(),
+            },
+        );
+        let sa = sessions(&fake.take())[0].0.clone();
+        let mut gone = Command::new("true").spawn().unwrap();
+        let pid = gone.id();
+        gone.wait().unwrap();
+        ok(
+            &mut c,
+            Request::Exec {
+                session: sa.clone(),
+                launch: 1,
+                report: ExecReport::Started { pid },
+            },
+        );
+        let payload = json!({"error": "rate_limit", "reset_at": now_ms() + 60_000});
+        let hook = Request::Hook {
+            session: sa.clone(),
+            event: "failure".into(),
+            arg: Some("rate_limit".into()),
+            payload,
+        };
+        ok(&mut c, hook);
+        drop(c);
+        fake.take();
+
+        let mut c = reopen(dir.path(), &fake);
+        c.start();
+        let exited = ExecReport::Exited {
+            code: None,
+            signal: Some(15),
+        };
+        ok(
+            &mut c,
+            Request::Exec {
+                session: sa.clone(),
+                launch: 1,
+                report: exited,
+            },
+        );
+        let of_a = |jobs: &[Job]| -> Vec<u64> {
+            sessions(jobs)
+                .into_iter()
+                .filter(|(s, ..)| *s == sa)
+                .map(|(.., launch)| launch)
+                .collect()
+        };
+        assert!(of_a(&fake.take()).is_empty(), "relaunched inside its cap");
+        c.capped.clear();
+        c.handle(Msg::Tick);
+        assert_eq!(of_a(&fake.take()), [2]);
+        assert_eq!(c.s.tasks[0].attempts, 0);
     }
 
     #[test]
