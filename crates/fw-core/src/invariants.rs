@@ -129,6 +129,7 @@ impl Ledger {
             Event::Restart { running } => {
                 self.live.retain(|t| running.contains(t));
                 self.working.retain(|t| running.contains(t));
+                self.stopped.retain(|t| running.contains(t));
             }
             Event::GateResult {
                 task,

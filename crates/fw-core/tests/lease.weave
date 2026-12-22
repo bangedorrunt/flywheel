@@ -1,0 +1,18 @@
+plan lease-primitive
+default verify "cargo test --workspace"
+roles
+  captain  claude opus-5.5
+  build    pi deepseek-v4.1-flash > pi glm-5.3 > claude sonnet-5.5
+  review   other-family-of build
+  judge    claude opus-5.5
+
+stage 1
+  task store   gives lease_api  touches toron/crates/toron-core/src/lease
+               verify "cargo test -p toron-core lease"
+  task cli     needs lease_api  touches toron/crates/toron-cli/src/lease.rs
+  task caller  needs lease_api  touches flywheel/src/lease.rs  review always
+  task docs    after cli caller touches toron/docs/lease.md  budget 1 returns summary
+
+on gate.red          escalate model
+on gate.red x3       block, notify captain
+on need.decision     owner, then captain after 10m, then you

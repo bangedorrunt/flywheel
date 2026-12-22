@@ -1,0 +1,9 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc b9e6fe9d859affffcb7955692888dc8181bf8bfcfbeeabbaece31af7f72918af # shrinks to consumers = 4, slots = 3, script = [(247, 55, false), (144, 0, false), (66, 65, false), (136, 0, true), (4, 0, false), (130, 91, false), (76, 114, true), (216, 179, false), (73, 0, true), (21, 125, false), (231, 16, false), (196, 200, false), (109, 31, false)]
+cc 3bc69c6b2c83369d598a0ca18ef0fbd9f495ef193407491a918093546259e428 # shrinks to slots = 1, top = 0, plan = [TaskSpec { id: "t0", stage: 0, gives: [], needs: [], after: [], touches: ["src/**"], paths: {"p0"}, verify: Some("cargo test"), review: Risky, budget: 1, returns: None }, TaskSpec { id: "t1", stage: 0, gives: [], needs: [], after: [], touches: ["src/**"], paths: {"p0"}, verify: Some("cargo test"), review: Risky, budget: 2, returns: None }], script = [(49, 0, false), (15, 0, false), (49, 0, false), (67, 0, false), (94, 0, true), (151, 0, false), (139, 151, true), (157, 0, true), (67, 0, false)]
+cc 18c463346d034385a0e9d2ef212889f9d7358c58812120c6b052242fcad59ec7 # shrinks to top = 0, plan = [TaskSpec { id: "t0", stage: 0, gives: [], needs: [], after: [], touches: ["src/**"], paths: {"p0"}, verify: Some("cargo test"), review: Risky, budget: 1, returns: None }, TaskSpec { id: "t1", stage: 0, gives: [], needs: [], after: [], touches: ["src/**"], paths: {"p1"}, verify: Some("cargo test"), review: Risky, budget: 1, returns: None }], script = [(108, 0, false), (68, 0, false), (105, 88, false), (202, 235, true), (10, 0, true), (25, 0, false)]
