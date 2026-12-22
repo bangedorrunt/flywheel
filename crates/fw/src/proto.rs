@@ -40,12 +40,15 @@ pub enum Request {
         contract: String,
     },
     /// From a session (a crew, a reviewer or `captain`), or from you when no
-    /// session is set. `to` is a task id, `captain` or `you`.
+    /// session is set. `to` is a task id, `captain` or `you`. `seen`: the log
+    /// sequence the sender read; refused when the task changed after it.
     Send {
         session: Option<String>,
         to: String,
         text: String,
         now: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        seen: Option<u64>,
     },
     Inbox {
         session: Option<String>,
@@ -58,6 +61,8 @@ pub enum Request {
         verify: Option<String>,
         touches: Option<Vec<String>>,
         budget: Option<u8>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        seen: Option<u64>,
     },
     Hook {
         session: String,
@@ -82,8 +87,12 @@ pub enum Request {
     Resume {
         task: String,
     },
-    /// Re-run the gates and reviews of tasks waiting on one.
-    Retry,
+    /// Re-run the gates, reviews and proof waiting (and batching held after
+    /// an infrastructure failure); refused when they changed after `seen`.
+    Retry {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        seen: Option<u64>,
+    },
     Focus {
         task: String,
     },
@@ -212,6 +221,7 @@ mod tests {
             to: "a".into(),
             text: "hi".into(),
             now: true,
+            seen: None,
         };
         let text = serde_json::to_string(&req).unwrap();
         assert_eq!(
@@ -219,6 +229,14 @@ mod tests {
             r#"{"op":"send","session":null,"to":"a","text":"hi","now":true}"#
         );
         assert_eq!(serde_json::from_str::<Request>(&text).unwrap(), req);
+        let seen = Request::Retry { seen: Some(7) };
+        let text = serde_json::to_string(&seen).unwrap();
+        assert_eq!(text, r#"{"op":"retry","seen":7}"#);
+        assert_eq!(serde_json::from_str::<Request>(&text).unwrap(), seen);
+        assert_eq!(
+            serde_json::from_str::<Request>(r#"{"op":"retry"}"#).unwrap(),
+            Request::Retry { seen: None }
+        );
         let exec = Request::Exec {
             session: "s".into(),
             launch: 2,

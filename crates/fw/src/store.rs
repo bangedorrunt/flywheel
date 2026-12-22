@@ -252,6 +252,13 @@ impl Store {
         Ok(u(self.conn.last_insert_rowid()))
     }
 
+    /// The last sequence number written (0 for an empty log).
+    pub fn seq(&self) -> Result<u64> {
+        self.conn
+            .query_row("SELECT COALESCE(MAX(seq), 0) FROM events", [], |r| r.get(0))
+            .map(u)
+    }
+
     /// Entries after sequence `after`, oldest first: (seq, ms, entry as
     /// written).
     pub fn raw_since(&self, after: u64) -> Result<Vec<(u64, u64, String)>> {

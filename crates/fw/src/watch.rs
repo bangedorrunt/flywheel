@@ -116,8 +116,9 @@ pub fn run(sock: &Path) -> Result<(), String> {
     res
 }
 
-/// An answer or steer being typed: (task, text, now).
-type Input = (String, String, bool);
+/// An answer or steer being typed: (task, text, now, the log sequence of
+/// the screen it answers).
+type Input = (String, String, bool, Option<u64>);
 
 fn watch(sock: &Path) -> Result<(), String> {
     let mut status = Value::Null;
@@ -145,7 +146,7 @@ fn watch(sock: &Path) -> Result<(), String> {
         if key.kind != KeyEventKind::Press {
             continue;
         }
-        if let Some((task, text, now)) = input.as_mut() {
+        if let Some((task, text, now, seen)) = input.as_mut() {
             match key.code {
                 KeyCode::Esc => input = None,
                 KeyCode::Backspace => {
@@ -158,6 +159,7 @@ fn watch(sock: &Path) -> Result<(), String> {
                         to: task.clone(),
                         text: text.clone(),
                         now: *now,
+                        seen: *seen,
                     };
                     note = result(call(sock, &req, PATIENCE), "sent");
                     input = None;
@@ -182,12 +184,12 @@ fn watch(sock: &Path) -> Result<(), String> {
             }
             KeyCode::Char('a') => {
                 if let Some(r) = row.filter(|r| r.kind == Kind::Need) {
-                    input = Some((r.task.clone(), String::new(), false));
+                    input = Some((r.task.clone(), String::new(), false, status["seq"].as_u64()));
                 }
             }
             KeyCode::Char('s') => {
                 if let Some(r) = row.filter(|r| r.kind == Kind::Running) {
-                    input = Some((r.task.clone(), String::new(), true));
+                    input = Some((r.task.clone(), String::new(), true, status["seq"].as_u64()));
                 }
             }
             KeyCode::Char('p') => {
@@ -246,7 +248,7 @@ fn draw(rows: &[Row], sel: usize, input: Option<&Input>, note: &str) -> std::io:
         line(&mut out, "")?;
     }
     match input {
-        Some((task, text, now)) => {
+        Some((task, text, now, _)) => {
             let verb = if *now { "steer" } else { "answer" };
             line(&mut out, &format!("{verb} {task}: {text}_"))?;
         }

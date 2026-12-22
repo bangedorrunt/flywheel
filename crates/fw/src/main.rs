@@ -69,11 +69,15 @@ enum Cmd {
         contract: String,
     },
     /// Queue a message for a task (or `captain`, `you`); `--now` interrupts its turn.
+    /// `--seen <seq>`: the log sequence you read (from a notice, `fw status
+    /// --json` or `fw events`); refused if the task changed after it.
     Send {
         to: String,
         text: String,
         #[arg(long)]
         now: bool,
+        #[arg(long)]
+        seen: Option<u64>,
     },
     /// Read the messages for this session (or yours).
     Inbox,
@@ -87,6 +91,9 @@ enum Cmd {
         touches: Vec<String>,
         #[arg(long)]
         budget: Option<u8>,
+        /// The log sequence you read; refused if the task changed after it.
+        #[arg(long)]
+        seen: Option<u64>,
     },
     /// Run the light gate here, without a conductor (open-mode).
     Gate {
@@ -127,8 +134,13 @@ enum Cmd {
     },
     /// Stop the conductor; crews keep running and are adopted by the next one.
     Stop,
-    /// Re-run the gates, reviews and proof that are waiting.
-    Retry,
+    /// Re-run the gates, reviews and proof that are waiting, and the batch
+    /// proof held after an infrastructure failure.
+    Retry {
+        /// The log sequence you read; refused if what waits changed after it.
+        #[arg(long)]
+        seen: Option<u64>,
+    },
     Doctor,
     /// Move the conductor's clock forward by this many seconds.
     #[command(hide = true)]
@@ -325,12 +337,18 @@ fn dispatch(cli: &Cli) -> Result<u8, String> {
             ask(&cli.sock()?, &req, WORKER_PATIENCE)?;
             println!("Contract `{contract}` frozen.");
         }
-        Cmd::Send { to, text, now } => {
+        Cmd::Send {
+            to,
+            text,
+            now,
+            seen,
+        } => {
             let req = Request::Send {
                 session: session().ok(),
                 to: to.clone(),
                 text: text.clone(),
                 now: *now,
+                seen: *seen,
             };
             ask(&cli.sock()?, &req, WORKER_PATIENCE)?;
         }
@@ -356,6 +374,7 @@ fn dispatch(cli: &Cli) -> Result<u8, String> {
             verify,
             touches,
             budget,
+            seen,
         } => {
             let req = Request::Amend {
                 session: session().ok(),
@@ -363,6 +382,7 @@ fn dispatch(cli: &Cli) -> Result<u8, String> {
                 verify: verify.clone(),
                 touches: (!touches.is_empty()).then(|| touches.clone()),
                 budget: *budget,
+                seen: *seen,
             };
             ask(&cli.sock()?, &req, OPERATOR_PATIENCE)?;
             println!("Task `{task}` amended; its session hears at its next turn boundary.");
@@ -419,8 +439,12 @@ fn dispatch(cli: &Cli) -> Result<u8, String> {
                 other => drop(other?),
             }
         }
-        Cmd::Retry => {
-            ask(&cli.sock()?, &Request::Retry, OPERATOR_PATIENCE)?;
+        Cmd::Retry { seen } => {
+            ask(
+                &cli.sock()?,
+                &Request::Retry { seen: *seen },
+                OPERATOR_PATIENCE,
+            )?;
         }
         Cmd::Clock { advance } => {
             let req = Request::Clock {

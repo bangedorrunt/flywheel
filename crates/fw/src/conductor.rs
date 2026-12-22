@@ -8,8 +8,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use fw_core::{
-    Amendment, Effect, Event, Head, MsgId, NeedKind, Notice, Party, Phase, State, TaskId, Why,
-    step, weave,
+    Amendment, Effect, Event, Head, MsgId, NeedId, NeedKind, Notice, Party, Phase, State, TaskId,
+    Why, step, weave,
 };
 use fw_git::gate::{Exec, TestCounter};
 use fw_git::queue::Merged;
@@ -55,6 +55,58 @@ enum Role {
     Captain,
 }
 
+/// What a command acts on, for `--seen`: one task, or the run's waiting
+/// work (gates, reviews and the batch proof).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Target {
+    Task(TaskId),
+    Run,
+}
+
+/// The targets whose state a step changed. A task changes with its phase,
+/// its need, its attempt counts, its head, gate or approval, or its spec
+/// (not with its process coming and going or its inbox); the run with
+/// `fw/next`, main, the batch proof, the hold, or what gates and reviews.
+fn touched(before: &State, after: &State) -> Vec<Target> {
+    type Mark<'a> = (
+        Phase,
+        Option<NeedId>,
+        (u8, u8, u8),
+        (Head, Option<(Head, Head)>, Option<Head>),
+        &'a weave::TaskSpec,
+    );
+    fn task(s: &State, i: usize) -> Option<Mark<'_>> {
+        s.tasks.get(i).map(|t| {
+            (
+                t.phase,
+                t.parked,
+                (t.attempts, t.conflicts, t.reviews),
+                (t.head, t.gated, t.approved),
+                &s.specs[i],
+            )
+        })
+    }
+    let run = |s: &State| {
+        let waiting: Vec<(usize, Head)> = (s.tasks.iter().enumerate())
+            .filter(|(_, t)| matches!(t.phase, Phase::Gating | Phase::Reviewing))
+            .map(|(i, t)| (i, t.head))
+            .collect();
+        (
+            (s.generation, s.green, s.merged.len()),
+            (s.batch, s.held.clone()),
+            waiting,
+        )
+    };
+    let mut out: Vec<Target> = (0..after.tasks.len())
+        .filter(|i| task(before, *i) != task(after, *i))
+        .map(|i| Target::Task(i as TaskId))
+        .collect();
+    if run(before) != run(after) {
+        out.push(Target::Run);
+    }
+    out
+}
+
 pub struct Conductor {
     cfg: Config,
     store: Store,
@@ -85,6 +137,8 @@ pub struct Conductor {
     pointed: MsgId,
     /// The last batch proof's log and output tail, for its notice.
     proof_note: String,
+    /// The log sequence at which each target last changed (`--seen`).
+    changed: BTreeMap<Target, u64>,
     /// Added to the clock the reducer sees (`fw clock --advance`).
     skew_ms: u64,
     stopped: bool,
@@ -181,13 +235,17 @@ impl Conductor {
             })
             .collect();
         let mut stopping = BTreeSet::new();
+        let mut changed = BTreeMap::new();
         let s = events.iter().fold(
             State::new(cfg.slots, cfg.spare_worktrees, cfg.top_tier()),
-            |s, (_, ev)| {
+            |before, (seq, ev)| {
                 if let Event::ProcessExited { task } = ev {
                     stopping.remove(task);
                 }
-                let (s, fx) = step(s, ev);
+                let (s, fx) = step(before.clone(), ev);
+                for t in touched(&before, &s) {
+                    changed.insert(t, *seq);
+                }
                 for e in fx {
                     match e {
                         Effect::EndProcess { task } | Effect::Interrupt { task } => {
@@ -245,6 +303,7 @@ impl Conductor {
             pending: VecDeque::new(),
             pointed: 0,
             proof_note: String::new(),
+            changed,
             skew_ms: 0,
             stopped: false,
         }
@@ -347,8 +406,12 @@ impl Conductor {
 
     fn drain(&mut self) {
         while let Some(ev) = self.pending.pop_front() {
-            self.store.append(&ev).or_die();
-            let (s, fx) = step(std::mem::take(&mut self.s), &ev);
+            let seq = self.store.append(&ev).or_die();
+            let before = std::mem::take(&mut self.s);
+            let (s, fx) = step(before.clone(), &ev);
+            for t in touched(&before, &s) {
+                self.changed.insert(t, seq);
+            }
             self.s = s;
             for e in fx {
                 self.effect(e);
@@ -945,8 +1008,9 @@ impl Conductor {
                     .map(|m| m.body)
                     .unwrap_or_default();
                 let asker = self.name(*task);
+                let seq = self.store.seq().or_die();
                 format!(
-                    "Task `{asker}` asks (need {need}): {q}\nAnswer with: fw send {asker} \"<answer>\""
+                    "Task `{asker}` asks (need {need}): {q}\nAnswer with: fw send {asker} \"<answer>\" --seen {seq}"
                 )
             }
             Notice::Stalled { task } => format!(
@@ -1326,7 +1390,14 @@ impl Conductor {
                 to,
                 text,
                 now,
-            } => self.send(session.as_deref(), &to, &text, now),
+                seen,
+            } => {
+                let target = self.s.task_id(&to).map(Target::Task);
+                match self.stale(target, seen) {
+                    Some(refused) => refused,
+                    None => self.send(session.as_deref(), &to, &text, now),
+                }
+            }
             Request::Inbox { session } => self.inbox(session.as_deref()),
             Request::Amend {
                 session,
@@ -1334,7 +1405,14 @@ impl Conductor {
                 verify,
                 touches,
                 budget,
-            } => self.amend(session.as_deref(), &task, verify, touches, budget),
+                seen,
+            } => {
+                let target = self.s.task_id(&task).map(Target::Task);
+                match self.stale(target, seen) {
+                    Some(refused) => refused,
+                    None => self.amend(session.as_deref(), &task, verify, touches, budget),
+                }
+            }
             Request::Hook {
                 session,
                 event,
@@ -1373,7 +1451,10 @@ impl Conductor {
                 self.post(Event::Resume { task: t });
                 Response::ok(Value::Null)
             }
-            Request::Retry => {
+            Request::Retry { seen } => {
+                if let Some(refused) = self.stale(Some(Target::Run), seen) {
+                    return refused;
+                }
                 let running = (0..self.s.tasks.len() as TaskId)
                     .filter(|t| self.s.tasks[*t as usize].live)
                     .collect();
@@ -1403,6 +1484,33 @@ impl Conductor {
                 Response::ok(Value::Null)
             }
         }
+    }
+
+    /// The refusal of a command that read the log up to `seen` when its
+    /// target changed after that (or `seen` is past the log's end); it
+    /// names the current sequence. No `seen`, or no target (a message to the
+    /// captain or you), checks only that `seen` was ever written.
+    fn stale(&self, target: Option<Target>, seen: Option<u64>) -> Option<Response> {
+        let seen = seen?;
+        let now = self.store.seq().or_die();
+        if seen > now {
+            return Some(Response::err(format!(
+                "--seen {seen} is past the log, which ends at seq {now}"
+            )));
+        }
+        let what = match target? {
+            Target::Task(t) => format!("task `{}`", self.name(t)),
+            Target::Run => "the waiting gates, reviews and proof".to_string(),
+        };
+        let at = self.changed.get(&target?).copied().unwrap_or(0);
+        (at > seen).then(|| {
+            Response::err(format!(
+                "refused: {what} changed at seq {at}, after the seq you saw ({seen}); the log is \
+                 at seq {now}. Read what changed (`fw events --from {}`), then decide again \
+                 with --seen {now}.",
+                seen + 1
+            ))
+        })
     }
 
     /// The handle of the HEAD in a task's slot.
@@ -1886,6 +1994,7 @@ impl Conductor {
         json!({
             "tasks": tasks,
             "needs": needs,
+            "seq": self.store.seq().or_die(),
             "generation": self.s.generation,
             "merged": self.s.merged.len(),
             "green": self.s.green,
@@ -2326,6 +2435,7 @@ mod tests {
                 to: "b".into(),
                 text: "use the log".into(),
                 now: true,
+                seen: None,
             },
         );
         assert!(matches!(
@@ -2429,6 +2539,7 @@ mod tests {
                 to: "a".into(),
                 text: "ping".into(),
                 now: false,
+                seen: None,
             },
         );
         let reply = hook(&mut c);
@@ -2622,6 +2733,7 @@ mod tests {
             to: "nobody".into(),
             text: "x".into(),
             now: false,
+            seen: None,
         });
         assert!(!r.ok);
         assert!(
@@ -2629,7 +2741,8 @@ mod tests {
                 session: None,
                 to: "captain".into(),
                 text: "hello".into(),
-                now: false
+                now: false,
+                seen: None,
             })
             .ok
         );
@@ -2758,6 +2871,7 @@ mod tests {
                 to: "a".into(),
                 text: "use u32".into(),
                 now: false,
+                seen: None,
             },
         );
         let resumed = launches(fake.take());
@@ -2912,6 +3026,96 @@ mod tests {
             "{body}"
         );
         assert_mail_replays(&c);
+    }
+
+    /// Every answer and command can name the log sequence it read: an answer
+    /// to a need whose task changed after it (another answer came first) is
+    /// refused with the current sequence; so are an amend and a retry that
+    /// read an older log, and a sequence the log never reached.
+    #[test]
+    fn a_late_answer_is_refused_with_the_current_seq() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = Fake::default();
+        let mut c = conductor(dir.path(), &fake);
+        c.start();
+        plan(&mut c, PLAN);
+        let sa = launches(fake.take())[0].session.clone();
+        started(&mut c, &sa, 1, 4_700_001);
+        let need = Request::Need {
+            session: sa.clone(),
+            kind: "help".into(),
+            contract: None,
+            text: "u32 or u64?".into(),
+        };
+        ok(&mut c, need);
+        exited(&mut c, &sa, 1);
+        let notice = c.store.messages_to(CAPTAIN, &["new"]).unwrap()[0]
+            .body
+            .clone();
+        let seen: u64 = notice
+            .rsplit("--seen ")
+            .next()
+            .and_then(|n| n.trim().parse().ok())
+            .unwrap_or_else(|| panic!("{notice}"));
+        let answer = |seen: u64, text: &str| Request::Send {
+            session: Some(CAPTAIN.into()),
+            to: "a".into(),
+            text: text.into(),
+            now: false,
+            seen: Some(seen),
+        };
+        ok(&mut c, answer(seen, "u32"));
+        let r = c.request(answer(seen, "u64"));
+        let now = c.store.seq().unwrap();
+        let err = r.error.unwrap_or_default();
+        assert!(
+            err.contains("task `a` changed at seq")
+                && err.contains(&format!("the log is at seq {now}"))
+                && err.contains(&format!("--seen {now}")),
+            "{err}"
+        );
+        let amend = |seen: u64| Request::Amend {
+            session: None,
+            task: "a".into(),
+            verify: None,
+            touches: None,
+            budget: Some(5),
+            seen: Some(seen),
+        };
+        assert!(!c.request(amend(seen)).ok, "an amend on an older read");
+        ok(&mut c, amend(now));
+        let now = c.store.seq().unwrap();
+        let r = c.request(Request::Retry {
+            seen: Some(now + 10),
+        });
+        assert!(r.error.unwrap_or_default().contains("past the log"));
+
+        // The run's waiting work moves when a gate starts.
+        let before = c.store.seq().unwrap();
+        let sb = c.panes[&("b".into(), BUILD.into())].session.clone();
+        started(&mut c, &sb, 1, 4_700_002);
+        ok(
+            &mut c,
+            Request::Done {
+                session: sb,
+                result: json!({}),
+            },
+        );
+        let r = c.request(Request::Retry { seen: Some(before) });
+        assert!(
+            r.error
+                .unwrap_or_default()
+                .contains("the waiting gates, reviews and proof changed"),
+        );
+        let seq = c.status()["seq"].as_u64().unwrap();
+        ok(&mut c, Request::Retry { seen: Some(seq) });
+
+        // A restart rebuilds when each target changed from the log.
+        drop(c);
+        let mut c = reopen(dir.path(), &fake);
+        assert!(!c.request(answer(seen, "again")).ok);
+        let seq = c.store.seq().unwrap();
+        ok(&mut c, answer(seq, "again"));
     }
 
     /// A tool call's end is recorded in the log with its tool and decides
@@ -3093,6 +3297,7 @@ mod tests {
                 verify: verify.map(str::to_string),
                 touches: touches.map(|t| t.into_iter().map(str::to_string).collect()),
                 budget: Some(5),
+                seen: None,
             }
         };
         let r = c.request(amend(Some(&sb), None, Some("true")));

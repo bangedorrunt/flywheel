@@ -1723,7 +1723,21 @@ fn an_unanswered_need_climbs_a_rung_every_ten_minutes() {
         "you never time out"
     );
 
-    fw.ok(&["send", "q", "u64 please"]);
+    // The answer names the log sequence of the notice it answers; a second
+    // answer to the same question is refused with the current one.
+    let notice = fw
+        .notices("you")
+        .into_iter()
+        .rfind(|n| n.contains("Task `q` asks"))
+        .unwrap();
+    let seen = notice.rsplit("--seen ").next().unwrap().trim().to_string();
+    fw.ok(&["send", "q", "u64 please", "--seen", &seen]);
+    let late = fw.fw(&["send", "q", "u32 after all", "--seen", &seen]);
+    let err = String::from_utf8_lossy(&late.stderr);
+    assert!(
+        !late.status.success() && err.contains("task `q` changed at seq"),
+        "{late:?}"
+    );
     fw.until("your answer to resume q", 30, || {
         fw.seen("q").contains("u64 please")
     });
