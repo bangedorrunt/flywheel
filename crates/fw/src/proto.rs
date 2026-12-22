@@ -78,6 +78,10 @@ pub enum Request {
     Focus {
         task: String,
     },
+    /// Move the reducer's clock forward (need rungs and stalls, in tests).
+    Clock {
+        advance_ms: u64,
+    },
     /// End the conductor; crews keep running and are adopted on restart.
     Stop,
 }

@@ -108,6 +108,12 @@ enum Cmd {
     /// Re-run the gates, reviews and proof that are waiting.
     Retry,
     Doctor,
+    /// Move the conductor's clock forward by this many seconds.
+    #[command(hide = true)]
+    Clock {
+        #[arg(long)]
+        advance: u64,
+    },
     #[command(hide = true)]
     Hook {
         event: String,
@@ -360,10 +366,24 @@ fn dispatch(cli: &Cli) -> Result<u8, String> {
             )?;
         }
         Cmd::Stop => {
-            ask(&cli.sock()?, &Request::Stop, OPERATOR_PATIENCE)?;
+            let sock = cli.sock()?;
+            if !sock.exists() {
+                return Err(format!("no conductor at {}", sock.display()));
+            }
+            match ask(&sock, &Request::Stop, OPERATOR_PATIENCE) {
+                // It may exit before its answer is written: gone is stopped.
+                Err(_) if !sock.exists() => {}
+                other => drop(other?),
+            }
         }
         Cmd::Retry => {
             ask(&cli.sock()?, &Request::Retry, OPERATOR_PATIENCE)?;
+        }
+        Cmd::Clock { advance } => {
+            let req = Request::Clock {
+                advance_ms: advance * 1000,
+            };
+            ask(&cli.sock()?, &req, OPERATOR_PATIENCE)?;
         }
         Cmd::Doctor => return Ok(ops::doctor(cli)),
         Cmd::Hook { event, arg } => {

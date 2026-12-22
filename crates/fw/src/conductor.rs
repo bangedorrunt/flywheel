@@ -66,17 +66,21 @@ pub struct Conductor {
     bound: Vec<Option<TaskId>>,
     /// Launches waiting for a slot to free.
     deferred: VecDeque<Effect>,
-    /// Tasks whose process the conductor asked to end.
+    /// Tasks whose process the conductor asked to end: their exit is no
+    /// crash. Rebuilt from the log's effects, so a restart keeps them.
     stopping: BTreeSet<TaskId>,
     turns: BTreeMap<String, Turn>,
     goals: BTreeMap<String, String>,
-    /// Tasks on a usage cap: not launched before this time (ms).
+    /// Tasks on a usage cap: not launched before this time (ms). Rebuilt
+    /// from the log's `Capped` events, so a restart keeps the wait.
     capped: BTreeMap<TaskId, u64>,
     /// Review sessions waiting for a verdict.
     reviews: BTreeMap<String, (TaskId, Head)>,
     pending: VecDeque<Event>,
     /// The last captain notice a turn-end pointer named.
     pointed: MsgId,
+    /// Added to the clock the reducer sees (`fw clock --advance`).
+    skew_ms: u64,
     stopped: bool,
 }
 
@@ -162,11 +166,35 @@ impl Conductor {
         pool: Arc<Pool>,
         fw_bin: PathBuf,
     ) -> Conductor {
-        let s = store
-            .events()
-            .or_die()
+        let events = store.events().or_die();
+        let capped = events
             .iter()
-            .fold(State::new(cfg.slots, cfg.top_tier()), |s, ev| step(s, ev).0);
+            .filter_map(|ev| match ev {
+                Event::Capped { task, reset_at } => Some((*task, *reset_at)),
+                _ => None,
+            })
+            .collect();
+        let mut stopping = BTreeSet::new();
+        let s = events
+            .iter()
+            .fold(State::new(cfg.slots, cfg.top_tier()), |s, ev| {
+                if let Event::ProcessExited { task } = ev {
+                    stopping.remove(task);
+                }
+                let (s, fx) = step(s, ev);
+                for e in fx {
+                    match e {
+                        Effect::EndProcess { task } | Effect::Interrupt { task } => {
+                            stopping.insert(task);
+                        }
+                        Effect::Launch { task, .. } => {
+                            stopping.remove(&task);
+                        }
+                        _ => {}
+                    }
+                }
+                s
+            });
         let panes: BTreeMap<_, _> = store
             .panes()
             .or_die()
@@ -202,19 +230,35 @@ impl Conductor {
             panes,
             bound,
             deferred: VecDeque::new(),
-            stopping: BTreeSet::new(),
+            stopping,
             turns: BTreeMap::new(),
             goals,
-            capped: BTreeMap::new(),
+            capped,
             reviews: BTreeMap::new(),
             pending: VecDeque::new(),
             pointed: 0,
+            skew_ms: 0,
             stopped: false,
         }
     }
 
     pub fn stopped(&self) -> bool {
         self.stopped
+    }
+
+    /// The time the reducer sees.
+    fn clock(&self) -> u64 {
+        now_ms() + self.skew_ms
+    }
+
+    /// How long until the next capped task may launch, if one waits.
+    pub fn cap_wake(&self) -> Option<std::time::Duration> {
+        let now = now_ms();
+        self.capped
+            .values()
+            .filter(|until| **until > now)
+            .min()
+            .map(|until| std::time::Duration::from_millis(until - now + 1))
     }
 
     fn repo(&self) -> &Path {
@@ -236,10 +280,19 @@ impl Conductor {
         if let Some(next) = self.store.next(self.s.generation).or_die() {
             self.lanes.merge(MergeJob::Reset { to: next });
         }
-        self.post(Event::Tick { now_ms: now_ms() });
+        self.post(Event::Tick {
+            now_ms: self.clock(),
+        });
         if !fresh {
             let running = self.running();
+            // An end asked for before the restart may never have been sent.
+            let ending: Vec<TaskId> = self.stopping.intersection(&running).copied().collect();
             self.post(Event::Restart { running });
+            for t in ending {
+                if self.s.tasks[t as usize].live {
+                    self.stop_process(t);
+                }
+            }
         }
     }
 
@@ -271,7 +324,9 @@ impl Conductor {
                         let _ = self.backend.status(pane);
                     }
                 }
-                self.post(Event::Tick { now_ms: now_ms() });
+                self.post(Event::Tick {
+                    now_ms: self.clock(),
+                });
             }
         }
     }
@@ -444,6 +499,8 @@ impl Conductor {
         tier: u8,
         freeze_first: bool,
     ) {
+        // An end asked of an older process whose exit never came is moot.
+        self.stopping.remove(&t);
         let name = self.name(t);
         let rung = self.cfg.rung(tier).clone();
         let prev = self.panes.get(&(name.clone(), BUILD.into())).cloned();
@@ -973,6 +1030,20 @@ impl Conductor {
         self.store.add_result(&row).or_die();
     }
 
+    /// The running attempt's last result row is green.
+    fn attempt_green(&self, t: TaskId) -> bool {
+        let (name, attempt) = (
+            self.name(t),
+            u32::from(self.s.tasks[t as usize].attempts) + 1,
+        );
+        self.store
+            .results()
+            .or_die()
+            .into_iter()
+            .rfind(|r| r.task == name && r.attempt == attempt)
+            .is_some_and(|r| r.outcome == "green")
+    }
+
     fn lane(&mut self, done: LaneDone) {
         match done {
             LaneDone::Opened {
@@ -1016,9 +1087,18 @@ impl Conductor {
                 outcome,
             } => {
                 let name = self.name(task);
+                // A result row for each outcome the reducer counts; a green
+                // re-gate of an attempt already green adds none.
+                let awaited = self.s.task(task).is_some_and(|x| {
+                    x.phase == Phase::Gating && x.gate_for == Some(generation) && x.head == head
+                });
+                let counts = awaited && generation == self.s.generation;
+                let regate = self.s.holder == Some(task) && self.attempt_green(task);
                 let ev = match outcome {
                     GateOutcome::Conflict(files) => {
-                        self.result_row(task, "conflict", &files.join(" "), None);
+                        if awaited {
+                            self.result_row(task, "conflict", &files.join(" "), None);
+                        }
                         Event::RebaseConflict {
                             task,
                             main: generation,
@@ -1043,8 +1123,10 @@ impl Conductor {
                             tail: last.map(|l| l.tail.clone()).unwrap_or_default(),
                         };
                         self.store.put_gate(&row).or_die();
-                        let outcome = if row.pass { "green" } else { "red" };
-                        self.result_row(task, outcome, &row.reason, Some(&row));
+                        if counts && !(row.pass && regate) {
+                            let outcome = if row.pass { "green" } else { "red" };
+                            self.result_row(task, outcome, &row.reason, Some(&row));
+                        }
                         Event::GateResult {
                             task,
                             head,
@@ -1053,7 +1135,9 @@ impl Conductor {
                         }
                     }
                     GateOutcome::Error(e) => {
-                        self.result_row(task, "gate error", &e, None);
+                        if counts {
+                            self.result_row(task, "gate error", &e, None);
+                        }
                         Event::GateResult {
                             task,
                             head,
@@ -1069,12 +1153,20 @@ impl Conductor {
                 generation,
                 outcome,
             } => match outcome {
-                Ok((pass, culprit)) => self.post(Event::BatchResult {
-                    upto,
-                    generation,
-                    pass,
-                    culprit,
-                }),
+                Ok((pass, culprit)) => {
+                    // The culprit's attempt ends red after all.
+                    if !pass && self.s.batch == Some((upto, generation)) {
+                        let at = self.s.green + culprit % (upto - self.s.green);
+                        let t = self.s.merged[at].task;
+                        self.result_row(t, "proof red", "the batch proof failed", None);
+                    }
+                    self.post(Event::BatchResult {
+                        upto,
+                        generation,
+                        pass,
+                        culprit,
+                    });
+                }
                 Err(e) => {
                     let text = format!("Batch proof could not run: {e}. `fw retry` runs it again.");
                     self.tell(CAPTAIN, &text);
@@ -1208,6 +1300,13 @@ impl Conductor {
                     None => Response::err(format!("task `{task}` has no pane")),
                 }
             }
+            Request::Clock { advance_ms } => {
+                self.skew_ms += advance_ms;
+                self.post(Event::Tick {
+                    now_ms: self.clock(),
+                });
+                Response::ok(Value::Null)
+            }
             Request::Stop => {
                 self.stopped = true;
                 Response::ok(Value::Null)
@@ -1309,6 +1408,10 @@ impl Conductor {
             .add_message(&self.name(t), "need", text, "note")
             .or_die();
         self.settle(session);
+        // The need's rungs count from now, not from the last tick.
+        self.post(Event::Tick {
+            now_ms: self.clock(),
+        });
         self.post(Event::Need { task: t, kind, msg });
         Response::ok(json!({"msg": msg}))
     }
@@ -1599,7 +1702,7 @@ impl Conductor {
 }
 
 /// How often the clock reaches the reducer (need rungs, stalls) and dead
-/// headless children are reaped.
+/// headless children are reaped, at the latest.
 const TICK: std::time::Duration = std::time::Duration::from_secs(15);
 
 /// Run the conductor until `fw stop`: bind the socket, open the store, slots
@@ -1607,6 +1710,7 @@ const TICK: std::time::Duration = std::time::Duration::from_secs(15);
 pub fn run(cfg: Config) -> Result<(), String> {
     use std::sync::mpsc;
     use std::thread;
+    use std::time::Instant;
 
     let fw_bin = std::env::current_exe().map_err(|e| e.to_string())?;
     std::fs::create_dir_all(&cfg.state).map_err(|e| e.to_string())?;
@@ -1666,20 +1770,24 @@ pub fn run(cfg: Config) -> Result<(), String> {
             }
         });
     }
-    thread::spawn(move || {
-        loop {
-            thread::sleep(TICK);
-            if tx.send(Msg::Tick).is_err() {
-                return;
-            }
-        }
-    });
+    drop(tx);
     let mut c = Conductor::new(cfg, store, Box::new(lanes), backend, pool, fw_bin);
     c.start();
-    for msg in rx {
-        c.handle(msg);
-        if c.stopped() {
-            break;
+    let mut tick_at = Instant::now() + TICK;
+    while !c.stopped() {
+        let now = Instant::now();
+        // Tick on the clock, or sooner when a capped crew's reset comes.
+        if let Some(cap) = c.cap_wake() {
+            tick_at = tick_at.min(now + cap);
+        }
+        match rx.recv_timeout(tick_at.saturating_duration_since(now)) {
+            Ok(msg) => c.handle(msg),
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+        if Instant::now() >= tick_at {
+            tick_at = Instant::now() + TICK;
+            c.handle(Msg::Tick);
         }
     }
     let _ = std::fs::remove_file(sock);
@@ -1774,6 +1882,26 @@ mod tests {
     }
 
     const PLAN: &str = "plan t\nstage 1\n  task a touches a.txt review never\n  task b touches b.txt review never\n";
+
+    /// The conductor over the state `conductor` left in `dir` (a restart).
+    fn reopen(dir: &Path, fake: &Fake) -> Conductor {
+        let cfg = Config::load(&dir.join(crate::config::FILE)).unwrap();
+        let repos = vec![fw_git::slots::Repo {
+            name: "app".into(),
+            path: cfg.repos[0].path.clone(),
+        }];
+        let pool = Arc::new(Pool::open(&cfg.state, repos, 2).unwrap());
+        let store = Store::open(&dir.join("fw.db")).unwrap();
+        let backend: Backend = Arc::new(fw_proc::pane::Headless::new(dir.join("logs")));
+        Conductor::new(
+            cfg,
+            store,
+            Box::new(fake.clone()),
+            backend,
+            pool,
+            "/fw".into(),
+        )
+    }
 
     fn ok(c: &mut Conductor, req: Request) -> Value {
         let r = c.request(req);
@@ -2113,6 +2241,75 @@ mod tests {
         c.capped.clear();
         c.handle(Msg::Tick);
         assert_eq!(sessions(&fake.take()).len(), 1);
+    }
+
+    #[test]
+    fn an_end_asked_before_a_restart_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = Fake::default();
+        let mut c = conductor(dir.path(), &fake);
+        c.start();
+        ok(
+            &mut c,
+            Request::Plan {
+                text: PLAN.into(),
+                goals: BTreeMap::new(),
+            },
+        );
+        let sa = sessions(&fake.take())[0].0.clone();
+        // This test's own pid stands for a crew that outlives the conductor.
+        let pid = std::process::id();
+        let report = ExecReport::Started { pid };
+        ok(
+            &mut c,
+            Request::Exec {
+                session: sa.clone(),
+                launch: 1,
+                report,
+            },
+        );
+        let payload = json!({"error": "rate_limit", "reset_at": now_ms() + 60_000});
+        let hook = Request::Hook {
+            session: sa.clone(),
+            event: "failure".into(),
+            arg: Some("rate_limit".into()),
+            payload,
+        };
+        ok(&mut c, hook);
+        drop(c);
+        fake.take();
+
+        // Restarted before the capped crew exited: it is ended again, its
+        // exit costs no attempt, and it waits out its cap.
+        let mut c = reopen(dir.path(), &fake);
+        c.start();
+        let stops: Vec<Option<u32>> = fake
+            .take()
+            .into_iter()
+            .filter_map(|j| match j {
+                Job::Proc(ProcJob::Stop { pgid, .. }) => Some(pgid),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(stops, [Some(pid)]);
+        let exited = ExecReport::Exited {
+            code: None,
+            signal: Some(15),
+        };
+        ok(
+            &mut c,
+            Request::Exec {
+                session: sa,
+                launch: 1,
+                report: exited,
+            },
+        );
+        assert_eq!(c.s.tasks[0].attempts, 0);
+        assert!(
+            sessions(&fake.take()).is_empty(),
+            "relaunched inside its cap"
+        );
+        assert_eq!(c.store.results().unwrap().len(), 1);
     }
 
     #[test]
