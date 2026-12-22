@@ -71,12 +71,27 @@ pub fn print_status(v: &Value) {
     }
     for n in v["needs"].as_array().into_iter().flatten() {
         println!(
-            "need {} from {} to {}: {}",
+            "need {} from {} {}: {}",
             n["need"],
             n["from"].as_str().unwrap_or(""),
-            n["to"].as_str().unwrap_or(""),
+            routing(n),
             n["question"].as_str().unwrap_or("")
         );
+    }
+}
+
+/// Where a need sits and when it moves: `to captain (captain rung; to you in
+/// 9m 30s)`, or `to you (last rung)`.
+pub fn routing(n: &Value) -> String {
+    let to = n["to"].as_str().unwrap_or("");
+    let rung = n["rung"].as_str().unwrap_or("");
+    match (n["next"].as_str(), n["moves_in_s"].as_u64()) {
+        (Some(next), Some(secs)) => format!(
+            "to {to} ({rung} rung; to {next} in {}m {:02}s)",
+            secs / 60,
+            secs % 60
+        ),
+        _ => format!("to {to} (last rung)"),
     }
 }
 

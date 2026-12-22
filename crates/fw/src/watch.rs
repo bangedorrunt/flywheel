@@ -73,7 +73,15 @@ fn rows(status: &Value) -> Vec<Row> {
             let slot = t["slot"].as_u64().map_or("-".into(), |n| n.to_string());
             let mut state = phase.to_lowercase();
             if t["parked"] == true {
-                state.push_str(" (waiting on a need)");
+                let need = status["needs"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .find(|n| n["from"] == t["id"]);
+                match need {
+                    Some(n) => state.push_str(&format!(" (need {})", crate::ops::routing(n))),
+                    None => state.push_str(" (waiting on a need)"),
+                }
             }
             if t["paused"] == true {
                 state.push_str(" (paused)");
@@ -280,5 +288,22 @@ mod tests {
         );
         assert!(r[0].text.contains("which store?"));
         assert!(r[2].text.contains("attempt 1"));
+    }
+
+    #[test]
+    fn a_parked_crew_shows_where_its_need_sits_and_when_it_moves() {
+        let status = json!({
+            "tasks": [{"id": "a", "phase": "Building", "slot": 0, "harness": "pi", "model": "flash", "attempts": 0, "parked": true}],
+            "needs": [{"from": "a", "to": "captain", "rung": "captain", "next": "you", "moves_in_s": 570, "question": "x"}]
+        });
+        let r = rows(&status);
+        assert!(
+            r[0].text
+                .contains("(need to captain (captain rung; to you in 9m 30s))"),
+            "{}",
+            r[0].text
+        );
+        let last = json!({"to": "you", "rung": "you", "next": null, "moves_in_s": null});
+        assert_eq!(crate::ops::routing(&last), "to you (last rung)");
     }
 }

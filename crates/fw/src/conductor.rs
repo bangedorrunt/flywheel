@@ -1672,17 +1672,29 @@ impl Conductor {
                 })
             })
             .collect();
+        let now = self.clock();
         let needs: Vec<Value> = self
             .s
             .needs
             .iter()
             .map(|(n, need)| {
                 let q = self.store.message(need.msg).or_die().map(|m| m.body);
+                // owner -> captain -> you, one rung up every 10 minutes.
+                let (rung, next) = match need.to {
+                    Party::Task(_) => ("owner", Some(CAPTAIN)),
+                    Party::Captain => ("captain", Some(YOU)),
+                    Party::You => ("you", None),
+                };
+                let moves_at = next.map(|_| need.since + fw_core::conductor::NEED_RUNG_MS);
                 json!({
                     "need": n,
                     "from": self.name(need.from),
                     "to": self.party(need.to),
                     "question": q,
+                    "rung": rung,
+                    "next": next,
+                    "moves_at_ms": moves_at,
+                    "moves_in_s": moves_at.map(|at| at.saturating_sub(now) / 1000),
                 })
             })
             .collect();
