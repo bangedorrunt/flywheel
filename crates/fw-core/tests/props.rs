@@ -538,7 +538,7 @@ fn script() -> impl Strategy<Value = Script> {
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(3000))]
+    #![proptest_config(ProptestConfig::with_cases(6000))]
     /// Broad: overlapping path claims, contracts and chains, any slot count.
     #[test]
     fn conductor_invariants(slots in 1u8..4, top in 0u8..3, plan in plans(false), script in script()) {
@@ -547,7 +547,7 @@ proptest! {
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(6000))]
+    #![proptest_config(ProptestConfig::with_cases(20_000))]
     /// Parallel-heavy: disjoint paths and 3 slots, so the merge queue fills.
     #[test]
     fn conductor_invariants_parallel(top in 0u8..3, plan in plans(true), script in script()) {
@@ -556,7 +556,7 @@ proptest! {
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(3000))]
+    #![proptest_config(ProptestConfig::with_cases(5000))]
     /// Consults: one contract owner and up to four consumers. A consumer's
     /// question goes to the owner exactly when the owner can answer.
     #[test]
