@@ -165,9 +165,7 @@ fn assert_exits(tmux: &Tmux, pane: &PaneRef, code: i32) {
 fn tmux_panes() {
     let dir = tempfile::tempdir().unwrap();
     let cwd = dir.path();
-    let tmux = Tmux {
-        session: "fw-test".into(),
-    };
+    let tmux = Tmux::for_state_dir(cwd);
     let script = r#"printf '%s %s' "$FOO" "$1" > out; exec sleep 30"#;
     let env = [("FOO".to_string(), "bar baz".to_string())];
     let crew = tmux
@@ -198,9 +196,7 @@ fn tmux_panes() {
     // Re-adopt after the backend value is dropped, as after a conductor restart.
     let stored = serde_json::to_string(&crew).unwrap();
     drop(tmux);
-    let tmux = Tmux {
-        session: "fw-test".into(),
-    };
+    let tmux = Tmux::for_state_dir(cwd);
     let crew: PaneRef = serde_json::from_str(&stored).unwrap();
     assert!(tmux.alive(&crew).unwrap());
 
@@ -388,8 +384,8 @@ fn relay_round_trip() {
         Next::Prompt(launch.first_prompt.into())
     );
 
-    // Killed mid-turn and resumed with a steer before the driver ends its turn:
-    // the old turn reads as ended, and the next prompt is the steer.
+    // Replaced mid-turn by a resume with a steer: the driver's turn ends
+    // (or, if it ended first, flows on) and its next prompt is the steer.
     launch.first_prompt = "Read .fw/steer.md and do it.";
     let pane = tmux
         .open(
@@ -399,14 +395,11 @@ fn relay_round_trip() {
             &fake_env(state),
         )
         .unwrap();
-    assert_eq!(
-        relay::end_turn(&relay_dir, Some(SECS)).unwrap(),
-        Next::Ended
-    );
-    assert_eq!(
-        relay::next(&relay_dir, Some(SECS)).unwrap(),
-        Next::Prompt(launch.first_prompt.into())
-    );
+    let got = match relay::end_turn(&relay_dir, Some(SECS)).unwrap() {
+        Next::Ended => relay::next(&relay_dir, Some(SECS)).unwrap(),
+        prompt => prompt,
+    };
+    assert_eq!(got, Next::Prompt(launch.first_prompt.into()));
 
     // Killed with nothing after it: the session has ended, once.
     tmux.close(&pane).unwrap();

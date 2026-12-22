@@ -8,6 +8,10 @@ use std::str::FromStr;
 
 use serde_json::{Value, json};
 
+/// The pane env var that names the session to every `fw` call a harness or
+/// its hook makes.
+pub const SESSION_ENV: &str = "FW_SESSION";
+
 /// Blocks a session gets without `fw done` or `fw need` before it is stuck.
 pub const MAX_BLOCKS: u32 = 3;
 

@@ -2,7 +2,7 @@
 //!
 //! Every harness reaches the conductor through `<fw> hook <event> [arg]`
 //! with its payload on stdin; the session id rides in the pane env as
-//! `FW_SESSION`, so a hook file serves every task a slot takes.
+//! [`crate::hook::SESSION_ENV`], so a hook file serves every task a slot takes.
 
 use std::fmt::Write as _;
 use std::io;

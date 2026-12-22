@@ -97,6 +97,22 @@ pub struct Tmux {
 }
 
 impl Tmux {
+    /// The one session for a conductor state dir: `fw-<FNV-1a of the path>`,
+    /// stable across restarts and builds, so live panes are re-adopted.
+    #[must_use]
+    pub fn for_state_dir(state: &Path) -> Self {
+        let hash = state
+            .as_os_str()
+            .as_encoded_bytes()
+            .iter()
+            .fold(0x811c_9dc5_u32, |h, b| {
+                (h ^ u32::from(*b)).wrapping_mul(0x0100_0193)
+            });
+        Self {
+            session: format!("fw-{hash:08x}"),
+        }
+    }
+
     fn tmux(args: &[&str]) -> io::Result<String> {
         run(Path::new("tmux"), &strings(args))
     }
@@ -505,6 +521,20 @@ mod tests {
         assert_eq!(parse_tmux_status(list, "%3"), PaneStatus::Gone);
         assert_eq!(tmux_literal("a;".into()), "a\\;");
         assert_eq!(tmux_literal("a;b".into()), "a;b");
+    }
+
+    #[test]
+    fn tmux_session_per_state_dir() {
+        let a = Tmux::for_state_dir(Path::new("/w/state"));
+        assert_eq!(
+            a.session,
+            Tmux::for_state_dir(Path::new("/w/state")).session
+        );
+        assert_ne!(
+            a.session,
+            Tmux::for_state_dir(Path::new("/w/other")).session
+        );
+        assert_eq!(Tmux::for_state_dir(Path::new("")).session, "fw-811c9dc5");
     }
 
     #[test]

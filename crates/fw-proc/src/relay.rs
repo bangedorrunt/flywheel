@@ -144,9 +144,9 @@ pub fn end_turn(dir: &Path, timeout: Option<Duration>) -> io::Result<Next> {
     }
 }
 
-/// Wait for the next prompt, or for the harness to be gone. With no harness
-/// and nothing left of one, it waits for one to start. `timeout` `None`
-/// waits for good.
+/// Wait for the next prompt, or for the harness to be gone (also mid-turn,
+/// so a killed harness reads as ended). With no harness and nothing left of
+/// one, it waits for one to start. `timeout` `None` waits for good.
 pub fn next(dir: &Path, timeout: Option<Duration>) -> io::Result<Next> {
     let deadline = timeout.map(|t| Instant::now() + t);
     loop {
@@ -154,10 +154,6 @@ pub fn next(dir: &Path, timeout: Option<Duration>) -> io::Result<Next> {
             if clear(dir)? {
                 return Ok(Next::Ended);
             }
-        } else if dir.join("working").exists() {
-            return Err(io::Error::other(
-                "a turn is in progress: run `fw relay end-turn`",
-            ));
         } else {
             match fs::rename(dir.join("prompt"), dir.join("working")) {
                 Ok(()) => return fs::read_to_string(dir.join("working")).map(Next::Prompt),
