@@ -22,8 +22,12 @@
 //! [roles]
 //! build = ["pi:deepseek-v4.1-flash", "claude:sonnet"]
 //! review = ["claude:haiku", "pi:deepseek-v4.1-flash"]
+//!
+//! [families]                 # optional: model id -> family, overrides the id rule
+//! "my-finetune" = "anthropic"
 //! ```
 
+use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::str::FromStr;
@@ -139,6 +143,9 @@ pub struct Config {
     #[serde(rename = "repo")]
     pub repos: Vec<RepoCfg>,
     pub roles: Roles,
+    /// Model id -> family, overriding [`family_of`].
+    #[serde(default)]
+    pub families: HashMap<String, String>,
     /// The folder of `fw.toml`.
     #[serde(skip)]
     pub root: PathBuf,
@@ -225,12 +232,20 @@ impl Config {
         &self.roles.build[usize::from(tier).min(last)]
     }
 
-    /// The first reviewer of another family (harness) than the builder.
+    /// The family of a model: the `[families]` entry, else [`family_of`].
+    pub fn family<'a>(&'a self, model: &'a str) -> &'a str {
+        self.families
+            .get(model)
+            .map_or_else(|| family_of(model), String::as_str)
+    }
+
+    /// The first reviewer whose model is of another family than the builder's.
     pub fn reviewer(&self, builder: &Rung) -> Option<&Rung> {
+        let family = self.family(&builder.model);
         self.roles
             .review
             .iter()
-            .find(|r| r.harness != builder.harness)
+            .find(|r| self.family(&r.model) != family)
     }
 
     pub fn gate_timeout(&self) -> Duration {
@@ -353,6 +368,28 @@ fn slot_path(p: &Path) -> Option<PathBuf> {
     Some(out)
 }
 
+/// The vendor that trained a model, from its id; an unknown id is its own family.
+pub fn family_of(model: &str) -> &str {
+    const RULES: &[(&str, &str)] = &[
+        ("claude", "anthropic"),
+        ("opus", "anthropic"),
+        ("sonnet", "anthropic"),
+        ("haiku", "anthropic"),
+        ("fable", "anthropic"),
+        ("deepseek-", "deepseek"),
+        ("gemini-", "google"),
+        ("gpt-", "openai"),
+        ("o1-", "openai"),
+        ("o3-", "openai"),
+        ("kimi-", "moonshot"),
+        ("glm-", "zhipu"),
+    ];
+    RULES
+        .iter()
+        .find(|(prefix, _)| model.starts_with(prefix))
+        .map_or(model, |(_, family)| family)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -469,5 +506,72 @@ mod tests {
         let found = two.outside_path_deps();
         let deps: Vec<&str> = found.iter().map(|l| l.split('`').nth(1).unwrap()).collect();
         assert_eq!(deps, ["other", "serde", "up"], "{found:#?}");
+    }
+
+    fn load(roles: &str) -> Result<Config, String> {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE);
+        std::fs::write(
+            &path,
+            format!("[[repo]]\nname = \"app\"\npath = \".\"\n{roles}"),
+        )
+        .unwrap();
+        Config::load(&path)
+    }
+
+    #[test]
+    fn families_from_model_ids() {
+        for (model, family) in [
+            ("claude-opus-5-5", "anthropic"),
+            ("opus", "anthropic"),
+            ("sonnet", "anthropic"),
+            ("haiku", "anthropic"),
+            ("fable", "anthropic"),
+            ("deepseek-v4.1-flash", "deepseek"),
+            ("gemini-3-pro", "google"),
+            ("gpt-5", "openai"),
+            ("o3-mini", "openai"),
+            ("kimi-k2", "moonshot"),
+            ("glm-5", "zhipu"),
+            ("mystery", "mystery"),
+        ] {
+            assert_eq!(family_of(model), family, "{model}");
+        }
+    }
+
+    #[test]
+    fn cross_harness_same_family_is_refused() {
+        let err = load("[roles]\nbuild = [\"pi:claude-sonnet-4\", \"claude:opus\"]\nreview = [\"claude:haiku\"]\n")
+            .unwrap_err();
+        assert!(err.contains("pi:claude-sonnet-4"), "{err}");
+    }
+
+    #[test]
+    fn same_harness_cross_family_is_accepted() {
+        let cfg = load(
+            "[roles]\nbuild = [\"relay:deepseek-v4.1-flash\", \"relay:opus\"]\n\
+             review = [\"relay:deepseek-v4.1-flash\", \"relay:haiku\"]\n",
+        )
+        .unwrap();
+        assert_eq!(cfg.reviewer(cfg.rung(0)).unwrap().model, "haiku");
+        assert_eq!(
+            cfg.reviewer(cfg.rung(1)).unwrap().model,
+            "deepseek-v4.1-flash"
+        );
+    }
+
+    #[test]
+    fn families_table_overrides_the_rule() {
+        let roles = "[roles]\nbuild = [\"pi:tuned\", \"claude:opus\"]\nreview = [\"claude:haiku\", \"pi:flash\"]\n";
+        let cfg = load(roles).unwrap();
+        assert_eq!(cfg.reviewer(cfg.rung(0)).unwrap().model, "haiku");
+        let cfg = load(&format!("{roles}[families]\ntuned = \"anthropic\"\n")).unwrap();
+        assert_eq!(cfg.family("tuned"), "anthropic");
+        assert_eq!(cfg.reviewer(cfg.rung(0)).unwrap().model, "flash");
+        let err = load(&format!(
+            "{roles}[families]\ntuned = \"anthropic\"\nflash = \"anthropic\"\n"
+        ))
+        .unwrap_err();
+        assert!(err.contains("pi:tuned"), "{err}");
     }
 }
