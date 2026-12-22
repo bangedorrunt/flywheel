@@ -9,6 +9,7 @@ license = "MIT"
 members = [
     "crates/fw-core",
     "crates/fw-git",
+    "crates/fw-proc",
     "crates/test-sandbox",
 ]
 

@@ -1,0 +1,130 @@
+//! The scripted harness for fault tests. A script is a list of turns; each
+//! runs shell commands in the slot, then one action, through the same `fw`
+//! verbs and turn-end hook a real crew uses. The turn reached is saved, so a
+//! resumed stub carries on where the killed one stopped.
+//!
+//! ```json
+//! {"turns": [
+//!   {"run": ["echo x > a.txt", "git add a.txt", "git commit -qm a"], "then": "end"},
+//!   {"then": {"done": {"summary": "added a"}}},
+//!   {"then": {"need": {"kind": "decision", "text": "which store?"}}},
+//!   {"then": {"exit": 3}}, {"then": "cap"}, {"then": "hang"}
+//! ]}
+//! ```
+
+use std::io::{self, Write};
+use std::path::Path;
+use std::process::Command;
+
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use crate::hook::{HookEvent, run_hook, stop_payload};
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct Script {
+    pub turns: Vec<Turn>,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct Turn {
+    #[serde(default)]
+    pub run: Vec<String>,
+    #[serde(default)]
+    pub then: Action,
+}
+
+#[derive(Debug, Clone, PartialEq, Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Action {
+    /// `fw done --json <value>`, then the turn ends.
+    Done(Value),
+    /// `fw need <kind> <text>`, then the turn ends.
+    Need { kind: String, text: String },
+    /// The process exits with this code (a crash), no hook.
+    Exit(i32),
+    /// A usage cap: `fw hook failure rate_limit`, then exit 1.
+    Cap,
+    /// Never ends the turn.
+    Hang,
+    /// The turn ends with no result.
+    #[default]
+    End,
+}
+
+/// Run `cmd` in `cwd`, copy its output to `out`, fail on a non-zero exit.
+fn sh(cmd: &[String], cwd: &Path, out: &mut impl Write) -> io::Result<()> {
+    let (bin, args) = cmd
+        .split_first()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "empty command"))?;
+    let res = Command::new(bin).args(args).current_dir(cwd).output()?;
+    out.write_all(&res.stdout)?;
+    out.write_all(&res.stderr)?;
+    if !res.status.success() {
+        return Err(io::Error::other(format!(
+            "`{}` exited {}",
+            cmd.join(" "),
+            res.status
+        )));
+    }
+    Ok(())
+}
+
+/// Run `script` from the turn saved in `pos_file` until the turn-end hook
+/// lets a turn end (exit 0), the script runs out (exit 0) or an action ends
+/// the process. `fw` is the `fw` command. Returns the exit code.
+pub fn run(
+    script: &Script,
+    session: &str,
+    fw: &[String],
+    cwd: &Path,
+    pos_file: &Path,
+    out: &mut impl Write,
+) -> io::Result<i32> {
+    let mut pos: usize = std::fs::read_to_string(pos_file)
+        .ok()
+        .and_then(|s| s.trim().parse().ok())
+        .unwrap_or(0);
+    let verb = |args: &[&str]| -> Vec<String> {
+        fw.iter()
+            .cloned()
+            .chain(args.iter().map(|a| (*a).to_string()))
+            .collect()
+    };
+    let mut blocked = false;
+    while let Some(turn) = script.turns.get(pos) {
+        pos += 1;
+        std::fs::write(pos_file, pos.to_string())?;
+        writeln!(out, "[stub {session}] turn {pos}")?;
+        for cmd in &turn.run {
+            sh(&["sh".into(), "-c".into(), cmd.clone()], cwd, out)?;
+        }
+        match &turn.then {
+            Action::Exit(code) => return Ok(*code),
+            Action::Hang => loop {
+                std::thread::sleep(std::time::Duration::from_secs(3600));
+            },
+            Action::Cap => {
+                let payload = json!({ "session_id": session, "error": "rate_limit" });
+                run_hook(fw, HookEvent::Failure, Some("rate_limit"), &payload)?;
+                return Ok(1);
+            }
+            Action::Done(value) => sh(&verb(&["done", "--json", &value.to_string()]), cwd, out)?,
+            Action::Need { kind, text } => sh(&verb(&["need", kind, text]), cwd, out)?,
+            Action::End => {}
+        }
+        match run_hook(
+            fw,
+            HookEvent::TurnEnd,
+            None,
+            &stop_payload(session, blocked),
+        )? {
+            Some(reason) => {
+                writeln!(out, "[stub {session}] blocked: {reason}")?;
+                blocked = true;
+            }
+            None => return Ok(0),
+        }
+    }
+    Ok(0)
+}
