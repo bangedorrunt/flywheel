@@ -14,7 +14,7 @@ use fw_proc::brief::FIRST_PROMPT;
 use fw_proc::exec::{ExecEvent, pid_alive, stop, supervise};
 use fw_proc::harness::{Claude, Failure, Harness, Launch, Relay, Stub};
 use fw_proc::hook::{Decision, HookCall, HookEvent, NUDGE};
-use fw_proc::pane::{Headless, PaneBackend, PaneRef, PaneStatus, Tmux};
+use fw_proc::pane::{Headless, PaneBackend, PaneRef, PaneStatus, Rex, Tmux};
 use fw_proc::relay::{self, Next};
 use fw_proc::stub::{self, Script};
 
@@ -35,8 +35,9 @@ fn main() {
         env::remove_var("TMUX");
     }
     let filter = env::args().skip(1).find(|a| !a.starts_with('-'));
-    let tests: [(&str, fn()); 6] = [
+    let tests: [(&str, fn()); 7] = [
         ("tmux_panes", tmux_panes),
+        ("rex_panes", rex_panes),
         ("headless_pane", headless_pane),
         ("exec_stops_the_whole_group", exec_stops_the_whole_group),
         ("exec_forwards_signals", exec_forwards_signals),
@@ -220,6 +221,130 @@ fn tmux_panes() {
     }
     tmux.close(&crew).unwrap();
     let other = Tmux {
+        session: "other".into(),
+    };
+    assert!(other.status(&crew).is_err());
+}
+
+/// The `rex` on PATH when its server answers. With `REQUIRE_REX=1` a
+/// missing rex fails the test; otherwise it is skipped with a line.
+fn rex_bin() -> Option<PathBuf> {
+    let bin = env::split_paths(&env::var_os("PATH").unwrap_or_default())
+        .map(|d| d.join("rex"))
+        .find(|p| p.is_file());
+    let up = bin.as_ref().is_some_and(|b| {
+        Command::new(b)
+            .args(["--autostart=false", "server", "status"])
+            .output()
+            .is_ok_and(|o| o.status.success())
+    });
+    if up {
+        return bin;
+    }
+    let why = if bin.is_some() {
+        "its server does not answer"
+    } else {
+        "no rex on PATH"
+    };
+    assert!(
+        env::var("REQUIRE_REX").as_deref() != Ok("1"),
+        "REQUIRE_REX=1 but {why}"
+    );
+    println!("rex_panes: skipped ({why})");
+    None
+}
+
+/// Kills the test's rex session however the test ends.
+struct RexSession(PathBuf, String);
+
+impl Drop for RexSession {
+    fn drop(&mut self) {
+        let _ = Command::new(&self.0).args(["kill", &self.1]).output();
+    }
+}
+
+fn rex_panes() {
+    let Some(bin) = rex_bin() else { return };
+    let session = format!("fw-test-{}", std::process::id());
+    let _cleanup = RexSession(bin.clone(), session.clone());
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path();
+    let rex = Rex {
+        bin: bin.clone(),
+        session: session.clone(),
+    };
+    // The first open creates the session; the crew is its first block.
+    let script = r#"printf '%s|%s|%s' "$FOO" "$PWD" "$1" > out; sleep 2; exit 7"#;
+    let env = [("FOO".to_string(), "bar baz".to_string())];
+    let crew = rex
+        .open(
+            "slot-1",
+            cwd,
+            &s(&["bash", "-c", script, "bash", "semi;$HOME"]),
+            &env,
+        )
+        .unwrap();
+    wait_for("the crew's output", || cwd.join("out").exists());
+    let want = format!("bar baz|{}|semi;$HOME", cwd.display());
+    wait_for("the output to be written", || {
+        fs::read_to_string(cwd.join("out")).unwrap() == want
+    });
+    assert!(
+        matches!(
+            rex.status(&crew).unwrap(),
+            PaneStatus::Running { pid: Some(_) }
+        ),
+        "a sleeping bash -c script runs"
+    );
+    rex.focus(&crew).unwrap();
+
+    // A second open adds a block to the session, labelled.
+    let next = rex.open("slot-2", cwd, &s(&["sleep", "30"]), &[]).unwrap();
+    assert!(rex.alive(&next).unwrap());
+    rex.focus(&next).unwrap();
+    let list = Command::new(&bin)
+        .args(["block", "ls", "-s", &session, "--json"])
+        .output()
+        .unwrap();
+    let list: serde_json::Value = serde_json::from_slice(&list.stdout).unwrap();
+    let labels: Vec<&str> = list["blocks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|b| b["label"].as_str())
+        .collect();
+    assert_eq!(labels, ["slot-1", "slot-2"]);
+
+    // --keep-open: the finished crew stays readable with its code.
+    wait_for("the crew to end", || !rex.alive(&crew).unwrap());
+    assert_eq!(
+        rex.status(&crew).unwrap(),
+        PaneStatus::Exited { code: Some(7) }
+    );
+    rex.focus(&crew).unwrap();
+
+    // Re-adopt after the backend value is dropped, as after a conductor restart.
+    let stored = serde_json::to_string(&[&crew, &next]).unwrap();
+    drop(rex);
+    let rex = Rex {
+        bin,
+        session: session.clone(),
+    };
+    let [crew, next]: [PaneRef; 2] = serde_json::from_str(&stored).unwrap();
+    assert_eq!(
+        rex.status(&crew).unwrap(),
+        PaneStatus::Exited { code: Some(7) }
+    );
+    assert!(rex.alive(&next).unwrap());
+
+    for pane in [&crew, &next] {
+        rex.close(pane).unwrap();
+        assert_eq!(rex.status(pane).unwrap(), PaneStatus::Gone);
+        rex.close(pane).unwrap();
+        assert!(rex.focus(pane).is_err());
+    }
+    let other = Rex {
+        bin: rex.bin.clone(),
         session: "other".into(),
     };
     assert!(other.status(&crew).is_err());

@@ -228,31 +228,53 @@ fn parse_tmux_status(list: &str, id: &str) -> PaneStatus {
     }
 }
 
-/// rex, the real pane plane: `rex run --keep-open` blocks. Untestable on this
-/// cloud; the argv and the reply parsing are unit-tested.
+/// rex, the real pane plane: one session per conductor, one `--keep-open`
+/// block per pane, so a finished crew stays readable.
 #[derive(Debug, Clone)]
 pub struct Rex {
     pub bin: PathBuf,
     pub session: String,
 }
 
-const SHELLS: [&str; 6] = ["sh", "bash", "zsh", "fish", "dash", "nu"];
+/// The oldest rex control API this backend was tested on (rex
+/// 1.1.0-preview.2); `open` refuses an older server.
+pub const REX_MIN_API: u64 = 64;
 
 impl Rex {
-    fn open_args(
+    fn rex(&self, args: &[String]) -> io::Result<String> {
+        run(&self.bin, args)
+    }
+
+    /// `rex run` into the existing session; the block does not take focus.
+    fn run_args(
         &self,
         name: &str,
         cwd: &str,
         argv: &[String],
         env: &[(String, String)],
     ) -> Vec<String> {
-        let s = &self.session;
         let mut args = strings(&[
             "run",
             "-s",
-            s,
+            &self.session,
             "--label",
             name,
+            "--keep-open",
+            "--focus=false",
+            "--json",
+            "-c",
+            cwd,
+            "--",
+        ]);
+        args.extend(with_env(argv, env));
+        args
+    }
+
+    /// `rex new`: the session's first block is the pane itself.
+    fn new_args(&self, cwd: &str, argv: &[String], env: &[(String, String)]) -> Vec<String> {
+        let mut args = strings(&[
+            "new",
+            &self.session,
             "--keep-open",
             "--json",
             "-c",
@@ -278,27 +300,63 @@ impl Rex {
             other => Err(wrong_backend(other)),
         }
     }
+
+    fn check_api(&self) -> io::Result<()> {
+        let out = self.rex(&strings(&["api", "call", "server.status"]))?;
+        let rev = json(&out)?["api_revision"].as_u64();
+        match rev {
+            Some(r) if r >= REX_MIN_API => Ok(()),
+            _ => Err(io::Error::other(format!(
+                "rex API revision {rev:?}; fw needs {REX_MIN_API} or later"
+            ))),
+        }
+    }
+
+    fn session_exists(&self) -> io::Result<bool> {
+        match self.rex(&strings(&["session", "inspect", &self.session, "--json"])) {
+            Ok(_) => Ok(true),
+            Err(e) if not_found(&e) => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
 }
 
-/// The block id `rex run --json` printed.
+fn json(out: &str) -> io::Result<Value> {
+    serde_json::from_str(out).map_err(|e| io::Error::other(format!("rex reply {out:?}: {e}")))
+}
+
+/// rex exits 3 for every error; a missing session or block says "not found".
+fn not_found(e: &io::Error) -> bool {
+    e.to_string().contains("not found")
+}
+
+/// The block id in a `rex run --json` or `rex new --json` reply.
 fn rex_block_id(v: &Value) -> Option<String> {
     v["block_ids"][0]
         .as_str()
-        .or_else(|| v["block_id"].as_str())
+        .or_else(|| v["initial_windows"][0]["block_ids"][0].as_str())
         .map(str::to_string)
 }
 
-/// A `process` reply: a non-shell program in front means it runs.
-fn rex_status(v: &Value) -> PaneStatus {
-    match v["foreground"]["name"].as_str() {
-        Some(name) if !name.is_empty() && !SHELLS.contains(&name) => PaneStatus::Running {
-            pid: v["foreground"]["pid"]
+/// A terminal block's `process` reply: `last_exit` is null while the command
+/// runs (`child` is its process) and `{exit_code, error?}` once it ended. A
+/// signal death reports exit code -1, read as no code.
+fn rex_status(v: &Value) -> io::Result<PaneStatus> {
+    match v.get("last_exit") {
+        Some(Value::Null) => Ok(PaneStatus::Running {
+            pid: v["child"]["pid"]
                 .as_u64()
                 .and_then(|p| u32::try_from(p).ok()),
-        },
-        _ => PaneStatus::Exited {
-            code: v["exit_code"].as_i64().and_then(|c| i32::try_from(c).ok()),
-        },
+        }),
+        Some(exit) if exit.is_object() => Ok(PaneStatus::Exited {
+            code: exit["exit_code"]
+                .as_i64()
+                .and_then(|c| i32::try_from(c).ok())
+                .filter(|c| *c >= 0),
+        }),
+        _ => Err(io::Error::other(format!(
+            "unexpected rex process reply: {v}"
+        ))),
     }
 }
 
@@ -310,12 +368,27 @@ impl PaneBackend for Rex {
         argv: &[String],
         env: &[(String, String)],
     ) -> io::Result<PaneRef> {
-        let out = run(&self.bin, &self.open_args(name, utf8(cwd)?, argv, env))?;
-        let block = serde_json::from_str(&out)
-            .ok()
-            .as_ref()
-            .and_then(rex_block_id)
-            .ok_or_else(|| io::Error::other(format!("rex run printed no block id: {out}")))?;
+        self.check_api()?;
+        let cwd = utf8(cwd)?;
+        let fresh = !self.session_exists()?;
+        let args = if fresh {
+            self.new_args(cwd, argv, env)
+        } else {
+            self.run_args(name, cwd, argv, env)
+        };
+        let out = self.rex(&args)?;
+        let block = rex_block_id(&json(&out)?)
+            .ok_or_else(|| io::Error::other(format!("rex printed no block id: {out}")))?;
+        if fresh {
+            self.rex(&strings(&[
+                "block",
+                "rename",
+                "-s",
+                &self.session,
+                &block,
+                name,
+            ]))?;
+        }
         Ok(PaneRef::Rex {
             session: self.session.clone(),
             block,
@@ -323,28 +396,23 @@ impl PaneBackend for Rex {
     }
 
     fn status(&self, pane: &PaneRef) -> io::Result<PaneStatus> {
-        Ok(
-            match run(&self.bin, &self.process_args(self.block_of(pane)?)) {
-                Ok(out) => rex_status(&serde_json::from_str(&out).unwrap_or(Value::Null)),
-                Err(_) => PaneStatus::Gone,
-            },
-        )
+        match self.rex(&self.process_args(self.block_of(pane)?)) {
+            Ok(out) => rex_status(&json(&out)?),
+            Err(e) if not_found(&e) => Ok(PaneStatus::Gone),
+            Err(e) => Err(e),
+        }
     }
 
     fn close(&self, pane: &PaneRef) -> io::Result<()> {
-        run(
-            &self.bin,
-            &self.api_args("block.close", self.block_of(pane)?),
-        )
-        .map(drop)
+        match self.rex(&self.api_args("block.close", self.block_of(pane)?)) {
+            Err(e) if !not_found(&e) => Err(e),
+            _ => Ok(()),
+        }
     }
 
     fn focus(&self, pane: &PaneRef) -> io::Result<()> {
-        run(
-            &self.bin,
-            &self.api_args("block.focus", self.block_of(pane)?),
-        )
-        .map(drop)
+        self.rex(&self.api_args("session.focus_block", self.block_of(pane)?))
+            .map(drop)
     }
 }
 
@@ -435,20 +503,20 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    #[test]
-    fn rex_argv() {
-        let rex = Rex {
+    fn rex() -> Rex {
+        Rex {
             bin: "rex".into(),
             session: "fw".into(),
-        };
+        }
+    }
+
+    #[test]
+    fn rex_argv() {
+        let rex = rex();
         let env = [("FW_SESSION".to_string(), "u1".to_string())];
+        let argv = strings(&["fw", "exec", "--task", "a"]);
         assert_eq!(
-            rex.open_args(
-                "slot-1",
-                "/w/s1",
-                &strings(&["fw", "exec", "--task", "a"]),
-                &env
-            ),
+            rex.run_args("slot-1", "/w/s1", &argv, &env),
             strings(&[
                 "run",
                 "-s",
@@ -456,6 +524,7 @@ mod tests {
                 "--label",
                 "slot-1",
                 "--keep-open",
+                "--focus=false",
                 "--json",
                 "-c",
                 "/w/s1",
@@ -469,42 +538,82 @@ mod tests {
             ])
         );
         assert_eq!(
+            rex.new_args("/w/s1", &argv, &[]),
+            strings(&[
+                "new",
+                "fw",
+                "--keep-open",
+                "--json",
+                "-c",
+                "/w/s1",
+                "--",
+                "env",
+                "fw",
+                "exec",
+                "--task",
+                "a"
+            ])
+        );
+        assert_eq!(
             rex.process_args("b7"),
             strings(&["block", "call", "-s", "fw", "-b", "b7", "process"])
         );
         assert_eq!(
-            rex.api_args("block.close", "b7"),
+            rex.api_args("session.focus_block", "b7"),
             strings(&[
                 "api",
                 "call",
                 "-s",
                 "fw",
-                "block.close",
+                "session.focus_block",
                 r#"{"block_id":"b7"}"#
             ])
         );
     }
 
+    /// Replies captured from rex 1.1.0-preview.2 (API revision 64).
+    fn fixture(name: &str) -> Value {
+        let path = format!(
+            "{}/tests/fixtures/rex/{name}.json",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+    }
+
     #[test]
     fn rex_replies() {
         assert_eq!(
-            rex_block_id(&json!({"block_ids": ["b1"]})),
-            Some("b1".into())
+            rex_block_id(&fixture("run")).as_deref(),
+            Some("block:01a29d86-255b-7d94-9ccc-85b6f42b921a")
         );
-        assert_eq!(rex_block_id(&json!({"block_id": "b2"})), Some("b2".into()));
+        assert_eq!(
+            rex_block_id(&fixture("new")).as_deref(),
+            Some("block:01a29d86-253b-7f4d-a145-d14eec0e9850")
+        );
         assert_eq!(rex_block_id(&json!({})), None);
+        assert_eq!(fixture("server-status")["api_revision"], REX_MIN_API);
+        // A `bash -c` script runs with bash itself as the child.
         assert_eq!(
-            rex_status(&json!({"foreground": {"name": "claude", "pid": 9}})),
-            PaneStatus::Running { pid: Some(9) }
+            rex_status(&fixture("process-running-bash")).unwrap(),
+            PaneStatus::Running { pid: Some(1053) }
         );
         assert_eq!(
-            rex_status(&json!({"foreground": {"name": "zsh"}})),
+            rex_status(&fixture("process-exited-7")).unwrap(),
+            PaneStatus::Exited { code: Some(7) }
+        );
+        assert_eq!(
+            rex_status(&fixture("process-exited-0")).unwrap(),
+            PaneStatus::Exited { code: Some(0) }
+        );
+        assert_eq!(
+            rex_status(&fixture("process-killed")).unwrap(),
             PaneStatus::Exited { code: None }
         );
         assert_eq!(
-            rex_status(&json!({"exit_code": 3})),
-            PaneStatus::Exited { code: Some(3) }
+            rex_status(&json!({"last_exit": null})).unwrap(),
+            PaneStatus::Running { pid: None }
         );
+        assert!(rex_status(&json!({"exit_code": 3})).is_err());
     }
 
     #[test]
