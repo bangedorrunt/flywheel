@@ -50,6 +50,15 @@ pub enum Request {
     Inbox {
         session: Option<String>,
     },
+    /// `fw amend`, from the captain's session or from you: a task's verify,
+    /// `touches` or budget from its next gate on.
+    Amend {
+        session: Option<String>,
+        task: String,
+        verify: Option<String>,
+        touches: Option<Vec<String>>,
+        budget: Option<u8>,
+    },
     Hook {
         session: String,
         event: String,

@@ -157,7 +157,8 @@ impl Recorder {
             Event::Need { .. }
             | Event::Frozen { .. }
             | Event::Reopen { .. }
-            | Event::Tick { .. } => {
+            | Event::Tick { .. }
+            | Event::Amend { .. } => {
                 return Err(format!("not in the model: {ev:?}"));
             }
         })

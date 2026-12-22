@@ -285,6 +285,24 @@ pub enum Event {
     Tick {
         now_ms: u64,
     },
+    /// `fw amend` from the captain or you: the task's verify, claim or budget
+    /// change from its next gate on, and `msg` tells its session what
+    /// changed. Refused, changing nothing, when [`State::amend_refused`] says so.
+    Amend {
+        task: TaskId,
+        change: Amendment,
+        from: Party,
+        msg: MsgId,
+    },
+}
+
+/// What `fw amend` changes; `None` keeps the plan's value.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Amendment {
+    pub verify: Option<String>,
+    /// New `touches` globs, with the claim the runtime expanded from them.
+    pub touches: Option<(Vec<String>, BTreeSet<String>)>,
+    pub budget: Option<u8>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -450,6 +468,61 @@ impl State {
     #[must_use]
     pub fn finished(&self) -> bool {
         self.tasks.iter().all(|t| t.phase.finished())
+    }
+
+    /// Task `id`'s spec with `change` applied.
+    #[must_use]
+    pub fn amended(&self, id: TaskId, change: &Amendment) -> Option<TaskSpec> {
+        let mut spec = self.specs.get(ix(id))?.clone();
+        if let Some(v) = &change.verify {
+            spec.verify = Some(v.clone());
+        }
+        if let Some((touches, paths)) = &change.touches {
+            spec.touches.clone_from(touches);
+            spec.paths.clone_from(paths);
+        }
+        if let Some(b) = change.budget {
+            spec.budget = b;
+        }
+        Some(spec)
+    }
+
+    /// Why `change` to task `id` is refused: the task merged or ended, the
+    /// budget leaves no attempt, the whole plan with it fails the checker, or
+    /// the task holds a claim that would overlap another active task's.
+    #[must_use]
+    pub fn amend_refused(&self, id: TaskId, change: &Amendment) -> Option<PlanError> {
+        let Some(spec) = self.amended(id, change) else {
+            return Some(PlanError::Closed(id.to_string()));
+        };
+        let t = &self.tasks[ix(id)];
+        if matches!(t.phase, Phase::Merged | Phase::Done | Phase::Blocked) {
+            return Some(PlanError::Closed(spec.id));
+        }
+        if spec.budget <= t.attempts {
+            return Some(PlanError::BudgetSpent {
+                task: spec.id,
+                attempts: t.attempts,
+            });
+        }
+        let mut plan = weave::Plan {
+            tasks: self.specs.clone(),
+            ..weave::Plan::default()
+        };
+        plan.tasks[ix(id)] = spec.clone();
+        if let Err(e) = weave::check(&plan) {
+            return Some(e);
+        }
+        let other = (0..self.tasks.len()).find(|o| {
+            *o != ix(id)
+                && t.phase.active()
+                && self.tasks[*o].phase.active()
+                && !self.specs[*o].paths.is_disjoint(&spec.paths)
+        });
+        other.map(|o| PlanError::Overlap {
+            task: spec.id,
+            with: self.specs[o].id.clone(),
+        })
     }
 
     fn intern(&mut self, c: &str) -> ContractId {
@@ -710,6 +783,21 @@ pub fn step(mut s: State, ev: &Event) -> (State, Vec<Effect>) {
         }
         Event::Reopen { contract, msg } => reopen(&mut s, *contract, *msg),
         Event::Tick { now_ms } => tick(&mut s, *now_ms, &mut fx),
+        Event::Amend {
+            task,
+            change,
+            from,
+            msg,
+        } => match s.amend_refused(*task, change) {
+            Some(e) => fx.push(Effect::Notify {
+                to: Party::Captain,
+                notice: Notice::PlanRefused(e),
+            }),
+            None => {
+                s.specs[ix(*task)] = s.amended(*task, change).expect("checked");
+                s.tasks[ix(*task)].inbox.push((*msg, *from));
+            }
+        },
     }
     finish(s, fx)
 }

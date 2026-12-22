@@ -92,6 +92,18 @@ pub enum PlanError {
     /// A task with no verify command could only pass on the worker's word.
     NoVerify(String),
     NoTouches(String),
+    /// An amendment to a task that merged, finished or blocked.
+    Closed(String),
+    /// An amendment that leaves no attempt: the budget must exceed those spent.
+    BudgetSpent {
+        task: String,
+        attempts: u8,
+    },
+    /// An amendment whose claim overlaps another active task's claim.
+    Overlap {
+        task: String,
+        with: String,
+    },
 }
 
 impl fmt::Display for PlanError {
@@ -109,6 +121,15 @@ impl fmt::Display for PlanError {
             Self::NoBudget(t) => write!(f, "task `{t}` has a zero budget"),
             Self::NoVerify(t) => write!(f, "task `{t}` has no verify command"),
             Self::NoTouches(t) => write!(f, "task `{t}` claims no paths (touches)"),
+            Self::Closed(t) => write!(f, "task `{t}` already merged or ended; add a new task"),
+            Self::BudgetSpent { task, attempts } => write!(
+                f,
+                "task `{task}` has spent {attempts} attempts; its budget must be more"
+            ),
+            Self::Overlap { task, with } => write!(
+                f,
+                "task `{task}` would claim paths active task `{with}` holds"
+            ),
         }
     }
 }

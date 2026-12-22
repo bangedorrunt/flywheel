@@ -8,7 +8,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use fw_core::{
-    Effect, Event, Head, MsgId, NeedKind, Notice, Party, Phase, State, TaskId, Why, step, weave,
+    Amendment, Effect, Event, Head, MsgId, NeedKind, Notice, Party, Phase, State, TaskId, Why,
+    step, weave,
 };
 use fw_git::gate::{Exec, TestCounter};
 use fw_git::queue::Merged;
@@ -530,6 +531,9 @@ impl Conductor {
             let mut brief = self.brief(t, freeze_first).render();
             if resume {
                 brief.push_str("\n## Where you left off\n\n");
+                brief.push_str(&notes);
+            } else if !msgs.is_empty() {
+                brief.push_str("\n## Messages\n\n");
                 brief.push_str(&notes);
             }
             files.push((BRIEF_PATH.to_string(), brief));
@@ -1260,6 +1264,13 @@ impl Conductor {
                 now,
             } => self.send(session.as_deref(), &to, &text, now),
             Request::Inbox { session } => self.inbox(session.as_deref()),
+            Request::Amend {
+                session,
+                task,
+                verify,
+                touches,
+                budget,
+            } => self.amend(session.as_deref(), &task, verify, touches, budget),
             Request::Hook {
                 session,
                 event,
@@ -1462,6 +1473,85 @@ impl Conductor {
         Response::ok(json!({"msg": id}))
     }
 
+    /// `fw amend`: refused, changing nothing, unless the whole plan with the
+    /// change passes the checker and a widened claim overlaps no active task.
+    fn amend(
+        &mut self,
+        session: Option<&str>,
+        task: &str,
+        verify: Option<String>,
+        touches: Option<Vec<String>>,
+        budget: Option<u8>,
+    ) -> Response {
+        let from = match session.map(|s| self.role(s)) {
+            None => Party::You,
+            Some(Some(Role::Captain)) => Party::Captain,
+            Some(_) => return Response::err("fw amend is the captain's or yours"),
+        };
+        let Some(t) = self.s.task_id(task) else {
+            return Response::err(format!("unknown task `{task}`"));
+        };
+        if verify.is_none() && touches.is_none() && budget.is_none() {
+            return Response::err("fw amend needs --verify, --touches or --budget");
+        }
+        let mut lines = Vec::new();
+        if let Some(v) = &verify {
+            lines.push(format!("- verify: `{v}`"));
+        }
+        if let Some(g) = &touches {
+            lines.push(format!("- touches: {}", g.join(", ")));
+        }
+        if let Some(b) = budget {
+            lines.push(format!("- budget: {b} attempts"));
+        }
+        let change = Amendment {
+            verify,
+            touches: touches.map(|g| {
+                let paths = self.claim(&g);
+                (g, paths)
+            }),
+            budget,
+        };
+        if let Some(e) = self.s.amend_refused(t, &change) {
+            return Response::err(format!("amend refused: {e}"));
+        }
+        let from_name = self.party(from);
+        let who = if from == Party::Captain {
+            "The captain"
+        } else {
+            "Your operator"
+        };
+        let text = format!(
+            "{who} amended your task; from your next gate on:\n{}",
+            lines.join("\n")
+        );
+        let msg = self
+            .store
+            .add_message(&from_name, task, &text, "queued")
+            .or_die();
+        self.post(Event::Amend {
+            task: t,
+            change,
+            from,
+            msg,
+        });
+        Response::ok(json!({"amended": task, "msg": msg}))
+    }
+
+    /// The claim of `touches` globs: tracked files they match on main, plus
+    /// each plain path as written (a file the task will add).
+    fn claim(&self, touches: &[String]) -> BTreeSet<String> {
+        let globs: Vec<&str> = touches.iter().map(String::as_str).collect();
+        let mut paths = fw_git::gate::expand_globs(self.repo(), &globs).unwrap_or_default();
+        paths.extend(
+            touches
+                .iter()
+                .filter(|g| !g.contains(['*', '?', '[']))
+                .cloned(),
+        );
+        paths
+    }
+
     fn inbox(&mut self, session: Option<&str>) -> Response {
         let (to, states, mark) = match session.and_then(|s| self.role(s)) {
             Some(Role::Build(t)) => (self.name(t), vec!["deliver", "delivered"], "delivered"),
@@ -1629,14 +1719,7 @@ impl Conductor {
             if t.verify.is_none() {
                 t.verify.clone_from(&self.cfg.verify);
             }
-            let globs: Vec<&str> = t.touches.iter().map(String::as_str).collect();
-            t.paths = fw_git::gate::expand_globs(self.repo(), &globs).unwrap_or_default();
-            t.paths.extend(
-                t.touches
-                    .iter()
-                    .filter(|g| !g.contains(['*', '?', '[']))
-                    .cloned(),
-            );
+            t.paths = self.claim(&t.touches);
         }
         let whole = weave::Plan {
             tasks: self.s.specs.iter().chain(&plan.tasks).cloned().collect(),
@@ -2572,6 +2655,89 @@ mod tests {
         assert_eq!(
             back[0].files[0].1,
             "Rebasing onto fw/next conflicted on: a.txt, src/lib.rs. Rebase your commits onto fw/next and resolve.\n"
+        );
+    }
+
+    /// `fw amend` is the captain's or yours; a widened claim that overlaps an
+    /// active task is refused; an accepted change reaches the crew at its
+    /// turn end and its next gate runs the new verify on the new claim.
+    #[test]
+    fn amend_changes_a_running_task_from_its_next_gate() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = Fake::default();
+        let mut c = conductor(dir.path(), &fake);
+        c.start();
+        plan(&mut c, PLAN);
+        let l = launches(fake.take());
+        let (sa, sb) = (l[0].session.clone(), l[1].session.clone());
+        started(&mut c, &sa, 1, 4_300_001);
+        let amend = |session: Option<&str>, touches: Option<Vec<&str>>, verify: Option<&str>| {
+            Request::Amend {
+                session: session.map(str::to_string),
+                task: "a".into(),
+                verify: verify.map(str::to_string),
+                touches: touches.map(|t| t.into_iter().map(str::to_string).collect()),
+                budget: Some(5),
+            }
+        };
+        let r = c.request(amend(Some(&sb), None, Some("true")));
+        assert_eq!(
+            r.error.as_deref(),
+            Some("fw amend is the captain's or yours")
+        );
+        let r = c.request(amend(None, Some(vec!["a.txt", "b.txt"]), None));
+        assert!(
+            r.error
+                .as_deref()
+                .is_some_and(|e| e.contains("active task `b` holds")),
+            "{r:?}"
+        );
+        assert_eq!(c.s.specs[0].touches, ["a.txt"], "a refusal changes nothing");
+        ok(
+            &mut c,
+            amend(
+                Some(CAPTAIN),
+                Some(vec!["a.txt", "c.txt"]),
+                Some("test -e a.txt"),
+            ),
+        );
+        assert_eq!(c.s.specs[0].budget, 5);
+        let hook = Request::Hook {
+            session: sa.clone(),
+            event: "turn-end".into(),
+            arg: None,
+            payload: json!({}),
+        };
+        let d = ok(&mut c, hook);
+        let reason = d["reason"].as_str().unwrap_or_default();
+        assert!(
+            reason.contains("The captain amended your task; from your next gate on:")
+                && reason.contains("- verify: `test -e a.txt`")
+                && reason.contains("- touches: a.txt, c.txt"),
+            "{d}"
+        );
+        fake.take();
+        ok(
+            &mut c,
+            Request::Done {
+                session: sa,
+                result: json!({}),
+            },
+        );
+        let gate = fake
+            .take()
+            .into_iter()
+            .find_map(|j| match j {
+                Job::Gate(g) => Some(g),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(
+            (gate.verify.as_str(), &gate.touches[..]),
+            (
+                "test -e a.txt",
+                &["a.txt".to_string(), "c.txt".to_string()][..]
+            )
         );
     }
 }

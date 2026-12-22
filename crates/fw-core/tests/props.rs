@@ -96,6 +96,8 @@ struct Count {
     reopens: usize,
     escalations: usize,
     amendments: usize,
+    amended: usize,
+    amends_refused: usize,
     rollbacks: usize,
     blocked: usize,
     deferred_ends: usize,
@@ -235,8 +237,9 @@ impl World {
         let id = u32::from(i) % n.max(1);
         let working: Vec<TaskId> = self.l.working.iter().copied().collect();
         let contract = u32::from(i / 3) % (self.s.contracts.len() as u32).max(1);
-        match kind % 21 {
+        match kind % 22 {
             0 if n < 9 => self.amend(i, flag),
+            21 => self.amend_task(i, flag),
             1 => {
                 if let Some(t) = Self::pick(&self.exits, i) {
                     self.exit(t);
@@ -457,6 +460,47 @@ impl World {
         }
     }
 
+    /// The captain amends a task's verify, claim or budget: a refused
+    /// amendment changes nothing; an accepted one changes the spec and its
+    /// note reaches the session (or returns to the captain).
+    fn amend_task(&mut self, i: u8, flag: bool) {
+        let n = self.s.tasks.len() as u32;
+        if n == 0 {
+            return;
+        }
+        let id = u32::from(i / 2) % n;
+        let change = Amendment {
+            verify: (i % 5 == 0).then(|| if flag { "cargo test -p x" } else { " " }.to_string()),
+            touches: (i % 3 == 0).then(|| (vec!["src/**".to_string()], groups(i / 8))),
+            budget: (i % 4 == 0).then_some(i % 5),
+        };
+        let refused = self.s.amend_refused(id, &change);
+        let want = self.s.amended(id, &change);
+        let before = self.s.clone();
+        let msg = self.fresh_msg();
+        let fx = self.feed(Event::Amend {
+            task: id,
+            change,
+            from: Party::Captain,
+            msg,
+        });
+        if refused.is_some() {
+            assert_eq!(before, self.s, "a refused amendment changed the run");
+            assert!(fx.iter().any(|e| matches!(
+                e,
+                Effect::Notify {
+                    notice: Notice::PlanRefused(_),
+                    ..
+                }
+            )));
+            self.c.amends_refused += 1;
+        } else {
+            assert_eq!(Some(&self.s.specs[id as usize]), want.as_ref());
+            self.sent.insert((msg, id));
+            self.c.amended += 1;
+        }
+    }
+
     /// A kind world: everything is answered and every turn ends with `fw done`.
     fn drain(&mut self) {
         for t in 0..self.s.tasks.len() as u32 {
@@ -614,6 +658,8 @@ fn coverage() {
         c.reopens += w.c.reopens;
         c.escalations += w.c.escalations;
         c.amendments += w.c.amendments;
+        c.amended += w.c.amended;
+        c.amends_refused += w.c.amends_refused;
         c.rollbacks += w.c.rollbacks;
         c.blocked += w.c.blocked;
         c.deferred_ends += w.c.deferred_ends;
@@ -626,6 +672,8 @@ fn coverage() {
         ("reopens", c.reopens),
         ("escalations", c.escalations),
         ("accepted additions", c.amendments),
+        ("accepted amendments", c.amended),
+        ("refused amendments", c.amends_refused),
         ("rollbacks", c.rollbacks),
         ("blocks", c.blocked),
         ("ends deferred by a pause", c.deferred_ends),
@@ -867,6 +915,89 @@ fn parked_tasks_keep_their_worktrees_and_resume_first() {
     });
     assert_eq!(w.s.tasks[2].phase, Phase::Done);
     assert!(working(&w).contains(&3));
+    w.drain();
+    w.settled().unwrap();
+}
+
+/// `fw amend`: a change applies to the spec and reaches the session; a claim
+/// that would overlap an active task's, a spent budget or a plan the checker
+/// refuses changes nothing.
+#[test]
+fn amend_applies_from_the_next_gate_or_changes_nothing() {
+    let mut w = World::new(2, 1, 0, disjoint_plan(2));
+    let claim = |p: &str| Some((vec![p.to_string()], BTreeSet::from([p.to_string()])));
+    for (change, why) in [
+        (
+            Amendment {
+                touches: claim("p1"),
+                ..Amendment::default()
+            },
+            "overlap",
+        ),
+        (
+            Amendment {
+                budget: Some(0),
+                ..Amendment::default()
+            },
+            "budget",
+        ),
+        (
+            Amendment {
+                verify: Some(String::new()),
+                ..Amendment::default()
+            },
+            "verify",
+        ),
+    ] {
+        let before = w.s.clone();
+        let msg = w.fresh_msg();
+        let fx = w.feed(Event::Amend {
+            task: 0,
+            change,
+            from: Party::Captain,
+            msg,
+        });
+        assert_eq!(before, w.s, "{why}");
+        assert!(
+            matches!(
+                &fx[..],
+                [Effect::Notify {
+                    notice: Notice::PlanRefused(_),
+                    ..
+                }]
+            ),
+            "{why}: {fx:?}"
+        );
+    }
+    let change = Amendment {
+        verify: Some("cargo test -p a".into()),
+        touches: claim("p9"),
+        budget: Some(5),
+    };
+    let msg = w.fresh_msg();
+    w.feed(Event::Amend {
+        task: 0,
+        change,
+        from: Party::Captain,
+        msg,
+    });
+    let spec = &w.s.specs[0];
+    assert_eq!(
+        (spec.verify.as_deref(), spec.budget, &spec.touches[..]),
+        (Some("cargo test -p a"), 5, &["p9".to_string()][..])
+    );
+    assert_eq!(w.s.tasks[0].inbox, [(msg, Party::Captain)]);
+    // The note rides the turn end instead of a gate.
+    w.head += 1;
+    let fx = w.feed(Event::TurnDone {
+        task: 0,
+        head: w.head,
+        returns: None,
+    });
+    assert!(fx.contains(&Effect::Deliver {
+        task: 0,
+        msgs: vec![msg]
+    }));
     w.drain();
     w.settled().unwrap();
 }

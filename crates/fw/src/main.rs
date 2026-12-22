@@ -2,8 +2,8 @@
 //!
 //! Worker verbs run inside a crew's pane (`FW_SESSION`, `FW_STATE` set):
 //! `brief`, `done`, `need`, `freeze`, `send`, `inbox`, and `gate` for
-//! open-mode without a conductor. Operator verbs: `up`, `plan`, `run`,
-//! `status`, `watch`, `pause`, `resume`, `stop`, `retry`, `doctor`. Internal:
+//! open-mode without a conductor. Operator verbs: `up`, `plan`, `amend`,
+//! `run`, `status`, `watch`, `pause`, `resume`, `stop`, `retry`, `doctor`. Internal:
 //! `hook`, `exec`, `relay-harness`, `relay`, `stub-harness`.
 
 mod conductor;
@@ -75,6 +75,17 @@ enum Cmd {
     },
     /// Read the messages for this session (or yours).
     Inbox,
+    /// Change a running task's verify, path claim or budget from its next
+    /// gate on (the captain or you); the whole plan is checked again first.
+    Amend {
+        task: String,
+        #[arg(long)]
+        verify: Option<String>,
+        #[arg(long, num_args = 1..)]
+        touches: Vec<String>,
+        #[arg(long)]
+        budget: Option<u8>,
+    },
     /// Run the light gate here, without a conductor (open-mode).
     Gate {
         #[arg(long, default_value = "main")]
@@ -326,6 +337,22 @@ fn dispatch(cli: &Cli) -> Result<u8, String> {
                     m["body"].as_str().unwrap_or("")
                 );
             }
+        }
+        Cmd::Amend {
+            task,
+            verify,
+            touches,
+            budget,
+        } => {
+            let req = Request::Amend {
+                session: session().ok(),
+                task: task.clone(),
+                verify: verify.clone(),
+                touches: (!touches.is_empty()).then(|| touches.clone()),
+                budget: *budget,
+            };
+            ask(&cli.sock()?, &req, OPERATOR_PATIENCE)?;
+            println!("Task `{task}` amended; its session hears at its next turn boundary.");
         }
         Cmd::Gate { base, verify } => {
             return ops::open_gate(cli.load().ok(), base, verify.as_deref());

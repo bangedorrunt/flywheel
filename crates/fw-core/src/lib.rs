@@ -26,7 +26,8 @@
 //!   handles the runtime maps to shas; message ids are the runtime's.
 //! - [`Event`]: what happened (process exits, turn ends with typed returns,
 //!   caps, gate / review / batch results, rebase conflicts, pause, resume,
-//!   restart, sends, needs, freezes, reopens, ticks, plan additions).
+//!   restart, sends, needs, freezes, reopens, ticks, plan additions and
+//!   amendments, checked first by [`State::amend_refused`]).
 //! - [`Effect`]: what to do (launch with messages and a model tier, deliver at
 //!   a turn boundary, interrupt, bounce, run gate / review / batch, end a
 //!   process, fast-forward `fw/next`, advance main, reset `fw/next`,
@@ -42,7 +43,7 @@ pub mod trace;
 pub mod weave;
 
 pub use conductor::{
-    ContractId, Effect, Event, Head, Merge, MsgId, Need, NeedId, NeedKind, Notice, Party, Phase,
-    State, Task, TaskId, Why, step,
+    Amendment, ContractId, Effect, Event, Head, Merge, MsgId, Need, NeedId, NeedKind, Notice,
+    Party, Phase, State, Task, TaskId, Why, step,
 };
 pub use weave::{ParseError, Plan, PlanError, Review, Role, TaskSpec, check, parse};

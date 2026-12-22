@@ -1236,6 +1236,78 @@ fn parked_crews_keep_their_worktrees_and_the_run_finishes() {
     fw.stop();
 }
 
+/// `fw amend` from the captain widens a running task's claim: a claim over
+/// an active task's paths is refused and a crew may not amend; the note
+/// reaches the crew at its turn end, and the next gate takes the file the
+/// plan left out, so the task merges instead of turning red.
+#[test]
+fn the_captain_amends_a_running_task() {
+    let mut fw = Fw::new(&Setup {
+        plan: "plan amend\nstage 1\n  task a touches tests/a.rs review never budget 1\n  \
+               task b touches tests/b.rs review never\n",
+        ..Setup::default()
+    });
+    fw.script(
+        "a",
+        &json!({"turns": [
+            turn(&[passing("a"), passing("a2"), commit("a"), fw.wait_flag("a-go")], done("a")),
+            turn(&[fw.log_prompt("a")], done("a")),
+        ]}),
+    );
+    fw.script(
+        "b",
+        &json!({"turns": [turn(&[fw.wait_flag("b-go"), passing("b"), commit("b")], done("b"))]}),
+    );
+    fw.start();
+    fw.plan();
+    let s = fw.wait("both crews running", 60, |s| {
+        task(s, "a")["pid"].is_u64() && task(s, "b")["pid"].is_u64()
+    });
+    let captain = [("FW_SESSION", "captain")];
+    let out = fw.fw_env(
+        &captain,
+        &["amend", "a", "--touches", "tests/a.rs", "tests/b.rs"],
+    );
+    assert!(!out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("active task `b` holds"),
+        "{out:?}"
+    );
+    let crew = task(&s, "b")["session"].as_str().unwrap().to_string();
+    let out = fw.fw_env(&[("FW_SESSION", &crew)], &["amend", "a", "--budget", "2"]);
+    assert!(!out.status.success(), "{out:?}");
+    let out = fw.fw_env(
+        &captain,
+        &[
+            "amend",
+            "a",
+            "--touches",
+            "tests/a.rs",
+            "tests/a2.rs",
+            "--budget",
+            "2",
+        ],
+    );
+    assert!(out.status.success(), "{out:?}");
+    fw.touch("a-go");
+    fw.until("the amendment at a's turn end", 30, || {
+        fw.seen("a").contains("The captain amended your task")
+    });
+    assert!(
+        fw.seen("a").contains("- touches: tests/a.rs, tests/a2.rs"),
+        "{}",
+        fw.seen("a")
+    );
+    fw.wait("a on main", 120, |s| phase(s, "a") == "Done");
+    fw.touch("b-go");
+    let s = fw.finished(120);
+    fw.phase_is(&s, "b", "Done");
+    assert_eq!(task(&s, "a")["attempts"], 0);
+    assert!(!fw.git(&["show", "main:tests/a2.rs"]).is_empty());
+    fw.assert_results(&s);
+    fw.stop();
+}
+
 /// Check 7: a contract's two consumers launch once the owner freezes it,
 /// before the owner finishes; all three merge, the owner first.
 #[test]
