@@ -1,14 +1,17 @@
 //! Merge-queue git operations. Rebases happen in a dedicated integration
 //! worktree, batch proofs in a dedicated proof worktree; both stay detached so
-//! `fw/next` and task branches are never checked out there. `fw/next` moves by
-//! compare-and-swap ref updates; `main` only ever fast-forwards to a proven
-//! commit.
+//! `fw/next` and task branches are never checked out there. The proof folder
+//! has a slot's layout: the other configured repos sit beside it, so
+//! `../<repo>` path deps resolve. `fw/next` moves by compare-and-swap ref
+//! updates; `main` only ever fast-forwards to a proven commit.
 
 use std::path::{Path, PathBuf};
 
 use crate::gate::{Exec, RunSummary, verify};
+use crate::slots::Repo;
 use crate::{
-    Error, MAIN, NEXT, Result, branch_exists, ensure_worktree, git, is_ancestor, lines, rev,
+    Error, MAIN, NEXT, Result, branch_exists, ensure_worktree, git, is_ancestor, lines,
+    next_or_main, rev,
 };
 
 #[derive(Debug)]
@@ -16,6 +19,8 @@ pub struct Queue {
     repo: PathBuf,
     integration: PathBuf,
     proof: PathBuf,
+    /// The other repos (their main checkout, their proof worktree).
+    siblings: Vec<(PathBuf, PathBuf)>,
     push: Option<String>,
 }
 
@@ -56,23 +61,36 @@ pub enum Batch {
 }
 
 impl Queue {
-    /// Opens the queue for `repo` (creating `fw/next` at `main` when missing)
-    /// with its worktrees under `<state>/queue/<name>` and `<state>/proof/<name>`.
-    /// `push` names a remote that `main` is pushed to after each green batch.
-    pub fn open(repo: &Path, state: &Path, name: &str, push: Option<String>) -> Result<Queue> {
+    /// Opens the queue for the first of `repos` (creating `fw/next` at `main`
+    /// when missing) with its worktrees under `<state>/queue/<name>` and
+    /// `<state>/proof/<name>`; every other repo gets a worktree beside the
+    /// proof one, `<state>/proof/<other>`. `push` names a remote that `main`
+    /// is pushed to after each green batch.
+    pub fn open(repos: &[Repo], state: &Path, push: Option<String>) -> Result<Queue> {
+        let (first, others) = repos
+            .split_first()
+            .ok_or_else(|| Error::Invalid("the queue needs a repo".into()))?;
+        let repo = &first.path;
         if !branch_exists(repo, NEXT)? {
             git(repo, &["branch", NEXT, MAIN])?;
         }
         std::fs::create_dir_all(state)?;
         let state = state.canonicalize()?;
         let queue = Queue {
-            repo: repo.to_owned(),
-            integration: state.join("queue").join(name),
-            proof: state.join("proof").join(name),
+            repo: repo.clone(),
+            integration: state.join("queue").join(&first.name),
+            proof: state.join("proof").join(&first.name),
+            siblings: others
+                .iter()
+                .map(|r| (r.path.clone(), state.join("proof").join(&r.name)))
+                .collect(),
             push,
         };
         ensure_worktree(repo, &queue.integration, NEXT)?;
         ensure_worktree(repo, &queue.proof, NEXT)?;
+        for (repo, wt) in &queue.siblings {
+            ensure_worktree(repo, wt, MAIN)?;
+        }
         Ok(queue)
     }
 
@@ -187,9 +205,18 @@ impl Queue {
         })
     }
 
+    /// Checks out `commit` in the proof worktree, each other repo at its
+    /// `fw/next` (else `main`) as a slot has them, and runs `script`.
     fn run_at(&self, commit: &str, script: &str, exec: &Exec) -> Result<Vec<RunSummary>> {
         git(&self.proof, &["checkout", "--force", "--detach", commit])?;
         git(&self.proof, &["clean", "-ffdx", "-e", "target"])?;
+        for (repo, wt) in &self.siblings {
+            git(
+                wt,
+                &["checkout", "--force", "--detach", next_or_main(repo)?],
+            )?;
+            git(wt, &["clean", "-ffdx", "-e", "target"])?;
+        }
         verify(&self.proof, script, exec, None)
     }
 

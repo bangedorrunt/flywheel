@@ -9,7 +9,9 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use crate::queue::Rebase;
-use crate::{Error, MAIN, NEXT, Result, branch_exists, ensure_worktree, git, lines, unmerged};
+use crate::{
+    Error, MAIN, NEXT, Result, branch_exists, ensure_worktree, git, lines, next_or_main, unmerged,
+};
 
 /// A target repo: its name in the slot folder and its main checkout.
 #[derive(Clone, Debug)]
@@ -81,10 +83,8 @@ impl Pool {
                 first.to_owned()
             } else if first == branch && branch_exists(&repo.path, &branch)? {
                 branch.clone()
-            } else if branch_exists(&repo.path, NEXT)? {
-                NEXT.to_owned()
             } else {
-                MAIN.to_owned()
+                next_or_main(&repo.path)?.to_owned()
             };
             out.insert(repo.name.clone(), at);
         }

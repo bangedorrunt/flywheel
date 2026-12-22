@@ -322,6 +322,14 @@ fn pool_repos(root: &Path) -> Vec<Repo> {
         .collect()
 }
 
+/// The repo at `dir` as the queue's only repo.
+fn one(dir: &Path) -> Repo {
+    Repo {
+        name: "r".into(),
+        path: dir.to_owned(),
+    }
+}
+
 fn bases(repos: &[Repo], at: &str) -> BTreeMap<String, String> {
     repos
         .iter()
@@ -438,7 +446,7 @@ fn slots_refuse_to_reset_unmerged_work() {
     }];
     let state = tmp.path().join("state");
     let pool = Pool::open(&state, repos.clone(), 1).unwrap();
-    let queue = Queue::open(&dir, &state, "r", None).unwrap();
+    let queue = Queue::open(&[one(&dir)], &state, None).unwrap();
     let wt = pool.worktree(0, "r");
 
     pool.prepare(0, "t1", &bases(&repos, NEXT)).unwrap();
@@ -556,7 +564,7 @@ fn queue_reports_conflicts_and_refuses_non_fast_forward() {
     let tmp = TempDir::new().unwrap();
     let dir = repo(tmp.path(), "r");
     let state = tmp.path().join("state");
-    let queue = Queue::open(&dir, &state, "r", None).unwrap();
+    let queue = Queue::open(&[one(&dir)], &state, None).unwrap();
     let main = queue.main().unwrap();
     assert_eq!(queue.next().unwrap(), main);
     let t1 = branch_commit(&dir, "t1", "README", "one\n");
@@ -598,7 +606,7 @@ fn green_batch_fast_forwards_main_and_pushes() {
         ),
     );
     let state = tmp.path().join("state");
-    let queue = Queue::open(&dir, &state, "r", Some("origin".into())).unwrap();
+    let queue = Queue::open(&[one(&dir)], &state, Some("origin".into())).unwrap();
     let main = queue.main().unwrap();
     let t1 = branch_commit(&dir, "t1", "src/one.rs", "one\n");
     let t2 = branch_commit(&dir, "t2", "src/two.rs", "two\n");
@@ -645,7 +653,7 @@ fn red_batch_drops_the_culprit_and_requeues_later_tasks() {
     let tmp = TempDir::new().unwrap();
     let dir = repo(tmp.path(), "r");
     let state = tmp.path().join("state");
-    let queue = Queue::open(&dir, &state, "r", None).unwrap();
+    let queue = Queue::open(&[one(&dir)], &state, None).unwrap();
     let main = queue.main().unwrap();
     let heads = [
         ("t1", branch_commit(&dir, "t1", "src/one.rs", "one\n")),
@@ -696,7 +704,7 @@ fn red_batch_without_a_failing_prefix_resets_next_to_main() {
     let tmp = TempDir::new().unwrap();
     let dir = repo(tmp.path(), "r");
     let state = tmp.path().join("state");
-    let queue = Queue::open(&dir, &state, "r", None).unwrap();
+    let queue = Queue::open(&[one(&dir)], &state, None).unwrap();
     let main = queue.main().unwrap();
     let head = merge(
         &queue,
@@ -717,6 +725,41 @@ fn red_batch_without_a_failing_prefix_resets_next_to_main() {
         "{batch:?}"
     );
     assert_eq!(queue.next().unwrap(), main);
+}
+
+/// The proof folder has a slot's layout: a verify that reads a sibling repo
+/// (as a `../<repo>` path dep does) finds it at that repo's `fw/next`.
+#[test]
+fn the_proof_holds_the_other_repos_beside_it() {
+    let tmp = TempDir::new().unwrap();
+    let repos = pool_repos(tmp.path());
+    let toron = &repos[1].path;
+    let marker = branch_commit(toron, "tip", "src/marker.rs", "next\n");
+    sh(toron, &format!("git branch fw/next {marker}"));
+    let state = tmp.path().join("state");
+    let queue = Queue::open(&repos, &state, None).unwrap();
+    let fly = &repos[0].path;
+    let main = queue.main().unwrap();
+    let head = merge(
+        &queue,
+        &main,
+        &branch_commit(fly, "t1", "src/one.rs", "one\n"),
+    );
+    let merged = vec![Merged {
+        task: "t1".into(),
+        base: main,
+        head: head.clone(),
+        verify: "true".into(),
+    }];
+    let proof = "test -f ../toron/src/marker.rs && sh check.sh";
+    let batch = queue
+        .prove(proof, &exec(Duration::from_secs(20)), &merged)
+        .unwrap();
+    assert!(
+        matches!(&batch, Batch::Green { main, .. } if *main == head),
+        "{batch:?}"
+    );
+    assert!(state.join("proof/toron/check.sh").exists());
 }
 
 #[test]

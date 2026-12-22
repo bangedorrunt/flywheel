@@ -115,6 +115,16 @@ pub(crate) fn branch_exists(dir: &Path, branch: &str) -> Result<bool> {
     )
 }
 
+/// `fw/next` when `repo` has it, else `main`: where an extra repo of a slot
+/// or of the proof folder is checked out.
+pub(crate) fn next_or_main(repo: &Path) -> Result<&'static str> {
+    Ok(if branch_exists(repo, NEXT)? {
+        NEXT
+    } else {
+        MAIN
+    })
+}
+
 /// Adopts the worktree of `repo` at `path`, or adds one detached at `at`.
 pub(crate) fn ensure_worktree(repo: &Path, path: &Path, at: &str) -> Result<()> {
     if path.exists() {

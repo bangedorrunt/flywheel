@@ -1829,7 +1829,7 @@ pub fn run(cfg: Config) -> Result<(), String> {
     let sock = cfg.state.join(crate::proto::SOCKET);
     let listener = crate::proto::bind(&sock)?;
     let store = Store::open(&cfg.state.join("fw.db")).map_err(|e| e.to_string())?;
-    let repos = cfg
+    let repos: Vec<fw_git::slots::Repo> = cfg
         .repos
         .iter()
         .map(|r| fw_git::slots::Repo {
@@ -1837,16 +1837,11 @@ pub fn run(cfg: Config) -> Result<(), String> {
             path: r.path.clone(),
         })
         .collect();
+    let queue = fw_git::queue::Queue::open(&repos, &cfg.state, cfg.push.clone())
+        .map_err(|e| e.to_string())?;
     let pool = Arc::new(
         Pool::open(&cfg.state, repos, usize::from(cfg.worktrees())).map_err(|e| e.to_string())?,
     );
-    let queue = fw_git::queue::Queue::open(
-        &cfg.repos[0].path,
-        &cfg.state,
-        &cfg.repos[0].name,
-        cfg.push.clone(),
-    )
-    .map_err(|e| e.to_string())?;
     let backend: Backend = match cfg.pane {
         PaneKind::Tmux => Arc::new(fw_proc::pane::Tmux::for_state_dir(&cfg.state)),
         PaneKind::Headless => Arc::new(fw_proc::pane::Headless::new(cfg.state.join("logs"))),
