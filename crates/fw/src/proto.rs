@@ -10,6 +10,7 @@ use std::sync::mpsc::{self, Sender};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use fw_core::tree::Edit;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -102,6 +103,26 @@ pub enum Request {
     },
     /// End the conductor; crews keep running and are adopted on restart.
     Stop,
+    /// Tree mode, `fw try`: a crew's program (the edits new since its last
+    /// one), answered once it lands or comes back. `epoch` is the launch the
+    /// session runs as (`FW_EPOCH`); `seq` names the program, so a call
+    /// repeated across a conductor restart asks for the same answer.
+    Try {
+        session: String,
+        epoch: u64,
+        seq: u64,
+        edits: Vec<Edit>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        calls: Option<u64>,
+    },
+    /// Tree mode, `fw run`: the command's output on main plus the crew's
+    /// program and `edits`, run when the tree is idle; main does not move.
+    Run {
+        session: String,
+        epoch: u64,
+        cmd: String,
+        edits: Vec<Edit>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -143,28 +164,39 @@ impl Response {
     }
 }
 
-/// Send `req` and read the answer. Connecting, and a connection lost before
-/// the answer (a conductor restart), are retried until `patience` runs out.
+/// Send `req` and read the answer, which may take long (`fw try` waits for
+/// its gate). Connecting, and a connection lost before the answer (a
+/// conductor restart), are retried until `patience` runs out; a connection
+/// that waited a while and then was lost starts the patience over.
 pub fn call(sock: &Path, req: &Request, patience: Duration) -> Result<Response, String> {
-    let deadline = Instant::now() + patience;
+    let mut deadline = Instant::now() + patience;
     let line = serde_json::to_string(req).expect("requests serialize") + "\n";
     loop {
+        let start = Instant::now();
         match try_call(sock, &line) {
             Ok(resp) => return Ok(resp),
-            Err(e) if Instant::now() >= deadline => {
+            Err((true, _)) if start.elapsed() > Duration::from_secs(1) => {
+                deadline = Instant::now() + patience;
+            }
+            Err((_, e)) if Instant::now() >= deadline => {
                 return Err(format!("conductor at {}: {e}", sock.display()));
             }
-            Err(_) => thread::sleep(Duration::from_millis(200)),
+            Err(_) => {}
         }
+        thread::sleep(Duration::from_millis(200));
     }
 }
 
-fn try_call(sock: &Path, line: &str) -> std::io::Result<Response> {
-    let mut stream = UnixStream::connect(sock)?;
-    stream.write_all(line.as_bytes())?;
-    let mut answer = String::new();
-    BufReader::new(stream).read_line(&mut answer)?;
-    serde_json::from_str(&answer).map_err(std::io::Error::other)
+/// One attempt; on failure, whether it got as far as connecting.
+fn try_call(sock: &Path, line: &str) -> Result<Response, (bool, std::io::Error)> {
+    let mut stream = UnixStream::connect(sock).map_err(|e| (false, e))?;
+    let answer = (|| {
+        stream.write_all(line.as_bytes())?;
+        let mut answer = String::new();
+        BufReader::new(stream).read_line(&mut answer)?;
+        serde_json::from_str(&answer).map_err(std::io::Error::other)
+    })();
+    answer.map_err(|e| (true, e))
 }
 
 /// A request and where its answer goes.

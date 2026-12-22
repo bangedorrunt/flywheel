@@ -1,0 +1,440 @@
+//! Tree mode's lane: one thread owns the one build tree and the crews'
+//! read-only checkout, and runs the committer's jobs (compose, gate, rerun
+//! alone, blame, advance, probe) and `fw run`'s commands one at a time. A
+//! newer committer job cancels the one before it: the committer only waits
+//! for its latest job, so a stale one's result would be dropped anyway.
+//! Results come back as [`LaneDone`]s the conductor logs as records.
+//!
+//! The edit forms differ: the committer's [`tree::Edit`] has an `old` text
+//! always, the tree's [`program::Edit`] none for a whole new file. An empty
+//! `old` stands for a new file (an empty anchor never fits anyway).
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{Receiver, Sender};
+use std::time::Instant;
+
+use fw_core::tree::{self, Crew, Effect, Event, Gate, Id, Miss};
+use fw_git::gate::Cancel;
+use fw_git::program::{self, Fit};
+use fw_git::reader::Reader;
+use fw_git::tree::{Advance, Composed, Outcome, Red, Submission, Tree, failing_tests};
+
+use crate::lanes::LaneDone;
+use crate::proto::Response;
+use crate::store::TreeGateRow;
+
+/// Characters of a red reason a crew hears (and blame reads).
+const WHY_CHARS: usize = 8000;
+/// Characters of `fw run` output returned: its head and its tail.
+const RUN_HEAD: usize = 4000;
+const RUN_TAIL: usize = 8000;
+
+/// The launch a tree crew's process runs as: its program ids carry it, so a
+/// replaced session's programs are refused.
+pub const EPOCH_ENV: &str = "FW_EPOCH";
+
+/// Fault injection for tests (`FW_KILL_AT`): `advance` kills the conductor
+/// with SIGKILL when an Advance is due, before it runs; `landed` right after
+/// main moved, before the result is logged.
+pub const KILL_AT: &str = "FW_KILL_AT";
+
+pub fn kill_at(point: &str) {
+    if std::env::var(KILL_AT).is_ok_and(|v| v == point) {
+        // SAFETY: kill takes plain integers and touches no memory.
+        unsafe { libc::kill(libc::getpid(), libc::SIGKILL) };
+    }
+}
+
+/// A job for the one tree.
+pub enum TreeJob {
+    /// A committer effect. `names` names each crew (its session) for the
+    /// commits compose writes and the crews blame finds.
+    Step {
+        effect: Effect,
+        names: BTreeMap<Crew, String>,
+    },
+    /// `fw run`: compose `edits` alone onto main, run `cmd`, put it back.
+    Run {
+        key: u64,
+        crew: String,
+        edits: Vec<tree::Edit>,
+        cmd: String,
+    },
+}
+
+/// The conductor's end of the lane.
+pub struct TreeLane {
+    tx: Sender<(TreeJob, Option<Cancel>)>,
+    /// Committer jobs numbered up to here are cancelled.
+    upto: Arc<AtomicU64>,
+    next: AtomicU64,
+}
+
+impl TreeLane {
+    pub fn start(tree: Tree, reader: Reader, done: Sender<LaneDone>) -> TreeLane {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || run(tree, &reader, &rx, &done));
+        TreeLane {
+            tx,
+            upto: Arc::new(AtomicU64::new(0)),
+            next: AtomicU64::new(0),
+        }
+    }
+
+    /// Hand over a job; a committer job cancels the committer job before it.
+    pub fn submit(&self, job: TreeJob) {
+        let cancel = matches!(job, TreeJob::Step { .. }).then(|| {
+            let n = self.next.fetch_add(1, Ordering::SeqCst) + 1;
+            self.upto.store(n - 1, Ordering::SeqCst);
+            Cancel {
+                upto: self.upto.clone(),
+                job: n,
+            }
+        });
+        let _ = self.tx.send((job, cancel));
+    }
+}
+
+pub fn to_git(e: &tree::Edit) -> program::Edit {
+    program::Edit {
+        path: e.path.clone(),
+        old: (!e.old.is_empty()).then(|| e.old.clone()),
+        new: e.new.clone(),
+    }
+}
+
+pub fn from_git(e: program::Edit) -> tree::Edit {
+    tree::Edit {
+        path: e.path,
+        old: e.old.unwrap_or_default(),
+        new: e.new,
+    }
+}
+
+/// The group on the tree: its number, the composed result, and which
+/// program each crew's commit carries.
+struct Last {
+    group: u64,
+    composed: Composed,
+    ids: BTreeMap<String, Id>,
+}
+
+fn run(
+    mut tree: Tree,
+    reader: &Reader,
+    jobs: &Receiver<(TreeJob, Option<Cancel>)>,
+    done: &Sender<LaneDone>,
+) {
+    let mut last: Option<Last> = None;
+    for (job, cancel) in jobs {
+        let stale = |c: &Option<Cancel>| c.as_ref().is_some_and(Cancel::cancelled);
+        if stale(&cancel) {
+            continue;
+        }
+        tree.set_cancel(cancel.clone());
+        let msg = match job {
+            TreeJob::Step { effect, names } => step(&tree, reader, &mut last, effect, &names),
+            TreeJob::Run {
+                key,
+                crew,
+                edits,
+                cmd,
+            } => Some(LaneDone::Ran {
+                key,
+                response: command(&tree, &crew, &edits, &cmd),
+            }),
+        };
+        if stale(&cancel) {
+            continue;
+        }
+        if let Some(msg) = msg {
+            let _ = done.send(msg);
+        }
+    }
+}
+
+fn result(event: Event) -> Option<LaneDone> {
+    Some(LaneDone::Tree { event, gate: None })
+}
+
+fn failed(what: &str, e: &fw_git::Error) -> Option<LaneDone> {
+    Some(LaneDone::Failed(format!("tree {what}: {e}")))
+}
+
+fn step(
+    tree: &Tree,
+    reader: &Reader,
+    last: &mut Option<Last>,
+    effect: Effect,
+    names: &BTreeMap<Crew, String>,
+) -> Option<LaneDone> {
+    let name = |id: &Id| names.get(&id.crew).cloned().unwrap_or(id.crew.to_string());
+    match effect {
+        Effect::Compose {
+            job,
+            group,
+            programs,
+        } => {
+            let crews: Vec<(String, String, Vec<program::Edit>)> = programs
+                .iter()
+                .map(|(id, edits)| {
+                    let crew = name(id);
+                    let label = format!("{crew}: program {}.{}", id.epoch, id.seq);
+                    (crew, label, edits.iter().map(to_git).collect())
+                })
+                .collect();
+            let subs: Vec<Submission> = crews
+                .iter()
+                .map(|(crew, id, edits)| Submission { crew, id, edits })
+                .collect();
+            let composed = match tree.compose(fw_git::MAIN, &subs) {
+                Ok(c) => c,
+                Err(e) => return failed("compose", &e),
+            };
+            let (mut alone, mut clashed) = (Vec::new(), Vec::new());
+            for ((id, edits), (_, outcome)) in programs.iter().zip(&composed.outcomes) {
+                match outcome {
+                    Outcome::Committed(_) => {}
+                    Outcome::Clashed => clashed.push(*id),
+                    Outcome::Missed(fits) => {
+                        let git: Vec<program::Edit> = edits.iter().map(to_git).collect();
+                        let lost = edits
+                            .iter()
+                            .zip(fits)
+                            .filter(|(_, f)| **f != Fit::Fits)
+                            .map(|(e, _)| e.clone())
+                            .collect();
+                        alone.push(Miss {
+                            id: *id,
+                            why: format!(
+                                "These edits do not fit main as it is now; the others are kept. Send only these again:\n{}",
+                                program::misfits(&git, fits)
+                            ),
+                            lost,
+                        });
+                    }
+                    Outcome::Unformatted(text) => alone.push(Miss {
+                        id: *id,
+                        why: format!("Your program does not parse:\n{}", cut(text)),
+                        lost: Vec::new(),
+                    }),
+                }
+            }
+            let ids = programs.iter().map(|(id, _)| (name(id), *id)).collect();
+            *last = Some(Last {
+                group,
+                composed,
+                ids,
+            });
+            result(Event::Composed {
+                job,
+                alone,
+                clashed,
+            })
+        }
+        Effect::Gate { job, group } => {
+            let Some(l) = on_tree(last.as_ref(), group) else {
+                return Some(LaneDone::Failed(format!(
+                    "tree gate: group {group} is not on the tree"
+                )));
+            };
+            let start = Instant::now();
+            let gate = match tree.gate(&l.composed) {
+                Ok(None) => Gate::Green,
+                Ok(Some(red)) => why(&red),
+                Err(e) => Gate::Red {
+                    why: format!("the gate could not run: {e}"),
+                    tests: Vec::new(),
+                },
+            };
+            let (reason, tail) = match &gate {
+                Gate::Green => (String::new(), String::new()),
+                Gate::Red { why, .. } => {
+                    (why.lines().next().unwrap_or("").to_string(), why.clone())
+                }
+            };
+            let row = TreeGateRow {
+                group,
+                sha: l.composed.head.clone(),
+                base: l.composed.base.clone(),
+                pass: gate == Gate::Green,
+                reason,
+                secs: start.elapsed().as_secs_f64(),
+                tail,
+            };
+            Some(LaneDone::Tree {
+                event: Event::Gated { job, gate },
+                gate: Some(row),
+            })
+        }
+        Effect::Rerun { job, tests } => {
+            let start = Instant::now();
+            // Each red test twice alone: a flake passes both, a real break
+            // rarely does.
+            let pass = tests
+                .iter()
+                .all(|t| (0..2).all(|_| tree.rerun_alone(t).unwrap_or(false)));
+            let row = last.as_ref().filter(|_| pass).map(|l| TreeGateRow {
+                group: l.group,
+                sha: l.composed.head.clone(),
+                base: l.composed.base.clone(),
+                pass,
+                reason: format!("red tests passed alone: {}", tests.join(", ")),
+                secs: start.elapsed().as_secs_f64(),
+                tail: String::new(),
+            });
+            Some(LaneDone::Tree {
+                event: Event::Rerun { job, pass },
+                gate: row,
+            })
+        }
+        Effect::Blame { job, why, members } => {
+            let crews = match last.as_ref() {
+                Some(l) => tree.blame(&why, &l.composed).unwrap_or_default(),
+                None => Vec::new(),
+            };
+            let suspects = last.as_ref().map_or_else(Vec::new, |l| {
+                crews
+                    .iter()
+                    .filter_map(|c| l.ids.get(c).copied())
+                    .filter(|id| members.contains(id))
+                    .collect()
+            });
+            result(Event::Blamed { job, suspects })
+        }
+        Effect::Advance { job, group, from } => {
+            let Some(l) = on_tree(last.as_ref(), group) else {
+                return probe(tree, job);
+            };
+            match tree.probe(&l.composed.base) {
+                Ok(at) if at == from => {}
+                Ok(_) => return probe(tree, job),
+                Err(e) => return failed("probe", &e),
+            }
+            match tree.advance(&l.composed.base, &l.composed.head, group) {
+                Ok(Advance::Landed(_)) => {
+                    kill_at("landed");
+                    if let Err(e) = reader.refresh() {
+                        eprintln!("fw: refresh the crews' checkout: {e}");
+                    }
+                    result(Event::Head {
+                        job,
+                        group: Some(group),
+                    })
+                }
+                Ok(Advance::Moved(_)) | Err(_) => probe(tree, job),
+            }
+        }
+        Effect::Probe { job } => probe(tree, job),
+        Effect::Launch { .. } | Effect::Tell { .. } | Effect::Stuck { .. } | Effect::Fenced => None,
+    }
+}
+
+/// The group on the tree, if it is `group`.
+fn on_tree(last: Option<&Last>, group: u64) -> Option<&Last> {
+    last.filter(|l| l.group == group)
+}
+
+fn probe(tree: &Tree, job: u64) -> Option<LaneDone> {
+    match tree.probe(fw_git::MAIN) {
+        Ok(group) => result(Event::Head { job, group }),
+        Err(e) => failed("probe", &e),
+    }
+}
+
+/// What a crew hears of a red group, and the red tests to run alone.
+fn why(red: &Red) -> Gate {
+    let (why, tests) = match red {
+        Red::TestsRemoved(crews) => (
+            crews
+                .iter()
+                .map(|(c, files)| format!("{c} removes tests: {}", files.join(", ")))
+                .collect::<Vec<_>>()
+                .join("\n"),
+            Vec::new(),
+        ),
+        Red::Format(files) => (
+            format!("formatting changed: {}", files.join(", ")),
+            Vec::new(),
+        ),
+        Red::Lint(out) => (format!("lint red:\n{}", errors(&out.text)), Vec::new()),
+        Red::Tests(out) => (
+            format!("tests red:\n{}", errors(&out.text)),
+            failing_tests(&out.text),
+        ),
+        Red::ZeroTests(_) => ("the tests ran zero tests".to_string(), Vec::new()),
+    };
+    Gate::Red {
+        why: cut(&why),
+        tests,
+    }
+}
+
+/// A check's output without its noise: progress, passing tests, blank lines.
+fn errors(text: &str) -> String {
+    text.lines()
+        .filter(|l| {
+            let t = l.trim();
+            !(t.is_empty()
+                || t.starts_with("Compiling ")
+                || t.starts_with("Checking ")
+                || t.starts_with("Finished ")
+                || t.starts_with("Running ")
+                || t.starts_with("Doc-tests ")
+                || t.starts_with("running ")
+                || t.starts_with("test result: ok")
+                || (t.starts_with("test ") && t.ends_with(" ok")))
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn cut(text: &str) -> String {
+    match text.char_indices().nth(WHY_CHARS) {
+        Some((at, _)) => format!("{}\n[... cut]", &text[..at]),
+        None => text.to_string(),
+    }
+}
+
+/// `fw run`: the crew's program alone on main, the command, then main again.
+fn command(tree: &Tree, crew: &str, edits: &[tree::Edit], cmd: &str) -> Response {
+    let edits: Vec<program::Edit> = edits.iter().map(to_git).collect();
+    let id = format!("{crew}: fw run");
+    let sub = Submission {
+        crew,
+        id: &id,
+        edits: &edits,
+    };
+    let composed = match tree.compose(fw_git::MAIN, &[sub]) {
+        Ok(c) => c,
+        Err(e) => return Response::err(format!("the tree could not compose: {e}")),
+    };
+    let said = match &composed.outcomes[0].1 {
+        Outcome::Committed(_) => None,
+        Outcome::Missed(fits) => Some(format!(
+            "Your program does not fit main:\n{}",
+            program::misfits(&edits, fits)
+        )),
+        Outcome::Unformatted(text) => Some(format!("Your program does not parse:\n{}", cut(text))),
+        Outcome::Clashed => Some("Your program clashed with itself.".into()),
+    };
+    if let Some(said) = said {
+        return Response::ok(serde_json::json!({"exit": null, "output": said}));
+    }
+    match tree.command(cmd) {
+        Ok(out) => {
+            let text = &out.text;
+            let output = if text.len() <= RUN_HEAD + RUN_TAIL {
+                text.clone()
+            } else {
+                let head = text.floor_char_boundary(RUN_HEAD);
+                let tail = text.ceil_char_boundary(text.len() - RUN_TAIL);
+                format!("{}\n[... cut ...]\n{}", &text[..head], &text[tail..])
+            };
+            Response::ok(serde_json::json!({"exit": out.summary.exit, "output": output}))
+        }
+        Err(e) => Response::err(format!("the command could not run: {e}")),
+    }
+}

@@ -1,4 +1,4 @@
-//! The rebase-conflict path on real processes: a temp cargo repo, `fw run`
+//! The rebase-conflict path on real processes: a temp cargo repo, `fw serve`
 //! with 2 headless slots and stub crews for two tasks that each create the
 //! same new file.
 //!
@@ -153,7 +153,7 @@ impl Fw {
             .cmd(FW)
             .arg("--config")
             .arg(self.root.join("fw.toml"))
-            .arg("run")
+            .arg("serve")
             .stdin(Stdio::null())
             .stdout(log.try_clone().unwrap())
             .stderr(log)

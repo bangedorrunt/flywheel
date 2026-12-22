@@ -2,6 +2,11 @@
 //! event to the store before acting on it, turns effects into lane jobs and
 //! answers the socket's requests. Lanes and requests reach it as [`Msg`]s on
 //! one channel, so everything happens in one order.
+//!
+//! In tree mode ([`onetree`]) the reducer's tasks are crew sessions, each a
+//! pack of plan tasks; the one tree's committer lands their programs.
+
+mod onetree;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -145,6 +150,8 @@ pub struct Conductor {
     /// Added to the clock the reducer sees (`fw clock --advance`).
     skew_ms: u64,
     stopped: bool,
+    /// Tree mode: the committer and the crews' calls waiting on it.
+    tree: Option<onetree::TreeRun>,
 }
 
 fn store_err(e: rusqlite::Error) -> ! {
@@ -239,8 +246,14 @@ impl Conductor {
             .collect();
         let mut stopping = BTreeSet::new();
         let mut changed = BTreeMap::new();
+        // Tree mode has no slot worktrees for a task to hold.
+        let spare = if cfg.tree() {
+            u8::MAX
+        } else {
+            cfg.spare_worktrees
+        };
         let s = events.iter().fold(
-            State::new(cfg.slots, cfg.spare_worktrees, cfg.top_tier()),
+            State::new(cfg.slots, spare, cfg.top_tier()),
             |before, (seq, ev)| {
                 if let Event::ProcessExited { task } = ev {
                     stopping.remove(task);
@@ -287,6 +300,7 @@ impl Conductor {
                 );
             }
         }
+        let tree = cfg.tree().then(|| onetree::TreeRun::replay(&cfg, &store));
         Conductor {
             cfg,
             store,
@@ -309,6 +323,7 @@ impl Conductor {
             changed,
             skew_ms: 0,
             stopped: false,
+            tree,
         }
     }
 
@@ -342,14 +357,19 @@ impl Conductor {
     /// Bring `fw/next` in line with the log, then adopt the harnesses still
     /// running: `Restart` with exactly the tasks whose process is alive.
     pub fn start(&mut self) {
-        let fresh = self.store.next(0).or_die().is_none();
-        if fresh {
-            let main = self.git_rev("main");
-            self.store.set_next(0, &main).or_die();
-        }
-        if let Some(next) = self.store.next(self.s.generation).or_die() {
-            self.lanes.merge(MergeJob::Reset { to: next });
-        }
+        let fresh = if self.tree.is_some() {
+            self.store.seq().or_die() == 0
+        } else {
+            let fresh = self.store.next(0).or_die().is_none();
+            if fresh {
+                let main = self.git_rev("main");
+                self.store.set_next(0, &main).or_die();
+            }
+            if let Some(next) = self.store.next(self.s.generation).or_die() {
+                self.lanes.merge(MergeJob::Reset { to: next });
+            }
+            fresh
+        };
         self.post(Event::Tick {
             now_ms: self.clock(),
         });
@@ -381,6 +401,9 @@ impl Conductor {
                 }
             }
         }
+        if self.tree.is_some() {
+            self.tree_open();
+        }
     }
 
     /// Tasks whose last launch still runs.
@@ -399,6 +422,25 @@ impl Conductor {
 
     pub fn handle(&mut self, msg: Msg) {
         match msg {
+            Msg::Req(
+                Request::Try {
+                    session,
+                    epoch,
+                    seq,
+                    edits,
+                    calls,
+                },
+                reply,
+            ) => self.tree_try(&session, epoch, seq, edits, calls, reply),
+            Msg::Req(
+                Request::Run {
+                    session,
+                    epoch,
+                    cmd,
+                    edits,
+                },
+                reply,
+            ) => self.tree_run(&session, epoch, cmd, edits, reply),
             Msg::Req(req, reply) => {
                 let resp = self.request(req);
                 let _ = reply.send(resp);
@@ -425,19 +467,26 @@ impl Conductor {
     }
 
     fn drain(&mut self) {
-        while let Some(ev) = self.pending.pop_front() {
-            let seq = self.store.append(&ev).or_die();
-            let before = std::mem::take(&mut self.s);
-            let (s, fx) = step(before.clone(), &ev);
-            for t in touched(&before, &s) {
-                self.changed.insert(t, seq);
+        loop {
+            while let Some(ev) = self.pending.pop_front() {
+                let seq = self.store.append(&ev).or_die();
+                let before = std::mem::take(&mut self.s);
+                let (s, fx) = step(before.clone(), &ev);
+                for t in touched(&before, &s) {
+                    self.changed.insert(t, seq);
+                }
+                self.s = s;
+                for e in fx {
+                    self.effect(e);
+                }
             }
-            self.s = s;
-            for e in fx {
-                self.effect(e);
+            // A tree-mode launch goes through the committer, which may raise
+            // events of its own.
+            self.place_launches();
+            if self.pending.is_empty() {
+                break;
             }
         }
-        self.place_launches();
         self.store.release().or_die();
     }
 
@@ -560,6 +609,9 @@ impl Conductor {
     }
 
     fn place_launches(&mut self) {
+        if self.tree.is_some() {
+            return self.tree_place_launches();
+        }
         let mut waiting = VecDeque::new();
         while let Some(e) = self.deferred.pop_front() {
             let Effect::Launch {
@@ -1166,6 +1218,8 @@ impl Conductor {
             tail: gate.map_or(detail.tail, |g| g.tail.clone()),
             changed: detail.changed,
             log: detail.log,
+            group: None,
+            calls: None,
             task: name,
         };
         self.store.add_result(&row).or_die();
@@ -1346,6 +1400,7 @@ impl Conductor {
                     self.tell(CAPTAIN, &text);
                 }
             },
+            done @ (LaneDone::Tree { .. } | LaneDone::Ran { .. }) => self.tree_lane(done),
             LaneDone::Failed(e) => eprintln!("fw: {e}"),
         }
     }
@@ -1370,6 +1425,9 @@ impl Conductor {
     fn request(&mut self, req: Request) -> Response {
         match req {
             Request::Brief { session } => match self.role(&session) {
+                Some(Role::Build(t)) if self.tree.is_some() => {
+                    Response::ok(json!(self.tree_brief(t).render()))
+                }
                 Some(Role::Build(t)) => {
                     Response::ok(json!(self.brief(t, self.freeze_first(t)).render()))
                 }
@@ -1380,6 +1438,9 @@ impl Conductor {
                 }
                 _ => Response::err(format!("no task session `{session}`")),
             },
+            Request::Done { .. } if self.tree.is_some() => {
+                Response::err("in tree mode your work ends when it lands: send it with `fw try`")
+            }
             Request::Done { session, result } => self.done(&session, result),
             Request::Need {
                 session,
@@ -1456,7 +1517,11 @@ impl Conductor {
                 self.exec_report(&session, launch, report);
                 Response::ok(Value::Null)
             }
+            Request::Plan { text, goals } if self.tree.is_some() => self.tree_plan(&text, goals),
             Request::Plan { text, goals } => self.plan(&text, goals),
+            Request::Try { .. } | Request::Run { .. } => {
+                Response::err("`fw try` and `fw run` answer later")
+            }
             Request::Status => Response::ok(self.status()),
             Request::Pause { task } | Request::Resume { task }
                 if self.s.task_id(&task).is_none() =>
@@ -1870,6 +1935,16 @@ impl Conductor {
     /// let a settled turn end, else nudge up to three times, then the empty
     /// turn costs an attempt.
     fn turn_end(&mut self, session: &str, t: TaskId) -> Decision {
+        // Tree mode: a session whose work landed (or blocked) is over.
+        if self.tree.is_some() && self.s.tasks[t as usize].phase.finished() {
+            self.turns.insert(session.to_string(), Turn::default());
+            return Decision::Allow;
+        }
+        let nudge = if self.tree.is_some() {
+            fw_proc::hook::TREE_NUDGE
+        } else {
+            fw_proc::hook::NUDGE
+        };
         for first in [true, false] {
             let name = self.name(t);
             let queued = self.store.messages_to(&name, &["deliver"]).or_die();
@@ -1882,7 +1957,7 @@ impl Conductor {
                     self.store.set_message_state(m.id, "delivered").or_die();
                 }
                 self.turns.insert(session.to_string(), Turn::default());
-                return Decision::decide(0, false, &bodies);
+                return Decision::decide_with(nudge, 0, false, &bodies);
             }
             if self.turns.get(session).is_some_and(|x| x.settled) {
                 self.turns.insert(session.to_string(), Turn::default());
@@ -1896,13 +1971,18 @@ impl Conductor {
             }
         }
         let turn = self.turns.entry(session.to_string()).or_default();
-        let d = Decision::decide(turn.blocks, false, &[]);
+        let d = Decision::decide_with(nudge, turn.blocks, false, &[]);
         turn.blocks += 1;
         if d == Decision::Stuck && self.live_builder(t) {
+            let without = if self.tree.is_some() {
+                "landing"
+            } else {
+                "fw done"
+            };
             self.result_row(
                 t,
                 "no result",
-                "the turn ended three times without fw done",
+                &format!("the turn ended three times without {without}"),
                 None,
                 Detail::default(),
             );
@@ -2046,7 +2126,13 @@ impl Conductor {
             })
             .collect();
         let unread = |to: &str| self.store.messages_to(to, &["new"]).or_die().len();
+        let mut tasks = tasks;
+        if let Some(run) = &self.tree {
+            run.annotate(&mut tasks);
+        }
         json!({
+            "mode": if self.tree.is_some() { "tree" } else { "slots" },
+            "tree": self.tree.as_ref().map(onetree::TreeRun::status),
             "tasks": tasks,
             "needs": needs,
             "seq": self.store.seq().or_die(),
@@ -2150,8 +2236,17 @@ pub fn run(cfg: Config) -> Result<(), String> {
             path: r.path.clone(),
         })
         .collect();
-    let queue = fw_git::queue::Queue::open(&repos, &cfg.state, cfg.push.clone())
-        .map_err(|e| e.to_string())?;
+    let (tx, rx) = mpsc::channel::<Msg>();
+    let (lane_tx, lane_rx) = mpsc::channel();
+    let work = if cfg.tree() {
+        crate::lanes::Work::Tree(onetree::lane(&cfg, &repos, lane_tx.clone())?)
+    } else {
+        crate::lanes::Work::Slots {
+            queue: fw_git::queue::Queue::open(&repos, &cfg.state, cfg.push.clone())
+                .map_err(|e| e.to_string())?,
+            build_cap: cfg.build_cap_gb,
+        }
+    };
     let pool = Arc::new(
         Pool::open(&cfg.state, repos, usize::from(cfg.worktrees())).map_err(|e| e.to_string())?,
     );
@@ -2160,14 +2255,11 @@ pub fn run(cfg: Config) -> Result<(), String> {
         PaneKind::Rex => Arc::new(fw_proc::pane::Rex::for_state_dir(&cfg.state)),
         PaneKind::Headless => Arc::new(fw_proc::pane::Headless::new(cfg.state.join("logs"))),
     };
-    let (tx, rx) = mpsc::channel::<Msg>();
-    let (lane_tx, lane_rx) = mpsc::channel();
     let lanes = crate::lanes::RealLanes::start(
         pool.clone(),
-        queue,
+        work,
         backend.clone(),
         fw_bin.clone(),
-        cfg.build_cap_gb,
         lane_tx,
     );
     let (req_tx, req_rx) = mpsc::channel();
@@ -2244,6 +2336,7 @@ mod tests {
         fn merge(&self, job: MergeJob) {
             self.0.lock().unwrap().push(Job::Merge(job));
         }
+        fn tree(&self, _: crate::treelane::TreeJob) {}
     }
 
     impl Fake {

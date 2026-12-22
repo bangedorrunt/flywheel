@@ -178,7 +178,7 @@ pub fn up(cfg_path: &Path, fw: &Path) -> Result<u8, String> {
         Command::new(fw)
             .arg("--config")
             .arg(cfg_path)
-            .arg("run")
+            .arg("serve")
             .stdin(Stdio::null())
             .stdout(log.try_clone().map_err(|e| e.to_string())?)
             .stderr(log)

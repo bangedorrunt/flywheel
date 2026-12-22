@@ -8,10 +8,16 @@
 //! plans. Only the conductor thread writes. Rows written for an event
 //! (`hold`) commit with that event. A narrow API, so the module can move
 //! into its own crate unchanged.
+//!
+//! Tree mode's committer logs its [`Record`]s here too (one log). A record
+//! names the conductor process that wrote it, and the store fences: once a
+//! newer process opened, every append from an older one is refused.
 
+use std::cell::Cell;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use fw_core::tree::{self, Record};
 use fw_core::{Event, Head, MsgId};
 use fw_proc::pane::PaneRef;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, params};
@@ -40,6 +46,11 @@ CREATE TABLE IF NOT EXISTS gates(task TEXT NOT NULL, head INTEGER NOT NULL, gene
   secs REAL NOT NULL, tail TEXT NOT NULL, ts INTEGER NOT NULL, PRIMARY KEY(task, head, generation));
 CREATE TABLE IF NOT EXISTS plans(id INTEGER PRIMARY KEY, ts INTEGER NOT NULL, text TEXT NOT NULL,
   goals TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS fence(id INTEGER PRIMARY KEY CHECK (id = 1), process INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS tree_gates(id INTEGER PRIMARY KEY, grp INTEGER NOT NULL, sha TEXT NOT NULL,
+  base TEXT NOT NULL, pass INTEGER NOT NULL, reason TEXT NOT NULL, secs REAL NOT NULL,
+  tail TEXT NOT NULL, ts INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS packs(name TEXT PRIMARY KEY, tasks TEXT NOT NULL);
 "#;
 
 /// Columns added after a table's first release: (table, column, declaration).
@@ -48,6 +59,8 @@ const ADDED: &[(&str, &str, &str)] = &[
     ("results", "tail", "TEXT NOT NULL DEFAULT ''"),
     ("results", "changed", "TEXT NOT NULL DEFAULT '[]'"),
     ("results", "log", "TEXT NOT NULL DEFAULT ''"),
+    ("results", "grp", "INTEGER"),
+    ("results", "calls", "INTEGER"),
 ];
 
 pub fn now_ms() -> u64 {
@@ -82,12 +95,19 @@ pub enum Note {
     },
 }
 
+/// A committer record as the log holds it: `{"tree": record}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TreeEntry {
+    pub tree: Record,
+}
+
 /// One entry of the event log.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum Entry {
     Note(Note),
     Event(Event),
+    Tree(TreeEntry),
 }
 
 /// Every mailbox as the notes in `entries` (oldest first) build it: what
@@ -118,7 +138,7 @@ pub fn mailboxes<'a>(entries: impl IntoIterator<Item = &'a Entry>) -> Vec<Messag
                     m.state.clone_from(state);
                 }
             }
-            Entry::Note(Note::ToolEnd { .. }) | Entry::Event(_) => {}
+            Entry::Note(Note::ToolEnd { .. }) | Entry::Event(_) | Entry::Tree(_) => {}
         }
     }
     out.into_values().collect()
@@ -190,10 +210,29 @@ pub struct ResultRow {
     pub changed: Vec<String>,
     /// The log file with the whole output, if one was written.
     pub log: String,
+    /// Tree mode: the group the program was gated in.
+    pub group: Option<u64>,
+    /// Model calls the crew reported for it.
+    pub calls: Option<u64>,
+}
+
+/// One gate of a group in tree mode: the composed tree and its base (main).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct TreeGateRow {
+    pub group: u64,
+    pub sha: String,
+    pub base: String,
+    pub pass: bool,
+    pub reason: String,
+    pub secs: f64,
+    pub tail: String,
 }
 
 pub struct Store {
     conn: Connection,
+    /// The conductor process this store writes for once it opened the
+    /// committer; 0 when it never did (unfenced).
+    process: Cell<u64>,
 }
 
 fn handle(v: i64) -> Head {
@@ -224,7 +263,10 @@ impl Store {
                 conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {decl}"))?;
             }
         }
-        Ok(Store { conn })
+        Ok(Store {
+            conn,
+            process: Cell::new(0),
+        })
     }
 
     /// Opens an existing store to read only (`fw events`), beside a running
@@ -232,7 +274,10 @@ impl Store {
     pub fn open_read(path: &Path) -> Result<Store> {
         let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
-        Ok(Store { conn })
+        Ok(Store {
+            conn,
+            process: Cell::new(0),
+        })
     }
 
     /// Holds the writes that follow for the next `append`, which commits
@@ -258,7 +303,10 @@ impl Store {
         if !self.conn.is_autocommit() {
             return f();
         }
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = rusqlite::Transaction::new_unchecked(
+            &self.conn,
+            rusqlite::TransactionBehavior::Immediate,
+        )?;
         let v = f()?;
         tx.commit()?;
         Ok(v)
@@ -278,11 +326,70 @@ impl Store {
     }
 
     fn log(&self, json: &str) -> Result<u64> {
-        self.conn.execute(
-            "INSERT INTO events(ts, json) VALUES (?1, ?2)",
-            params![now_i(), json],
-        )?;
-        Ok(u(self.conn.last_insert_rowid()))
+        self.atomic(|| {
+            let mine = self.process.get();
+            if mine > 0 {
+                let newest = self.fence()?;
+                if newest != mine {
+                    return Err(fenced(mine, newest));
+                }
+            }
+            self.conn.execute(
+                "INSERT INTO events(ts, json) VALUES (?1, ?2)",
+                params![now_i(), json],
+            )?;
+            Ok(u(self.conn.last_insert_rowid()))
+        })
+    }
+
+    /// The newest conductor process that opened the committer (0: none).
+    fn fence(&self) -> Result<u64> {
+        self.conn
+            .query_row("SELECT COALESCE(MAX(process), 0) FROM fence", [], |r| {
+                r.get(0)
+            })
+            .map(u)
+    }
+
+    /// Appends a committer record and commits held writes with it. An
+    /// `Opened` makes its process the newest and this store's; any other
+    /// record must come from the newest. `None`: refused, a newer process
+    /// owns the store.
+    pub fn append_tree(&self, r: &Record) -> Result<Option<u64>> {
+        let seq = self.atomic(|| {
+            let newest = self.fence()?;
+            let ok = match r.event {
+                tree::Event::Opened => r.by > newest,
+                _ => r.by == newest && newest > 0,
+            };
+            if !ok {
+                return Ok(None);
+            }
+            if r.event == tree::Event::Opened {
+                self.conn.execute(
+                    "INSERT OR REPLACE INTO fence(id, process) VALUES (1, ?1)",
+                    [i(r.by)],
+                )?;
+                self.process.set(r.by);
+            }
+            let entry = TreeEntry { tree: r.clone() };
+            self.log(&serde_json::to_string(&entry).expect("records serialize"))
+                .map(Some)
+        })?;
+        self.release()?;
+        Ok(seq)
+    }
+
+    /// The committer's records, oldest first.
+    pub fn tree_records(&self) -> Result<Vec<Record>> {
+        Ok(self
+            .entries()?
+            .into_iter()
+            .filter_map(|(_, e)| match e {
+                Entry::Tree(t) => Some(t.tree),
+                _ => None,
+            })
+            .collect())
     }
 
     /// The last sequence number written (0 for an empty log).
@@ -327,7 +434,7 @@ impl Store {
             .into_iter()
             .filter_map(|(seq, e)| match e {
                 Entry::Event(ev) => Some((seq, ev)),
-                Entry::Note(_) => None,
+                Entry::Note(_) | Entry::Tree(_) => None,
             })
             .collect())
     }
@@ -534,8 +641,9 @@ impl Store {
     pub fn add_result(&self, r: &ResultRow) -> Result<()> {
         self.conn.execute(
             "INSERT INTO results(ts, task, attempt, harness, model, effort, tokens_in, tokens_out, \
-             outcome, verify_cmd, exit, head, main, secs, reason, tail, changed, log) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
+             outcome, verify_cmd, exit, head, main, secs, reason, tail, changed, log, grp, calls) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, \
+             ?19, ?20)",
             params![
                 now_i(),
                 r.task,
@@ -554,7 +662,9 @@ impl Store {
                 r.reason,
                 r.tail,
                 serde_json::to_string(&r.changed).expect("strings serialize"),
-                r.log
+                r.log,
+                r.group.map(i),
+                r.calls.map(i)
             ],
         )?;
         Ok(())
@@ -563,7 +673,8 @@ impl Store {
     pub fn results(&self) -> Result<Vec<ResultRow>> {
         let mut stmt = self.conn.prepare(
             "SELECT task, attempt, harness, model, effort, tokens_in, tokens_out, outcome, \
-             verify_cmd, exit, head, main, secs, reason, tail, changed, log FROM results ORDER BY id",
+             verify_cmd, exit, head, main, secs, reason, tail, changed, log, grp, calls FROM results \
+             ORDER BY id",
         )?;
         let rows = stmt.query_map([], |r| {
             Ok(ResultRow {
@@ -584,6 +695,8 @@ impl Store {
                 tail: r.get(14)?,
                 changed: serde_json::from_str(&r.get::<_, String>(15)?).unwrap_or_default(),
                 log: r.get(16)?,
+                group: r.get::<_, Option<i64>>(17)?.map(u),
+                calls: r.get::<_, Option<i64>>(18)?.map(u),
             })
         })?;
         rows.collect()
@@ -598,12 +711,63 @@ impl Store {
         Ok(())
     }
 
+    /// Every plan's text, oldest first.
+    pub fn plan_texts(&self) -> Result<Vec<String>> {
+        let mut stmt = self.conn.prepare("SELECT text FROM plans ORDER BY id")?;
+        let rows = stmt.query_map([], |r| r.get(0))?;
+        rows.collect()
+    }
+
+    pub fn put_tree_gate(&self, g: &TreeGateRow) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO tree_gates(grp, sha, base, pass, reason, secs, tail, ts) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                i(g.group),
+                g.sha,
+                g.base,
+                g.pass,
+                g.reason,
+                g.secs,
+                g.tail,
+                now_i()
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// A tree session: its name and its tasks (as the brief lists them).
+    pub fn put_pack(&self, name: &str, tasks: &serde_json::Value) -> Result<()> {
+        self.conn.execute(
+            "INSERT OR REPLACE INTO packs(name, tasks) VALUES (?1, ?2)",
+            params![name, tasks.to_string()],
+        )?;
+        Ok(())
+    }
+
+    pub fn packs(&self) -> Result<Vec<(String, serde_json::Value)>> {
+        let mut stmt = self.conn.prepare("SELECT name, tasks FROM packs")?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        rows.map(|row| {
+            let (name, tasks) = row?;
+            Ok((name, serde_json::from_str(&tasks).unwrap_or_default()))
+        })
+        .collect()
+    }
+
     pub fn plan_goals(&self) -> Result<Vec<serde_json::Value>> {
         let mut stmt = self.conn.prepare("SELECT goals FROM plans ORDER BY id")?;
         let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
         rows.map(|g| Ok(serde_json::from_str(&g?).unwrap_or_default()))
             .collect()
     }
+}
+
+/// The refusal of an append from process `mine` once `newest` opened.
+fn fenced(mine: u64, newest: u64) -> rusqlite::Error {
+    rusqlite::Error::ToSqlConversionFailure(
+        format!("fenced: conductor process {newest} owns the store, not this one ({mine})").into(),
+    )
 }
 
 const GATE_SELECT: &str =
@@ -759,6 +923,42 @@ mod tests {
             ("red", "")
         );
         assert!(rows[0].changed.is_empty());
+    }
+
+    /// A newer conductor's `Opened` fences every older one: its records,
+    /// events and notes are refused; the log replays to the newer state.
+    #[test]
+    fn an_older_conductor_is_fenced_at_the_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fw.db");
+        let (old, new) = (Store::open(&path).unwrap(), Store::open(&path).unwrap());
+        let rec = |by, event| Record { by, event };
+        let launch = tree::Event::Launch { crew: 0 };
+        assert_eq!(
+            old.append_tree(&rec(1, tree::Event::Opened)).unwrap(),
+            Some(1)
+        );
+        assert!(old.append_tree(&rec(1, launch.clone())).unwrap().is_some());
+        old.append(&Event::Tick { now_ms: 1 }).unwrap();
+        // Not newer: refused, changing nothing.
+        assert_eq!(new.append_tree(&rec(1, tree::Event::Opened)).unwrap(), None);
+        assert!(
+            new.append_tree(&rec(2, tree::Event::Opened))
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(old.append_tree(&rec(1, launch.clone())).unwrap(), None);
+        let err = old.append(&Event::Tick { now_ms: 2 }).unwrap_err();
+        assert!(err.to_string().contains("fenced"), "{err}");
+        assert!(old.add_message("fw", "captain", "late", "new").is_err());
+        assert!(new.append_tree(&rec(2, launch)).unwrap().is_some());
+        let records = new.tree_records().unwrap();
+        assert_eq!(records.len(), 4);
+        let s = records
+            .iter()
+            .fold(tree::State::default(), |s, r| tree::step(s, r).0);
+        assert_eq!((s.process, s.epoch(0)), (2, 2));
+        assert_eq!(new.events().unwrap().len(), 1);
     }
 
     #[test]

@@ -1,4 +1,4 @@
-//! End to end on real processes: a temp cargo repo, `fw run` with 2
+//! End to end on real processes: a temp cargo repo, `fw serve` with 2
 //! headless slots and stub crews for a two-task Weave plan. The conductor is
 //! killed mid-run and restarted; it adopts the live crew and finishes, both
 //! tasks merge, the batch proof moves main, and no task got a second process.
@@ -60,7 +60,7 @@ impl Run {
         self.cmd(FW)
             .arg("--config")
             .arg(self.root.join("fw.toml"))
-            .arg("run")
+            .arg("serve")
             .stdin(Stdio::null())
             .stdout(log.try_clone().unwrap())
             .stderr(log)
@@ -235,7 +235,7 @@ fn two_tasks_merge_across_a_conductor_restart() {
 }
 
 /// A path dependency on a sibling repo that fw.toml does not list: slots
-/// could not load the workspace, so `fw doctor` fails on it and `fw run`
+/// could not load the workspace, so `fw doctor` fails on it and `fw serve`
 /// refuses to start, naming the dependency and the fix.
 #[test]
 fn a_path_dependency_outside_the_slots_is_refused() {
@@ -255,7 +255,7 @@ fn a_path_dependency_outside_the_slots_is_refused() {
         ),
         "{text}"
     );
-    let out = run.fw(&["run"]);
+    let out = run.fw(&["serve"]);
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(!out.status.success());
     assert!(

@@ -2,11 +2,14 @@
 //!
 //! ```toml
 //! state = ".fw"              # conductor state: fw.db, fw.sock, slots, logs
+//! mode = "slots"             # or "tree": crews read main and send programs to one tree
 //! slots = 2                # harness processes at once
 //! spare_worktrees = 1        # worktrees beyond `slots`: a parked task keeps its diff
 //! pane = "tmux"              # or "rex", or "headless"
 //! verify = "cargo test"      # for plan tasks with no verify of their own
-//! proof = "cargo test --workspace"
+//! proof = "cargo test --workspace"  # tree mode: the group's tests
+//! format = "cargo fmt --all"   # tree mode, after each program and in the gate
+//! lint = "cargo clippy --workspace --all-targets -- -D warnings"  # tree mode
 //! gate_timeout = 900         # seconds
 //! tests = 'ok: (\d+) tests'  # test counter regex; cargo's by default
 //! build_cap_gb = 12
@@ -43,6 +46,16 @@ pub enum PaneKind {
     Tmux,
     Rex,
     Headless,
+}
+
+/// How crews work: each in its own slot worktree, or all reading one
+/// checkout of main and sending programs to the one build tree.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Mode {
+    #[default]
+    Slots,
+    Tree,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -122,6 +135,8 @@ pub struct Roles {
 pub struct Config {
     #[serde(default = "default_state")]
     pub state: PathBuf,
+    #[serde(default)]
+    pub mode: Mode,
     #[serde(default = "default_slots")]
     pub slots: u8,
     #[serde(default = "default_spare")]
@@ -130,6 +145,10 @@ pub struct Config {
     pub pane: PaneKind,
     pub verify: Option<String>,
     pub proof: Option<String>,
+    /// Tree mode: rewrites code into canonical form (empty: none).
+    pub format: Option<String>,
+    /// Tree mode: the lint a group must pass.
+    pub lint: Option<String>,
     #[serde(default = "default_gate_timeout")]
     pub gate_timeout: u64,
     pub tests: Option<String>,
@@ -218,9 +237,33 @@ impl Config {
             .find(|p| p.is_file())
     }
 
-    /// The slot worktree pool: process slots plus spares.
+    /// The slot worktree pool: process slots plus spares; none in tree mode.
     pub fn worktrees(&self) -> u8 {
-        self.slots.saturating_add(self.spare_worktrees)
+        match self.mode {
+            Mode::Slots => self.slots.saturating_add(self.spare_worktrees),
+            Mode::Tree => 0,
+        }
+    }
+
+    pub fn tree(&self) -> bool {
+        self.mode == Mode::Tree
+    }
+
+    /// Tree mode's checks: format, lint and the group's tests (`proof`, else
+    /// `verify`, else cargo's whole workspace).
+    pub fn tree_checks(&self) -> (String, String, String) {
+        let or = |v: &Option<String>, d: &str| v.clone().unwrap_or_else(|| d.to_string());
+        (
+            or(&self.format, "cargo fmt --all"),
+            or(
+                &self.lint,
+                "cargo clippy --workspace --all-targets -- -D warnings",
+            ),
+            self.proof
+                .clone()
+                .or_else(|| self.verify.clone())
+                .unwrap_or_else(|| "cargo test --workspace".into()),
+        )
     }
 
     pub fn top_tier(&self) -> u8 {
@@ -415,6 +458,26 @@ mod tests {
         assert_eq!(cfg.reviewer(cfg.rung(1)).unwrap().model, "flash");
         assert!("nope:x".parse::<Rung>().is_err());
         assert_eq!(Config::find(&root.join("a/b")), Some(root.join(FILE)));
+        assert_eq!(cfg.mode, Mode::Slots);
+    }
+
+    #[test]
+    fn tree_mode_has_no_worktrees_and_default_checks() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE);
+        std::fs::write(
+            &path,
+            "mode = \"tree\"\nproof = \"cargo test -q\"\n[[repo]]\nname = \"app\"\npath = \".\"\n\
+             [roles]\nbuild = [\"claude:opus\"]\n",
+        )
+        .unwrap();
+        let cfg = Config::load(&path).unwrap();
+        assert!(cfg.tree());
+        assert_eq!(cfg.worktrees(), 0);
+        let (format, lint, test) = cfg.tree_checks();
+        assert_eq!(format, "cargo fmt --all");
+        assert!(lint.contains("-D warnings"));
+        assert_eq!(test, "cargo test -q");
     }
 
     fn git(dir: &Path, args: &[&str]) {

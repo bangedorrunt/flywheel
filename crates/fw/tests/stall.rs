@@ -1,5 +1,5 @@
 //! The stall notice on real processes: a temp git repo holding a tiny cargo
-//! project, `fw run` on headless panes, and a stub crew whose turn hangs.
+//! project, `fw serve` on headless panes, and a stub crew whose turn hangs.
 //! The conductor's clock is moved with `fw clock --advance`; the test reads
 //! `fw status --json` and the store's messages, never the conductor's
 //! insides.
@@ -135,7 +135,7 @@ impl Fw {
             .cmd(FW)
             .arg("--config")
             .arg(self.root.join("fw.toml"))
-            .arg("run")
+            .arg("serve")
             .stdin(Stdio::null())
             .stdout(log.try_clone().unwrap())
             .stderr(log)

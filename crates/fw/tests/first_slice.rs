@@ -1,6 +1,6 @@
 //! The first slice's pass checks (phase3-design.md "First-slice pass
 //! checks"), each on real processes: a temp git repo holding a tiny cargo
-//! project, `fw run` on 2 slots (tmux and rex panes where a check is about
+//! project, `fw serve` on 2 slots (tmux and rex panes where a check is about
 //! panes, headless elsewhere), crews played by the stub harness and a reviewer by
 //! the relay harness driven from the test. Every check reads `fw status
 //! --json`, the store's tables and the git refs, never the conductor's
@@ -387,7 +387,7 @@ impl Fw {
             .cmd(FW)
             .arg("--config")
             .arg(self.root.join("fw.toml"))
-            .arg("run")
+            .arg("serve")
             .stdin(Stdio::null())
             .stdout(log.try_clone().unwrap())
             .stderr(log)

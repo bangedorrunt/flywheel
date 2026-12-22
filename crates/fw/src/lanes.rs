@@ -7,6 +7,8 @@
 //!   and run the light gate; a hung gate holds only its own thread;
 //! - merge lane (one thread, in order): fast-forward `fw/next`, batch proofs,
 //!   resets. Order matters: a proof sees exactly the merges queued before it.
+//! - tree lane (tree mode, one thread): the one build tree's jobs, see
+//!   [`crate::treelane`]. Tree mode has no gate or merge lane.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -21,6 +23,10 @@ use fw_git::queue::{Batch, Merged, Queue, Rebase};
 use fw_git::slots::Pool;
 use fw_proc::harness::Harness;
 use fw_proc::pane::{PaneBackend, PaneRef};
+
+use crate::proto::Response;
+use crate::store::TreeGateRow;
+use crate::treelane::{TreeJob, TreeLane};
 
 pub type Backend = Arc<dyn PaneBackend + Send + Sync>;
 
@@ -119,6 +125,16 @@ pub enum LaneDone {
         generation: Head,
         outcome: Result<Proof, String>,
     },
+    /// A committer job's result, with the gate record it wrote, if any.
+    Tree {
+        event: fw_core::tree::Event,
+        gate: Option<TreeGateRow>,
+    },
+    /// `fw run`'s answer.
+    Ran {
+        key: u64,
+        response: Response,
+    },
     Failed(String),
 }
 
@@ -127,36 +143,59 @@ pub trait Lanes {
     fn proc(&self, job: ProcJob);
     fn gate(&self, job: GateJob);
     fn merge(&self, job: MergeJob);
+    fn tree(&self, job: TreeJob);
+}
+
+/// What runs the work beside the process lane: slots' gate and merge
+/// lanes, or the one tree.
+pub enum Work {
+    Slots { queue: Queue, build_cap: u64 },
+    Tree(TreeLane),
 }
 
 pub struct RealLanes {
     proc: Sender<ProcJob>,
-    gate: Sender<GateJob>,
-    merge: Sender<MergeJob>,
+    gate: Option<Sender<GateJob>>,
+    merge: Option<Sender<MergeJob>>,
+    tree: Option<TreeLane>,
 }
 
 impl RealLanes {
     pub fn start(
         pool: Arc<Pool>,
-        queue: Queue,
+        work: Work,
         backend: Backend,
         fw_bin: PathBuf,
-        build_cap: u64,
         done: Sender<LaneDone>,
     ) -> RealLanes {
         let (proc, proc_rx) = mpsc::channel();
-        let (gate, gate_rx) = mpsc::channel();
-        let (merge, merge_rx) = mpsc::channel();
         {
             let (pool, done) = (pool.clone(), done.clone());
             thread::spawn(move || process_lane(&pool, &backend, &fw_bin, proc_rx, &done));
         }
-        {
-            let done = done.clone();
-            thread::spawn(move || gate_lane(pool, build_cap, gate_rx, done));
+        match work {
+            Work::Slots { queue, build_cap } => {
+                let (gate, gate_rx) = mpsc::channel();
+                let (merge, merge_rx) = mpsc::channel();
+                {
+                    let done = done.clone();
+                    thread::spawn(move || gate_lane(pool, build_cap, gate_rx, done));
+                }
+                thread::spawn(move || merge_lane(&queue, merge_rx, &done));
+                RealLanes {
+                    proc,
+                    gate: Some(gate),
+                    merge: Some(merge),
+                    tree: None,
+                }
+            }
+            Work::Tree(lane) => RealLanes {
+                proc,
+                gate: None,
+                merge: None,
+                tree: Some(lane),
+            },
         }
-        thread::spawn(move || merge_lane(&queue, merge_rx, &done));
-        RealLanes { proc, gate, merge }
     }
 }
 
@@ -165,10 +204,19 @@ impl Lanes for RealLanes {
         let _ = self.proc.send(job);
     }
     fn gate(&self, job: GateJob) {
-        let _ = self.gate.send(job);
+        if let Some(gate) = &self.gate {
+            let _ = gate.send(job);
+        }
     }
     fn merge(&self, job: MergeJob) {
-        let _ = self.merge.send(job);
+        if let Some(merge) = &self.merge {
+            let _ = merge.send(job);
+        }
+    }
+    fn tree(&self, job: TreeJob) {
+        if let Some(tree) = &self.tree {
+            tree.submit(job);
+        }
     }
 }
 

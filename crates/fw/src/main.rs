@@ -1,10 +1,10 @@
 //! `fw`: the conductor and every verb that talks to it.
 //!
 //! Worker verbs run inside a crew's pane (`FW_SESSION`, `FW_STATE` set):
-//! `brief`, `done`, `need`, `freeze`, `send`, `inbox`, and `gate` for
-//! open-mode without a conductor. Operator verbs: `up`, `plan`, `amend`,
-//! `run`, `status`, `watch`, `events`, `pause`, `resume`, `stop`, `retry`,
-//! `doctor`. Internal:
+//! `brief`, `done`, `need`, `freeze`, `send`, `inbox`, `gate` for open-mode
+//! without a conductor, and in tree mode `try` and `run` (`FW_EPOCH` set).
+//! Operator verbs: `up`, `plan`, `amend`, `serve`, `status`, `watch`,
+//! `events`, `pause`, `resume`, `stop`, `retry`, `doctor`. Internal:
 //! `hook`, `exec`, `relay-harness`, `relay`, `stub-harness`.
 
 mod conductor;
@@ -13,6 +13,7 @@ mod lanes;
 mod ops;
 mod proto;
 mod store;
+mod treelane;
 mod watch;
 
 use std::io::Read;
@@ -102,6 +103,21 @@ enum Cmd {
         #[arg(long)]
         verify: Option<String>,
     },
+    /// Tree mode: send a program of edits (text or JSON, from FILE or `-`
+    /// for stdin) and wait for its answer: `landed`, or what is wrong.
+    Try {
+        #[arg(default_value = "-")]
+        file: String,
+        /// Model calls you made so far, for the run's records.
+        #[arg(long)]
+        calls: Option<u64>,
+    },
+    /// Tree mode: run a command on main plus your program (and the edits in
+    /// FILE or `-`), without landing; prints its exit and output.
+    Run {
+        cmd: String,
+        file: Option<String>,
+    },
     /// Start the conductor and the tmux or rex session: lead, watch and one pane per slot.
     Up,
     /// Check a Weave plan and add it to the run.
@@ -109,7 +125,7 @@ enum Cmd {
         file: PathBuf,
     },
     /// Run the conductor in the foreground.
-    Run,
+    Serve,
     Status {
         #[arg(long)]
         json: bool,
@@ -272,6 +288,38 @@ fn task_finished(sock: &Path, session: &str) -> bool {
     })
 }
 
+/// A program's text from a file, or stdin for `-`.
+fn read_text(arg: &str) -> Result<String, String> {
+    if arg == "-" {
+        let mut s = String::new();
+        std::io::stdin()
+            .read_to_string(&mut s)
+            .map_err(|e| e.to_string())?;
+        return Ok(s);
+    }
+    std::fs::read_to_string(arg).map_err(|e| format!("{arg}: {e}"))
+}
+
+/// The edits of a program, or what is malformed in it.
+fn program(text: &str) -> Result<Vec<fw_core::tree::Edit>, String> {
+    fw_git::program::parse(text)
+        .map(|edits| edits.into_iter().map(treelane::from_git).collect())
+        .map_err(|bad| format!("nothing applied:\n{}", bad.join("\n")))
+}
+
+/// The launch this session runs as, in tree mode.
+fn epoch() -> Result<u64, String> {
+    std::env::var(treelane::EPOCH_ENV)
+        .ok()
+        .and_then(|e| e.parse().ok())
+        .ok_or_else(|| {
+            format!(
+                "this verb runs in a tree-mode crew's pane ({} is not set)",
+                treelane::EPOCH_ENV
+            )
+        })
+}
+
 fn read_json(arg: Option<&str>) -> Result<Value, String> {
     let text = match arg {
         None => return Ok(json!({})),
@@ -405,6 +453,52 @@ fn dispatch(cli: &Cli) -> Result<u8, String> {
         Cmd::Gate { base, verify } => {
             return ops::open_gate(cli.load().ok(), base, verify.as_deref());
         }
+        Cmd::Try { file, calls } => {
+            let edits = match program(&read_text(file)?) {
+                Ok(e) => e,
+                Err(bad) => {
+                    println!("{bad}");
+                    return Ok(1);
+                }
+            };
+            let seq = u64::try_from(
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_err(|e| e.to_string())?
+                    .as_nanos(),
+            )
+            .unwrap_or(u64::MAX);
+            let req = Request::Try {
+                session: session()?,
+                epoch: epoch()?,
+                seq,
+                edits,
+                calls: *calls,
+            };
+            let answer = ask(&cli.sock()?, &req, WORKER_PATIENCE)?;
+            println!("{}", answer["text"].as_str().unwrap_or(""));
+            return Ok(u8::from(answer["answer"] != "landed"));
+        }
+        Cmd::Run { cmd, file } => {
+            let edits = match file.as_deref().map(read_text).transpose()? {
+                Some(text) => program(&text)?,
+                None => Vec::new(),
+            };
+            let req = Request::Run {
+                session: session()?,
+                epoch: epoch()?,
+                cmd: cmd.clone(),
+                edits,
+            };
+            let out = ask(&cli.sock()?, &req, WORKER_PATIENCE)?;
+            let exit = out["exit"].as_i64();
+            match exit {
+                Some(code) => println!("[exit {code}]"),
+                None => println!("[did not run]"),
+            }
+            println!("{}", out["output"].as_str().unwrap_or(""));
+            return Ok(u8::from(exit != Some(0)));
+        }
         Cmd::Up => return ops::up(&cli.config_path()?, &fw_bin()?),
         Cmd::Plan { file } => {
             let text =
@@ -418,7 +512,7 @@ fn dispatch(cli: &Cli) -> Result<u8, String> {
             )?;
             println!("Plan added: {}", data["added"]);
         }
-        Cmd::Run => conductor::run(cli.load()?)?,
+        Cmd::Serve => conductor::run(cli.load()?)?,
         Cmd::Status { json } => {
             let data = ask(&cli.sock()?, &Request::Status, OPERATOR_PATIENCE)?;
             if *json {
