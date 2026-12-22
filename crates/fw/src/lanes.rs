@@ -83,11 +83,11 @@ pub enum MergeJob {
 }
 
 /// A batch proof's verdict: `culprit` counted from the first merge main
-/// lacked (`None` on green, or when every light verify passed), and the
-/// proof run's output tail.
+/// lacked, with its light verify's output tail (`None` on green, or when
+/// every light verify passed), and the proof run's output tail.
 pub struct Proof {
     pub pass: bool,
-    pub culprit: Option<usize>,
+    pub culprit: Option<(usize, String)>,
     pub tail: String,
 }
 
@@ -359,8 +359,10 @@ fn merge_lane(queue: &Queue, jobs: Receiver<MergeJob>, done: &Sender<LaneDone>) 
                         },
                         Batch::Red { proof, culprit, .. } => Proof {
                             pass: false,
-                            culprit: culprit
-                                .and_then(|(m, _)| merged.iter().position(|x| x.head == m.head)),
+                            culprit: culprit.and_then(|(m, light)| {
+                                let at = merged.iter().position(|x| x.head == m.head)?;
+                                Some((at, tail(&light)))
+                            }),
                             tail: tail(&proof),
                         },
                     })

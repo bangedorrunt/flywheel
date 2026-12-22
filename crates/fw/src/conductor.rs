@@ -686,7 +686,8 @@ impl Conductor {
     }
 
     /// Messages for a resumed session (marked delivered), then why it came
-    /// back: a rebase conflict (with its files) or the last red gate.
+    /// back: the last result of the task when that was a failure, with its
+    /// kind, reason and output tail, or a rebase conflict with its files.
     fn resume_notes(&mut self, t: TaskId, msgs: &[MsgId]) -> String {
         let mut out = String::new();
         for m in msgs {
@@ -696,31 +697,14 @@ impl Conductor {
             }
         }
         let name = self.name(t);
-        let conflict = self
+        let last = self
             .store
             .results()
             .or_die()
             .into_iter()
-            .rfind(|r| r.task == name)
-            .filter(|r| r.outcome == "conflict");
-        if let Some(r) = conflict {
-            let next = fw_git::NEXT;
-            out.push_str(&format!(
-                "Rebasing onto {next} conflicted on: {}. Rebase your commits onto {next} and resolve.\n",
-                r.reason
-            ));
-        } else if let Some(g) = self
-            .store
-            .gates()
-            .or_die()
-            .into_iter()
-            .rfind(|g| g.task == name)
-            .filter(|g| !g.pass)
-        {
-            out.push_str(&format!(
-                "Your last gate was red: {}\n\n```\n{}\n```\n",
-                g.reason, g.tail
-            ));
+            .rfind(|r| r.task == name);
+        if let Some(r) = last {
+            out.push_str(&failure_note(&r));
         }
         if out.is_empty() {
             out.push_str("Carry on with the task in .fw/brief.md.\n");
@@ -1024,7 +1008,16 @@ impl Conductor {
         }
     }
 
-    fn result_row(&mut self, t: TaskId, outcome: &str, reason: &str, gate: Option<&GateRow>) {
+    /// The running attempt's result: its outcome, why, and the output tail
+    /// that decided it (a gate's comes from its record).
+    fn result_row(
+        &mut self,
+        t: TaskId,
+        outcome: &str,
+        reason: &str,
+        gate: Option<&GateRow>,
+        tail: &str,
+    ) {
         let name = self.name(t);
         // The attempt's tokens live on its pane row until a result takes them.
         let mut pane = self.panes.get(&(name.clone(), BUILD.into())).cloned();
@@ -1057,6 +1050,7 @@ impl Conductor {
             main: gate.map(|g| g.base.clone()).unwrap_or_default(),
             secs,
             reason: reason.into(),
+            tail: gate.map_or(tail, |g| g.tail.as_str()).into(),
             task: name,
         };
         self.store.add_result(&row).or_die();
@@ -1102,7 +1096,7 @@ impl Conductor {
                 self.tell(CAPTAIN, &text);
                 if let (BUILD, Some(t)) = (row.role.as_str(), self.s.task_id(&row.task)) {
                     if self.live_builder(t) {
-                        self.result_row(t, "launch failed", &error, None);
+                        self.result_row(t, "launch failed", &error, None, "");
                         self.pending.push_back(Event::TurnEmpty { task: t });
                     }
                     self.stopping.remove(&t);
@@ -1129,7 +1123,7 @@ impl Conductor {
                 let ev = match outcome {
                     GateOutcome::Conflict(files) => {
                         if awaited {
-                            self.result_row(task, "conflict", &files.join(", "), None);
+                            self.result_row(task, "conflict", &files.join(", "), None, "");
                         }
                         Event::RebaseConflict {
                             task,
@@ -1148,7 +1142,7 @@ impl Conductor {
                             reason: r
                                 .reason
                                 .as_ref()
-                                .map(|x| format!("{x:?}"))
+                                .map(ToString::to_string)
                                 .unwrap_or_default(),
                             exit: last.and_then(|l| l.exit),
                             secs: last.map_or(0.0, |l| l.duration.as_secs_f64()),
@@ -1157,7 +1151,7 @@ impl Conductor {
                         self.store.put_gate(&row).or_die();
                         if counts && !(row.pass && regate) {
                             let outcome = if row.pass { "green" } else { "red" };
-                            self.result_row(task, outcome, &row.reason, Some(&row));
+                            self.result_row(task, outcome, &row.reason, Some(&row), "");
                         }
                         Event::GateResult {
                             task,
@@ -1168,7 +1162,7 @@ impl Conductor {
                     }
                     GateOutcome::Error(e) => {
                         if counts {
-                            self.result_row(task, "gate error", &e, None);
+                            self.result_row(task, "gate error", &e, None, "");
                         }
                         Event::GateResult {
                             task,
@@ -1190,18 +1184,23 @@ impl Conductor {
                     culprit,
                     tail,
                 }) => {
-                    // The culprit's attempt ends red after all.
-                    if let Some(c) = culprit.filter(|_| self.s.batch == Some((upto, generation))) {
+                    // The culprit's attempt ends red after all, on its own
+                    // verify's output.
+                    if let Some((c, light)) = culprit
+                        .as_ref()
+                        .filter(|_| self.s.batch == Some((upto, generation)))
+                    {
                         let at = self.s.green + c % (upto - self.s.green);
                         let t = self.s.merged[at].task;
-                        self.result_row(t, "proof red", "the batch proof failed", None);
+                        let reason = "the batch proof failed and your verify fails on fw/next";
+                        self.result_row(t, "proof red", reason, None, light);
                     }
                     self.proof_tail = tail;
                     self.post(Event::BatchResult {
                         upto,
                         generation,
                         pass,
-                        culprit,
+                        culprit: culprit.map(|(c, _)| c),
                     });
                 }
                 Err(e) => {
@@ -1600,7 +1599,7 @@ impl Conductor {
                                 .as_u64()
                                 .unwrap_or(now_ms() + self.cfg.cap_wait * 1000);
                             self.capped.insert(t, reset_at);
-                            self.result_row(t, "capped", &format!("{kind:?}"), None);
+                            self.result_row(t, "capped", &format!("{kind:?}"), None, "");
                             self.post(Event::Capped { task: t, reset_at });
                         }
                         Decision::Allow
@@ -1675,6 +1674,7 @@ impl Conductor {
                 "no result",
                 "the turn ended three times without fw done",
                 None,
+                "",
             );
             self.post(Event::TurnEmpty { task: t });
         }
@@ -1718,7 +1718,7 @@ impl Conductor {
                 }
                 if !self.stopping.remove(&t) && self.live_builder(t) {
                     let why = format!("exit {code:?} signal {signal:?}");
-                    self.result_row(t, "exited", &why, None);
+                    self.result_row(t, "exited", &why, None, "");
                     self.pending.push_back(Event::TurnEmpty { task: t });
                 }
                 self.pending.push_back(Event::ProcessExited { task: t });
@@ -1827,6 +1827,33 @@ impl Conductor {
             "inbox": { CAPTAIN: unread(CAPTAIN), YOU: unread(YOU) },
         })
     }
+}
+
+/// Why the last attempt came back, for its resume notes: empty unless the
+/// result was a failure (a pass or a usage cap needs no note).
+fn failure_note(r: &ResultRow) -> String {
+    let next = fw_git::NEXT;
+    let head = match r.outcome.as_str() {
+        "green" | "capped" => return String::new(),
+        "conflict" => {
+            return format!(
+                "Rebasing onto {next} conflicted on: {}. Rebase your commits onto {next} and resolve.\n",
+                r.reason
+            );
+        }
+        "red" => format!("Your last gate was red: {}.", r.reason),
+        "gate error" => format!("Your last gate could not run: {}.", r.reason),
+        "proof red" => format!("Your merge was rolled back out of {next}: {}.", r.reason),
+        "exited" => format!("Your session exited before `fw done` ({}).", r.reason),
+        "no result" => format!("Your last attempt failed: {}.", r.reason),
+        "launch failed" => format!("Your last launch failed: {}.", r.reason),
+        other => format!("Your last attempt ended `{other}`: {}.", r.reason),
+    };
+    let mut out = format!("{head}\n");
+    if !r.tail.is_empty() {
+        out.push_str(&format!("\n```\n{}\n```\n", r.tail));
+    }
+    out
 }
 
 /// How often the clock reaches the reducer (need rungs, stalls) and dead
@@ -2763,6 +2790,63 @@ mod tests {
         assert!(
             body.starts_with("Infrastructure failure") && body.contains("../toron/Cargo.toml"),
             "{body}"
+        );
+    }
+
+    /// The resume notes after any failure carry its kind, reason and output:
+    /// a gate that could not run, and a red proof that blamed the task.
+    #[test]
+    fn resume_notes_carry_every_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = Fake::default();
+        let mut c = conductor(dir.path(), &fake);
+        c.start();
+        let (upto, generation) = merge_a(&mut c, &fake);
+        let sb = c.panes[&("b".into(), BUILD.into())].session.clone();
+        started(&mut c, &sb, 1, 4_500_001);
+        ok(
+            &mut c,
+            Request::Done {
+                session: sb.clone(),
+                result: json!({}),
+            },
+        );
+        exited(&mut c, &sb, 1);
+        let head = fake
+            .take()
+            .into_iter()
+            .find_map(|j| match j {
+                Job::Gate(g) => Some(g.head),
+                _ => None,
+            })
+            .unwrap();
+        c.lane(LaneDone::Gated {
+            task: 1,
+            head,
+            generation: c.s.generation,
+            outcome: GateOutcome::Error("No space left on device".into()),
+        });
+        let notes = &launches(fake.take())[0].files[0];
+        assert_eq!(notes.0, RESUME_PATH);
+        assert_eq!(
+            notes.1,
+            "Your last gate could not run: No space left on device.\n"
+        );
+
+        c.lane(LaneDone::Batched {
+            upto,
+            generation,
+            outcome: Ok(Proof {
+                pass: false,
+                culprit: Some((0, "assertion `left == right` failed".into())),
+                tail: "test result: FAILED".into(),
+            }),
+        });
+        let notes = &launches(fake.take())[0].files[0];
+        assert_eq!(
+            notes.1,
+            "Your merge was rolled back out of fw/next: the batch proof failed and your verify \
+             fails on fw/next.\n\n```\nassertion `left == right` failed\n```\n"
         );
     }
 

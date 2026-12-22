@@ -21,7 +21,7 @@ CREATE TABLE IF NOT EXISTS results(id INTEGER PRIMARY KEY, ts INTEGER NOT NULL, 
   attempt INTEGER NOT NULL, harness TEXT NOT NULL, model TEXT NOT NULL, effort TEXT NOT NULL,
   tokens_in INTEGER NOT NULL, tokens_out INTEGER NOT NULL, outcome TEXT NOT NULL,
   verify_cmd TEXT NOT NULL, exit INTEGER, head TEXT NOT NULL, main TEXT NOT NULL,
-  secs REAL NOT NULL, reason TEXT NOT NULL);
+  secs REAL NOT NULL, reason TEXT NOT NULL, tail TEXT NOT NULL DEFAULT '');
 CREATE TABLE IF NOT EXISTS messages(id INTEGER PRIMARY KEY, "from" TEXT NOT NULL, "to" TEXT NOT NULL,
   body TEXT NOT NULL, state TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS panes(task TEXT NOT NULL, role TEXT NOT NULL, session TEXT NOT NULL,
@@ -36,6 +36,10 @@ CREATE TABLE IF NOT EXISTS gates(task TEXT NOT NULL, head INTEGER NOT NULL, gene
 CREATE TABLE IF NOT EXISTS plans(id INTEGER PRIMARY KEY, ts INTEGER NOT NULL, text TEXT NOT NULL,
   goals TEXT NOT NULL);
 "#;
+
+/// Columns added after a table's first release: (table, column, declaration).
+/// A store opened from an older release gains them, empty.
+const ADDED: &[(&str, &str, &str)] = &[("results", "tail", "TEXT NOT NULL DEFAULT ''")];
 
 pub fn now_ms() -> u64 {
     SystemTime::now()
@@ -107,6 +111,8 @@ pub struct ResultRow {
     pub main: String,
     pub secs: f64,
     pub reason: String,
+    /// The last lines of the output that decided it.
+    pub tail: String,
 }
 
 pub struct Store {
@@ -131,6 +137,16 @@ impl Store {
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         conn.execute_batch(SCHEMA)?;
+        for (table, column, decl) in ADDED {
+            let has = conn
+                .prepare(&format!(
+                    "SELECT 1 FROM pragma_table_info('{table}') WHERE name = ?1"
+                ))?
+                .exists([column])?;
+            if !has {
+                conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {decl}"))?;
+            }
+        }
         Ok(Store { conn })
     }
 
@@ -327,18 +343,11 @@ impl Store {
             .optional()
     }
 
-    /// Every gate record, oldest first.
-    pub fn gates(&self) -> Result<Vec<GateRow>> {
-        let mut stmt = self.conn.prepare(&format!("{GATE_SELECT} ORDER BY ts"))?;
-        let rows = stmt.query_map([], gate_row)?;
-        rows.collect()
-    }
-
     pub fn add_result(&self, r: &ResultRow) -> Result<()> {
         self.conn.execute(
             "INSERT INTO results(ts, task, attempt, harness, model, effort, tokens_in, tokens_out, \
-             outcome, verify_cmd, exit, head, main, secs, reason) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+             outcome, verify_cmd, exit, head, main, secs, reason, tail) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
             params![
                 now_i(),
                 r.task,
@@ -354,7 +363,8 @@ impl Store {
                 r.head,
                 r.main,
                 r.secs,
-                r.reason
+                r.reason,
+                r.tail
             ],
         )?;
         Ok(())
@@ -363,7 +373,7 @@ impl Store {
     pub fn results(&self) -> Result<Vec<ResultRow>> {
         let mut stmt = self.conn.prepare(
             "SELECT task, attempt, harness, model, effort, tokens_in, tokens_out, outcome, \
-             verify_cmd, exit, head, main, secs, reason FROM results ORDER BY id",
+             verify_cmd, exit, head, main, secs, reason, tail FROM results ORDER BY id",
         )?;
         let rows = stmt.query_map([], |r| {
             Ok(ResultRow {
@@ -381,6 +391,7 @@ impl Store {
                 main: r.get(11)?,
                 secs: r.get(12)?,
                 reason: r.get(13)?,
+                tail: r.get(14)?,
             })
         })?;
         rows.collect()
@@ -494,6 +505,34 @@ mod tests {
         assert_eq!(replayed, live);
         assert_eq!(store.events().unwrap(), events);
         assert_eq!(live.tasks[0].attempts, 1);
+    }
+
+    /// A store from before a column existed gains it, and its rows read.
+    #[test]
+    fn an_older_store_gains_new_columns() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fw.db");
+        let old = Connection::open(&path).unwrap();
+        let schema = ADDED
+            .iter()
+            .fold(SCHEMA.to_string(), |s, (_, column, decl)| {
+                s.replace(&format!(", {column} {decl}"), "")
+            });
+        old.execute_batch(&schema).unwrap();
+        old.execute(
+            "INSERT INTO results(ts, task, attempt, harness, model, effort, tokens_in, tokens_out, \
+             outcome, verify_cmd, exit, head, main, secs, reason) \
+             VALUES (1, 'a', 1, 'stub', 'm', '', 0, 0, 'red', 'true', 1, '', '', 0.5, 'r')",
+            [],
+        )
+        .unwrap();
+        drop(old);
+        let store = Store::open(&path).unwrap();
+        let rows = store.results().unwrap();
+        assert_eq!(
+            (rows[0].outcome.as_str(), rows[0].tail.as_str()),
+            ("red", "")
+        );
     }
 
     #[test]

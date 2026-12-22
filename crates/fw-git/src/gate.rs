@@ -78,6 +78,32 @@ pub enum Refusal {
     Failed(Option<i32>),
 }
 
+impl std::fmt::Display for Refusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let list = |files: &[String]| files.join(", ");
+        match self {
+            Refusal::EmptyDiff => f.write_str("no change against the base"),
+            Refusal::Dirty(files) => write!(
+                f,
+                "uncommitted or untracked files: {} (commit or remove them)",
+                list(files)
+            ),
+            Refusal::OutsideClaim(files) => {
+                write!(f, "files outside the task's claim: {}", list(files))
+            }
+            Refusal::TestsRemoved(files) => write!(
+                f,
+                "tests removed with no `Test-Change:` trailer: {}",
+                list(files)
+            ),
+            Refusal::ZeroTests => f.write_str("the verify ran zero tests"),
+            Refusal::TimedOut => f.write_str("the verify timed out"),
+            Refusal::Failed(Some(code)) => write!(f, "the verify failed (exit {code})"),
+            Refusal::Failed(None) => f.write_str("the verify was killed"),
+        }
+    }
+}
+
 /// What a gate checks: the verify command and the task's path claim.
 #[derive(Clone, Debug)]
 pub struct Gate<'a> {

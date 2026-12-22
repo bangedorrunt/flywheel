@@ -150,7 +150,7 @@ pub fn open_gate(cfg: Option<Config>, base: &str, verify: Option<&str>) -> Resul
             Ok(0)
         }
         Some(reason) => {
-            println!("gate red: {reason:?}");
+            println!("gate red: {reason}");
             Ok(1)
         }
     }
