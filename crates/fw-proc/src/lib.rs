@@ -1,5 +1,5 @@
 //! Processes and panes for the `fw` conductor: pane backends, the `fw exec`
-//! supervisor, harness adapters (claude, pi, relay, stub), the turn-end hook
+//! supervisor, harness adapters (claude, pi, opencode, relay, stub), the turn-end hook
 //! decision and the brief file. Knows nothing of the reducer.
 //!
 //! Nothing here types into a pane: a pane gets argv, a status read, focus and

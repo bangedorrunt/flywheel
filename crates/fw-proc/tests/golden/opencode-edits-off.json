@@ -1,0 +1,10 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "autoupdate": false,
+  "permission": {
+    "edit": "deny"
+  },
+  "plugin": [
+    "./opencode-fw.ts"
+  ]
+}

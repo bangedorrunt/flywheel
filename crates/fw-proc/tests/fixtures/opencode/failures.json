@@ -1,0 +1,74 @@
+[
+  {
+    "note": "free tier retry status (opencode retries FreeUsageLimitError up to 5 times first)",
+    "event": "retry",
+    "want": "RateLimit",
+    "payload": {"sessionID": "ses_3f1c9a2b7ffeA1b2C3d4E5f6G7", "type": "retry", "attempt": 2, "message": "Free usage exceeded, subscribe to Go", "action": {"reason": "free_tier_limit", "provider": "opencode", "title": "Free limit reached", "label": "subscribe"}, "next": 1798000000000}
+  },
+  {
+    "note": "free tier error after the retries; the status alone would read as auth",
+    "event": "failure",
+    "want": "RateLimit",
+    "payload": {"sessionID": "ses_3f1c9a2b7ffeA1b2C3d4E5f6G7", "error": {"name": "APIError", "data": {"message": "Unauthorized", "statusCode": 401, "isRetryable": false, "responseBody": "{\"type\":\"error\",\"error\":{\"type\":\"FreeUsageLimitError\",\"message\":\"Free usage limit reached\"}}"}}, "tokens_in": 0, "tokens_out": 0}
+  },
+  {
+    "note": "the free tier's text alone, as an unknown error",
+    "event": "failure",
+    "want": "RateLimit",
+    "payload": {"sessionID": "ses_3f1c9a2b7ffeA1b2C3d4E5f6G7", "error": {"name": "UnknownError", "data": {"message": "Free usage limit reached"}}}
+  },
+  {
+    "note": "Go plan usage limit with a reset",
+    "event": "failure",
+    "want": "RateLimit",
+    "payload": {"sessionID": "ses_3f1c9a2b7ffeA1b2C3d4E5f6G7", "error": {"name": "APIError", "data": {"message": "Forbidden", "statusCode": 403, "isRetryable": false, "responseHeaders": {"retry-after": "3600"}, "responseBody": "{\"type\":\"error\",\"error\":{\"type\":\"GoUsageLimitError\"},\"metadata\":{\"limitName\":\"5-hour\"}}"}}, "reset_at": 1798003600000}
+  },
+  {
+    "note": "provider rate limit",
+    "event": "failure",
+    "want": "RateLimit",
+    "payload": {"sessionID": "ses_3f1c9a2b7ffeA1b2C3d4E5f6G7", "error": {"name": "APIError", "data": {"message": "Request failed", "statusCode": 429, "isRetryable": true}}}
+  },
+  {
+    "note": "out of credits",
+    "event": "failure",
+    "want": "Billing",
+    "payload": {"sessionID": "ses_3f1c9a2b7ffeA1b2C3d4E5f6G7", "error": {"name": "APIError", "data": {"message": "Request failed", "statusCode": 402, "isRetryable": false}}}
+  },
+  {
+    "note": "bad or missing key",
+    "event": "failure",
+    "want": "Auth",
+    "payload": {"sessionID": "ses_3f1c9a2b7ffeA1b2C3d4E5f6G7", "error": {"name": "ProviderAuthError", "data": {"providerID": "deepseek", "message": "No API key found"}}}
+  },
+  {
+    "note": "the context is full",
+    "event": "failure",
+    "want": "ContextOverflow",
+    "payload": {"sessionID": "ses_3f1c9a2b7ffeA1b2C3d4E5f6G7", "error": {"name": "ContextOverflowError", "data": {"message": "prompt exceeds the model's context"}}}
+  },
+  {
+    "note": "provider down",
+    "event": "failure",
+    "want": "Server",
+    "payload": {"sessionID": "ses_3f1c9a2b7ffeA1b2C3d4E5f6G7", "error": {"name": "APIError", "data": {"message": "Request failed", "statusCode": 503, "isRetryable": true}}}
+  },
+  {
+    "note": "a retryable error that names nothing else",
+    "event": "retry",
+    "want": "Server",
+    "payload": {"sessionID": "ses_3f1c9a2b7ffeA1b2C3d4E5f6G7", "error": {"name": "APIError", "data": {"message": "Request failed", "isRetryable": true}}}
+  },
+  {
+    "note": "retry on a reset connection",
+    "event": "retry",
+    "want": "Network",
+    "payload": {"sessionID": "ses_3f1c9a2b7ffeA1b2C3d4E5f6G7", "type": "retry", "attempt": 1, "message": "socket hang up", "next": 1798000000000}
+  },
+  {
+    "note": "the person pressed escape",
+    "event": "failure",
+    "want": "Other",
+    "payload": {"sessionID": "ses_3f1c9a2b7ffeA1b2C3d4E5f6G7", "error": {"name": "MessageAbortedError", "data": {"message": "The operation was aborted."}}}
+  }
+]
