@@ -24,7 +24,7 @@ use crate::lanes::{
     Backend, GateJob, GateOutcome, LaneDone, Lanes, LaunchJob, MergeJob, ProcJob, Proof,
 };
 use crate::proto::{ExecReport, Request, Response};
-use crate::store::{GateRow, Pane, ResultRow, Store, now_ms};
+use crate::store::{GateRow, Note, Pane, ResultRow, Store, now_ms};
 
 pub const RESUME_PATH: &str = ".fw/resume.md";
 const RESUME_PROMPT: &str = "Read .fw/resume.md and continue.";
@@ -1631,6 +1631,20 @@ impl Conductor {
     }
 
     fn hook(&mut self, session: &str, call: &HookCall) -> Decision {
+        if call.event == HookEvent::ToolEnd {
+            // Recorded for now; shared facts and steering answer here later.
+            if let Some(row) = self.row(session) {
+                let p = &call.payload;
+                let tool = p["tool_name"].as_str().or(p["toolName"].as_str());
+                let note = Note::ToolEnd {
+                    task: row.task,
+                    session: session.to_string(),
+                    tool: tool.map(str::to_string),
+                };
+                self.store.note(&note).or_die();
+            }
+            return Decision::Allow;
+        }
         match self.role(session) {
             Some(Role::Build(t)) => {
                 self.add_tokens(t, &call.payload);
@@ -2898,6 +2912,44 @@ mod tests {
             "{body}"
         );
         assert_mail_replays(&c);
+    }
+
+    /// A tool call's end is recorded in the log with its tool and decides
+    /// nothing: the hook replies with nothing.
+    #[test]
+    fn a_tool_end_is_recorded_and_answered_with_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = Fake::default();
+        let mut c = conductor(dir.path(), &fake);
+        c.start();
+        plan(&mut c, PLAN);
+        let sa = launches(fake.take())[0].session.clone();
+        for payload in [json!({"tool_name": "Bash"}), json!({"toolName": "edit"})] {
+            let hook = Request::Hook {
+                session: sa.clone(),
+                event: "tool-end".into(),
+                arg: None,
+                payload,
+            };
+            assert_eq!(ok(&mut c, hook), json!({}));
+        }
+        let tools: Vec<Note> = c
+            .store
+            .entries()
+            .unwrap()
+            .into_iter()
+            .filter_map(|(_, e)| match e {
+                crate::store::Entry::Note(n @ Note::ToolEnd { .. }) => Some(n),
+                _ => None,
+            })
+            .collect();
+        let want = |tool: &str| Note::ToolEnd {
+            task: "a".into(),
+            session: sa.clone(),
+            tool: Some(tool.into()),
+        };
+        assert_eq!(tools, [want("Bash"), want("edit")]);
+        assert!(fake.take().is_empty(), "a tool end acts on nothing");
     }
 
     /// The resume notes after any failure carry its kind, reason and output:

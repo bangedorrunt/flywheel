@@ -62,7 +62,7 @@ pub trait Harness {
             )),
             HookEvent::Compact => (p["trigger"] == "auto" || p["reason"] == "overflow")
                 .then_some(Failure::ContextOverflow),
-            HookEvent::TurnEnd | HookEvent::SessionEnd => None,
+            HookEvent::TurnEnd | HookEvent::SessionEnd | HookEvent::ToolEnd => None,
         }
     }
 }
@@ -194,6 +194,7 @@ impl Claude {
             "StopFailure": failures,
             "PreCompact": [entry("", HookEvent::Compact, None)],
             "SessionEnd": [entry("", HookEvent::SessionEnd, None)],
+            "PostToolUse": [entry("", HookEvent::ToolEnd, None)],
         }})
     }
 }
@@ -223,11 +224,12 @@ pub struct Pi {
 pub const PI_EXTENSION: &str = ".fw/pi-hooks.ts";
 
 /// pi events and the `fw hook` event each one calls.
-pub const PI_EVENTS: [(&str, HookEvent); 4] = [
+pub const PI_EVENTS: [(&str, HookEvent); 5] = [
     ("agent_settled", HookEvent::TurnEnd),
     ("aborted", HookEvent::Failure),
     ("session_before_compact", HookEvent::Compact),
     ("auto_retry_start", HookEvent::Retry),
+    ("tool_execution_end", HookEvent::ToolEnd),
 ];
 
 impl Pi {

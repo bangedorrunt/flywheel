@@ -73,6 +73,12 @@ pub enum Note {
     },
     /// A message moved to `state`.
     MailState { id: MsgId, state: String },
+    /// A session finished a tool call (`fw hook tool-end`).
+    ToolEnd {
+        task: String,
+        session: String,
+        tool: Option<String>,
+    },
 }
 
 /// One entry of the event log.
@@ -111,7 +117,7 @@ pub fn mailboxes<'a>(entries: impl IntoIterator<Item = &'a Entry>) -> Vec<Messag
                     m.state.clone_from(state);
                 }
             }
-            Entry::Event(_) => {}
+            Entry::Note(Note::ToolEnd { .. }) | Entry::Event(_) => {}
         }
     }
     out.into_values().collect()
@@ -233,7 +239,8 @@ impl Store {
         self.log(&serde_json::to_string(ev).expect("events serialize"))
     }
 
-    fn note(&self, n: &Note) -> Result<u64> {
+    /// Appends a note the reducer does not read; returns its sequence number.
+    pub fn note(&self, n: &Note) -> Result<u64> {
         self.log(&serde_json::to_string(n).expect("notes serialize"))
     }
 

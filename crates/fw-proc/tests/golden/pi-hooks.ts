@@ -19,4 +19,5 @@ export default function (pi: ExtensionAPI) {
   pi.on('aborted', (event) => { hook('failure', event); });
   pi.on('session_before_compact', (event) => { hook('compact', event); });
   pi.on('auto_retry_start', (event) => { hook('retry', event); });
+  pi.on('tool_execution_end', (event) => { hook('tool-end', event); });
 }

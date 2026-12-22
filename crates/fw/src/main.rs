@@ -22,6 +22,7 @@ use std::time::Duration;
 
 use clap::{Parser, Subcommand};
 use fw_proc::exec::ExecEvent;
+use fw_proc::hook::HookEvent;
 use fw_proc::relay::{self, Next};
 use fw_proc::stub::{self, Script};
 use serde_json::{Value, json};
@@ -431,6 +432,13 @@ fn dispatch(cli: &Cli) -> Result<u8, String> {
         Cmd::Hook { event, arg } => {
             let mut input = String::new();
             let _ = std::io::stdin().read_to_string(&mut input);
+            // A tool end runs after every tool call and decides nothing yet:
+            // it never holds the crew up across a conductor restart.
+            let patience = if event == HookEvent::ToolEnd.as_str() {
+                OPERATOR_PATIENCE
+            } else {
+                WORKER_PATIENCE
+            };
             let reply = match (session(), cli.sock()) {
                 (Ok(session), Ok(sock)) => {
                     let req = Request::Hook {
@@ -439,7 +447,7 @@ fn dispatch(cli: &Cli) -> Result<u8, String> {
                         arg: arg.clone(),
                         payload: serde_json::from_str(&input).unwrap_or(Value::Null),
                     };
-                    ask(&sock, &req, WORKER_PATIENCE).unwrap_or_else(|_| json!({}))
+                    ask(&sock, &req, patience).unwrap_or_else(|_| json!({}))
                 }
                 _ => json!({}),
             };

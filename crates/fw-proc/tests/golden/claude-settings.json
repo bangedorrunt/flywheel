@@ -1,5 +1,16 @@
 {
   "hooks": {
+    "PostToolUse": [
+      {
+        "hooks": [
+          {
+            "command": "/opt/fw hook tool-end",
+            "type": "command"
+          }
+        ],
+        "matcher": ""
+      }
+    ],
     "PreCompact": [
       {
         "hooks": [

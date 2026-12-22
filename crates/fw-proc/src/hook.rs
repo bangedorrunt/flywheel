@@ -1,5 +1,6 @@
 //! The turn-end hook: what `fw hook <event>` decides and prints, and how a
-//! harness process runs that hook. Transport-free: the conductor supplies the
+//! harness process runs that hook. A tool call's end is reported too (the
+//! boundary where shared facts and steering arrive later); it decides nothing. Transport-free: the conductor supplies the
 //! facts, this module supplies the decision and its wire shape.
 
 use std::io::{self, Write};
@@ -31,15 +32,18 @@ pub enum HookEvent {
     Compact,
     /// The session ended (claude `SessionEnd`).
     SessionEnd,
+    /// A tool call finished (claude `PostToolUse`, pi `tool_execution_end`).
+    ToolEnd,
 }
 
 impl HookEvent {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::TurnEnd,
         Self::Failure,
         Self::Retry,
         Self::Compact,
         Self::SessionEnd,
+        Self::ToolEnd,
     ];
 
     #[must_use]
@@ -50,6 +54,7 @@ impl HookEvent {
             Self::Retry => "retry",
             Self::Compact => "compact",
             Self::SessionEnd => "session-end",
+            Self::ToolEnd => "tool-end",
         }
     }
 }
