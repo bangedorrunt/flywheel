@@ -174,7 +174,7 @@ enum Cmd {
         model: Option<String>,
     },
     /// The relay driver's side: `next` (a prompt, or `[ended]` with exit 3
-    /// when no harness lives) and `end-turn` (the next prompt, or `[ended]`
+    /// when the harness died or the session's task finished) and `end-turn` (the next prompt, or `[ended]`
     /// with exit 0 once the harness ended).
     #[command(hide = true)]
     Relay {
@@ -255,6 +255,21 @@ fn ask(sock: &Path, req: &Request, patience: Duration) -> Result<Value, String> 
     } else {
         Err(error.unwrap_or_else(|| "refused".into()))
     }
+}
+
+/// Whether the conductor holds `session` as the build session of a task
+/// that merged, is done or blocked: no harness will start for it again.
+/// False when the conductor cannot say.
+fn task_finished(sock: &Path, session: &str) -> bool {
+    let Ok(status) = ask(sock, &Request::Status, Duration::from_millis(200)) else {
+        return false;
+    };
+    status["tasks"].as_array().is_some_and(|tasks| {
+        tasks.iter().any(|t| {
+            t["session"] == session
+                && matches!(t["phase"].as_str(), Some("Merged" | "Done" | "Blocked"))
+        })
+    })
 }
 
 fn read_json(arg: Option<&str>) -> Result<Value, String> {
@@ -501,10 +516,12 @@ fn dispatch(cli: &Cli) -> Result<u8, String> {
             };
             let dir = cli.state()?.join("relay").join(session);
             let timeout = timeout.map(Duration::from_secs);
+            let sock = cli.sock()?;
+            let finished = || task_finished(&sock, session);
             let next = if end {
-                relay::end_turn(&dir, timeout)
+                relay::end_turn(&dir, timeout, finished)
             } else {
-                relay::next(&dir, timeout)
+                relay::next(&dir, timeout, finished)
             }
             .map_err(|e| e.to_string())?;
             match next {

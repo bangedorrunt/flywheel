@@ -1845,6 +1845,26 @@ fn a_cross_family_review_approves_the_exact_head() {
     assert_eq!(review.model, "reviewer-haiku");
     assert_eq!(review.session, sessions[1]);
 
+    // A finished task's session reads ended to a relay driver, at once.
+    let t0 = Instant::now();
+    let next = fw.fw(&[
+        "relay",
+        "next",
+        "--session",
+        &build.session,
+        "--timeout",
+        "10",
+    ]);
+    assert_eq!(
+        (
+            next.status.code(),
+            String::from_utf8_lossy(&next.stdout).as_ref()
+        ),
+        (Some(3), "[ended]\n"),
+        "{next:?}"
+    );
+    assert!(t0.elapsed() < Duration::from_secs(5), "{:?}", t0.elapsed());
+
     // The agenda reached the author, whose new head was gated and approved.
     assert!(
         fw.seen("v").contains("add a second test"),

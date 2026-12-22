@@ -17,7 +17,9 @@
 //! or finished: the agent gets [`Next::Ended`] once and the files are
 //! cleared. A live harness with no `working` at `end-turn` is a resumed one,
 //! so the old turn also reads as ended. With neither, `next` waits for a
-//! harness to start: a resume is a new harness on the same directory.
+//! harness to start: a resume is a new harness on the same directory; once
+//! the conductor holds the session's task finished, none will, and the
+//! session reads as ended for good.
 
 use std::fs::{self, File};
 use std::io::{self, Write};
@@ -28,6 +30,8 @@ use std::time::{Duration, Instant};
 use crate::hook::{HookEvent, run_hook, stop_payload};
 
 const POLL: Duration = Duration::from_millis(25);
+/// How often an idle `next` asks whether the session's task finished.
+const ASK_FINISHED: Duration = Duration::from_millis(500);
 const TURN_FILES: [&str; 4] = ["prompt", "working", "end", "exited"];
 
 /// What the agent gets back.
@@ -132,13 +136,17 @@ pub fn run_harness(
 
 /// End the agent's turn and wait for what the turn-end hook decided: the
 /// next prompt, or [`Next::Ended`] when the harness exits or is gone.
-pub fn end_turn(dir: &Path, timeout: Option<Duration>) -> io::Result<Next> {
+pub fn end_turn(
+    dir: &Path,
+    timeout: Option<Duration>,
+    finished: impl FnMut() -> bool,
+) -> io::Result<Next> {
     if let Some(_idle) = idle_guard(dir)? {
         clear(dir)?;
         return Ok(Next::Ended);
     }
     match fs::rename(dir.join("working"), dir.join("end")) {
-        Ok(()) => next(dir, timeout),
+        Ok(()) => next(dir, timeout, finished),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Next::Ended),
         Err(e) => Err(e),
     }
@@ -146,13 +154,27 @@ pub fn end_turn(dir: &Path, timeout: Option<Duration>) -> io::Result<Next> {
 
 /// Wait for the next prompt, or for the harness to be gone (also mid-turn,
 /// so a killed harness reads as ended). With no harness and nothing left of
-/// one, it waits for one to start. `timeout` `None` waits for good.
-pub fn next(dir: &Path, timeout: Option<Duration>) -> io::Result<Next> {
+/// one, it waits for one to start, unless `finished` says the session's task
+/// finished: then none will. `timeout` `None` waits for good.
+pub fn next(
+    dir: &Path,
+    timeout: Option<Duration>,
+    mut finished: impl FnMut() -> bool,
+) -> io::Result<Next> {
     let deadline = timeout.map(|t| Instant::now() + t);
+    let mut asked: Option<Instant> = None;
     loop {
-        if let Some(_idle) = idle_guard(dir)? {
+        if let Some(idle) = idle_guard(dir)? {
             if clear(dir)? {
                 return Ok(Next::Ended);
+            }
+            // Asked without the lock, so a harness may start meanwhile.
+            drop(idle);
+            if asked.is_none_or(|a| a.elapsed() >= ASK_FINISHED) {
+                asked = Some(Instant::now());
+                if finished() {
+                    return Ok(Next::Ended);
+                }
             }
         } else {
             match fs::rename(dir.join("prompt"), dir.join("working")) {

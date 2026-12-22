@@ -473,17 +473,17 @@ fn relay_round_trip() {
         .unwrap();
 
     assert_eq!(
-        relay::next(&relay_dir, Some(SECS)).unwrap(),
+        relay::next(&relay_dir, Some(SECS), || false).unwrap(),
         Next::Prompt(FIRST_PROMPT.into())
     );
     // A turn end with no result is blocked with the nudge as the next prompt.
     assert_eq!(
-        relay::end_turn(&relay_dir, Some(SECS)).unwrap(),
+        relay::end_turn(&relay_dir, Some(SECS), || false).unwrap(),
         Next::Prompt(NUDGE.into())
     );
     // Queued messages ride in the next block.
     fs::write(state.join("queue"), "captain: use sqlite\n").unwrap();
-    let Next::Prompt(reason) = relay::end_turn(&relay_dir, Some(SECS)).unwrap() else {
+    let Next::Prompt(reason) = relay::end_turn(&relay_dir, Some(SECS), || false).unwrap() else {
         panic!("ended")
     };
     assert!(reason.contains("[1] captain: use sqlite") && reason.ends_with(NUDGE));
@@ -494,13 +494,13 @@ fn relay_round_trip() {
         .status();
     assert!(done.unwrap().success());
     assert_eq!(
-        relay::end_turn(&relay_dir, Some(SECS)).unwrap(),
+        relay::end_turn(&relay_dir, Some(SECS), || false).unwrap(),
         Next::Ended
     );
     assert_exits(&tmux, &pane, 0);
     let quick = Some(Duration::from_millis(100));
     assert_eq!(
-        relay::next(&relay_dir, quick).unwrap_err().kind(),
+        relay::next(&relay_dir, quick, || false).unwrap_err().kind(),
         io::ErrorKind::TimedOut
     );
 
@@ -509,7 +509,7 @@ fn relay_round_trip() {
     launch.first_prompt = "Read .fw/resume.md and do it.";
     let waiting = {
         let dir = relay_dir.clone();
-        thread::spawn(move || relay::next(&dir, Some(SECS)).unwrap())
+        thread::spawn(move || relay::next(&dir, Some(SECS), || false).unwrap())
     };
     thread::sleep(Duration::from_millis(100));
     tmux.open(
@@ -535,19 +535,26 @@ fn relay_round_trip() {
             &fake_env(state),
         )
         .unwrap();
-    let got = match relay::end_turn(&relay_dir, Some(SECS)).unwrap() {
-        Next::Ended => relay::next(&relay_dir, Some(SECS)).unwrap(),
+    let got = match relay::end_turn(&relay_dir, Some(SECS), || false).unwrap() {
+        Next::Ended => relay::next(&relay_dir, Some(SECS), || false).unwrap(),
         prompt => prompt,
     };
     assert_eq!(got, Next::Prompt(launch.first_prompt.into()));
 
     // Killed with nothing after it: the session has ended, once.
     tmux.close(&pane).unwrap();
-    assert_eq!(relay::next(&relay_dir, Some(SECS)).unwrap(), Next::Ended);
     assert_eq!(
-        relay::next(&relay_dir, quick).unwrap_err().kind(),
+        relay::next(&relay_dir, Some(SECS), || false).unwrap(),
+        Next::Ended
+    );
+    assert_eq!(
+        relay::next(&relay_dir, quick, || false).unwrap_err().kind(),
         io::ErrorKind::TimedOut
     );
+    // Once its task finished no harness will come: ended for good, at once.
+    for _ in 0..2 {
+        assert_eq!(relay::next(&relay_dir, None, || true).unwrap(), Next::Ended);
+    }
 
     let log = read(state, "log");
     let decisions: Vec<&str> = log.lines().filter(|l| l.starts_with("decision")).collect();
