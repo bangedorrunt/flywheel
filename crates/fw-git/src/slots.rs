@@ -4,13 +4,11 @@
 //! branches in them.
 
 use std::collections::BTreeMap;
-use std::fs::File;
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
 
 use crate::queue::{Rebase, conflict};
 use crate::{
-    Error, MAIN, NEXT, Result, branch_exists, ensure_worktree, git, next_or_main, unmerged,
+    Error, MAIN, NEXT, Result, branch_exists, ensure_worktree, git, next_or_main, touch, unmerged,
 };
 
 /// A target repo: its name in the slot folder and its main checkout.
@@ -226,7 +224,7 @@ fn refuse_unmerged(wt: &Path, tip: &str, keep: &[String]) -> Result<()> {
 }
 
 /// The brief folder `.fw/` is the conductor's, never part of a diff.
-fn ignore_brief_dir(repo: &Path) -> Result<()> {
+pub(crate) fn ignore_brief_dir(repo: &Path) -> Result<()> {
     let common = git(
         repo,
         &["rev-parse", "--path-format=absolute", "--git-common-dir"],
@@ -240,17 +238,10 @@ fn ignore_brief_dir(repo: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Cargo judges freshness by mtime; a checkout keeps old times on files it
-/// did not rewrite, so stamp every tracked file with now.
+/// A checkout keeps old times on files it did not rewrite, so stamp every
+/// tracked file with now.
 fn touch_tracked(wt: &Path) -> Result<()> {
-    let now = SystemTime::now();
-    for file in git(wt, &["ls-files", "-z"])?
-        .split('\0')
-        .filter(|f| !f.is_empty())
-    {
-        if let Ok(f) = File::open(wt.join(file)) {
-            f.set_modified(now)?;
-        }
-    }
-    Ok(())
+    let files = git(wt, &["ls-files", "-z"])?;
+    let files: Vec<&str> = files.split('\0').filter(|f| !f.is_empty()).collect();
+    touch(wt, &files)
 }

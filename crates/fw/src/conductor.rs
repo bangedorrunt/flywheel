@@ -664,6 +664,7 @@ impl Conductor {
             model,
             resume: resume_session,
             first_prompt,
+            edits_off: false,
         }));
         let pane_name = self.pane_name(&format!("slot-{slot}"), &name, launch);
         self.bound[slot] = Some(t);
@@ -861,6 +862,7 @@ impl Conductor {
             model: Some(&reviewer.model),
             resume: false,
             first_prompt: REVIEW_PROMPT,
+            edits_off: false,
         }));
         self.put_pane(Pane {
             task: name.clone(),

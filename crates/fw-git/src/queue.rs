@@ -10,8 +10,8 @@ use std::path::{Path, PathBuf};
 use crate::gate::{Exec, RunSummary, verify};
 use crate::slots::Repo;
 use crate::{
-    Error, MAIN, NEXT, Result, branch_exists, ensure_worktree, git, is_ancestor, lines,
-    next_or_main, rev,
+    Error, MAIN, NEXT, Result, branch_exists, checked_out, ensure_worktree, git, is_ancestor,
+    lines, next_or_main, rev,
 };
 
 #[derive(Debug)]
@@ -241,15 +241,7 @@ impl Queue {
                 "{MAIN}: {to} does not fast-forward {from}"
             )));
         }
-        let list = git(&self.repo, &["worktree", "list", "--porcelain"])?;
-        let checked_out = list.split("\n\n").find_map(|entry| {
-            let path = entry.lines().find_map(|l| l.strip_prefix("worktree "))?;
-            entry
-                .lines()
-                .any(|l| l == format!("branch refs/heads/{MAIN}"))
-                .then(|| PathBuf::from(path))
-        });
-        match checked_out {
+        match checked_out(&self.repo, MAIN)? {
             Some(wt) => git(&wt, &["merge", "--ff-only", "--quiet", to])?,
             None => git(
                 &self.repo,
