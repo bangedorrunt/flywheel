@@ -666,6 +666,38 @@ mod tests {
         assert_eq!(live.tasks[0].attempts, 1);
     }
 
+    /// Events written before the log carried notes, or before a field
+    /// became optional, still read and replay.
+    #[test]
+    fn an_older_log_replays() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("fw.db")).unwrap();
+        let spec = serde_json::to_string(&spec("a", "a.rs")).unwrap();
+        let old = [
+            format!(r#"{{"PlanAdded":{{"tasks":[{spec}]}}}}"#),
+            r#"{"Amend":{"task":0,"change":{"verify":null,"touches":null,"budget":5},"from":"You","msg":1}}"#.into(),
+            r#"{"Send":{"from":"You","to":0,"msg":2,"now":false}}"#.into(),
+            r#"{"BatchResult":{"upto":1,"generation":5,"pass":false,"culprit":0}}"#.into(),
+            r#"{"Restart":{"running":[0]}}"#.into(),
+        ];
+        for json in &old {
+            store.log(json).unwrap();
+        }
+        let events = store.events().unwrap();
+        assert_eq!(events.len(), old.len());
+        assert!(matches!(
+            events[3].1,
+            Event::BatchResult {
+                culprit: Some(0),
+                ..
+            }
+        ));
+        let s = events
+            .iter()
+            .fold(State::new(2, 1, 1), |s, (_, ev)| step(s, ev).0);
+        assert_eq!(s.specs[0].budget, 5);
+    }
+
     /// A store from before a column existed gains it, and its rows read.
     #[test]
     fn an_older_store_gains_new_columns() {
