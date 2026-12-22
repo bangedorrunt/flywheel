@@ -676,7 +676,8 @@ impl Conductor {
         }
     }
 
-    /// Messages for a resumed session (marked delivered) and the last red gate.
+    /// Messages for a resumed session (marked delivered), then why it came
+    /// back: a rebase conflict (with its files) or the last red gate.
     fn resume_notes(&mut self, t: TaskId, msgs: &[MsgId]) -> String {
         let mut out = String::new();
         for m in msgs {
@@ -686,7 +687,20 @@ impl Conductor {
             }
         }
         let name = self.name(t);
-        if let Some(g) = self
+        let conflict = self
+            .store
+            .results()
+            .or_die()
+            .into_iter()
+            .rfind(|r| r.task == name)
+            .filter(|r| r.outcome == "conflict");
+        if let Some(r) = conflict {
+            let next = fw_git::NEXT;
+            out.push_str(&format!(
+                "Rebasing onto {next} conflicted on: {}. Rebase your commits onto {next} and resolve.\n",
+                r.reason
+            ));
+        } else if let Some(g) = self
             .store
             .gates()
             .or_die()
@@ -1099,7 +1113,7 @@ impl Conductor {
                 let ev = match outcome {
                     GateOutcome::Conflict(files) => {
                         if awaited {
-                            self.result_row(task, "conflict", &files.join(" "), None);
+                            self.result_row(task, "conflict", &files.join(", "), None);
                         }
                         Event::RebaseConflict {
                             task,
@@ -2518,5 +2532,46 @@ mod tests {
         assert!(resumed[0].files[0].1.contains("use u32"));
         assert_eq!(c.status()["tasks"][3]["phase"], "Ready");
         assert!(c.deferred.is_empty(), "no launch waits for a worktree");
+    }
+
+    /// A rebase conflict resumes the session with the conflicting files and
+    /// what to do about them.
+    #[test]
+    fn a_conflict_resumes_the_session_with_its_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = Fake::default();
+        let mut c = conductor(dir.path(), &fake);
+        c.start();
+        plan(&mut c, PLAN);
+        let sa = launches(fake.take())[0].session.clone();
+        started(&mut c, &sa, 1, 4_200_001);
+        ok(
+            &mut c,
+            Request::Done {
+                session: sa.clone(),
+                result: json!({}),
+            },
+        );
+        let head = fake
+            .take()
+            .into_iter()
+            .find_map(|j| match j {
+                Job::Gate(g) => Some(g.head),
+                _ => None,
+            })
+            .unwrap();
+        c.lane(LaneDone::Gated {
+            task: 0,
+            head,
+            generation: 0,
+            outcome: GateOutcome::Conflict(vec!["a.txt".into(), "src/lib.rs".into()]),
+        });
+        exited(&mut c, &sa, 1);
+        let back = launches(fake.take());
+        assert_eq!(back[0].files[0].0, RESUME_PATH);
+        assert_eq!(
+            back[0].files[0].1,
+            "Rebasing onto fw/next conflicted on: a.txt, src/lib.rs. Rebase your commits onto fw/next and resolve.\n"
+        );
     }
 }
