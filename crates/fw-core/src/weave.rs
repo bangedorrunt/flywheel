@@ -39,6 +39,9 @@ pub struct TaskSpec {
     pub verify: Option<String>,
     pub review: Review,
     pub budget: u8,
+    /// Lines the task will change, as the plan guesses (`size <n>`); the
+    /// packer fills sessions with it.
+    pub size: Option<u32>,
     /// Name of the schema `fw done --json` must match.
     pub returns: Option<String>,
 }
@@ -223,8 +226,8 @@ impl fmt::Display for ParseError {
     }
 }
 
-const TASK_WORDS: [&str; 8] = [
-    "gives", "needs", "after", "touches", "verify", "review", "budget", "returns",
+const TASK_WORDS: [&str; 9] = [
+    "gives", "needs", "after", "touches", "verify", "review", "budget", "size", "returns",
 ];
 
 #[derive(PartialEq, Eq)]
@@ -244,7 +247,8 @@ enum Block {
 ///   <role> <harness> <model> [> <harness> <model>]..
 /// stage <n>
 ///   task <id> [gives <c>..] [needs <c>..] [after <task>..] touches <glob>..
-///             [verify "<cmd>"] [review always|never] [budget <n>] [returns <schema>]
+///             [verify "<cmd>"] [review always|never] [budget <n>] [size <lines>]
+///             [returns <schema>]
 /// on <fact> <action>      (read past: phase 4)
 /// ```
 ///
@@ -355,6 +359,7 @@ fn task_row(
             "touches" => t.touches.push(w.clone()),
             "verify" => t.verify = Some(w.clone()),
             "budget" => t.budget = w.parse().map_err(|_| err(format!("bad budget `{w}`")))?,
+            "size" => t.size = Some(w.parse().map_err(|_| err(format!("bad size `{w}`")))?),
             "returns" => t.returns = Some(w.clone()),
             "review" => {
                 t.review = match w.as_str() {
@@ -365,7 +370,7 @@ fn task_row(
             }
             _ => return Err(err(format!("unexpected `{w}`"))),
         }
-        if matches!(field, "verify" | "budget" | "returns" | "review") {
+        if matches!(field, "verify" | "budget" | "size" | "returns" | "review") {
             field = "";
         }
     }
