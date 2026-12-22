@@ -50,7 +50,7 @@ impl Ledger {
         fx: &[Effect],
     ) -> Result<(), String> {
         let fail = |rule: &str| Err(format!("{rule} broken by {ev:?}"));
-        let steps: [(&str, bool); 5] = [
+        let steps: [(&str, bool); 6] = [
             (
                 "cap_costs_no_attempt",
                 cap_costs_no_attempt(before, ev, after),
@@ -64,6 +64,10 @@ impl Ledger {
             (
                 "start_after_chains_and_freeze",
                 start_after_chains_and_freeze(after, fx),
+            ),
+            (
+                "reopen_reaches_consumers",
+                reopen_reaches_consumers(before, ev, after, fx),
             ),
         ];
         if let Some((rule, _)) = steps.iter().find(|(_, ok)| !ok) {
@@ -307,6 +311,39 @@ pub fn start_after_chains_and_freeze(after: &State, fx: &[Effect]) -> bool {
                     .all(|c| t.gives.contains(c) || after.frozen.contains_key(c))
         }
         _ => true,
+    })
+}
+
+/// Weave: a reopened contract reaches every consumer that started: each hears
+/// what changed, and none keeps a gate or review against the old version.
+#[must_use]
+pub fn reopen_reaches_consumers(before: &State, ev: &Event, after: &State, fx: &[Effect]) -> bool {
+    let Event::Reopen { contract, msg } = ev else {
+        return true;
+    };
+    if !before.frozen.contains_key(contract) || after.frozen.contains_key(contract) {
+        return true;
+    }
+    let owner = before.owner(*contract);
+    let told = |id: TaskId| {
+        after.tasks[id as usize].inbox.iter().any(|(m, _)| m == msg)
+            || fx.iter().any(|e| {
+                matches!(e, Effect::Launch { task, msgs, .. } | Effect::Deliver { task, msgs }
+                    if *task == id && msgs.contains(msg))
+            })
+    };
+    before.tasks.iter().enumerate().all(|(i, t)| {
+        let id = i as TaskId;
+        let started = matches!(
+            t.phase,
+            Phase::Building | Phase::Gating | Phase::Reviewing | Phase::Queued | Phase::Held
+        );
+        !started
+            || owner == Some(id)
+            || !t.needs.contains(contract)
+            || (after.tasks[i].phase == Phase::Building
+                && after.tasks[i].gated.is_none()
+                && told(id))
     })
 }
 

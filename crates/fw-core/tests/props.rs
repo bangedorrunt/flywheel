@@ -3,7 +3,7 @@
 //! every event through `invariants::Ledger`. A kind world then answers
 //! everything, and every task must end merged into main or blocked.
 
-use fw_core::conductor::NEED_RUNG_MS;
+use fw_core::conductor::{NEED_RUNG_MS, STALL_MS};
 use fw_core::invariants::Ledger;
 use fw_core::*;
 use proptest::prelude::*;
@@ -173,6 +173,19 @@ impl World {
                 } => self.c.blocked += 1,
                 _ => {}
             }
+        }
+        if let Event::TurnDone {
+            task,
+            head,
+            returns,
+        } = &ev
+            && before.tasks[*task as usize].head != *head
+            && after.tasks[*task as usize].head == *head
+        {
+            assert_eq!(
+                &after.tasks[*task as usize].returns, returns,
+                "typed returns not kept"
+            );
         }
         if let Event::Send { to, msg, .. } = ev
             && (to as usize) < after.tasks.len()
@@ -732,4 +745,42 @@ impl World {
             }
         }
     }
+}
+
+/// A turn running 20 minutes is reported once; ticks never go back in time.
+#[test]
+fn a_long_turn_is_reported_stalled_once() {
+    let mut w = World::new(
+        1,
+        0,
+        vec![spec(0, vec![], vec![], vec![], 1, 2, BTreeSet::new())],
+    );
+    let stalled = |fx: &[Effect]| {
+        fx.iter()
+            .filter(|e| {
+                matches!(
+                    e,
+                    Effect::Notify {
+                        notice: Notice::Stalled { .. },
+                        ..
+                    }
+                )
+            })
+            .count()
+    };
+    assert_eq!(
+        stalled(&w.feed(Event::Tick {
+            now_ms: STALL_MS - 1
+        })),
+        0
+    );
+    assert_eq!(stalled(&w.feed(Event::Tick { now_ms: STALL_MS })), 1);
+    assert_eq!(stalled(&w.feed(Event::Tick { now_ms: 1 })), 0);
+    assert_eq!(w.s.now, STALL_MS);
+    assert_eq!(
+        stalled(&w.feed(Event::Tick {
+            now_ms: 3 * STALL_MS
+        })),
+        0
+    );
 }
