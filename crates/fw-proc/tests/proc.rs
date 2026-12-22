@@ -100,7 +100,16 @@ fn fake_fw(state: &Path, args: &[String]) -> i32 {
                 serde_json::from_str(&fs::read_to_string(&args[4]).unwrap()).unwrap();
             let pos = state.join(format!("{}.pos", args[2]));
             let cwd = env::current_dir().unwrap();
-            stub::run(&script, &args[2], &me, &cwd, &pos, &mut io::stdout()).unwrap()
+            stub::run(
+                &script,
+                &args[2],
+                &args[6],
+                &me,
+                &cwd,
+                &pos,
+                &mut io::stdout(),
+            )
+            .unwrap()
         }
         other => panic!("fake fw: unknown verb {other}"),
     }
@@ -430,7 +439,7 @@ fn stub_script() {
         r#"{"turns": [
             {"run": ["echo x > a.txt"]},
             {"then": {"exit": 3}},
-            {"then": {"done": {"summary": "added a"}}}
+            {"run": ["printf '%s' \"$FW_PROMPT\" > prompt.txt"], "then": {"done": {"summary": "added a"}}}
         ]}"#,
     )
     .unwrap();
@@ -460,13 +469,19 @@ fn stub_script() {
     // Turn 1 ends with no result (blocked), turn 2 crashes.
     run(&launch, 3);
     assert_eq!(fs::read_to_string(slot.join("a.txt")).unwrap(), "x\n");
-    // The resumed stub carries on at turn 3: done, and the hook allows.
+    // The resumed stub carries on at turn 3 on the resume prompt: done, and
+    // the hook allows.
     run(
         &Launch {
             resume: true,
+            first_prompt: "Read .fw/resume.md and continue.",
             ..launch.clone()
         },
         0,
+    );
+    assert_eq!(
+        fs::read_to_string(slot.join("prompt.txt")).unwrap(),
+        "Read .fw/resume.md and continue."
     );
     let log = read(state, "log");
     assert!(

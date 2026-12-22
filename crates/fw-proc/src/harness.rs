@@ -309,8 +309,8 @@ impl Harness for Relay {
     }
 }
 
-/// The scripted harness for tests: `<fw> stub-harness --session S --script F`
-/// (see [`crate::stub`]). It reports a cap the way claude does.
+/// The scripted harness for tests: `<fw> stub-harness --session S --script F
+/// --prompt P` (see [`crate::stub`]). It reports a cap the way claude does.
 #[derive(Debug, Clone)]
 pub struct Stub {
     pub fw_bin: PathBuf,
@@ -327,6 +327,8 @@ impl Harness for Stub {
             l.session,
             "--script",
             &script,
+            "--prompt",
+            l.first_prompt,
         ])
     }
 }
@@ -405,7 +407,9 @@ mod tests {
                 "--session",
                 ID,
                 "--script",
-                "/s/x.json"
+                "/s/x.json",
+                "--prompt",
+                PROMPT
             ])
         );
     }

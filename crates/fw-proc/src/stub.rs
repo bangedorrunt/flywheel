@@ -2,8 +2,8 @@
 //! runs shell commands in the slot, then one action, through the same `fw`
 //! verbs and turn-end hook a real crew uses. The turn reached is saved, so a
 //! resumed stub carries on where the killed one stopped. A turn's commands
-//! see the prompt that started it (the hook's last block reason) in
-//! `FW_PROMPT`. With `linger`, the stub acts as an interactive harness: once
+//! see the prompt that started it in `FW_PROMPT`: the launch prompt for the
+//! first turn of every launch (a resume too), then the hook's block reason. With `linger`, the stub acts as an interactive harness: once
 //! the hook lets a turn end it waits at its prompt until it is ended.
 //!
 //! ```json
@@ -85,12 +85,14 @@ fn sh(cmd: &[String], cwd: &Path, prompt: &str, out: &mut impl Write) -> io::Res
     Ok(())
 }
 
-/// Run `script` from the turn saved in `pos_file` until the turn-end hook
-/// lets a turn end (exit 0), the script runs out (exit 0) or an action ends
-/// the process. `fw` is the `fw` command. Returns the exit code.
+/// Run `script` from the turn saved in `pos_file`, the first turn on the
+/// launch prompt `first`, until the turn-end hook lets a turn end (exit 0),
+/// the script runs out (exit 0) or an action ends the process. `fw` is the
+/// `fw` command. Returns the exit code.
 pub fn run(
     script: &Script,
     session: &str,
+    first: &str,
     fw: &[String],
     cwd: &Path,
     pos_file: &Path,
@@ -107,7 +109,7 @@ pub fn run(
             .collect()
     };
     let mut blocked = false;
-    let mut prompt = String::new();
+    let mut prompt = first.to_string();
     while let Some(turn) = script.turns.get(pos) {
         pos += 1;
         std::fs::write(pos_file, pos.to_string())?;

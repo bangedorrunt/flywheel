@@ -151,6 +151,8 @@ enum Cmd {
         session: String,
         #[arg(long)]
         script: PathBuf,
+        #[arg(long)]
+        prompt: String,
     },
 }
 
@@ -441,7 +443,11 @@ fn dispatch(cli: &Cli) -> Result<u8, String> {
                 }
             }
         }
-        Cmd::StubHarness { session, script } => {
+        Cmd::StubHarness {
+            session,
+            script,
+            prompt,
+        } => {
             let text = std::fs::read_to_string(script)
                 .map_err(|e| format!("{}: {e}", script.display()))?;
             let script: Script =
@@ -451,8 +457,16 @@ fn dispatch(cli: &Cli) -> Result<u8, String> {
             let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
             let fw = vec![fw_bin()?.display().to_string()];
             let pos = dir.join(format!("{session}.pos"));
-            let code = stub::run(&script, session, &fw, &cwd, &pos, &mut std::io::stdout())
-                .map_err(|e| e.to_string())?;
+            let code = stub::run(
+                &script,
+                session,
+                prompt,
+                &fw,
+                &cwd,
+                &pos,
+                &mut std::io::stdout(),
+            )
+            .map_err(|e| e.to_string())?;
             return Ok(u8::try_from(code).unwrap_or(1));
         }
     }
