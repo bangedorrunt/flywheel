@@ -119,6 +119,16 @@ impl Queue {
         .map(drop)
     }
 
+    /// Points `fw/next` at `to`, whatever it held (the conductor rebuilt it).
+    pub fn reset(&self, to: &str) -> Result<()> {
+        let from = self.next()?;
+        git(
+            &self.repo,
+            &["update-ref", &format!("refs/heads/{NEXT}"), to, &from],
+        )
+        .map(drop)
+    }
+
     /// Runs the batch proof at the `fw/next` tip. `merged` are the tasks merged
     /// since `main`, in order. Green moves `main`; red finds the culprit as the
     /// first prefix whose task's light verify fails and resets `fw/next` to the

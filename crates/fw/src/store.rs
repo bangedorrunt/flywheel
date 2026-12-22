@@ -1,0 +1,528 @@
+//! The conductor's store: SQLite in WAL mode at `<state>/fw.db`. The event
+//! log is append-only and is the truth: the reducer's state is its replay.
+//! The other tables hold what the reducer does not: message bodies, panes,
+//! commit shas behind the reducer's handles, gate records, result rows and
+//! plans. Only the conductor thread writes. A narrow API, so the module can
+//! move into its own crate unchanged.
+
+use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use fw_core::{Event, Head, MsgId};
+use fw_proc::pane::PaneRef;
+use rusqlite::{Connection, OptionalExtension, Row, params};
+use serde::Serialize;
+
+pub type Result<T> = rusqlite::Result<T>;
+
+const SCHEMA: &str = r#"
+CREATE TABLE IF NOT EXISTS events(seq INTEGER PRIMARY KEY, ts INTEGER NOT NULL, json TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS results(id INTEGER PRIMARY KEY, ts INTEGER NOT NULL, task TEXT NOT NULL,
+  attempt INTEGER NOT NULL, harness TEXT NOT NULL, model TEXT NOT NULL, effort TEXT NOT NULL,
+  tokens_in INTEGER NOT NULL, tokens_out INTEGER NOT NULL, outcome TEXT NOT NULL,
+  verify_cmd TEXT NOT NULL, exit INTEGER, head TEXT NOT NULL, main TEXT NOT NULL,
+  secs REAL NOT NULL, reason TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS messages(id INTEGER PRIMARY KEY, "from" TEXT NOT NULL, "to" TEXT NOT NULL,
+  body TEXT NOT NULL, state TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS panes(task TEXT NOT NULL, role TEXT NOT NULL, session TEXT NOT NULL,
+  launch INTEGER NOT NULL, slot INTEGER NOT NULL, backend TEXT, ref TEXT, pid INTEGER,
+  harness TEXT NOT NULL, model TEXT NOT NULL, exited INTEGER NOT NULL, PRIMARY KEY(task, role));
+CREATE TABLE IF NOT EXISTS sha_map(handle INTEGER PRIMARY KEY, sha TEXT NOT NULL UNIQUE);
+CREATE TABLE IF NOT EXISTS next_gen(generation INTEGER PRIMARY KEY, sha TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS gates(task TEXT NOT NULL, head INTEGER NOT NULL, generation INTEGER NOT NULL,
+  sha TEXT NOT NULL, base TEXT NOT NULL, pass INTEGER NOT NULL, reason TEXT NOT NULL, exit INTEGER,
+  secs REAL NOT NULL, tail TEXT NOT NULL, ts INTEGER NOT NULL, PRIMARY KEY(task, head, generation));
+CREATE TABLE IF NOT EXISTS plans(id INTEGER PRIMARY KEY, ts INTEGER NOT NULL, text TEXT NOT NULL,
+  goals TEXT NOT NULL);
+"#;
+
+pub fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
+fn now_i() -> i64 {
+    i64::try_from(now_ms()).unwrap_or(i64::MAX)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Message {
+    pub id: MsgId,
+    pub from: String,
+    pub to: String,
+    pub body: String,
+    pub state: String,
+}
+
+/// The pane of a task's build or review session, one row per (task, role);
+/// each launch replaces it and bumps `launch`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Pane {
+    pub task: String,
+    pub role: String,
+    pub session: String,
+    pub launch: u64,
+    pub slot: usize,
+    pub pane: Option<PaneRef>,
+    /// The harness pid (its process group), from the `fw exec` report.
+    pub pid: Option<u32>,
+    pub harness: String,
+    pub model: String,
+    pub exited: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct GateRow {
+    pub task: String,
+    pub head: Head,
+    pub generation: Head,
+    /// The commit gated: the task's head rebased onto `base`.
+    pub sha: String,
+    pub base: String,
+    pub pass: bool,
+    pub reason: String,
+    pub exit: Option<i32>,
+    pub secs: f64,
+    pub tail: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ResultRow {
+    pub task: String,
+    pub attempt: u32,
+    pub harness: String,
+    pub model: String,
+    pub effort: String,
+    pub tokens_in: u64,
+    pub tokens_out: u64,
+    pub outcome: String,
+    pub verify_cmd: String,
+    pub exit: Option<i32>,
+    pub head: String,
+    pub main: String,
+    pub secs: f64,
+    pub reason: String,
+}
+
+pub struct Store {
+    conn: Connection,
+}
+
+fn handle(v: i64) -> Head {
+    Head::try_from(v).unwrap_or(Head::MAX)
+}
+
+fn i(v: u64) -> i64 {
+    i64::try_from(v).unwrap_or(i64::MAX)
+}
+
+impl Store {
+    pub fn open(path: &Path) -> Result<Store> {
+        let conn = Connection::open(path)?;
+        conn.pragma_update(None, "journal_mode", "WAL")?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        conn.execute_batch(SCHEMA)?;
+        Ok(Store { conn })
+    }
+
+    pub fn append(&self, ev: &Event) -> Result<()> {
+        let json = serde_json::to_string(ev).expect("events serialize");
+        self.conn.execute(
+            "INSERT INTO events(ts, json) VALUES (?1, ?2)",
+            params![now_i(), json],
+        )?;
+        Ok(())
+    }
+
+    pub fn events(&self) -> Result<Vec<Event>> {
+        let mut stmt = self.conn.prepare("SELECT json FROM events ORDER BY seq")?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        rows.map(|r| {
+            let json = r?;
+            serde_json::from_str(&json).map_err(|e| {
+                rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, e.into())
+            })
+        })
+        .collect()
+    }
+
+    pub fn add_message(&self, from: &str, to: &str, body: &str, state: &str) -> Result<MsgId> {
+        self.conn.execute(
+            r#"INSERT INTO messages("from", "to", body, state) VALUES (?1, ?2, ?3, ?4)"#,
+            params![from, to, body, state],
+        )?;
+        Ok(MsgId::try_from(self.conn.last_insert_rowid()).unwrap_or(0))
+    }
+
+    pub fn message(&self, id: MsgId) -> Result<Option<Message>> {
+        self.conn
+            .query_row(
+                r#"SELECT id, "from", "to", body, state FROM messages WHERE id = ?1"#,
+                [i(id)],
+                message_row,
+            )
+            .optional()
+    }
+
+    pub fn set_message_state(&self, id: MsgId, state: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE messages SET state = ?2 WHERE id = ?1",
+            params![i(id), state],
+        )?;
+        Ok(())
+    }
+
+    /// Messages to `to` in one of `states`, oldest first.
+    pub fn messages_to(&self, to: &str, states: &[&str]) -> Result<Vec<Message>> {
+        let mut stmt = self.conn.prepare(
+            r#"SELECT id, "from", "to", body, state FROM messages WHERE "to" = ?1 ORDER BY id"#,
+        )?;
+        let rows = stmt.query_map([to], message_row)?;
+        let mut out = Vec::new();
+        for m in rows {
+            let m = m?;
+            if states.contains(&m.state.as_str()) {
+                out.push(m);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn put_pane(&self, p: &Pane) -> Result<()> {
+        let backend = p.pane.as_ref().map(|r| match r {
+            PaneRef::Tmux { .. } => "tmux",
+            PaneRef::Rex { .. } => "rex",
+            PaneRef::Headless { .. } => "headless",
+        });
+        let pane = p
+            .pane
+            .as_ref()
+            .map(|r| serde_json::to_string(r).expect("pane refs serialize"));
+        self.conn.execute(
+            "INSERT OR REPLACE INTO panes(task, role, session, launch, slot, backend, ref, pid, \
+             harness, model, exited) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            params![
+                p.task,
+                p.role,
+                p.session,
+                i(p.launch),
+                i(p.slot as u64),
+                backend,
+                pane,
+                p.pid,
+                p.harness,
+                p.model,
+                p.exited
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn panes(&self) -> Result<Vec<Pane>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT task, role, session, launch, slot, ref, pid, harness, model, exited FROM panes",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            let pane: Option<String> = r.get(5)?;
+            Ok(Pane {
+                task: r.get(0)?,
+                role: r.get(1)?,
+                session: r.get(2)?,
+                launch: r.get::<_, i64>(3)?.try_into().unwrap_or(0),
+                slot: r.get::<_, i64>(4)?.try_into().unwrap_or(0),
+                pane: pane.and_then(|j| serde_json::from_str(&j).ok()),
+                pid: r.get(6)?,
+                harness: r.get(7)?,
+                model: r.get(8)?,
+                exited: r.get(9)?,
+            })
+        })?;
+        rows.collect()
+    }
+
+    /// The handle for `sha`, allocated on first sight (handles start at 1).
+    pub fn head(&self, sha: &str) -> Result<Head> {
+        self.conn
+            .execute("INSERT OR IGNORE INTO sha_map(sha) VALUES (?1)", [sha])?;
+        self.conn
+            .query_row("SELECT handle FROM sha_map WHERE sha = ?1", [sha], |r| {
+                r.get(0)
+            })
+            .map(handle)
+    }
+
+    pub fn sha(&self, head: Head) -> Result<Option<String>> {
+        self.conn
+            .query_row(
+                "SELECT sha FROM sha_map WHERE handle = ?1",
+                [i64::from(head)],
+                |r| r.get(0),
+            )
+            .optional()
+    }
+
+    /// The `fw/next` commit of a generation.
+    pub fn set_next(&self, generation: Head, sha: &str) -> Result<()> {
+        self.conn.execute(
+            "INSERT OR REPLACE INTO next_gen(generation, sha) VALUES (?1, ?2)",
+            params![i64::from(generation), sha],
+        )?;
+        Ok(())
+    }
+
+    pub fn next(&self, generation: Head) -> Result<Option<String>> {
+        self.conn
+            .query_row(
+                "SELECT sha FROM next_gen WHERE generation = ?1",
+                [i64::from(generation)],
+                |r| r.get(0),
+            )
+            .optional()
+    }
+
+    pub fn put_gate(&self, g: &GateRow) -> Result<()> {
+        self.conn.execute(
+            "INSERT OR REPLACE INTO gates(task, head, generation, sha, base, pass, reason, exit, secs, \
+             tail, ts) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            params![
+                g.task,
+                i64::from(g.head),
+                i64::from(g.generation),
+                g.sha,
+                g.base,
+                g.pass,
+                g.reason,
+                g.exit,
+                g.secs,
+                g.tail,
+                now_i()
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn gate(&self, task: &str, head: Head, generation: Head) -> Result<Option<GateRow>> {
+        self.conn
+            .query_row(
+                &format!("{GATE_SELECT} WHERE task = ?1 AND head = ?2 AND generation = ?3"),
+                params![task, i64::from(head), i64::from(generation)],
+                gate_row,
+            )
+            .optional()
+    }
+
+    /// Every gate record, oldest first.
+    pub fn gates(&self) -> Result<Vec<GateRow>> {
+        let mut stmt = self.conn.prepare(&format!("{GATE_SELECT} ORDER BY ts"))?;
+        let rows = stmt.query_map([], gate_row)?;
+        rows.collect()
+    }
+
+    pub fn add_result(&self, r: &ResultRow) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO results(ts, task, attempt, harness, model, effort, tokens_in, tokens_out, \
+             outcome, verify_cmd, exit, head, main, secs, reason) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+            params![
+                now_i(),
+                r.task,
+                r.attempt,
+                r.harness,
+                r.model,
+                r.effort,
+                i(r.tokens_in),
+                i(r.tokens_out),
+                r.outcome,
+                r.verify_cmd,
+                r.exit,
+                r.head,
+                r.main,
+                r.secs,
+                r.reason
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn results(&self) -> Result<Vec<ResultRow>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT task, attempt, harness, model, effort, tokens_in, tokens_out, outcome, \
+             verify_cmd, exit, head, main, secs, reason FROM results ORDER BY id",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(ResultRow {
+                task: r.get(0)?,
+                attempt: r.get(1)?,
+                harness: r.get(2)?,
+                model: r.get(3)?,
+                effort: r.get(4)?,
+                tokens_in: r.get::<_, i64>(5)?.try_into().unwrap_or(0),
+                tokens_out: r.get::<_, i64>(6)?.try_into().unwrap_or(0),
+                outcome: r.get(7)?,
+                verify_cmd: r.get(8)?,
+                exit: r.get(9)?,
+                head: r.get(10)?,
+                main: r.get(11)?,
+                secs: r.get(12)?,
+                reason: r.get(13)?,
+            })
+        })?;
+        rows.collect()
+    }
+
+    /// A plan as submitted, with the goal text per task id (JSON object).
+    pub fn add_plan(&self, text: &str, goals: &serde_json::Value) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO plans(ts, text, goals) VALUES (?1, ?2, ?3)",
+            params![now_i(), text, goals.to_string()],
+        )?;
+        Ok(())
+    }
+
+    pub fn plan_goals(&self) -> Result<Vec<serde_json::Value>> {
+        let mut stmt = self.conn.prepare("SELECT goals FROM plans ORDER BY id")?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        rows.map(|g| Ok(serde_json::from_str(&g?).unwrap_or_default()))
+            .collect()
+    }
+}
+
+const GATE_SELECT: &str =
+    "SELECT task, head, generation, sha, base, pass, reason, exit, secs, tail FROM gates";
+
+fn gate_row(r: &Row) -> Result<GateRow> {
+    Ok(GateRow {
+        task: r.get(0)?,
+        head: handle(r.get(1)?),
+        generation: handle(r.get(2)?),
+        sha: r.get(3)?,
+        base: r.get(4)?,
+        pass: r.get(5)?,
+        reason: r.get(6)?,
+        exit: r.get(7)?,
+        secs: r.get(8)?,
+        tail: r.get(9)?,
+    })
+}
+
+fn message_row(r: &Row) -> Result<Message> {
+    Ok(Message {
+        id: r.get::<_, i64>(0)?.try_into().unwrap_or(0),
+        from: r.get(1)?,
+        to: r.get(2)?,
+        body: r.get(3)?,
+        state: r.get(4)?,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fw_core::{State, TaskSpec, step};
+
+    fn spec(id: &str, path: &str) -> TaskSpec {
+        TaskSpec {
+            id: id.into(),
+            touches: vec![path.into()],
+            paths: [path.to_string()].into(),
+            verify: Some("true".into()),
+            budget: 3,
+            ..TaskSpec::default()
+        }
+    }
+
+    #[test]
+    fn replay_rebuilds_the_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fw.db");
+        let events = vec![
+            Event::Tick { now_ms: 1_000 },
+            Event::PlanAdded {
+                tasks: vec![spec("a", "a.rs"), spec("b", "b.rs"), spec("c", "a.rs")],
+            },
+            Event::TurnDone {
+                task: 0,
+                head: 1,
+                returns: Some(serde_json::json!({"summary": "a"})),
+            },
+            Event::ProcessExited { task: 0 },
+            Event::Send {
+                from: fw_core::Party::Captain,
+                to: 1,
+                msg: 7,
+                now: false,
+            },
+            Event::GateResult {
+                task: 0,
+                head: 1,
+                main: 0,
+                pass: false,
+            },
+            Event::Pause { task: 1 },
+            Event::Tick { now_ms: 2_000 },
+        ];
+        let mut live = State::new(2, 1);
+        {
+            let store = Store::open(&path).unwrap();
+            for ev in &events {
+                store.append(ev).unwrap();
+                live = step(live, ev).0;
+            }
+        }
+        let store = Store::open(&path).unwrap();
+        let replayed = store
+            .events()
+            .unwrap()
+            .iter()
+            .fold(State::new(2, 1), |s, ev| step(s, ev).0);
+        assert_eq!(replayed, live);
+        assert_eq!(store.events().unwrap(), events);
+        assert_eq!(live.tasks[0].attempts, 1);
+    }
+
+    #[test]
+    fn tables_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("fw.db")).unwrap();
+        let h = store.head("abc").unwrap();
+        assert_eq!(h, 1);
+        assert_eq!(store.head("abc").unwrap(), 1);
+        assert_eq!(store.head("def").unwrap(), 2);
+        assert_eq!(store.sha(2).unwrap().as_deref(), Some("def"));
+        let m = store.add_message("you", "a", "hi", "queued").unwrap();
+        store.set_message_state(m, "deliver").unwrap();
+        assert_eq!(store.messages_to("a", &["deliver"]).unwrap()[0].body, "hi");
+        assert!(store.messages_to("a", &["queued"]).unwrap().is_empty());
+        let pane = Pane {
+            task: "a".into(),
+            role: "build".into(),
+            session: "s".into(),
+            launch: 1,
+            slot: 1,
+            pane: Some(PaneRef::Headless { pid: 42 }),
+            pid: Some(43),
+            harness: "stub".into(),
+            model: "m".into(),
+            exited: false,
+        };
+        store.put_pane(&pane).unwrap();
+        assert_eq!(store.panes().unwrap(), vec![pane]);
+        store.set_next(0, "abc").unwrap();
+        assert_eq!(store.next(0).unwrap().as_deref(), Some("abc"));
+        let gate = GateRow {
+            task: "a".into(),
+            head: 1,
+            generation: 0,
+            sha: "s1".into(),
+            base: "abc".into(),
+            pass: true,
+            reason: String::new(),
+            exit: Some(0),
+            secs: 1.5,
+            tail: "ok".into(),
+        };
+        store.put_gate(&gate).unwrap();
+        assert_eq!(store.gate("a", 1, 0).unwrap(), Some(gate));
+    }
+}

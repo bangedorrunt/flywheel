@@ -95,8 +95,8 @@ pub(crate) fn lines(out: &str) -> Vec<String> {
         .collect()
 }
 
-/// The commit sha `rev` names.
-pub(crate) fn rev(dir: &Path, rev: &str) -> Result<String> {
+/// The commit sha `rev` names in the repo or worktree at `dir`.
+pub fn rev(dir: &Path, rev: &str) -> Result<String> {
     git(
         dir,
         &["rev-parse", "--verify", &format!("{rev}^{{commit}}")],

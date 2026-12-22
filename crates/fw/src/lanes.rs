@@ -1,0 +1,345 @@
+//! Executor lanes: where effects meet processes and git. The conductor
+//! thread hands each lane a job and goes on; results come back as
+//! [`LaneDone`] messages that the conductor turns into events.
+//!
+//! - process lane (one thread, in order): open panes, stop process groups;
+//! - gate lane (a thread per gate): rebase the task onto its base in its slot
+//!   and run the light gate; a hung gate holds only its own thread;
+//! - merge lane (one thread, in order): fast-forward `fw/next`, batch proofs,
+//!   resets. Order matters: a proof sees exactly the merges queued before it.
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::thread;
+use std::time::Duration;
+
+use fw_core::{Head, TaskId};
+use fw_git::gate::{self, Exec, Gate, GateResult, TestCounter};
+use fw_git::queue::{Batch, Merged, Queue, Rebase};
+use fw_git::slots::Pool;
+use fw_proc::harness::Harness;
+use fw_proc::pane::{PaneBackend, PaneRef};
+
+pub type Backend = Arc<dyn PaneBackend + Send + Sync>;
+
+/// Grace between SIGTERM and SIGKILL when a harness is stopped.
+const STOP_GRACE: Duration = Duration::from_secs(3);
+
+pub struct LaunchJob {
+    pub session: String,
+    pub launch: u64,
+    pub slot: usize,
+    pub name: String,
+    /// Check out `fw/<task>` at this base first (a fresh slot for the task).
+    pub prepare: Option<(String, String)>,
+    pub cwd: PathBuf,
+    /// Files to write (the brief, resume notes), relative to `cwd`.
+    pub files: Vec<(String, String)>,
+    pub harness: Box<dyn Harness + Send>,
+    pub argv: Vec<String>,
+    pub env: Vec<(String, String)>,
+}
+
+pub enum ProcJob {
+    Launch(LaunchJob),
+    /// End a harness: its process group when known, else its pane.
+    Stop {
+        pgid: Option<u32>,
+        pane: Option<PaneRef>,
+    },
+}
+
+pub struct GateJob {
+    pub task: TaskId,
+    pub head: Head,
+    pub generation: Head,
+    pub slot: usize,
+    pub repo: String,
+    /// The commit to rebase onto and gate against.
+    pub onto: String,
+    pub verify: String,
+    pub touches: Vec<String>,
+    pub exec: Exec,
+    pub tests: TestCounter,
+}
+
+pub enum MergeJob {
+    Advance {
+        from: String,
+        to: String,
+    },
+    Prove {
+        upto: usize,
+        generation: Head,
+        proof: String,
+        exec: Exec,
+        merged: Vec<Merged>,
+    },
+    Reset {
+        to: String,
+    },
+}
+
+pub enum GateOutcome {
+    Conflict(Vec<String>),
+    Ran(GateResult),
+    Error(String),
+}
+
+pub enum LaneDone {
+    Opened {
+        session: String,
+        launch: u64,
+        pane: PaneRef,
+    },
+    LaunchFailed {
+        session: String,
+        launch: u64,
+        error: String,
+    },
+    Gated {
+        task: TaskId,
+        head: Head,
+        generation: Head,
+        outcome: GateOutcome,
+    },
+    /// A batch proof: `Ok((pass, culprit))`, the culprit counted from the
+    /// first merge main lacked.
+    Batched {
+        upto: usize,
+        generation: Head,
+        outcome: Result<(bool, usize), String>,
+    },
+    Failed(String),
+}
+
+/// Where the conductor sends jobs. The real lanes run threads; tests record.
+pub trait Lanes {
+    fn proc(&self, job: ProcJob);
+    fn gate(&self, job: GateJob);
+    fn merge(&self, job: MergeJob);
+}
+
+pub struct RealLanes {
+    proc: Sender<ProcJob>,
+    gate: Sender<GateJob>,
+    merge: Sender<MergeJob>,
+}
+
+impl RealLanes {
+    pub fn start(
+        pool: Arc<Pool>,
+        queue: Queue,
+        backend: Backend,
+        fw_bin: PathBuf,
+        build_cap: u64,
+        done: Sender<LaneDone>,
+    ) -> RealLanes {
+        let (proc, proc_rx) = mpsc::channel();
+        let (gate, gate_rx) = mpsc::channel();
+        let (merge, merge_rx) = mpsc::channel();
+        {
+            let (pool, done) = (pool.clone(), done.clone());
+            thread::spawn(move || process_lane(&pool, &backend, &fw_bin, proc_rx, &done));
+        }
+        {
+            let done = done.clone();
+            thread::spawn(move || gate_lane(pool, build_cap, gate_rx, done));
+        }
+        thread::spawn(move || merge_lane(&queue, merge_rx, &done));
+        RealLanes { proc, gate, merge }
+    }
+}
+
+impl Lanes for RealLanes {
+    fn proc(&self, job: ProcJob) {
+        let _ = self.proc.send(job);
+    }
+    fn gate(&self, job: GateJob) {
+        let _ = self.gate.send(job);
+    }
+    fn merge(&self, job: MergeJob) {
+        let _ = self.merge.send(job);
+    }
+}
+
+fn process_lane(
+    pool: &Pool,
+    backend: &Backend,
+    fw_bin: &std::path::Path,
+    jobs: Receiver<ProcJob>,
+    done: &Sender<LaneDone>,
+) {
+    for job in jobs {
+        match job {
+            ProcJob::Launch(j) => {
+                let (session, launch) = (j.session.clone(), j.launch);
+                let msg = match open(pool, backend, fw_bin, j) {
+                    Ok(pane) => LaneDone::Opened {
+                        session,
+                        launch,
+                        pane,
+                    },
+                    Err(error) => LaneDone::LaunchFailed {
+                        session,
+                        launch,
+                        error,
+                    },
+                };
+                let _ = done.send(msg);
+            }
+            ProcJob::Stop { pgid, pane } => {
+                let res = match (pgid, pane) {
+                    (Some(pgid), _) => fw_proc::exec::stop(pgid, STOP_GRACE),
+                    (None, Some(pane)) => backend.close(&pane),
+                    (None, None) => Ok(()),
+                };
+                if let Err(e) = res {
+                    let _ = done.send(LaneDone::Failed(format!("stop: {e}")));
+                }
+            }
+        }
+    }
+}
+
+fn open(
+    pool: &Pool,
+    backend: &Backend,
+    fw_bin: &std::path::Path,
+    j: LaunchJob,
+) -> Result<PaneRef, String> {
+    if let Some((task, base)) = &j.prepare {
+        pool.discard(j.slot).map_err(|e| e.to_string())?;
+        let bases: BTreeMap<String, String> = pool
+            .repos()
+            .iter()
+            .enumerate()
+            .map(|(i, r)| {
+                let at = if i == 0 { base.clone() } else { "main".into() };
+                (r.name.clone(), at)
+            })
+            .collect();
+        pool.prepare(j.slot, task, &bases)
+            .map_err(|e| e.to_string())?;
+    }
+    for (rel, text) in &j.files {
+        let path = j.cwd.join(rel);
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        }
+        std::fs::write(&path, text).map_err(|e| format!("{}: {e}", path.display()))?;
+    }
+    j.harness
+        .install_hooks(&j.cwd, fw_bin)
+        .map_err(|e| e.to_string())?;
+    backend
+        .open(&j.name, &j.cwd, &j.argv, &j.env)
+        .map_err(|e| e.to_string())
+}
+
+fn gate_lane(pool: Arc<Pool>, build_cap: u64, jobs: Receiver<GateJob>, done: Sender<LaneDone>) {
+    let running = Arc::new(AtomicUsize::new(0));
+    for job in jobs {
+        let (pool, done, running) = (pool.clone(), done.clone(), running.clone());
+        running.fetch_add(1, Ordering::SeqCst);
+        thread::spawn(move || {
+            let (task, head, generation) = (job.task, job.head, job.generation);
+            let outcome = run_gate(&pool, &job);
+            // The shared build folder is wiped only while no gate builds.
+            if running.fetch_sub(1, Ordering::SeqCst) == 1 {
+                let _ = fw_git::env::wipe_if_over(&pool.build_dir(), build_cap << 30);
+            }
+            let _ = done.send(LaneDone::Gated {
+                task,
+                head,
+                generation,
+                outcome,
+            });
+        });
+    }
+}
+
+fn run_gate(pool: &Pool, j: &GateJob) -> GateOutcome {
+    let wt = pool.worktree(j.slot, &j.repo);
+    match pool.rebase(j.slot, &j.repo, &j.onto) {
+        Ok(Rebase::Conflict { files }) => return GateOutcome::Conflict(files),
+        Ok(Rebase::Clean { .. }) => {}
+        Err(e) => return GateOutcome::Error(e.to_string()),
+    }
+    // Globs re-expanded at the head, so the files a task adds are claimed.
+    let globs: Vec<&str> = j.touches.iter().map(String::as_str).collect();
+    let mut claim = match gate::expand_globs(&wt, &globs) {
+        Ok(c) => c,
+        Err(e) => return GateOutcome::Error(e.to_string()),
+    };
+    claim.extend(
+        j.touches
+            .iter()
+            .filter(|t| !t.contains(['*', '?', '[']))
+            .cloned(),
+    );
+    let mut exec = j.exec.clone();
+    exec.env.extend(fw_git::env::lean(
+        &pool.target_dir(j.slot),
+        &pool.build_dir(),
+        fw_git::env::nightly(&wt),
+    ));
+    let g = Gate {
+        verify: &j.verify,
+        exec: &exec,
+        claim: &claim,
+        tests: &j.tests,
+    };
+    match gate::gate(&wt, &j.onto, &g) {
+        Ok(r) => GateOutcome::Ran(r),
+        Err(e) => GateOutcome::Error(e.to_string()),
+    }
+}
+
+fn merge_lane(queue: &Queue, jobs: Receiver<MergeJob>, done: &Sender<LaneDone>) {
+    for job in jobs {
+        let msg = match job {
+            MergeJob::Advance { from, to } => queue
+                .advance(&from, &to)
+                .err()
+                .map(|e| LaneDone::Failed(format!("advance fw/next: {e}"))),
+            MergeJob::Reset { to } => match queue.next() {
+                Ok(next) if next == to => None,
+                _ => queue
+                    .reset(&to)
+                    .err()
+                    .map(|e| LaneDone::Failed(format!("reset fw/next: {e}"))),
+            },
+            MergeJob::Prove {
+                upto,
+                generation,
+                proof,
+                exec,
+                merged,
+            } => {
+                let outcome = queue
+                    .prove(&proof, &exec, &merged)
+                    .map(|b| match b {
+                        Batch::Green { .. } => (true, 0),
+                        Batch::Red { culprit, .. } => {
+                            let at = culprit
+                                .and_then(|(m, _)| merged.iter().position(|x| x.head == m.head));
+                            (false, at.unwrap_or(0))
+                        }
+                    })
+                    .map_err(|e| e.to_string());
+                Some(LaneDone::Batched {
+                    upto,
+                    generation,
+                    outcome,
+                })
+            }
+        };
+        if let Some(msg) = msg {
+            let _ = done.send(msg);
+        }
+    }
+}

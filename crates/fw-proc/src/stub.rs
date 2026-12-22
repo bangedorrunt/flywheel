@@ -7,7 +7,7 @@
 //! {"turns": [
 //!   {"run": ["echo x > a.txt", "git add a.txt", "git commit -qm a"], "then": "end"},
 //!   {"then": {"done": {"summary": "added a"}}},
-//!   {"then": {"need": {"kind": "decision", "text": "which store?"}}},
+//!   {"then": {"need": {"kind": "decision", "contract": "store_api", "text": "which store?"}}},
 //!   {"then": {"exit": 3}}, {"then": "cap"}, {"then": "hang"}
 //! ]}
 //! ```
@@ -39,8 +39,13 @@ pub struct Turn {
 pub enum Action {
     /// `fw done --json <value>`, then the turn ends.
     Done(Value),
-    /// `fw need <kind> <text>`, then the turn ends.
-    Need { kind: String, text: String },
+    /// `fw need <kind> [contract] <text>`, then the turn ends.
+    Need {
+        kind: String,
+        #[serde(default)]
+        contract: Option<String>,
+        text: String,
+    },
     /// The process exits with this code (a crash), no hook.
     Exit(i32),
     /// A usage cap: `fw hook failure rate_limit`, then exit 1.
@@ -110,7 +115,16 @@ pub fn run(
                 return Ok(1);
             }
             Action::Done(value) => sh(&verb(&["done", "--json", &value.to_string()]), cwd, out)?,
-            Action::Need { kind, text } => sh(&verb(&["need", kind, text]), cwd, out)?,
+            Action::Need {
+                kind,
+                contract,
+                text,
+            } => {
+                let mut args = vec!["need", kind.as_str()];
+                args.extend(contract.as_deref());
+                args.push(text);
+                sh(&verb(&args), cwd, out)?;
+            }
             Action::End => {}
         }
         match run_hook(

@@ -1,0 +1,1675 @@
+//! The conductor: the one writer. It owns the reducer's state, appends every
+//! event to the store before acting on it, turns effects into lane jobs and
+//! answers the socket's requests. Lanes and requests reach it as [`Msg`]s on
+//! one channel, so everything happens in one order.
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Instant;
+
+use fw_core::{
+    Effect, Event, Head, MsgId, NeedKind, Notice, Party, Phase, State, TaskId, Why, step, weave,
+};
+use fw_git::gate::{Exec, TestCounter};
+use fw_git::queue::Merged;
+use fw_git::slots::Pool;
+use fw_proc::brief::{BRIEF_PATH, Brief, FIRST_PROMPT};
+use fw_proc::harness::{self, Failure, Harness, Launch};
+use fw_proc::hook::{Decision, HookCall, HookEvent};
+use serde_json::{Value, json};
+
+use crate::config::{Config, HarnessKind, PaneKind, Rung};
+use crate::lanes::{Backend, GateJob, GateOutcome, LaneDone, Lanes, LaunchJob, MergeJob, ProcJob};
+use crate::proto::{ExecReport, Request, Response};
+use crate::store::{GateRow, Pane, ResultRow, Store, now_ms};
+
+pub const RESUME_PATH: &str = ".fw/resume.md";
+const RESUME_PROMPT: &str = "Read .fw/resume.md and continue.";
+const REVIEW_PATH: &str = ".fw/review.md";
+const REVIEW_PROMPT: &str = "Read .fw/review.md and do it.";
+/// A usage cap without a reset time is retried after this long.
+const CAP_MS: u64 = 60 * 60 * 1000;
+pub const CAPTAIN: &str = "captain";
+pub const YOU: &str = "you";
+const BUILD: &str = "build";
+const REVIEW: &str = "review";
+
+pub enum Msg {
+    Req(Request, std::sync::mpsc::Sender<Response>),
+    Lane(LaneDone),
+    Tick,
+}
+
+/// The hook's view of one session's turn.
+#[derive(Default)]
+struct Turn {
+    blocks: u32,
+    /// `fw done` or `fw need` ran this turn.
+    settled: bool,
+}
+
+/// The attempt a build session is on, for its result row.
+struct Attempt {
+    rung: Rung,
+    started: Instant,
+    tokens_in: u64,
+    tokens_out: u64,
+}
+
+enum Role {
+    Build(TaskId),
+    Review(TaskId),
+    Captain,
+}
+
+pub struct Conductor {
+    cfg: Config,
+    store: Store,
+    s: State,
+    lanes: Box<dyn Lanes>,
+    backend: Backend,
+    pool: Arc<Pool>,
+    fw_bin: PathBuf,
+    /// The panes table, by (task, role).
+    panes: BTreeMap<(String, String), Pane>,
+    /// Slot -> the task whose work it holds until main has it or it blocked.
+    bound: Vec<Option<TaskId>>,
+    /// Launches waiting for a slot to free.
+    deferred: VecDeque<Effect>,
+    /// Tasks whose process the conductor asked to end.
+    stopping: BTreeSet<TaskId>,
+    turns: BTreeMap<String, Turn>,
+    attempts: BTreeMap<TaskId, Attempt>,
+    goals: BTreeMap<String, String>,
+    /// Review sessions waiting for a verdict.
+    reviews: BTreeMap<String, (TaskId, Head)>,
+    pending: VecDeque<Event>,
+    /// The last captain notice a turn-end pointer named.
+    pointed: MsgId,
+    stopped: bool,
+}
+
+fn store_err(e: rusqlite::Error) -> ! {
+    panic!("fw store: {e}")
+}
+
+trait OrDie<T> {
+    fn or_die(self) -> T;
+}
+
+impl<T> OrDie<T> for rusqlite::Result<T> {
+    fn or_die(self) -> T {
+        self.unwrap_or_else(|e| store_err(e))
+    }
+}
+
+/// A fresh session id (uuid v4).
+fn new_session() -> String {
+    let mut b = [0u8; 16];
+    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+        let _ = std::io::Read::read_exact(&mut f, &mut b);
+    }
+    b[6] = (b[6] & 0x0f) | 0x40;
+    b[8] = (b[8] & 0x3f) | 0x80;
+    let h: String = b.iter().map(|x| format!("{x:02x}")).collect();
+    format!(
+        "{}-{}-{}-{}-{}",
+        &h[0..8],
+        &h[8..12],
+        &h[12..16],
+        &h[16..20],
+        &h[20..32]
+    )
+}
+
+/// A pid that runs (a zombie does not).
+pub fn alive(pid: u32) -> bool {
+    fw_proc::exec::pid_alive(pid)
+        && std::fs::read_to_string(format!("/proc/{pid}/stat")).map_or(true, |s| {
+            s.rsplit(')')
+                .next()
+                .and_then(|r| r.split_whitespace().next())
+                != Some("Z")
+        })
+}
+
+fn tokens(v: &Value) -> (u64, u64) {
+    let n = |a: &str, b: &str| {
+        v[a].as_u64()
+            .or_else(|| v["usage"][b].as_u64())
+            .unwrap_or(0)
+    };
+    (
+        n("tokens_in", "input_tokens"),
+        n("tokens_out", "output_tokens"),
+    )
+}
+
+pub fn harness(cfg: &Config, rung: &Rung, task: &str, fw_bin: &Path) -> Box<dyn Harness + Send> {
+    match rung.harness {
+        HarnessKind::Claude => Box::new(harness::Claude {
+            bin: "claude".into(),
+        }),
+        HarnessKind::Pi => Box::new(harness::Pi { bin: "pi".into() }),
+        HarnessKind::Relay => Box::new(harness::Relay {
+            fw_bin: fw_bin.to_owned(),
+        }),
+        HarnessKind::Stub => Box::new(harness::Stub {
+            fw_bin: fw_bin.to_owned(),
+            script: cfg.stub_script(rung, task),
+        }),
+    }
+}
+
+impl Conductor {
+    /// Replay the store into the reducer and rebuild the runtime's view.
+    pub fn new(
+        cfg: Config,
+        store: Store,
+        lanes: Box<dyn Lanes>,
+        backend: Backend,
+        pool: Arc<Pool>,
+        fw_bin: PathBuf,
+    ) -> Conductor {
+        let s = store
+            .events()
+            .or_die()
+            .iter()
+            .fold(State::new(cfg.slots, cfg.top_tier()), |s, ev| step(s, ev).0);
+        let panes: BTreeMap<_, _> = store
+            .panes()
+            .or_die()
+            .into_iter()
+            .map(|p| ((p.task.clone(), p.role.clone()), p))
+            .collect();
+        let mut bound = vec![None; usize::from(cfg.slots)];
+        for p in panes.values().filter(|p| p.role == BUILD) {
+            if let Some(t) = s.task_id(&p.task)
+                && !s.tasks[t as usize].phase.finished()
+                && let Some(b) = bound.get_mut(p.slot)
+            {
+                *b = Some(t);
+            }
+        }
+        let mut goals = BTreeMap::new();
+        for g in store.plan_goals().or_die() {
+            if let Value::Object(m) = g {
+                goals.extend(
+                    m.into_iter()
+                        .filter_map(|(k, v)| Some((k, v.as_str()?.to_string()))),
+                );
+            }
+        }
+        Conductor {
+            cfg,
+            store,
+            s,
+            lanes,
+            backend,
+            pool,
+            fw_bin,
+            panes,
+            bound,
+            deferred: VecDeque::new(),
+            stopping: BTreeSet::new(),
+            turns: BTreeMap::new(),
+            attempts: BTreeMap::new(),
+            goals,
+            reviews: BTreeMap::new(),
+            pending: VecDeque::new(),
+            pointed: 0,
+            stopped: false,
+        }
+    }
+
+    pub fn stopped(&self) -> bool {
+        self.stopped
+    }
+
+    fn repo(&self) -> &Path {
+        &self.cfg.repos[0].path
+    }
+
+    fn repo_name(&self) -> &str {
+        &self.cfg.repos[0].name
+    }
+
+    /// Bring `fw/next` in line with the log, then adopt the harnesses still
+    /// running: `Restart` with exactly the tasks whose process is alive.
+    pub fn start(&mut self) {
+        let fresh = self.store.next(0).or_die().is_none();
+        if fresh {
+            let main = self.git_rev("main");
+            self.store.set_next(0, &main).or_die();
+        }
+        if let Some(next) = self.store.next(self.s.generation).or_die() {
+            self.lanes.merge(MergeJob::Reset { to: next });
+        }
+        self.post(Event::Tick { now_ms: now_ms() });
+        if !fresh {
+            let running = self.running();
+            self.post(Event::Restart { running });
+        }
+    }
+
+    /// Tasks whose last launch still runs.
+    fn running(&self) -> BTreeSet<TaskId> {
+        self.panes
+            .values()
+            .filter(|p| p.role == BUILD && !p.exited)
+            .filter(|p| match (p.pid, &p.pane) {
+                (Some(pid), _) => alive(pid),
+                (None, Some(pane)) => self.backend.alive(pane).unwrap_or(false),
+                (None, None) => false,
+            })
+            .filter_map(|p| self.s.task_id(&p.task))
+            .collect()
+    }
+
+    pub fn handle(&mut self, msg: Msg) {
+        match msg {
+            Msg::Req(req, reply) => {
+                let resp = self.request(req);
+                let _ = reply.send(resp);
+            }
+            Msg::Lane(done) => self.lane(done),
+            Msg::Tick => {
+                // Reaps headless children so a dead one never reads as alive.
+                for p in self.panes.values() {
+                    if let Some(pane) = &p.pane {
+                        let _ = self.backend.status(pane);
+                    }
+                }
+                self.post(Event::Tick { now_ms: now_ms() });
+            }
+        }
+    }
+
+    /// Append, step, act; then events the effects raised, in order.
+    fn post(&mut self, ev: Event) {
+        self.pending.push_back(ev);
+        self.drain();
+    }
+
+    fn drain(&mut self) {
+        while let Some(ev) = self.pending.pop_front() {
+            self.store.append(&ev).or_die();
+            let (s, fx) = step(std::mem::take(&mut self.s), &ev);
+            self.s = s;
+            for e in fx {
+                self.effect(e);
+            }
+        }
+        self.place_launches();
+    }
+
+    fn name(&self, t: TaskId) -> String {
+        self.s.specs[t as usize].id.clone()
+    }
+
+    fn party(&self, p: Party) -> String {
+        match p {
+            Party::Task(t) => self.name(t),
+            Party::Captain => CAPTAIN.into(),
+            Party::You => YOU.into(),
+        }
+    }
+
+    fn git_rev(&self, rev: &str) -> String {
+        fw_git::rev(self.repo(), rev).unwrap_or_default()
+    }
+
+    fn live_builder(&self, t: TaskId) -> bool {
+        self.s
+            .task(t)
+            .is_some_and(|x| x.phase == Phase::Building && x.live && x.parked.is_none())
+    }
+
+    fn slot_of(&self, t: TaskId) -> Option<usize> {
+        self.bound.iter().position(|b| *b == Some(t))
+    }
+
+    fn worktree(&self, slot: usize) -> PathBuf {
+        self.pool.worktree(slot, self.repo_name())
+    }
+
+    fn exec(&self) -> Exec {
+        Exec {
+            timeout: self.cfg.gate_timeout(),
+            env: Vec::new(),
+        }
+    }
+
+    fn effect(&mut self, e: Effect) {
+        match e {
+            Effect::Launch { .. } => self.deferred.push_back(e),
+            Effect::Deliver { msgs, .. } => {
+                for m in msgs {
+                    self.store.set_message_state(m, "deliver").or_die();
+                }
+            }
+            Effect::Interrupt { task } | Effect::EndProcess { task } => self.stop_process(task),
+            Effect::Bounce { msg, task, to } => self.bounce(msg, task, to),
+            Effect::RunReview { task, head } => self.launch_review(task, head),
+            Effect::RunGate { task, head, main } => self.run_gate(task, head, main),
+            Effect::MergeFastForward { task, head } => self.merge(task, head),
+            Effect::RunBatch { upto, generation } => self.run_batch(upto, generation),
+            // The proof that passed moved main already.
+            Effect::AdvanceMain { .. } | Effect::Escalate { .. } => {}
+            Effect::ResetNext { keep } => self.reset_next(keep),
+            Effect::Reprofile { task, reset_at } => {
+                let text = format!(
+                    "Task `{}` hit a usage cap; it resumes on the same tier (cap resets at {reset_at} ms).",
+                    self.name(task)
+                );
+                self.store.add_message("fw", CAPTAIN, &text, "new").or_die();
+            }
+            Effect::Notify { to, notice } => self.notify(to, &notice),
+        }
+    }
+
+    fn stop_process(&mut self, t: TaskId) {
+        let was_deferred = self.deferred.len();
+        self.deferred
+            .retain(|e| !matches!(e, Effect::Launch { task, .. } if *task == t));
+        if self.deferred.len() != was_deferred {
+            // It never started: it has ended.
+            self.pending.push_back(Event::ProcessExited { task: t });
+            return;
+        }
+        self.stopping.insert(t);
+        if let Some(p) = self.panes.get(&(self.name(t), BUILD.into())) {
+            self.lanes.proc(ProcJob::Stop {
+                pgid: p.pid,
+                pane: p.pane.clone(),
+            });
+        }
+    }
+
+    fn free_slot(&self, t: TaskId) -> Option<usize> {
+        self.slot_of(t).or_else(|| {
+            self.bound.iter().position(|b| {
+                b.is_none_or(|o| {
+                    let x = &self.s.tasks[o as usize];
+                    x.phase.finished() && !x.live
+                })
+            })
+        })
+    }
+
+    fn place_launches(&mut self) {
+        let mut waiting = VecDeque::new();
+        while let Some(e) = self.deferred.pop_front() {
+            let Effect::Launch {
+                task,
+                resume,
+                msgs,
+                tier,
+                freeze_first,
+            } = e
+            else {
+                continue;
+            };
+            match self.free_slot(task) {
+                Some(slot) => self.launch(task, slot, resume, &msgs, tier, freeze_first),
+                None => waiting.push_back(Effect::Launch {
+                    task,
+                    resume,
+                    msgs,
+                    tier,
+                    freeze_first,
+                }),
+            }
+        }
+        self.deferred = waiting;
+    }
+
+    /// The commit a fresh task starts from: `fw/next`, or the frozen head of
+    /// a contract it needs whose owner has not merged.
+    fn base_for(&self, t: TaskId, generation: Head) -> String {
+        let unmerged_owner = self.s.tasks[t as usize].needs.iter().find_map(|c| {
+            let o = self.s.owner(*c)?;
+            let owner = &self.s.tasks[o as usize];
+            (o != t && !matches!(owner.phase, Phase::Merged | Phase::Done))
+                .then(|| self.s.frozen.get(c).copied())
+                .flatten()
+        });
+        match unmerged_owner {
+            Some(h) => self.store.sha(h).or_die().unwrap_or_default(),
+            None => self.store.next(generation).or_die().unwrap_or_default(),
+        }
+    }
+
+    fn launch(
+        &mut self,
+        t: TaskId,
+        slot: usize,
+        resume: bool,
+        msgs: &[MsgId],
+        tier: u8,
+        freeze_first: bool,
+    ) {
+        let name = self.name(t);
+        let rung = self.cfg.rung(tier).clone();
+        let prev = self.panes.get(&(name.clone(), BUILD.into())).cloned();
+        let same = prev
+            .as_ref()
+            .filter(|p| p.harness == rung.harness_name())
+            .map(|p| p.session.clone());
+        let session = same.clone().unwrap_or_else(new_session);
+        // A resume needs a session that started; a new harness starts over.
+        let resume_session =
+            resume && same.is_some() && prev.as_ref().is_some_and(|p| p.pid.is_some());
+        let prepare = (self.slot_of(t) != Some(slot)).then(|| {
+            let base = if prev.is_some() {
+                format!("fw/{name}")
+            } else {
+                self.base_for(t, self.s.generation)
+            };
+            (name.clone(), base)
+        });
+        let notes = self.resume_notes(t, msgs);
+        let mut files = Vec::new();
+        if resume_session {
+            files.push((RESUME_PATH.to_string(), notes));
+        } else {
+            let mut brief = self.brief(t, freeze_first).render();
+            if resume {
+                brief.push_str("\n## Where you left off\n\n");
+                brief.push_str(&notes);
+            }
+            files.push((BRIEF_PATH.to_string(), brief));
+        }
+        let launch = prev.as_ref().map_or(1, |p| p.launch + 1);
+        let h = harness(&self.cfg, &rung, &name, &self.fw_bin);
+        let model = (rung.harness != HarnessKind::Stub).then_some(rung.model.as_str());
+        let first_prompt = if resume_session {
+            RESUME_PROMPT
+        } else {
+            FIRST_PROMPT
+        };
+        let mut argv = self.exec_argv(&name, &session, launch);
+        argv.extend(h.launch_argv(&Launch {
+            session: &session,
+            model,
+            resume: resume_session,
+            first_prompt,
+        }));
+        let pane_name = self.pane_name(&format!("slot-{slot}"), &name, launch);
+        self.bound[slot] = Some(t);
+        let row = Pane {
+            task: name.clone(),
+            role: BUILD.into(),
+            session: session.clone(),
+            launch,
+            slot,
+            pane: None,
+            pid: None,
+            harness: rung.harness_name().into(),
+            model: rung.model.clone(),
+            exited: false,
+        };
+        self.put_pane(row);
+        self.turns.insert(session.clone(), Turn::default());
+        self.attempts.insert(
+            t,
+            Attempt {
+                rung,
+                started: Instant::now(),
+                tokens_in: 0,
+                tokens_out: 0,
+            },
+        );
+        let env = self.pane_env(&name, &session);
+        let cwd = self.worktree(slot);
+        self.lanes.proc(ProcJob::Launch(LaunchJob {
+            session,
+            launch,
+            slot,
+            name: pane_name,
+            prepare,
+            cwd,
+            files,
+            harness: h,
+            argv,
+            env,
+        }));
+    }
+
+    fn exec_argv(&self, task: &str, session: &str, launch: u64) -> Vec<String> {
+        [
+            self.fw_bin.to_string_lossy().as_ref(),
+            "exec",
+            "--task",
+            task,
+            "--session",
+            session,
+            "--launch",
+            &launch.to_string(),
+            "--",
+        ]
+        .map(str::to_string)
+        .to_vec()
+    }
+
+    fn pane_env(&self, task: &str, session: &str) -> Vec<(String, String)> {
+        vec![
+            ("FW_STATE".into(), self.cfg.state.display().to_string()),
+            ("FW_TASK".into(), task.into()),
+            (fw_proc::hook::SESSION_ENV.into(), session.into()),
+        ]
+    }
+
+    /// tmux keeps one window per slot; headless names a log per launch.
+    fn pane_name(&self, base: &str, task: &str, launch: u64) -> String {
+        match self.cfg.pane {
+            PaneKind::Tmux => base.to_string(),
+            PaneKind::Headless => format!("{base}.{task}.{launch}"),
+        }
+    }
+
+    fn put_pane(&mut self, row: Pane) {
+        self.store.put_pane(&row).or_die();
+        self.panes.insert((row.task.clone(), row.role.clone()), row);
+    }
+
+    pub fn brief(&self, t: TaskId, freeze_first: bool) -> Brief {
+        let spec = &self.s.specs[t as usize];
+        let task = &self.s.tasks[t as usize];
+        let goal = self.goals.get(&spec.id).cloned().unwrap_or_else(|| {
+            format!(
+                "Do task `{}` of the plan. It touches: {}.",
+                spec.id,
+                spec.touches.join(", ")
+            )
+        });
+        let contract = (!spec.gives.is_empty()).then(|| {
+            let mut text = format!("You give: {}.", spec.gives.join(", "));
+            if freeze_first {
+                text.push_str(
+                    " Freeze each first: write its signatures and a contract test, commit, \
+                     run `fw freeze <contract>`, then build the rest. Consumers start building \
+                     against it once you freeze.",
+                );
+            }
+            text
+        });
+        let rules = task
+            .needs
+            .iter()
+            .filter_map(|c| {
+                let o = self.s.owner(*c)?;
+                (o != t).then(|| {
+                    format!(
+                        "You build against contract `{}` from task `{}`; ask its owner with `fw need decision {} \"<question>\"`.",
+                        self.s.contracts[*c as usize],
+                        self.name(o),
+                        self.s.contracts[*c as usize]
+                    )
+                })
+            })
+            .collect();
+        Brief {
+            task: spec.id.clone(),
+            goal,
+            verify: spec.verify.clone().unwrap_or_default(),
+            contract,
+            returns: spec.returns.clone(),
+            rules,
+            ..Brief::default()
+        }
+    }
+
+    /// Messages for a resumed session (marked delivered) and the last red gate.
+    fn resume_notes(&mut self, t: TaskId, msgs: &[MsgId]) -> String {
+        let mut out = String::new();
+        for m in msgs {
+            if let Some(msg) = self.store.message(*m).or_die() {
+                out.push_str(&format!("Message from {}:\n{}\n\n", msg.from, msg.body));
+                self.store.set_message_state(*m, "delivered").or_die();
+            }
+        }
+        let name = self.name(t);
+        if let Some(g) = self
+            .store
+            .gates()
+            .or_die()
+            .into_iter()
+            .rfind(|g| g.task == name)
+            .filter(|g| !g.pass)
+        {
+            out.push_str(&format!(
+                "Your last gate was red: {}\n\n```\n{}\n```\n",
+                g.reason, g.tail
+            ));
+        }
+        if out.is_empty() {
+            out.push_str("Carry on with the task in .fw/brief.md.\n");
+        }
+        out
+    }
+
+    fn launch_review(&mut self, t: TaskId, head: Head) {
+        let name = self.name(t);
+        let builder = self.cfg.rung(self.s.tasks[t as usize].tier).clone();
+        let (Some(reviewer), Some(slot)) = (self.cfg.reviewer(&builder).cloned(), self.slot_of(t))
+        else {
+            let text = format!(
+                "Task `{name}` needs a review and no reviewer of another family is configured."
+            );
+            self.store.add_message("fw", CAPTAIN, &text, "new").or_die();
+            return;
+        };
+        let prev = self.panes.get(&(name.clone(), REVIEW.into())).cloned();
+        if let Some(p) = prev.as_ref().filter(|p| !p.exited) {
+            // Never two reviewers: an older one still running is ended.
+            self.lanes.proc(ProcJob::Stop {
+                pgid: p.pid,
+                pane: p.pane.clone(),
+            });
+            self.reviews.remove(&p.session);
+        }
+        let range = self.s.tasks[t as usize]
+            .gated
+            .and_then(|(h, g)| self.store.gate(&name, h, g).or_die())
+            .map_or_else(
+                || "main..HEAD".to_string(),
+                |g| format!("{}..{}", g.base, g.sha),
+            );
+        let notes = format!(
+            "# Review of task `{name}`\n\nYou review another model's work. Read its brief in `{BRIEF_PATH}` and the diff \
+             (`git diff {range}`). Do not change files.\n\nFinish with \
+             `fw done --json '{{\"approve\": true}}'` or \
+             `fw done --json '{{\"approve\": false, \"agenda\": \"<what to change>\"}}'`.\n"
+        );
+        let session = new_session();
+        let launch = prev.as_ref().map_or(1, |p| p.launch + 1);
+        let h = harness(&self.cfg, &reviewer, &name, &self.fw_bin);
+        let mut argv = self.exec_argv(&name, &session, launch);
+        argv.extend(h.launch_argv(&Launch {
+            session: &session,
+            model: Some(&reviewer.model),
+            resume: false,
+            first_prompt: REVIEW_PROMPT,
+        }));
+        self.put_pane(Pane {
+            task: name.clone(),
+            role: REVIEW.into(),
+            session: session.clone(),
+            launch,
+            slot,
+            pane: None,
+            pid: None,
+            harness: reviewer.harness_name().into(),
+            model: reviewer.model.clone(),
+            exited: false,
+        });
+        self.turns.insert(session.clone(), Turn::default());
+        self.reviews.insert(session.clone(), (t, head));
+        let env = self.pane_env(&name, &session);
+        self.lanes.proc(ProcJob::Launch(LaunchJob {
+            session,
+            launch,
+            slot,
+            name: self.pane_name(&format!("review-{name}"), &name, launch),
+            prepare: None,
+            cwd: self.worktree(slot),
+            files: vec![(REVIEW_PATH.into(), notes)],
+            harness: h,
+            argv,
+            env,
+        }));
+    }
+
+    fn run_gate(&mut self, t: TaskId, head: Head, generation: Head) {
+        let Some(slot) = self.slot_of(t) else {
+            let text = format!("Task `{}` has no slot to gate in.", self.name(t));
+            self.store.add_message("fw", CAPTAIN, &text, "new").or_die();
+            return;
+        };
+        let spec = &self.s.specs[t as usize];
+        // A consumer of an unmerged owner gates on the owner's frozen head; it
+        // re-gates on `fw/next` once the owner merged.
+        let onto = self.base_for(t, generation);
+        let tests = self
+            .cfg
+            .tests
+            .as_deref()
+            .and_then(|r| TestCounter::regex(r).ok())
+            .unwrap_or_else(TestCounter::cargo);
+        self.lanes.gate(GateJob {
+            task: t,
+            head,
+            generation,
+            slot,
+            repo: self.repo_name().to_string(),
+            onto,
+            verify: spec.verify.clone().unwrap_or_default(),
+            touches: spec.touches.clone(),
+            exec: self.exec(),
+            tests,
+        });
+    }
+
+    fn merge(&mut self, t: TaskId, head: Head) {
+        let name = self.name(t);
+        let found = self
+            .s
+            .merged
+            .iter()
+            .rev()
+            .find(|m| m.task == t && m.head == head)
+            .and_then(|m| {
+                let row = self.store.gate(&name, head, m.generation).or_die()?;
+                let from = self.store.next(m.generation).or_die()?;
+                Some((m.generation, row.sha, from))
+            });
+        match found {
+            Some((generation, to, from)) => {
+                self.store.set_next(generation + 1, &to).or_die();
+                self.lanes.merge(MergeJob::Advance { from, to });
+            }
+            None => {
+                let text = format!("Merge of `{name}`: no gate record for its head.");
+                self.store.add_message("fw", CAPTAIN, &text, "new").or_die();
+            }
+        }
+    }
+
+    fn merged_rows(&self, upto: usize) -> Vec<Merged> {
+        self.s.merged[self.s.green..upto]
+            .iter()
+            .filter_map(|m| {
+                let name = self.name(m.task);
+                let row = self.store.gate(&name, m.head, m.generation).or_die()?;
+                Some(Merged {
+                    verify: self.s.specs[m.task as usize]
+                        .verify
+                        .clone()
+                        .unwrap_or_default(),
+                    task: name,
+                    base: row.base,
+                    head: row.sha,
+                })
+            })
+            .collect()
+    }
+
+    fn run_batch(&mut self, upto: usize, generation: Head) {
+        let merged = self.merged_rows(upto);
+        // A proof that passed just before a restart already moved main.
+        if merged
+            .last()
+            .is_some_and(|m| m.head == self.git_rev("main"))
+        {
+            self.pending.push_back(Event::BatchResult {
+                upto,
+                generation,
+                pass: true,
+                culprit: 0,
+            });
+            return;
+        }
+        let proof = self
+            .cfg
+            .proof
+            .clone()
+            .or_else(|| self.cfg.verify.clone())
+            .unwrap_or_else(|| "cargo test".into());
+        self.lanes.merge(MergeJob::Prove {
+            upto,
+            generation,
+            proof,
+            exec: self.exec(),
+            merged,
+        });
+    }
+
+    fn reset_next(&mut self, keep: usize) {
+        let to = if keep == self.s.green {
+            self.git_rev("main")
+        } else {
+            self.merged_rows(keep)
+                .last()
+                .map(|m| m.head.clone())
+                .unwrap_or_default()
+        };
+        self.store.set_next(self.s.generation, &to).or_die();
+        self.lanes.merge(MergeJob::Reset { to });
+    }
+
+    fn render(&self, n: &Notice) -> String {
+        match n {
+            Notice::Blocked { task, why } => {
+                let why = match why {
+                    Why::Attempts => "its attempts ran out".to_string(),
+                    Why::Conflicts => "it kept conflicting with fw/next".to_string(),
+                    Why::Reviews => "author and reviewer still disagree".to_string(),
+                    Why::Upstream(u) => format!("task `{}` it waits on blocked", self.name(*u)),
+                };
+                format!("Task `{}` blocked: {why}.", self.name(*task))
+            }
+            Notice::Need { need, task, msg } => {
+                let q = self
+                    .store
+                    .message(*msg)
+                    .or_die()
+                    .map(|m| m.body)
+                    .unwrap_or_default();
+                let asker = self.name(*task);
+                format!(
+                    "Task `{asker}` asks (need {need}): {q}\nAnswer with: fw send {asker} \"<answer>\""
+                )
+            }
+            Notice::Stalled { task } => format!(
+                "Task `{}` has worked 20 minutes without ending a turn.",
+                self.name(*task)
+            ),
+            Notice::PlanRefused(e) => format!("Plan refused: {e}"),
+        }
+    }
+
+    fn notify(&mut self, to: Party, n: &Notice) {
+        let text = self.render(n);
+        match to {
+            Party::Task(o) => {
+                // A question for the contract's owner rides its inbox.
+                if let Notice::Need { task, .. } = n {
+                    let id = self
+                        .store
+                        .add_message(&self.name(*task), &self.name(o), &text, "queued")
+                        .or_die();
+                    self.pending.push_back(Event::Send {
+                        from: Party::Task(*task),
+                        to: o,
+                        msg: id,
+                        now: false,
+                    });
+                }
+            }
+            Party::Captain => {
+                self.store.add_message("fw", CAPTAIN, &text, "new").or_die();
+            }
+            Party::You => {
+                self.store.add_message("fw", YOU, &text, "new").or_die();
+                if let Some(cmd) = self.cfg.notify.clone() {
+                    std::thread::spawn(move || {
+                        let _ = std::process::Command::new("sh")
+                            .args(["-c", &cmd])
+                            .env("FW_NOTICE", text)
+                            .status();
+                    });
+                }
+            }
+        }
+    }
+
+    fn bounce(&mut self, msg: MsgId, t: TaskId, to: Party) {
+        self.store.set_message_state(msg, "bounced").or_die();
+        let body = self
+            .store
+            .message(msg)
+            .or_die()
+            .map(|m| m.body)
+            .unwrap_or_default();
+        let text = format!(
+            "Not delivered: task `{}` has finished. Your message: {body}",
+            self.name(t)
+        );
+        let to_name = self.party(to);
+        match to {
+            Party::Task(back) => {
+                let id = self
+                    .store
+                    .add_message("fw", &to_name, &text, "queued")
+                    .or_die();
+                self.pending.push_back(Event::Send {
+                    from: Party::Captain,
+                    to: back,
+                    msg: id,
+                    now: false,
+                });
+            }
+            Party::Captain | Party::You => {
+                self.store
+                    .add_message("fw", &to_name, &text, "new")
+                    .or_die();
+            }
+        }
+    }
+
+    fn result_row(&mut self, t: TaskId, outcome: &str, reason: &str, gate: Option<&GateRow>) {
+        let name = self.name(t);
+        let attempt = self.attempts.get_mut(&t);
+        let (harness, model, secs, tin, tout) = match attempt {
+            Some(a) => (
+                a.rung.harness_name().to_string(),
+                a.rung.model.clone(),
+                a.started.elapsed().as_secs_f64(),
+                std::mem::take(&mut a.tokens_in),
+                std::mem::take(&mut a.tokens_out),
+            ),
+            None => {
+                let rung = self.cfg.rung(self.s.tasks[t as usize].tier);
+                (rung.harness_name().into(), rung.model.clone(), 0.0, 0, 0)
+            }
+        };
+        let row = ResultRow {
+            attempt: u32::from(self.s.tasks[t as usize].attempts) + 1,
+            harness,
+            model,
+            effort: String::new(),
+            tokens_in: tin,
+            tokens_out: tout,
+            outcome: outcome.into(),
+            verify_cmd: self.s.specs[t as usize].verify.clone().unwrap_or_default(),
+            exit: gate.and_then(|g| g.exit),
+            head: gate.map(|g| g.sha.clone()).unwrap_or_default(),
+            main: gate.map(|g| g.base.clone()).unwrap_or_default(),
+            secs,
+            reason: reason.into(),
+            task: name,
+        };
+        self.store.add_result(&row).or_die();
+    }
+
+    fn lane(&mut self, done: LaneDone) {
+        match done {
+            LaneDone::Opened {
+                session,
+                launch,
+                pane,
+            } => {
+                if let Some(mut row) = self.row(&session).filter(|r| r.launch == launch) {
+                    row.pane = Some(pane);
+                    self.put_pane(row);
+                }
+            }
+            LaneDone::LaunchFailed {
+                session,
+                launch,
+                error,
+            } => {
+                let Some(mut row) = self.row(&session).filter(|r| r.launch == launch) else {
+                    return;
+                };
+                row.exited = true;
+                self.put_pane(row.clone());
+                let text = format!("Launch of `{}` failed: {error}", row.task);
+                self.store.add_message("fw", CAPTAIN, &text, "new").or_die();
+                if let (BUILD, Some(t)) = (row.role.as_str(), self.s.task_id(&row.task)) {
+                    if self.live_builder(t) {
+                        self.result_row(t, "launch failed", &error, None);
+                        self.pending.push_back(Event::TurnEmpty { task: t });
+                    }
+                    self.stopping.remove(&t);
+                    self.pending.push_back(Event::ProcessExited { task: t });
+                    self.drain();
+                } else {
+                    self.reviews.remove(&session);
+                }
+            }
+            LaneDone::Gated {
+                task,
+                head,
+                generation,
+                outcome,
+            } => {
+                let name = self.name(task);
+                let ev = match outcome {
+                    GateOutcome::Conflict(files) => {
+                        self.result_row(task, "conflict", &files.join(" "), None);
+                        Event::RebaseConflict {
+                            task,
+                            main: generation,
+                        }
+                    }
+                    GateOutcome::Ran(r) => {
+                        let last = r.last_run();
+                        let row = GateRow {
+                            task: name,
+                            head,
+                            generation,
+                            sha: r.head.clone(),
+                            base: r.base.clone(),
+                            pass: r.pass(),
+                            reason: r
+                                .reason
+                                .as_ref()
+                                .map(|x| format!("{x:?}"))
+                                .unwrap_or_default(),
+                            exit: last.and_then(|l| l.exit),
+                            secs: last.map_or(0.0, |l| l.duration.as_secs_f64()),
+                            tail: last.map(|l| l.tail.clone()).unwrap_or_default(),
+                        };
+                        self.store.put_gate(&row).or_die();
+                        let outcome = if row.pass { "green" } else { "red" };
+                        self.result_row(task, outcome, &row.reason, Some(&row));
+                        Event::GateResult {
+                            task,
+                            head,
+                            main: generation,
+                            pass: row.pass,
+                        }
+                    }
+                    GateOutcome::Error(e) => {
+                        self.result_row(task, "gate error", &e, None);
+                        Event::GateResult {
+                            task,
+                            head,
+                            main: generation,
+                            pass: false,
+                        }
+                    }
+                };
+                self.post(ev);
+            }
+            LaneDone::Batched {
+                upto,
+                generation,
+                outcome,
+            } => match outcome {
+                Ok((pass, culprit)) => self.post(Event::BatchResult {
+                    upto,
+                    generation,
+                    pass,
+                    culprit,
+                }),
+                Err(e) => {
+                    let text = format!("Batch proof could not run: {e}. `fw retry` runs it again.");
+                    self.store.add_message("fw", CAPTAIN, &text, "new").or_die();
+                }
+            },
+            LaneDone::Failed(e) => eprintln!("fw: {e}"),
+        }
+    }
+
+    fn row(&self, session: &str) -> Option<Pane> {
+        self.panes.values().find(|p| p.session == session).cloned()
+    }
+
+    fn role(&self, session: &str) -> Option<Role> {
+        if session == CAPTAIN {
+            return Some(Role::Captain);
+        }
+        let p = self.row(session)?;
+        let t = self.s.task_id(&p.task)?;
+        Some(if p.role == BUILD {
+            Role::Build(t)
+        } else {
+            Role::Review(t)
+        })
+    }
+
+    fn request(&mut self, req: Request) -> Response {
+        match req {
+            Request::Brief { session } => match self.role(&session) {
+                Some(Role::Build(t)) => {
+                    let freeze = self.s.tasks[t as usize]
+                        .gives
+                        .iter()
+                        .any(|c| !self.s.frozen.contains_key(c));
+                    Response::ok(json!(self.brief(t, freeze).render()))
+                }
+                Some(Role::Review(t)) => {
+                    let wt = self.slot_of(t).map(|n| self.worktree(n).join(REVIEW_PATH));
+                    let text = wt.and_then(|p| std::fs::read_to_string(p).ok());
+                    Response::ok(json!(text.unwrap_or_default()))
+                }
+                _ => Response::err(format!("no task session `{session}`")),
+            },
+            Request::Done { session, result } => self.done(&session, result),
+            Request::Need {
+                session,
+                kind,
+                contract,
+                text,
+            } => self.need(&session, &kind, contract.as_deref(), &text),
+            Request::Freeze { session, contract } => {
+                let Some(Role::Build(t)) = self.role(&session) else {
+                    return Response::err("fw freeze runs in a build session");
+                };
+                let Some(c) = self.s.contract_id(&contract) else {
+                    return Response::err(format!("unknown contract `{contract}`"));
+                };
+                let head = self.head_of(t);
+                self.post(Event::Frozen {
+                    task: t,
+                    contract: c,
+                    head,
+                });
+                let ok = self.s.frozen.contains_key(&c);
+                if ok {
+                    Response::ok(json!({"frozen": contract}))
+                } else {
+                    Response::err(format!("`{contract}` is not yours to freeze now"))
+                }
+            }
+            Request::Send {
+                session,
+                to,
+                text,
+                now,
+            } => self.send(session.as_deref(), &to, &text, now),
+            Request::Inbox { session } => self.inbox(session.as_deref()),
+            Request::Hook {
+                session,
+                event,
+                arg,
+                payload,
+            } => {
+                let mut args = vec![event];
+                args.extend(arg);
+                match HookCall::parse(&args, &payload.to_string()) {
+                    Ok(call) => Response::ok(self.hook(&session, &call).to_json()),
+                    Err(e) => Response::err(e),
+                }
+            }
+            Request::Exec {
+                session,
+                launch,
+                report,
+            } => {
+                self.exec_report(&session, launch, report);
+                Response::ok(Value::Null)
+            }
+            Request::Plan { text, goals } => self.plan(&text, goals),
+            Request::Status => Response::ok(self.status()),
+            Request::Pause { task } | Request::Resume { task }
+                if self.s.task_id(&task).is_none() =>
+            {
+                Response::err(format!("unknown task `{task}`"))
+            }
+            Request::Pause { task } => {
+                let t = self.s.task_id(&task).expect("checked");
+                self.post(Event::Pause { task: t });
+                Response::ok(Value::Null)
+            }
+            Request::Resume { task } => {
+                let t = self.s.task_id(&task).expect("checked");
+                self.post(Event::Resume { task: t });
+                Response::ok(Value::Null)
+            }
+            Request::Retry => {
+                let running = (0..self.s.tasks.len() as TaskId)
+                    .filter(|t| self.s.tasks[*t as usize].live)
+                    .collect();
+                self.post(Event::Restart { running });
+                Response::ok(Value::Null)
+            }
+            Request::Focus { task } => {
+                let pane = self
+                    .panes
+                    .get(&(task.clone(), BUILD.into()))
+                    .and_then(|p| p.pane.clone());
+                match pane.map(|p| self.backend.focus(&p)) {
+                    Some(Ok(())) => Response::ok(Value::Null),
+                    Some(Err(e)) => Response::err(e.to_string()),
+                    None => Response::err(format!("task `{task}` has no pane")),
+                }
+            }
+            Request::Stop => {
+                self.stopped = true;
+                Response::ok(Value::Null)
+            }
+        }
+    }
+
+    /// The handle of the HEAD in a task's slot.
+    fn head_of(&self, t: TaskId) -> Head {
+        let sha = self
+            .slot_of(t)
+            .and_then(|n| fw_git::rev(&self.worktree(n), "HEAD").ok())
+            .unwrap_or_default();
+        self.store.head(&sha).or_die()
+    }
+
+    fn settle(&mut self, session: &str) {
+        self.turns.entry(session.to_string()).or_default().settled = true;
+    }
+
+    fn done(&mut self, session: &str, result: Value) -> Response {
+        match self.role(session) {
+            Some(Role::Build(t)) => {
+                let (tin, tout) = tokens(&result);
+                if let Some(a) = self.attempts.get_mut(&t) {
+                    a.tokens_in += tin;
+                    a.tokens_out += tout;
+                }
+                let head = self.head_of(t);
+                self.settle(session);
+                self.post(Event::TurnDone {
+                    task: t,
+                    head,
+                    returns: Some(result),
+                });
+                Response::ok(json!({"head": self.store.sha(head).or_die()}))
+            }
+            Some(Role::Review(t)) => {
+                let Some((task, head)) = self.reviews.remove(session) else {
+                    return Response::err("this review is no longer awaited");
+                };
+                let Some(approve) = result["approve"].as_bool() else {
+                    self.reviews.insert(session.to_string(), (task, head));
+                    return Response::err("a verdict needs \"approve\": true or false");
+                };
+                let agenda = result["agenda"].as_str().unwrap_or("");
+                let reviewer = format!("reviewer of {}", self.name(t));
+                let msg = self
+                    .store
+                    .add_message(&reviewer, &self.name(t), agenda, "note")
+                    .or_die();
+                self.settle(session);
+                self.post(Event::ReviewResult {
+                    task,
+                    head,
+                    approve,
+                    agenda: msg,
+                });
+                Response::ok(Value::Null)
+            }
+            _ => Response::err(format!("no task session `{session}`")),
+        }
+    }
+
+    fn need(&mut self, session: &str, kind: &str, contract: Option<&str>, text: &str) -> Response {
+        let Some(Role::Build(t)) = self.role(session) else {
+            return Response::err("fw need runs in a build session");
+        };
+        let kind = match kind {
+            "decision" => {
+                let Some(c) = contract.and_then(|c| self.s.contract_id(c)) else {
+                    return Response::err(
+                        "fw need decision <contract> \"<question>\": unknown contract",
+                    );
+                };
+                NeedKind::Decision(c)
+            }
+            // The reducer routes help to the captain; a review ask goes the same way.
+            "help" | "review" => NeedKind::Help,
+            other => return Response::err(format!("unknown need `{other}`")),
+        };
+        let msg = self
+            .store
+            .add_message(&self.name(t), "need", text, "note")
+            .or_die();
+        self.settle(session);
+        self.post(Event::Need { task: t, kind, msg });
+        Response::ok(json!({"msg": msg}))
+    }
+
+    fn send(&mut self, session: Option<&str>, to: &str, text: &str, now: bool) -> Response {
+        let from = match session.and_then(|s| self.role(s)) {
+            Some(Role::Build(t)) => Party::Task(t),
+            Some(Role::Review(_) | Role::Captain) => Party::Captain,
+            None if session.is_some() => {
+                return Response::err(format!("unknown session `{}`", session.unwrap_or("")));
+            }
+            None => Party::You,
+        };
+        let from_name = self.party(from);
+        if to == CAPTAIN || to == YOU {
+            let id = self.store.add_message(&from_name, to, text, "new").or_die();
+            return Response::ok(json!({"msg": id}));
+        }
+        let Some(t) = self.s.task_id(to) else {
+            return Response::err(format!("unknown task `{to}`"));
+        };
+        let id = self
+            .store
+            .add_message(&from_name, to, text, "queued")
+            .or_die();
+        self.post(Event::Send {
+            from,
+            to: t,
+            msg: id,
+            now,
+        });
+        Response::ok(json!({"msg": id}))
+    }
+
+    fn inbox(&mut self, session: Option<&str>) -> Response {
+        let (to, states, mark) = match session.and_then(|s| self.role(s)) {
+            Some(Role::Build(t)) => (self.name(t), vec!["deliver", "delivered"], "delivered"),
+            Some(Role::Captain) => (CAPTAIN.to_string(), vec!["new"], "read"),
+            Some(Role::Review(_)) => return Response::ok(json!([])),
+            None => (YOU.to_string(), vec!["new"], "read"),
+        };
+        let msgs = self.store.messages_to(&to, &states).or_die();
+        for m in &msgs {
+            self.store.set_message_state(m.id, mark).or_die();
+        }
+        Response::ok(json!(msgs))
+    }
+
+    fn hook(&mut self, session: &str, call: &HookCall) -> Decision {
+        match self.role(session) {
+            Some(Role::Build(t)) => {
+                let (tin, tout) = tokens(&call.payload);
+                if let Some(a) = self.attempts.get_mut(&t) {
+                    a.tokens_in += tin;
+                    a.tokens_out += tout;
+                }
+                match call.event {
+                    HookEvent::TurnEnd => self.turn_end(session, t),
+                    HookEvent::Failure => {
+                        let rung = self.cfg.rung(self.s.tasks[t as usize].tier);
+                        let h = harness(&self.cfg, rung, &self.name(t), &self.fw_bin);
+                        let kind = h.classify_failure(None, Some(call));
+                        if matches!(kind, Some(Failure::RateLimit | Failure::Billing))
+                            && self.live_builder(t)
+                        {
+                            self.result_row(t, "capped", &format!("{kind:?}"), None);
+                            self.post(Event::Capped {
+                                task: t,
+                                reset_at: self.s.now + CAP_MS,
+                            });
+                        }
+                        Decision::Allow
+                    }
+                    _ => Decision::Allow,
+                }
+            }
+            Some(Role::Review(_)) if call.event == HookEvent::TurnEnd => {
+                let turn = self.turns.entry(session.to_string()).or_default();
+                let d = Decision::decide(turn.blocks, turn.settled, &[]);
+                turn.blocks += 1;
+                d
+            }
+            Some(Role::Captain) if call.event == HookEvent::TurnEnd => {
+                let fresh: Vec<MsgId> = self
+                    .store
+                    .messages_to(CAPTAIN, &["new"])
+                    .or_die()
+                    .into_iter()
+                    .map(|m| m.id)
+                    .filter(|id| *id > self.pointed)
+                    .collect();
+                match fresh.last() {
+                    Some(last) => {
+                        self.pointed = *last;
+                        Decision::Block {
+                            reason: format!("{} new notices: run fw inbox", fresh.len()),
+                        }
+                    }
+                    None => Decision::Allow,
+                }
+            }
+            _ => Decision::Allow,
+        }
+    }
+
+    /// A build session's turn end: hand over messages (the session goes on),
+    /// let a settled turn end, else nudge up to three times, then the empty
+    /// turn costs an attempt.
+    fn turn_end(&mut self, session: &str, t: TaskId) -> Decision {
+        for first in [true, false] {
+            let name = self.name(t);
+            let queued = self.store.messages_to(&name, &["deliver"]).or_die();
+            if !queued.is_empty() {
+                let bodies: Vec<String> = queued
+                    .iter()
+                    .map(|m| format!("from {}: {}", m.from, m.body))
+                    .collect();
+                for m in &queued {
+                    self.store.set_message_state(m.id, "delivered").or_die();
+                }
+                self.turns.insert(session.to_string(), Turn::default());
+                return Decision::decide(0, false, &bodies);
+            }
+            if self.turns.get(session).is_some_and(|x| x.settled) {
+                self.turns.insert(session.to_string(), Turn::default());
+                return Decision::Allow;
+            }
+            // Messages waiting in the reducer's inbox: this boundary hands them over.
+            if first && !self.s.tasks[t as usize].inbox.is_empty() && self.live_builder(t) {
+                self.post(Event::TurnEmpty { task: t });
+            } else {
+                break;
+            }
+        }
+        let turn = self.turns.entry(session.to_string()).or_default();
+        let d = Decision::decide(turn.blocks, false, &[]);
+        turn.blocks += 1;
+        if d == Decision::Stuck && self.live_builder(t) {
+            self.result_row(
+                t,
+                "no result",
+                "the turn ended three times without fw done",
+                None,
+            );
+            self.post(Event::TurnEmpty { task: t });
+        }
+        d
+    }
+
+    fn exec_report(&mut self, session: &str, launch: u64, report: ExecReport) {
+        let Some(mut row) = self.row(session) else {
+            return;
+        };
+        if row.launch != launch {
+            // A process from an older launch: never two at once.
+            if let ExecReport::Started { pid } = report {
+                self.lanes.proc(ProcJob::Stop {
+                    pgid: Some(pid),
+                    pane: None,
+                });
+            }
+            return;
+        }
+        match report {
+            ExecReport::Started { pid } => {
+                row.pid = Some(pid);
+                self.put_pane(row);
+            }
+            ExecReport::Exited { code, signal } => {
+                row.exited = true;
+                self.put_pane(row.clone());
+                let Some(t) = self.s.task_id(&row.task) else {
+                    return;
+                };
+                if row.role == REVIEW {
+                    if self.reviews.remove(session).is_some() {
+                        let text = format!(
+                            "The review of `{}` ended without a verdict; `fw retry` runs it again.",
+                            row.task
+                        );
+                        self.store.add_message("fw", CAPTAIN, &text, "new").or_die();
+                    }
+                    return;
+                }
+                if !self.stopping.remove(&t) && self.live_builder(t) {
+                    let why = format!("exit {code:?} signal {signal:?}");
+                    self.result_row(t, "exited", &why, None);
+                    self.pending.push_back(Event::TurnEmpty { task: t });
+                }
+                self.pending.push_back(Event::ProcessExited { task: t });
+                self.drain();
+            }
+        }
+    }
+
+    fn plan(&mut self, text: &str, goals: BTreeMap<String, String>) -> Response {
+        let mut plan = match weave::parse(text) {
+            Ok(p) => p,
+            Err(e) => return Response::err(e.to_string()),
+        };
+        for t in &mut plan.tasks {
+            if t.verify.is_none() {
+                t.verify.clone_from(&self.cfg.verify);
+            }
+            let globs: Vec<&str> = t.touches.iter().map(String::as_str).collect();
+            t.paths = fw_git::gate::expand_globs(self.repo(), &globs).unwrap_or_default();
+            t.paths.extend(
+                t.touches
+                    .iter()
+                    .filter(|g| !g.contains(['*', '?', '[']))
+                    .cloned(),
+            );
+        }
+        let whole = weave::Plan {
+            tasks: self.s.specs.iter().chain(&plan.tasks).cloned().collect(),
+            ..weave::Plan::default()
+        };
+        if let Err(e) = weave::check(&whole) {
+            return Response::err(e.to_string());
+        }
+        self.store.add_plan(text, &json!(goals)).or_die();
+        let ids: Vec<String> = plan.tasks.iter().map(|t| t.id.clone()).collect();
+        self.goals.extend(goals);
+        self.post(Event::PlanAdded { tasks: plan.tasks });
+        Response::ok(json!({ "added": ids }))
+    }
+
+    pub fn status(&self) -> Value {
+        let mut spent: BTreeMap<String, (u64, u64)> = BTreeMap::new();
+        for r in self.store.results().or_die() {
+            let e = spent.entry(r.task).or_default();
+            e.0 += r.tokens_in;
+            e.1 += r.tokens_out;
+        }
+        let tasks: Vec<Value> = self
+            .s
+            .tasks
+            .iter()
+            .enumerate()
+            .map(|(i, x)| {
+                let t = i as TaskId;
+                let name = self.name(t);
+                let row = self.panes.get(&(name.clone(), BUILD.into()));
+                let rung = self.cfg.rung(x.tier);
+                json!({
+                    "id": name.clone(),
+                    "phase": format!("{:?}", x.phase),
+                    "slot": self.slot_of(t),
+                    "harness": rung.harness_name(),
+                    "model": rung.model,
+                    "tier": x.tier,
+                    "attempts": x.attempts,
+                    "live": x.live,
+                    "paused": x.paused,
+                    "parked": x.parked.is_some(),
+                    "launches": row.map_or(0, |r| r.launch),
+                    "tokens_in": spent.get(&name).map_or(0, |s| s.0),
+                    "tokens_out": spent.get(&name).map_or(0, |s| s.1),
+                    "pid": row.and_then(|r| r.pid),
+                })
+            })
+            .collect();
+        let needs: Vec<Value> = self
+            .s
+            .needs
+            .iter()
+            .map(|(n, need)| {
+                let q = self.store.message(need.msg).or_die().map(|m| m.body);
+                json!({
+                    "need": n,
+                    "from": self.name(need.from),
+                    "to": self.party(need.to),
+                    "question": q,
+                })
+            })
+            .collect();
+        let unread = |to: &str| self.store.messages_to(to, &["new"]).or_die().len();
+        json!({
+            "tasks": tasks,
+            "needs": needs,
+            "generation": self.s.generation,
+            "merged": self.s.merged.len(),
+            "green": self.s.green,
+            "main": self.git_rev("main"),
+            "next": self.git_rev(fw_git::NEXT),
+            "finished": self.s.finished(),
+            "inbox": { CAPTAIN: unread(CAPTAIN), YOU: unread(YOU) },
+        })
+    }
+}
+
+/// How often the clock reaches the reducer (need rungs, stalls) and dead
+/// headless children are reaped.
+const TICK: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// Run the conductor until `fw stop`: bind the socket, open the store, slots
+/// and queue, start the lanes, replay and adopt, then serve.
+pub fn run(cfg: Config) -> Result<(), String> {
+    use std::sync::mpsc;
+    use std::thread;
+
+    let fw_bin = std::env::current_exe().map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(&cfg.state).map_err(|e| e.to_string())?;
+    let sock = cfg.state.join(crate::proto::SOCKET);
+    let listener = crate::proto::bind(&sock)?;
+    let store = Store::open(&cfg.state.join("fw.db")).map_err(|e| e.to_string())?;
+    let repos = cfg
+        .repos
+        .iter()
+        .map(|r| fw_git::slots::Repo {
+            name: r.name.clone(),
+            path: r.path.clone(),
+        })
+        .collect();
+    let pool =
+        Arc::new(Pool::open(&cfg.state, repos, usize::from(cfg.slots)).map_err(|e| e.to_string())?);
+    let queue = fw_git::queue::Queue::open(
+        &cfg.repos[0].path,
+        &cfg.state,
+        &cfg.repos[0].name,
+        cfg.push.clone(),
+    )
+    .map_err(|e| e.to_string())?;
+    let backend: Backend = match cfg.pane {
+        PaneKind::Tmux => Arc::new(fw_proc::pane::Tmux::for_state_dir(&cfg.state)),
+        PaneKind::Headless => Arc::new(fw_proc::pane::Headless::new(cfg.state.join("logs"))),
+    };
+    let (tx, rx) = mpsc::channel::<Msg>();
+    let (lane_tx, lane_rx) = mpsc::channel();
+    let lanes = crate::lanes::RealLanes::start(
+        pool.clone(),
+        queue,
+        backend.clone(),
+        fw_bin.clone(),
+        cfg.build_cap_gb,
+        lane_tx,
+    );
+    let (req_tx, req_rx) = mpsc::channel();
+    thread::spawn(move || crate::proto::serve(listener, req_tx));
+    {
+        let tx = tx.clone();
+        thread::spawn(move || {
+            for d in lane_rx {
+                if tx.send(Msg::Lane(d)).is_err() {
+                    return;
+                }
+            }
+        });
+    }
+    {
+        let tx = tx.clone();
+        thread::spawn(move || {
+            for (r, a) in req_rx {
+                if tx.send(Msg::Req(r, a)).is_err() {
+                    return;
+                }
+            }
+        });
+    }
+    thread::spawn(move || {
+        loop {
+            thread::sleep(TICK);
+            if tx.send(Msg::Tick).is_err() {
+                return;
+            }
+        }
+    });
+    let mut c = Conductor::new(cfg, store, Box::new(lanes), backend, pool, fw_bin);
+    c.start();
+    for msg in rx {
+        c.handle(msg);
+        if c.stopped() {
+            break;
+        }
+    }
+    let _ = std::fs::remove_file(sock);
+    Ok(())
+}
