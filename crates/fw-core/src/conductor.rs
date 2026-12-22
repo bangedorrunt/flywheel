@@ -540,14 +540,11 @@ pub fn step(mut s: State, ev: &Event) -> (State, Vec<Effect>) {
                             task: *task,
                             head: *head,
                         });
-                        // A review takes minutes: free the queue meanwhile.
-                        leave_queue(&mut s, *task);
                     } else {
                         to_queue(&mut s, *task);
                     }
                 } else {
                     fail_attempt(&mut s, *task, &mut fx);
-                    leave_queue(&mut s, *task);
                 }
             }
         }
@@ -563,7 +560,6 @@ pub fn step(mut s: State, ev: &Event) -> (State, Vec<Effect>) {
                     // The same session resumes with the conflict to resolve.
                     t.phase = Phase::Building;
                 }
-                leave_queue(&mut s, *task);
             }
         }
         Event::Pause { task } => {
@@ -811,7 +807,6 @@ fn reopen(s: &mut State, c: ContractId, msg: MsgId) {
                 t.gate_for = None;
                 t.approved = None;
                 t.review_for = None;
-                leave_queue(s, id);
             }
             _ => {}
         }
@@ -1045,12 +1040,12 @@ fn to_queue(s: &mut State, id: TaskId) {
         enqueue(&mut s.queue, id);
     } else {
         s.tasks[ix(id)].phase = Phase::Held;
-        leave_queue(s, id);
     }
 }
 
 /// Merge the queue's head when its gate is current, else hold `fw/next` while
-/// it re-gates. True if anything merged.
+/// it re-gates. A holder or head that left the queue's phases (merged, held,
+/// failed, in review) is dropped here. True if anything merged.
 fn advance_queue(s: &mut State, fx: &mut Vec<Effect>) -> bool {
     let mut merged = false;
     loop {
@@ -1070,7 +1065,6 @@ fn advance_queue(s: &mut State, fx: &mut Vec<Effect>) -> bool {
                 });
                 s.generation += 1;
                 s.tasks[ix(id)].phase = Phase::Merged;
-                leave_queue(s, id);
                 fx.push(Effect::MergeFastForward { task: id, head });
                 merged = true;
             }

@@ -5,8 +5,8 @@
 //! checks every rule after each step.
 
 use crate::conductor::{
-    Effect, Event, Head, MAX_CONFLICTS, MAX_REVIEWS, MsgId, NEED_RUNG_MS, NeedKind, Party, Phase,
-    State, TaskId,
+    Effect, Event, Head, MAX_CONFLICTS, MAX_REVIEWS, MsgId, NEED_RUNG_MS, NeedKind, Notice, Party,
+    Phase, State, TaskId,
 };
 use crate::weave::Review;
 use std::collections::{BTreeMap, BTreeSet};
@@ -83,6 +83,9 @@ impl Ledger {
             }
             if !turn_boundary_only(self, e) {
                 return fail("turn_boundary_only");
+            }
+            if !need_to_an_answerer(after, e) {
+                return fail("need_to_an_answerer");
             }
             self.effect(e);
         }
@@ -239,6 +242,12 @@ pub fn turn_boundary_only(l: &Ledger, e: &Effect) -> bool {
         Effect::Interrupt { task } => l.live.contains(task),
         _ => true,
     }
+}
+
+/// Weave: a need is put to a task only while that task can answer it.
+#[must_use]
+pub fn need_to_an_answerer(after: &State, e: &Effect) -> bool {
+    !matches!(e, Effect::Notify { to: Party::Task(o), notice: Notice::Need { .. } } if !after.can_answer(*o))
 }
 
 // ------------------------------------------------------------ step rules

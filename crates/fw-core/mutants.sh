@@ -5,6 +5,7 @@
 #   crates/fw-core/mutants.sh            # all
 #   crates/fw-core/mutants.sh merge      # only names containing "merge"
 set -u
+export PROPTEST_DISABLE_FAILURE_PERSISTENCE=1
 cd "$(dirname "$0")"
 only="${1:-}"
 keep=$(mktemp -d)
@@ -52,9 +53,7 @@ try "trust fw done" $c $'                    t.phase = Phase::Gating;\n         
 try "merge on a stale gate" $c "Phase::Queued if t.gated == Some((t.head, s.generation)) => {" "Phase::Queued if t.gated.is_some() => {"
 try "no gate fencing (equivalent: the merge stamp fences again)" $c "t.phase == Phase::Gating && t.gate_for == Some(main) && head.is_none_or(|h| h == t.head)" "t.phase == Phase::Gating && head.is_none_or(|h| h == t.head)"
 try "no conflict limit" $c "if t.conflicts > MAX_CONFLICTS {" "if t.conflicts > 250 {"
-try "conflict keeps the queue" $c $'                    t.phase = Phase::Building;\n                }\n                leave_queue(&mut s, *task);' $'                    t.phase = Phase::Building;\n                }'
-try "red gate keeps the queue" $c $'                    fail_attempt(&mut s, *task, &mut fx);\n                    leave_queue(&mut s, *task);' $'                    fail_attempt(&mut s, *task, &mut fx);'
-try "review keeps the queue" $c $'                        // A review takes minutes: free the queue meanwhile.\n                        leave_queue(&mut s, *task);' ""
+try "stale holder keeps the queue" $c "            _ => leave_queue(s, id)," "            _ => return merged,"
 # Batch proof and rollback
 try "red batch still advances main" $c $'                if *pass {\n                    for m in' $'                if true {\n                    for m in'
 try "stale batch answer trusted" $c "if s.batch == Some((*upto, *g)) {" "if s.batch.is_some_and(|b| b.0 == *upto) {"
