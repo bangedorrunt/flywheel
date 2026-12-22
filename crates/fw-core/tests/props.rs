@@ -1,0 +1,786 @@
+//! The runtime as a test double: it performs the reducer's effects, answers
+//! later (or twice, or never, across restarts), and checks every rule after
+//! every event through `invariants::Ledger`. A kind world then answers
+//! everything, and every task must end merged into main or blocked.
+
+use fw_core::conductor::{NEED_RUNG_MS, STALL_MS};
+use fw_core::invariants::Ledger;
+use fw_core::*;
+use proptest::prelude::*;
+use std::collections::{BTreeMap, BTreeSet};
+
+/// Up to 6 tasks over 4 contracts and 4 path groups. `disjoint` gives every
+/// task its own path group, so the merge queue fills.
+fn plans(disjoint: bool) -> impl Strategy<Value = Vec<TaskSpec>> {
+    (1usize..7).prop_flat_map(move |n| {
+        prop::collection::vec(
+            (
+                prop::collection::vec(0u8..4, 0..2),
+                prop::collection::vec(0u8..4, 0..3),
+                prop::collection::vec(0usize..6, 0..2),
+                1u8..4,
+                0u8..3,
+                0u8..16,
+            ),
+            n,
+        )
+        .prop_map(move |raw| {
+            let mut owner: BTreeMap<u8, usize> = BTreeMap::new();
+            raw.into_iter()
+                .enumerate()
+                .map(|(i, (gives, needs, after, budget, review, paths))| {
+                    let gives: BTreeSet<u8> = gives
+                        .into_iter()
+                        .filter(|c| *owner.entry(*c).or_insert(i) == i)
+                        .collect();
+                    let needs: BTreeSet<u8> = needs
+                        .into_iter()
+                        .filter(|c| owner.get(c).is_some_and(|o| *o < i))
+                        .collect();
+                    let after: BTreeSet<usize> = after.into_iter().filter(|a| *a < i).collect();
+                    spec(
+                        i,
+                        gives.iter().map(|c| format!("c{c}")).collect(),
+                        needs.iter().map(|c| format!("c{c}")).collect(),
+                        after.iter().map(|a| format!("t{a}")).collect(),
+                        budget,
+                        review,
+                        if disjoint {
+                            BTreeSet::from([format!("p{i}")])
+                        } else {
+                            groups(paths)
+                        },
+                    )
+                })
+                .collect()
+        })
+    })
+}
+
+fn groups(bits: u8) -> BTreeSet<String> {
+    (0..4)
+        .filter(|b| bits & (1 << b) != 0)
+        .map(|b| format!("p{b}"))
+        .collect()
+}
+
+fn spec(
+    i: usize,
+    gives: Vec<String>,
+    needs: Vec<String>,
+    after: Vec<String>,
+    budget: u8,
+    review: u8,
+    paths: BTreeSet<String>,
+) -> TaskSpec {
+    TaskSpec {
+        id: format!("t{i}"),
+        gives,
+        needs,
+        after,
+        touches: vec!["src/**".into()],
+        paths,
+        verify: Some("cargo test".into()),
+        review: [Review::Risky, Review::Always, Review::Never][usize::from(review % 3)],
+        budget,
+        ..TaskSpec::default()
+    }
+}
+
+#[derive(Default)]
+struct Count {
+    merges: usize,
+    held: usize,
+    peer_needs: usize,
+    you_needs: usize,
+    reopens: usize,
+    escalations: usize,
+    amendments: usize,
+    rollbacks: usize,
+    blocked: usize,
+    deferred_ends: usize,
+}
+
+struct World {
+    s: State,
+    l: Ledger,
+    exits: Vec<TaskId>,
+    gates: Vec<(TaskId, Head, Head)>,
+    gates_done: Vec<(TaskId, Head, Head, bool)>,
+    batches: Vec<(usize, Head)>,
+    batches_done: Vec<(usize, Head, bool, usize)>,
+    reviews: Vec<(TaskId, Head)>,
+    reviews_done: Vec<(TaskId, Head, bool, MsgId)>,
+    head: Head,
+    msg: MsgId,
+    /// (message, addressee) of every send to a known task.
+    sent: BTreeSet<(MsgId, TaskId)>,
+    now: u64,
+    c: Count,
+}
+
+impl World {
+    fn new(slots: u8, top: u8, plan: Vec<TaskSpec>) -> Self {
+        let mut w = Self {
+            s: State::new(slots, top),
+            l: Ledger::default(),
+            exits: vec![],
+            gates: vec![],
+            gates_done: vec![],
+            batches: vec![],
+            batches_done: vec![],
+            reviews: vec![],
+            reviews_done: vec![],
+            head: 0,
+            msg: 0,
+            sent: BTreeSet::new(),
+            now: 0,
+            c: Count::default(),
+        };
+        let fx = w.feed(Event::PlanAdded { tasks: plan });
+        assert!(!fx.iter().any(|e| matches!(
+            e,
+            Effect::Notify {
+                notice: Notice::PlanRefused(_),
+                ..
+            }
+        )));
+        w
+    }
+
+    fn feed(&mut self, ev: Event) -> Vec<Effect> {
+        let before = self.s.clone();
+        let (after, fx) = step(before.clone(), &ev);
+        if let Err(e) = self.l.observe(&before, &ev, &after, &fx) {
+            panic!("{e}\nbefore: {before:#?}\neffects: {fx:#?}\nafter: {after:#?}");
+        }
+        for e in &fx {
+            match e {
+                Effect::EndProcess { task } if !self.exits.contains(task) => self.exits.push(*task),
+                Effect::RunGate { task, head, main } => self.gates.push((*task, *head, *main)),
+                Effect::RunBatch { upto, generation } => self.batches.push((*upto, *generation)),
+                Effect::RunReview { task, head } => self.reviews.push((*task, *head)),
+                Effect::MergeFastForward { .. } => self.c.merges += 1,
+                Effect::ResetNext { .. } => self.c.rollbacks += 1,
+                Effect::Escalate { .. } => self.c.escalations += 1,
+                Effect::Notify {
+                    to: Party::Task(_), ..
+                } => self.c.peer_needs += 1,
+                Effect::Notify { to: Party::You, .. } => self.c.you_needs += 1,
+                Effect::Notify {
+                    notice: Notice::Blocked { .. },
+                    ..
+                } => self.c.blocked += 1,
+                _ => {}
+            }
+        }
+        if let Event::TurnDone {
+            task,
+            head,
+            returns,
+        } = &ev
+            && before.tasks[*task as usize].head != *head
+            && after.tasks[*task as usize].head == *head
+        {
+            assert_eq!(
+                &after.tasks[*task as usize].returns, returns,
+                "typed returns not kept"
+            );
+        }
+        if let Event::Send { to, msg, .. } = ev
+            && (to as usize) < after.tasks.len()
+        {
+            self.sent.insert((msg, to));
+        }
+        self.c.held += after
+            .tasks
+            .iter()
+            .filter(|t| t.phase == Phase::Held)
+            .count();
+        self.c.deferred_ends += after.tasks.iter().filter(|t| t.end_deferred).count();
+        self.s = after;
+        fx
+    }
+
+    fn pick<T: Copy>(v: &[T], i: u8) -> Option<T> {
+        (!v.is_empty()).then(|| v[usize::from(i) % v.len()])
+    }
+
+    fn take<T: Copy>(v: &mut Vec<T>, i: u8) -> Option<T> {
+        (!v.is_empty()).then(|| v.remove(usize::from(i) % v.len()))
+    }
+
+    fn exit(&mut self, t: TaskId) {
+        self.exits.retain(|x| *x != t);
+        self.feed(Event::ProcessExited { task: t });
+    }
+
+    fn fresh_msg(&mut self) -> MsgId {
+        self.msg += 1;
+        self.msg
+    }
+
+    fn answer(&mut self, need: &Need) {
+        let msg = self.fresh_msg();
+        self.feed(Event::Send {
+            from: need.to,
+            to: need.from,
+            msg,
+            now: false,
+        });
+    }
+
+    fn act(&mut self, kind: u8, i: u8, flag: bool) {
+        let n = self.s.tasks.len() as u32;
+        let id = u32::from(i) % n.max(1);
+        let working: Vec<TaskId> = self.l.working.iter().copied().collect();
+        let contract = u32::from(i / 3) % (self.s.contracts.len() as u32).max(1);
+        match kind % 21 {
+            0 if n < 9 => self.amend(i, flag),
+            1 => {
+                if let Some(t) = Self::pick(&self.exits, i) {
+                    self.exit(t);
+                }
+            }
+            2 => {
+                if let Some((task, head, main)) = Self::take(&mut self.gates, i) {
+                    self.gates_done.push((task, head, main, flag));
+                    self.feed(Event::GateResult {
+                        task,
+                        head,
+                        main,
+                        pass: flag,
+                    });
+                }
+            }
+            3 => {
+                if let Some(task) = Self::pick(&working, i) {
+                    self.head += 1;
+                    let returns = flag.then(|| serde_json::json!({ "findings": i }));
+                    self.feed(Event::TurnDone {
+                        task,
+                        head: self.head,
+                        returns,
+                    });
+                }
+            }
+            4 => {
+                if let Some(task) = Self::pick(&working, i) {
+                    self.feed(Event::TurnEmpty { task });
+                }
+            }
+            5 => {
+                if let Some(task) = Self::pick(&working, i) {
+                    self.feed(Event::Capped {
+                        task,
+                        reset_at: self.now + 1,
+                    });
+                }
+            }
+            6 => drop(self.feed(Event::Pause { task: id })),
+            7 => drop(self.feed(Event::Resume { task: id })),
+            8 => {
+                if let Some((task, head, main, pass)) = Self::pick(&self.gates_done, i) {
+                    self.feed(Event::GateResult {
+                        task,
+                        head,
+                        main,
+                        pass,
+                    });
+                }
+            }
+            9 => {
+                if let Some((task, _, main)) = Self::take(&mut self.gates, i) {
+                    self.feed(Event::RebaseConflict { task, main });
+                }
+            }
+            10 => {
+                // Gate, batch and review runs die; with `flag`, processes that
+                // ended while the conductor was down lose their exit events.
+                self.gates.clear();
+                self.batches.clear();
+                self.reviews.clear();
+                let lost = if flag {
+                    std::mem::take(&mut self.exits)
+                } else {
+                    vec![]
+                };
+                let running = self
+                    .l
+                    .live
+                    .iter()
+                    .copied()
+                    .filter(|t| !lost.contains(t))
+                    .collect();
+                self.feed(Event::Restart { running });
+            }
+            11 => {
+                if let Some((upto, generation)) = Self::take(&mut self.batches, i) {
+                    let culprit = usize::from(i / 7);
+                    self.batches_done.push((upto, generation, flag, culprit));
+                    self.feed(Event::BatchResult {
+                        upto,
+                        generation,
+                        pass: flag,
+                        culprit,
+                    });
+                }
+            }
+            12 => {
+                if let Some((upto, generation, pass, culprit)) = Self::pick(&self.batches_done, i) {
+                    self.feed(Event::BatchResult {
+                        upto,
+                        generation,
+                        pass,
+                        culprit,
+                    });
+                }
+            }
+            13 => {
+                let from = [
+                    Party::Captain,
+                    Party::You,
+                    Party::Task(u32::from(i / 5) % n.max(1)),
+                ][usize::from(i % 3)];
+                let msg = self.fresh_msg();
+                // Now and then to a task that does not exist.
+                let to = if i % 11 == 0 { n } else { id };
+                self.feed(Event::Send {
+                    from,
+                    to,
+                    msg,
+                    now: flag,
+                });
+            }
+            14 => {
+                if let Some(task) = Self::pick(&working, i) {
+                    let kind = if flag {
+                        NeedKind::Decision(contract)
+                    } else {
+                        NeedKind::Help
+                    };
+                    let msg = self.fresh_msg();
+                    self.feed(Event::Need { task, kind, msg });
+                }
+            }
+            15 => {
+                if flag
+                    && let Some((task, head, approve, agenda)) = Self::pick(&self.reviews_done, i)
+                {
+                    self.feed(Event::ReviewResult {
+                        task,
+                        head,
+                        approve,
+                        agenda,
+                    });
+                } else if let Some((task, head)) = Self::take(&mut self.reviews, i) {
+                    let approve = i % 3 != 0;
+                    let agenda = self.fresh_msg();
+                    self.reviews_done.push((task, head, approve, agenda));
+                    self.feed(Event::ReviewResult {
+                        task,
+                        head,
+                        approve,
+                        agenda,
+                    });
+                }
+            }
+            16 => {
+                self.head += 1;
+                self.feed(Event::Frozen {
+                    task: id,
+                    contract,
+                    head: self.head,
+                });
+            }
+            17 => {
+                let was = self.s.frozen.contains_key(&contract);
+                let msg = self.fresh_msg();
+                self.feed(Event::Reopen { contract, msg });
+                if was && !self.s.frozen.contains_key(&contract) {
+                    self.c.reopens += 1;
+                }
+            }
+            18 => {
+                self.now += u64::from(i % 12) * 60_000;
+                self.feed(Event::Tick { now_ms: self.now });
+            }
+            19 => {
+                // A crash: the pane is lost mid-turn.
+                if let Some(task) = Self::pick(&working, i) {
+                    self.exit(task);
+                }
+            }
+            20 => {
+                let open: Vec<Need> = self.s.needs.values().cloned().collect();
+                if let Some(need) = open.get(usize::from(i) % open.len().max(1)) {
+                    self.answer(need);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// The captain adds a task mid-run; a refused addition changes nothing.
+    fn amend(&mut self, i: u8, flag: bool) {
+        let n = self.s.tasks.len();
+        let after = if flag {
+            vec![format!("t{}", usize::from(i) % n)]
+        } else {
+            vec![]
+        };
+        let needs = if i % 3 == 0 {
+            vec![format!("c{}", i % 5)]
+        } else {
+            vec![]
+        };
+        let gives = if i % 4 == 0 {
+            vec![format!("c{}", (i / 4) % 6)]
+        } else {
+            vec![]
+        };
+        let t = spec(n, gives, needs, after, 1 + i % 3, i % 3, groups(i / 16));
+        let before = self.s.clone();
+        let fx = self.feed(Event::PlanAdded { tasks: vec![t] });
+        if fx.iter().any(|e| {
+            matches!(
+                e,
+                Effect::Notify {
+                    notice: Notice::PlanRefused(_),
+                    ..
+                }
+            )
+        }) {
+            assert_eq!(before, self.s, "a refused addition changed the run");
+        } else {
+            self.c.amendments += 1;
+        }
+    }
+
+    /// A kind world: everything is answered and every turn ends with `fw done`.
+    fn drain(&mut self) {
+        for t in 0..self.s.tasks.len() as u32 {
+            self.feed(Event::Resume { task: t });
+        }
+        for _ in 0..2000 {
+            if let Some(t) = self.exits.pop() {
+                self.exit(t);
+            } else if let Some((task, head, main)) = self.gates.pop() {
+                self.feed(Event::GateResult {
+                    task,
+                    head,
+                    main,
+                    pass: true,
+                });
+            } else if let Some((upto, generation)) = self.batches.pop() {
+                self.feed(Event::BatchResult {
+                    upto,
+                    generation,
+                    pass: true,
+                    culprit: 0,
+                });
+            } else if let Some((task, head)) = self.reviews.pop() {
+                let agenda = self.fresh_msg();
+                self.feed(Event::ReviewResult {
+                    task,
+                    head,
+                    approve: true,
+                    agenda,
+                });
+            } else if let Some(need) = self.s.needs.values().next().cloned() {
+                self.answer(&need);
+            } else if let Some(&task) = self.l.working.iter().next() {
+                self.head += 1;
+                self.feed(Event::TurnDone {
+                    task,
+                    head: self.head,
+                    returns: None,
+                });
+            } else {
+                return;
+            }
+        }
+    }
+
+    fn settled(&self) -> Result<(), TestCaseError> {
+        for (i, t) in self.s.tasks.iter().enumerate() {
+            prop_assert!(
+                t.phase.finished(),
+                "task {} stuck in {:?}: {:#?}",
+                i,
+                t.phase,
+                self.s
+            );
+            prop_assert!(t.inbox.is_empty());
+        }
+        prop_assert!(self.s.needs.is_empty());
+        for p in &self.sent {
+            prop_assert!(self.l.out.contains_key(p), "message {:?} was lost", p);
+        }
+        Ok(())
+    }
+}
+
+type Script = Vec<(u8, u8, bool)>;
+
+fn run(slots: u8, top: u8, plan: Vec<TaskSpec>, script: Script) -> Result<World, TestCaseError> {
+    let mut w = World::new(slots, top, plan);
+    for (k, i, f) in script {
+        w.act(k, i, f);
+    }
+    w.drain();
+    w.settled()?;
+    Ok(w)
+}
+
+fn script() -> impl Strategy<Value = Script> {
+    prop::collection::vec((any::<u8>(), any::<u8>(), any::<bool>()), 0..200)
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(6000))]
+    /// Broad: overlapping path claims, contracts and chains, any slot count.
+    #[test]
+    fn conductor_invariants(slots in 1u8..4, top in 0u8..3, plan in plans(false), script in script()) {
+        run(slots, top, plan, script)?;
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(20_000))]
+    /// Parallel-heavy: disjoint paths and 3 slots, so the merge queue fills.
+    #[test]
+    fn conductor_invariants_parallel(top in 0u8..3, plan in plans(true), script in script()) {
+        run(3, top, plan, script)?;
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(5000))]
+    /// Consults: one contract owner and up to four consumers. A consumer's
+    /// question goes to the owner exactly when the owner can answer.
+    #[test]
+    fn consults_reach_the_owner(consumers in 1usize..5, slots in 2u8..5, script in script()) {
+        let mut plan = vec![spec(0, vec!["c0".into()], vec![], vec![], 3, 2, BTreeSet::from(["p0".into()]))];
+        for i in 1..=consumers {
+            plan.push(spec(i, vec![], vec!["c0".into()], vec![], 3, 2, BTreeSet::from([format!("p{i}")])));
+        }
+        let mut w = World::new(slots, 2, plan);
+        for (k, i, f) in script {
+            let asker = w.l.working.iter().copied().find(|t| *t != 0);
+            if k % 4 == 0 && let Some(task) = asker {
+                let owner_can = w.s.can_answer(0);
+                let msg = w.fresh_msg();
+                w.feed(Event::Need { task, kind: NeedKind::Decision(0), msg });
+                let need = w.s.needs.values().find(|n| n.from == task).expect("raised");
+                prop_assert_eq!(need.to == Party::Task(0), owner_can);
+            } else {
+                w.act(k, i, f);
+            }
+        }
+        w.drain();
+        w.settled()?;
+    }
+}
+
+/// The generators reach every part of the reducer.
+#[test]
+fn coverage() {
+    use proptest::strategy::ValueTree;
+    use proptest::test_runner::TestRunner;
+    let mut runner = TestRunner::deterministic();
+    let strat = (
+        1u8..4,
+        0u8..3,
+        prop_oneof![plans(false), plans(true)],
+        script(),
+    );
+    let mut c = Count::default();
+    for _ in 0..1500 {
+        let (slots, top, plan, script) = strat.new_tree(&mut runner).unwrap().current();
+        let w = run(slots, top, plan, script).unwrap();
+        c.merges += w.c.merges;
+        c.held += w.c.held;
+        c.peer_needs += w.c.peer_needs;
+        c.you_needs += w.c.you_needs;
+        c.reopens += w.c.reopens;
+        c.escalations += w.c.escalations;
+        c.amendments += w.c.amendments;
+        c.rollbacks += w.c.rollbacks;
+        c.blocked += w.c.blocked;
+        c.deferred_ends += w.c.deferred_ends;
+    }
+    let all = [
+        ("merges", c.merges),
+        ("held consumers", c.held),
+        ("needs to a peer", c.peer_needs),
+        ("needs to you", c.you_needs),
+        ("reopens", c.reopens),
+        ("escalations", c.escalations),
+        ("accepted additions", c.amendments),
+        ("rollbacks", c.rollbacks),
+        ("blocks", c.blocked),
+        ("ends deferred by a pause", c.deferred_ends),
+    ];
+    eprintln!("{all:?}");
+    for (what, n) in all {
+        assert!(n > 0, "no {what} in 1500 runs");
+    }
+}
+
+/// The proposal's example plan end to end: contract first, consumers start on
+/// the freeze, merge after the owner; a decision need goes to the owner while
+/// it builds; a cyclic addition is refused.
+#[test]
+fn lease_plan_runs_contract_first() {
+    let mut plan = parse(include_str!("lease.weave")).unwrap();
+    for t in &mut plan.tasks {
+        t.paths = t.touches.iter().cloned().collect();
+    }
+    let mut w = World::new(3, plan.top_tier(), plan.tasks.clone());
+    let id = |w: &World, s: &str| w.s.task_id(s).unwrap();
+    let (store, cli, caller, docs) = (
+        id(&w, "store"),
+        id(&w, "cli"),
+        id(&w, "caller"),
+        id(&w, "docs"),
+    );
+    // Only the contract owner can start, and it freezes first.
+    assert_eq!(w.l.working.iter().copied().collect::<Vec<_>>(), [store]);
+    let api = w.s.contract_id("lease_api").unwrap();
+    w.feed(Event::Frozen {
+        task: store,
+        contract: api,
+        head: 1,
+    });
+    assert_eq!(
+        w.l.working.iter().copied().collect::<Vec<_>>(),
+        [store, cli, caller]
+    );
+    // caller asks the owner, who still builds; caller's slot frees meanwhile.
+    let fx = w.feed(Event::Need {
+        task: caller,
+        kind: NeedKind::Decision(api),
+        msg: 100,
+    });
+    assert!(fx.contains(&Effect::Notify {
+        to: Party::Task(store),
+        notice: Notice::Need {
+            need: 0,
+            task: caller,
+            msg: 100
+        }
+    }));
+    w.exit(caller);
+    // Unanswered for 10 minutes, it moves to the captain.
+    let fx = w.feed(Event::Tick {
+        now_ms: NEED_RUNG_MS,
+    });
+    assert!(fx.iter().any(|e| matches!(
+        e,
+        Effect::Notify {
+            to: Party::Captain,
+            ..
+        }
+    )));
+    let fx = w.feed(Event::Send {
+        from: Party::Captain,
+        to: caller,
+        msg: 101,
+        now: false,
+    });
+    assert!(fx.iter().any(
+        |e| matches!(e, Effect::Launch { task, msgs, .. } if *task == caller && msgs == &[101])
+    ));
+    // cli finishes first but waits for store to merge.
+    w.feed(Event::TurnDone {
+        task: cli,
+        head: 10,
+        returns: None,
+    });
+    w.drain_gates();
+    assert_eq!(w.s.tasks[cli as usize].phase, Phase::Held);
+    // A cycle added mid-run is refused and changes nothing.
+    let cyclic = spec(9, vec![], vec![], vec!["t9".into()], 1, 0, BTreeSet::new());
+    let fx = w.feed(Event::PlanAdded {
+        tasks: vec![cyclic],
+    });
+    assert!(matches!(
+        &fx[..],
+        [Effect::Notify {
+            notice: Notice::PlanRefused(PlanError::Cycle(_)),
+            ..
+        }]
+    ));
+    w.drain();
+    w.settled().unwrap();
+    let order: Vec<TaskId> = w.s.merged.iter().map(|m| m.task).collect();
+    assert_eq!(order[0], store);
+    assert_eq!(*order.last().unwrap(), docs);
+    assert!(w.s.tasks.iter().all(|t| t.phase == Phase::Done));
+}
+
+impl World {
+    /// Finish what the turns that ended started: exits, gates and reviews.
+    fn drain_gates(&mut self) {
+        loop {
+            if let Some(t) = self.exits.pop() {
+                self.exit(t);
+            } else if let Some((task, head, main)) = self.gates.pop() {
+                self.feed(Event::GateResult {
+                    task,
+                    head,
+                    main,
+                    pass: true,
+                });
+            } else if let Some((task, head)) = self.reviews.pop() {
+                self.feed(Event::ReviewResult {
+                    task,
+                    head,
+                    approve: true,
+                    agenda: 0,
+                });
+            } else {
+                return;
+            }
+        }
+    }
+}
+
+/// A turn running 20 minutes is reported once; ticks never go back in time.
+#[test]
+fn a_long_turn_is_reported_stalled_once() {
+    let mut w = World::new(
+        1,
+        0,
+        vec![spec(0, vec![], vec![], vec![], 1, 2, BTreeSet::new())],
+    );
+    let stalled = |fx: &[Effect]| {
+        fx.iter()
+            .filter(|e| {
+                matches!(
+                    e,
+                    Effect::Notify {
+                        notice: Notice::Stalled { .. },
+                        ..
+                    }
+                )
+            })
+            .count()
+    };
+    assert_eq!(
+        stalled(&w.feed(Event::Tick {
+            now_ms: STALL_MS - 1
+        })),
+        0
+    );
+    assert_eq!(stalled(&w.feed(Event::Tick { now_ms: STALL_MS })), 1);
+    assert_eq!(stalled(&w.feed(Event::Tick { now_ms: 1 })), 0);
+    assert_eq!(w.s.now, STALL_MS);
+    assert_eq!(
+        stalled(&w.feed(Event::Tick {
+            now_ms: 3 * STALL_MS
+        })),
+        0
+    );
+}
