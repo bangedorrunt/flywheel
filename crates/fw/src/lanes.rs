@@ -262,6 +262,13 @@ fn gate_lane(pool: Arc<Pool>, build_cap: u64, jobs: Receiver<GateJob>, done: Sen
 
 fn run_gate(pool: &Pool, j: &GateJob) -> GateOutcome {
     let wt = pool.worktree(j.slot, &j.repo);
+    // git refuses to rebase a dirty tree: the crew's uncommitted files are a
+    // red reason it can act on.
+    match dirty_refusal(&wt, &j.onto) {
+        Ok(Some(r)) => return GateOutcome::Ran(r),
+        Ok(None) => {}
+        Err(e) => return GateOutcome::Error(e.to_string()),
+    }
     match pool.rebase(j.slot, &j.repo, &j.onto) {
         Ok(Rebase::Conflict { files }) => return GateOutcome::Conflict(files),
         Ok(Rebase::Clean { .. }) => {}
@@ -302,6 +309,20 @@ fn run_gate(pool: &Pool, j: &GateJob) -> GateOutcome {
         Ok(r) => GateOutcome::Ran(r),
         Err(e) => GateOutcome::Error(e.to_string()),
     }
+}
+
+/// A red gate result for uncommitted files in `wt`, if it has any.
+fn dirty_refusal(wt: &std::path::Path, onto: &str) -> fw_git::Result<Option<GateResult>> {
+    let files = gate::dirty(wt)?;
+    if files.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(GateResult {
+        head: fw_git::rev(wt, "HEAD")?,
+        base: fw_git::rev(wt, onto)?,
+        reason: Some(gate::Refusal::Dirty(files)),
+        runs: Vec::new(),
+    }))
 }
 
 fn merge_lane(queue: &Queue, jobs: Receiver<MergeJob>, done: &Sender<LaneDone>) {
@@ -353,6 +374,88 @@ fn merge_lane(queue: &Queue, jobs: Receiver<MergeJob>, done: &Sender<LaneDone>) 
         };
         if let Some(msg) = msg {
             let _ = done.send(msg);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+    use std::process::Command;
+
+    fn git(dir: &std::path::Path, args: &[&str]) -> String {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}: {out:?}");
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    /// A pool of one slot over a fresh repo, with task `a` prepared in it
+    /// and one commit of `a.txt` on top.
+    fn slot(dir: &std::path::Path) -> (Pool, PathBuf, String) {
+        let repo = dir.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        git(&repo, &["init", "-q", "-b", "main"]);
+        git(&repo, &["config", "user.name", "t"]);
+        git(&repo, &["config", "user.email", "t@t"]);
+        std::fs::write(repo.join("README"), "x\n").unwrap();
+        std::fs::write(repo.join(".gitignore"), "target/\n").unwrap();
+        git(&repo, &["add", "."]);
+        git(&repo, &["commit", "-qm", "init"]);
+        let main = git(&repo, &["rev-parse", "main"]);
+        let repos = vec![fw_git::slots::Repo {
+            name: "app".into(),
+            path: repo,
+        }];
+        let pool = Pool::open(&dir.join("state"), repos, 1).unwrap();
+        pool.prepare(0, "a", &BTreeMap::from([("app".to_string(), main.clone())]))
+            .unwrap();
+        let wt = pool.worktree(0, "app");
+        git(&wt, &["config", "user.name", "t"]);
+        git(&wt, &["config", "user.email", "t@t"]);
+        std::fs::write(wt.join("a.txt"), "a\n").unwrap();
+        git(&wt, &["add", "a.txt"]);
+        git(&wt, &["commit", "-qm", "a"]);
+        (pool, wt, main)
+    }
+
+    fn job(onto: &str, verify: &str) -> GateJob {
+        GateJob {
+            task: 0,
+            head: 1,
+            generation: 0,
+            slot: 0,
+            repo: "app".into(),
+            onto: onto.into(),
+            verify: verify.into(),
+            touches: vec!["a.txt".into()],
+            exec: Exec {
+                timeout: Duration::from_secs(20),
+                env: Vec::new(),
+            },
+            tests: TestCounter::regex(r"(\d+) passed").unwrap(),
+        }
+    }
+
+    /// A tracked file the crew left modified is a red Dirty reason naming
+    /// it, never a misleading rebase error.
+    #[test]
+    fn a_dirty_tree_is_a_red_reason_not_a_rebase_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let (pool, wt, main) = slot(dir.path());
+        std::fs::write(wt.join("README"), "edited\n").unwrap();
+        match run_gate(&pool, &job(&main, "echo 1 passed")) {
+            GateOutcome::Ran(r) => {
+                assert_eq!(r.reason, Some(gate::Refusal::Dirty(vec!["README".into()])));
+                assert!(r.runs.is_empty());
+            }
+            GateOutcome::Error(e) => panic!("gate error: {e}"),
+            GateOutcome::Conflict(f) => panic!("conflict: {f:?}"),
         }
     }
 }

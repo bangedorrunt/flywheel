@@ -60,6 +60,25 @@ pub enum Batch {
     },
 }
 
+/// After a failed rebase in `wt`: the conflicting files, the rebase
+/// aborted. A rebase that never started (git refused it, e.g. on a dirty
+/// tree) is `failed` itself, and one stopped without conflicts is an error.
+pub(crate) fn conflict(wt: &Path, failed: Error) -> Result<Rebase> {
+    let state = |name: &str| -> Result<bool> {
+        let path = PathBuf::from(git(wt, &["rev-parse", "--git-path", name])?);
+        Ok(wt.join(path).exists())
+    };
+    if !state("rebase-merge")? && !state("rebase-apply")? {
+        return Err(failed);
+    }
+    let files = lines(&git(wt, &["diff", "--name-only", "--diff-filter=U"])?);
+    git(wt, &["rebase", "--abort"])?;
+    if files.is_empty() {
+        return Err(failed);
+    }
+    Ok(Rebase::Conflict { files })
+}
+
 impl Queue {
     /// Opens the queue for the first of `repos` (creating `fw/next` at `main`
     /// when missing) with its worktrees under `<state>/queue/<name>` and
@@ -107,20 +126,13 @@ impl Queue {
         let wt = &self.integration;
         let onto = self.next()?;
         git(wt, &["checkout", "--force", "--detach", head])?;
-        if git(wt, &["rebase", "--onto", &onto, base]).is_ok() {
-            return Ok(Rebase::Clean {
-                onto,
-                head: rev(wt, "HEAD")?,
-            });
+        if let Err(e) = git(wt, &["rebase", "--onto", &onto, base]) {
+            return conflict(wt, e);
         }
-        let files = lines(&git(wt, &["diff", "--name-only", "--diff-filter=U"])?);
-        git(wt, &["rebase", "--abort"])?;
-        if files.is_empty() {
-            return Err(Error::Invalid(format!(
-                "rebase of {base}..{head} failed without conflicts"
-            )));
-        }
-        Ok(Rebase::Conflict { files })
+        Ok(Rebase::Clean {
+            onto,
+            head: rev(wt, "HEAD")?,
+        })
     }
 
     /// Fast-forwards `fw/next` from `from` (which must still be its tip) to `to`.

@@ -8,9 +8,9 @@ use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use crate::queue::Rebase;
+use crate::queue::{Rebase, conflict};
 use crate::{
-    Error, MAIN, NEXT, Result, branch_exists, ensure_worktree, git, lines, next_or_main, unmerged,
+    Error, MAIN, NEXT, Result, branch_exists, ensure_worktree, git, next_or_main, unmerged,
 };
 
 /// A target repo: its name in the slot folder and its main checkout.
@@ -144,23 +144,16 @@ impl Pool {
             Some(r) => vec!["rebase", "--onto", onto, r.as_str()],
             None => vec!["rebase", onto],
         };
-        if git(&wt, &args).is_ok() {
-            if let Some(r) = &base {
-                git(&wt, &["update-ref", r, onto])?;
-            }
-            return Ok(Rebase::Clean {
-                onto: onto.to_owned(),
-                head: crate::rev(&wt, "HEAD")?,
-            });
+        if let Err(e) = git(&wt, &args) {
+            return conflict(&wt, e);
         }
-        let files = lines(&git(&wt, &["diff", "--name-only", "--diff-filter=U"])?);
-        git(&wt, &["rebase", "--abort"])?;
-        if files.is_empty() {
-            return Err(Error::Invalid(format!(
-                "rebase of slot {n} onto {onto} failed without conflicts"
-            )));
+        if let Some(r) = &base {
+            git(&wt, &["update-ref", r, onto])?;
         }
-        Ok(Rebase::Conflict { files })
+        Ok(Rebase::Clean {
+            onto: onto.to_owned(),
+            head: crate::rev(&wt, "HEAD")?,
+        })
     }
 
     /// Frees slot `n`: detaches every repo at `main` so its task branch is no

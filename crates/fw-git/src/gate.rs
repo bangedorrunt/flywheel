@@ -251,7 +251,8 @@ pub fn run(
     })
 }
 
-fn dirty(worktree: &Path) -> Result<Vec<String>> {
+/// Uncommitted or untracked files in `worktree` (gitignored ones excepted).
+pub fn dirty(worktree: &Path) -> Result<Vec<String>> {
     let out = git(
         worktree,
         &["status", "--porcelain", "--untracked-files=all"],
