@@ -1008,15 +1008,15 @@ impl Conductor {
         }
     }
 
-    /// The running attempt's result: its outcome, why, and the output tail
-    /// that decided it (a gate's comes from its record).
+    /// The running attempt's result: its outcome, why, and what decided it
+    /// (a gate's output tail comes from its record).
     fn result_row(
         &mut self,
         t: TaskId,
         outcome: &str,
         reason: &str,
         gate: Option<&GateRow>,
-        tail: &str,
+        detail: Detail,
     ) {
         let name = self.name(t);
         // The attempt's tokens live on its pane row until a result takes them.
@@ -1050,7 +1050,8 @@ impl Conductor {
             main: gate.map(|g| g.base.clone()).unwrap_or_default(),
             secs,
             reason: reason.into(),
-            tail: gate.map_or(tail, |g| g.tail.as_str()).into(),
+            tail: gate.map_or(detail.tail, |g| g.tail.clone()),
+            changed: detail.changed,
             task: name,
         };
         self.store.add_result(&row).or_die();
@@ -1096,7 +1097,7 @@ impl Conductor {
                 self.tell(CAPTAIN, &text);
                 if let (BUILD, Some(t)) = (row.role.as_str(), self.s.task_id(&row.task)) {
                     if self.live_builder(t) {
-                        self.result_row(t, "launch failed", &error, None, "");
+                        self.result_row(t, "launch failed", &error, None, Detail::default());
                         self.pending.push_back(Event::TurnEmpty { task: t });
                     }
                     self.stopping.remove(&t);
@@ -1123,7 +1124,13 @@ impl Conductor {
                 let ev = match outcome {
                     GateOutcome::Conflict(files) => {
                         if awaited {
-                            self.result_row(task, "conflict", &files.join(", "), None, "");
+                            self.result_row(
+                                task,
+                                "conflict",
+                                &files.join(", "),
+                                None,
+                                Detail::default(),
+                            );
                         }
                         Event::RebaseConflict {
                             task,
@@ -1151,7 +1158,11 @@ impl Conductor {
                         self.store.put_gate(&row).or_die();
                         if counts && !(row.pass && regate) {
                             let outcome = if row.pass { "green" } else { "red" };
-                            self.result_row(task, outcome, &row.reason, Some(&row), "");
+                            let detail = Detail {
+                                changed: r.changed.clone(),
+                                ..Detail::default()
+                            };
+                            self.result_row(task, outcome, &row.reason, Some(&row), detail);
                         }
                         Event::GateResult {
                             task,
@@ -1162,7 +1173,7 @@ impl Conductor {
                     }
                     GateOutcome::Error(e) => {
                         if counts {
-                            self.result_row(task, "gate error", &e, None, "");
+                            self.result_row(task, "gate error", &e, None, Detail::default());
                         }
                         Event::GateResult {
                             task,
@@ -1193,7 +1204,11 @@ impl Conductor {
                         let at = self.s.green + c % (upto - self.s.green);
                         let t = self.s.merged[at].task;
                         let reason = "the batch proof failed and your verify fails on fw/next";
-                        self.result_row(t, "proof red", reason, None, light);
+                        let detail = Detail {
+                            tail: light.clone(),
+                            ..Detail::default()
+                        };
+                        self.result_row(t, "proof red", reason, None, detail);
                     }
                     self.proof_tail = tail;
                     self.post(Event::BatchResult {
@@ -1599,7 +1614,13 @@ impl Conductor {
                                 .as_u64()
                                 .unwrap_or(now_ms() + self.cfg.cap_wait * 1000);
                             self.capped.insert(t, reset_at);
-                            self.result_row(t, "capped", &format!("{kind:?}"), None, "");
+                            self.result_row(
+                                t,
+                                "capped",
+                                &format!("{kind:?}"),
+                                None,
+                                Detail::default(),
+                            );
                             self.post(Event::Capped { task: t, reset_at });
                         }
                         Decision::Allow
@@ -1674,7 +1695,7 @@ impl Conductor {
                 "no result",
                 "the turn ended three times without fw done",
                 None,
-                "",
+                Detail::default(),
             );
             self.post(Event::TurnEmpty { task: t });
         }
@@ -1718,7 +1739,7 @@ impl Conductor {
                 }
                 if !self.stopping.remove(&t) && self.live_builder(t) {
                     let why = format!("exit {code:?} signal {signal:?}");
-                    self.result_row(t, "exited", &why, None, "");
+                    self.result_row(t, "exited", &why, None, Detail::default());
                     self.pending.push_back(Event::TurnEmpty { task: t });
                 }
                 self.pending.push_back(Event::ProcessExited { task: t });
@@ -1829,6 +1850,13 @@ impl Conductor {
     }
 }
 
+/// What decided an attempt's result, beyond its outcome and reason.
+#[derive(Default)]
+struct Detail {
+    tail: String,
+    changed: Vec<String>,
+}
+
 /// Why the last attempt came back, for its resume notes: empty unless the
 /// result was a failure (a pass or a usage cap needs no note).
 fn failure_note(r: &ResultRow) -> String {
@@ -1850,6 +1878,12 @@ fn failure_note(r: &ResultRow) -> String {
         other => format!("Your last attempt ended `{other}`: {}.", r.reason),
     };
     let mut out = format!("{head}\n");
+    if !r.changed.is_empty() {
+        out.push_str(&format!(
+            "Your verify changed {}; the gate put them back to your commit.\n",
+            r.changed.join(", ")
+        ));
+    }
     if !r.tail.is_empty() {
         out.push_str(&format!("\n```\n{}\n```\n", r.tail));
     }
@@ -2145,6 +2179,7 @@ mod tests {
             base: main.clone(),
             reason: None,
             runs: Vec::new(),
+            changed: Vec::new(),
         };
         let head = g.head;
         c.lane(LaneDone::Gated {
@@ -2728,6 +2763,7 @@ mod tests {
             base: c.git_rev("main"),
             reason: None,
             runs: Vec::new(),
+            changed: Vec::new(),
         };
         c.lane(LaneDone::Gated {
             task: 0,
@@ -2847,6 +2883,62 @@ mod tests {
             notes.1,
             "Your merge was rolled back out of fw/next: the batch proof failed and your verify \
              fails on fw/next.\n\n```\nassertion `left == right` failed\n```\n"
+        );
+    }
+
+    /// After a red gate the resume notes name the files the verify changed
+    /// (the gate put them back) beside the reason and the output.
+    #[test]
+    fn a_red_gate_names_the_files_its_verify_changed() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = Fake::default();
+        let mut c = conductor(dir.path(), &fake);
+        c.start();
+        plan(&mut c, PLAN);
+        let sa = launches(fake.take())[0].session.clone();
+        started(&mut c, &sa, 1, 4_600_001);
+        ok(
+            &mut c,
+            Request::Done {
+                session: sa.clone(),
+                result: json!({}),
+            },
+        );
+        exited(&mut c, &sa, 1);
+        let head = fake
+            .take()
+            .into_iter()
+            .find_map(|j| match j {
+                Job::Gate(g) => Some(g.head),
+                _ => None,
+            })
+            .unwrap();
+        let run = fw_git::gate::RunSummary {
+            exit: Some(101),
+            timed_out: false,
+            duration: std::time::Duration::from_secs(1),
+            tests: Some(0),
+            tail: "error[E0425]: cannot find value `x`".into(),
+        };
+        let red = fw_git::gate::GateResult {
+            head: "s1".into(),
+            base: c.git_rev("main"),
+            reason: Some(fw_git::gate::Refusal::Failed(Some(101))),
+            runs: vec![run.clone(), run],
+            changed: vec!["Cargo.lock".into()],
+        };
+        c.lane(LaneDone::Gated {
+            task: 0,
+            head,
+            generation: 0,
+            outcome: GateOutcome::Ran(red),
+        });
+        let notes = &launches(fake.take())[0].files[0];
+        assert_eq!(
+            notes.1,
+            "Your last gate was red: the verify failed (exit 101).\n\
+             Your verify changed Cargo.lock; the gate put them back to your commit.\n\n\
+             ```\nerror[E0425]: cannot find value `x`\n```\n"
         );
     }
 

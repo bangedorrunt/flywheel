@@ -162,6 +162,25 @@ fn gate_refuses_a_verify_that_dirties_the_tree() {
     assert_eq!(r.reason, Some(Refusal::Dirty(vec!["README".into()])));
 }
 
+/// A red verify that rewrites a tracked file and adds one leaves the slot
+/// as it found it (build output kept) and names what it changed.
+#[test]
+fn a_verify_that_dirties_the_tree_is_put_back_after_the_gate() {
+    let (_tmp, dir) = task_repo("README", "changed\n");
+    let r = gate_with(
+        &dir,
+        &claim(&["README"]),
+        "echo more >> README; echo x > new.txt; mkdir -p target; echo b > target/out; exit 1",
+        Duration::from_secs(20),
+        &TestCounter::cargo(),
+    );
+    assert_eq!(r.reason, Some(Refusal::Failed(Some(1))));
+    assert_eq!(r.changed, ["README", "new.txt"]);
+    assert_eq!(sh(&dir, "git status --porcelain --untracked-files=all"), "");
+    assert_eq!(fs::read_to_string(dir.join("README")).unwrap(), "changed\n");
+    assert!(dir.join("target/out").exists(), "build output kept");
+}
+
 #[test]
 fn gate_refuses_changes_outside_the_claim() {
     let (_tmp, dir) = task_repo("README", "changed\n");

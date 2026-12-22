@@ -322,6 +322,7 @@ fn dirty_refusal(wt: &std::path::Path, onto: &str) -> fw_git::Result<Option<Gate
         base: fw_git::rev(wt, onto)?,
         reason: Some(gate::Refusal::Dirty(files)),
         runs: Vec::new(),
+        changed: Vec::new(),
     }))
 }
 

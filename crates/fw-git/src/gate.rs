@@ -121,6 +121,8 @@ pub struct GateResult {
     /// One run, or two when the first was red; empty when a check refused
     /// before verify ran.
     pub runs: Vec<RunSummary>,
+    /// Files the verify changed; the gate restored them to HEAD after it.
+    pub changed: Vec<String>,
 }
 
 impl GateResult {
@@ -134,7 +136,9 @@ impl GateResult {
     }
 }
 
-/// Gates the HEAD of `worktree` against `base`.
+/// Gates the HEAD of `worktree` against `base`. The tree is clean when
+/// verify starts; whatever verify changed is reported and put back to HEAD
+/// (gitignored build output stays), so the slot is left as it was found.
 pub fn gate(worktree: &Path, base: &str, g: &Gate) -> Result<GateResult> {
     let head = rev(worktree, "HEAD")?;
     let base = rev(worktree, base)?;
@@ -143,18 +147,19 @@ pub fn gate(worktree: &Path, base: &str, g: &Gate) -> Result<GateResult> {
         head,
         base,
         runs: Vec::new(),
+        changed: Vec::new(),
     };
     if result.reason.is_some() {
         return Ok(result);
     }
     result.runs = verify(worktree, g.verify, g.exec, Some(g.tests))?;
-    result.reason = match red_reason(result.runs.last().expect("one run"), true) {
-        Some(red) => Some(red),
-        None => {
-            let dirty = dirty(worktree)?;
-            (!dirty.is_empty()).then_some(Refusal::Dirty(dirty))
-        }
-    };
+    result.changed = dirty(worktree)?;
+    if !result.changed.is_empty() {
+        git(worktree, &["reset", "--hard", "--quiet", "HEAD"])?;
+        git(worktree, &["clean", "-ffd", "--quiet"])?;
+    }
+    result.reason = red_reason(result.runs.last().expect("one run"), true)
+        .or_else(|| (!result.changed.is_empty()).then(|| Refusal::Dirty(result.changed.clone())));
     Ok(result)
 }
 
