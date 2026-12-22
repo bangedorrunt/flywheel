@@ -314,17 +314,22 @@ pub fn start_after_chains_and_freeze(after: &State, fx: &[Effect]) -> bool {
     })
 }
 
-/// Weave: a reopened contract reaches every consumer that started: each hears
-/// what changed, and none keeps a gate or review against the old version.
+/// Weave: a reopen while the owner builds unfreezes the contract, and reaches
+/// every consumer that started: each hears what changed, and none keeps a
+/// gate or review against the old version.
 #[must_use]
 pub fn reopen_reaches_consumers(before: &State, ev: &Event, after: &State, fx: &[Effect]) -> bool {
     let Event::Reopen { contract, msg } = ev else {
         return true;
     };
-    if !before.frozen.contains_key(contract) || after.frozen.contains_key(contract) {
-        return true;
-    }
     let owner = before.owner(*contract);
+    let building = owner.is_some_and(|o| before.tasks[o as usize].phase == Phase::Building);
+    if !before.frozen.contains_key(contract) || !building {
+        return after.frozen == before.frozen;
+    }
+    if after.frozen.contains_key(contract) {
+        return false;
+    }
     let told = |id: TaskId| {
         after.tasks[id as usize].inbox.iter().any(|(m, _)| m == msg)
             || fx.iter().any(|e| {
