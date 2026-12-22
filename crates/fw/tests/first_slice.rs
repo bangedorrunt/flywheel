@@ -974,8 +974,12 @@ fn a_killed_conductor_adopts_live_panes() {
     fw.start();
     let sampler = Sampler::start(&fw);
     fw.plan();
-    let s = fw.wait("a and b mid-turn", 60, |s| {
-        task(s, "a")["pid"].is_u64() && task(s, "b")["pid"].is_u64()
+    // The pid comes from the crew's own report and the pane from the
+    // process lane: either can land first.
+    let s = fw.wait("a and b mid-turn in their panes", 60, |s| {
+        ["a", "b"].iter().all(|t| {
+            task(s, t)["pid"].is_u64() && fw.pane(t, "build").is_some_and(|p| p.pane.is_some())
+        })
     });
     let pids: Vec<i64> = ["a", "b"]
         .map(|t| task(&s, t)["pid"].as_i64().unwrap())
