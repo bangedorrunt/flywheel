@@ -214,6 +214,9 @@ jobs:
         with: { tool: cargo-nextest }
       - name: Integration tests
         working-directory: flywheel
+        env:
+          TORON_BIN: ${{ github.workspace }}/clis/toron
+          FLYWHEEL_CONTRACT_TORON: ${{ github.workspace }}/clis/toron
         run: cargo nextest run --no-fail-fast -p flywheel --test '*'
       - name: Sandbox crate tests
         working-directory: flywheel
