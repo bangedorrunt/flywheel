@@ -85,7 +85,7 @@ struct PaneRow {
     pane: Option<Value>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 struct Msg {
     from: String,
     to: String,
@@ -473,6 +473,28 @@ impl Fw {
             .unwrap()
             .map(|j| serde_json::from_str(&j.unwrap()).unwrap())
             .collect()
+    }
+
+    /// Every mailbox as a reader rebuilds it from the event log alone: each
+    /// `Mail` note writes a message, each `MailState` note moves it.
+    fn mail_from_log(&self) -> Vec<Msg> {
+        let mut out: BTreeMap<u64, Msg> = BTreeMap::new();
+        for e in self.events() {
+            if let Some(m) = e.get("Mail") {
+                let text = |k: &str| m[k].as_str().unwrap().to_string();
+                let msg = Msg {
+                    from: text("from"),
+                    to: text("to"),
+                    body: text("body"),
+                    state: text("state"),
+                };
+                out.insert(m["id"].as_u64().unwrap(), msg);
+            } else if let Some(m) = e.get("MailState") {
+                let msg = out.get_mut(&m["id"].as_u64().unwrap()).unwrap();
+                msg.state = m["state"].as_str().unwrap().to_string();
+            }
+        }
+        out.into_values().collect()
     }
 
     fn notices(&self, to: &str) -> Vec<String> {
@@ -1767,6 +1789,11 @@ fn a_message_to_a_finished_task_bounces_to_its_sender() {
     );
     fw.assert_results(&s);
     fw.stop();
+    assert_eq!(
+        fw.mail_from_log(),
+        fw.messages(),
+        "the log rebuilds every mailbox"
+    );
 }
 
 /// A red batch proof rolls the culprit back out of `fw/next` and re-queues

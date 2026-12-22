@@ -175,7 +175,7 @@ impl Conductor {
         let events = store.events().or_die();
         let capped = events
             .iter()
-            .filter_map(|ev| match ev {
+            .filter_map(|(_, ev)| match ev {
                 Event::Capped { task, reset_at } => Some((*task, *reset_at)),
                 _ => None,
             })
@@ -183,7 +183,7 @@ impl Conductor {
         let mut stopping = BTreeSet::new();
         let s = events.iter().fold(
             State::new(cfg.slots, cfg.spare_worktrees, cfg.top_tier()),
-            |s, ev| {
+            |s, (_, ev)| {
                 if let Event::ProcessExited { task } = ev {
                     stopping.remove(task);
                 }
@@ -2136,6 +2136,20 @@ mod tests {
         )
     }
 
+    /// Every mailbox, rebuilt from the event log alone, is the index.
+    fn assert_mail_replays(c: &Conductor) {
+        let entries: Vec<crate::store::Entry> = c
+            .store
+            .entries()
+            .unwrap()
+            .into_iter()
+            .map(|e| e.1)
+            .collect();
+        let index = c.store.messages().unwrap();
+        assert!(!index.is_empty());
+        assert_eq!(crate::store::mailboxes(&entries), index);
+    }
+
     fn ok(c: &mut Conductor, req: Request) -> Value {
         let r = c.request(req);
         assert!(r.ok, "{r:?}");
@@ -2367,6 +2381,7 @@ mod tests {
         assert_eq!(c.s.tasks[1].attempts, 1);
         assert_eq!(sessions(&fake.take()).len(), 1);
         assert_eq!(c.store.results().unwrap().last().unwrap().outcome, "exited");
+        assert_mail_replays(&c);
     }
 
     #[test]
@@ -2417,6 +2432,7 @@ mod tests {
             },
         );
         assert_eq!(inbox[0]["body"], "ping");
+        assert_mail_replays(&c);
     }
 
     #[test]
@@ -2740,6 +2756,7 @@ mod tests {
         assert!(resumed[0].files[0].1.contains("use u32"));
         assert_eq!(c.status()["tasks"][3]["phase"], "Ready");
         assert!(c.deferred.is_empty(), "no launch waits for a worktree");
+        assert_mail_replays(&c);
     }
 
     /// A rebase conflict resumes the session with the conflicting files and
@@ -2880,6 +2897,7 @@ mod tests {
             body.starts_with("Infrastructure failure") && body.contains("../toron/Cargo.toml"),
             "{body}"
         );
+        assert_mail_replays(&c);
     }
 
     /// The resume notes after any failure carry its kind, reason and output:

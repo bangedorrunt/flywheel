@@ -1,6 +1,9 @@
 //! The conductor's store: SQLite in WAL mode at `<state>/fw.db`. The event
-//! log is append-only and is the truth: the reducer's state is its replay.
-//! The other tables hold what the reducer does not: message bodies, panes,
+//! log is append-only and is the truth: the reducer's state is the replay of
+//! its [`Event`]s, and every mailbox is the replay of its [`Note`]s (each
+//! message written, each state it moved to), so a reader rebuilds both from
+//! the log alone. The `messages` table is an index of those notes, written in
+//! the same transaction. The other tables hold what the log does not: panes,
 //! commit shas behind the reducer's handles, gate records, result rows and
 //! plans. Only the conductor thread writes. A narrow API, so the module can
 //! move into its own crate unchanged.
@@ -11,7 +14,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use fw_core::{Event, Head, MsgId};
 use fw_proc::pane::PaneRef;
 use rusqlite::{Connection, OptionalExtension, Row, params};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 pub type Result<T> = rusqlite::Result<T>;
 
@@ -54,6 +57,64 @@ pub fn now_ms() -> u64 {
 
 fn now_i() -> i64 {
     i64::try_from(now_ms()).unwrap_or(i64::MAX)
+}
+
+/// A log entry the reducer does not read. Its variant names never clash
+/// with [`Event`]'s, so an [`Entry`] reads back as what was written.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Note {
+    /// A message was written.
+    Mail {
+        id: MsgId,
+        from: String,
+        to: String,
+        body: String,
+        state: String,
+    },
+    /// A message moved to `state`.
+    MailState { id: MsgId, state: String },
+}
+
+/// One entry of the event log.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum Entry {
+    Note(Note),
+    Event(Event),
+}
+
+/// Every mailbox as the notes in `entries` (oldest first) build it: what
+/// any reader of the log does (the tests prove the index matches).
+#[cfg(test)]
+pub fn mailboxes<'a>(entries: impl IntoIterator<Item = &'a Entry>) -> Vec<Message> {
+    let mut out: std::collections::BTreeMap<MsgId, Message> = Default::default();
+    for e in entries {
+        match e {
+            Entry::Note(Note::Mail {
+                id,
+                from,
+                to,
+                body,
+                state,
+            }) => {
+                let m = Message {
+                    id: *id,
+                    from: from.clone(),
+                    to: to.clone(),
+                    body: body.clone(),
+                    state: state.clone(),
+                };
+                out.insert(*id, m);
+            }
+            Entry::Note(Note::MailState { id, state }) => {
+                if let Some(m) = out.get_mut(id) {
+                    m.state.clone_from(state);
+                }
+            }
+            Entry::Event(_) => {}
+        }
+    }
+    out.into_values().collect()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -159,33 +220,90 @@ impl Store {
         Ok(Store { conn })
     }
 
-    pub fn append(&self, ev: &Event) -> Result<()> {
-        let json = serde_json::to_string(ev).expect("events serialize");
+    /// Appends a reducer event; returns its sequence number.
+    pub fn append(&self, ev: &Event) -> Result<u64> {
+        self.log(&serde_json::to_string(ev).expect("events serialize"))
+    }
+
+    fn note(&self, n: &Note) -> Result<u64> {
+        self.log(&serde_json::to_string(n).expect("notes serialize"))
+    }
+
+    fn log(&self, json: &str) -> Result<u64> {
         self.conn.execute(
             "INSERT INTO events(ts, json) VALUES (?1, ?2)",
             params![now_i(), json],
         )?;
-        Ok(())
+        Ok(u(self.conn.last_insert_rowid()))
     }
 
-    pub fn events(&self) -> Result<Vec<Event>> {
-        let mut stmt = self.conn.prepare("SELECT json FROM events ORDER BY seq")?;
-        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
-        rows.map(|r| {
-            let json = r?;
-            serde_json::from_str(&json).map_err(|e| {
-                rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, e.into())
+    /// Entries after sequence `after`, oldest first: (seq, ms, entry as
+    /// written).
+    pub fn raw_since(&self, after: u64) -> Result<Vec<(u64, u64, String)>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT seq, ts, json FROM events WHERE seq > ?1 ORDER BY seq")?;
+        let rows = stmt.query_map([i(after)], |r| {
+            Ok((u(r.get(0)?), u(r.get(1)?), r.get::<_, String>(2)?))
+        })?;
+        rows.collect()
+    }
+
+    /// The whole log with sequence numbers.
+    pub fn entries(&self) -> Result<Vec<(u64, Entry)>> {
+        self.raw_since(0)?
+            .into_iter()
+            .map(|(seq, _, json)| {
+                serde_json::from_str(&json).map(|e| (seq, e)).map_err(|e| {
+                    rusqlite::Error::FromSqlConversionFailure(
+                        2,
+                        rusqlite::types::Type::Text,
+                        e.into(),
+                    )
+                })
             })
-        })
-        .collect()
+            .collect()
     }
 
+    /// The reducer's events with their sequence numbers.
+    pub fn events(&self) -> Result<Vec<(u64, Event)>> {
+        Ok(self
+            .entries()?
+            .into_iter()
+            .filter_map(|(seq, e)| match e {
+                Entry::Event(ev) => Some((seq, ev)),
+                Entry::Note(_) => None,
+            })
+            .collect())
+    }
+
+    /// Writes a message: its log note and its index row, at once.
     pub fn add_message(&self, from: &str, to: &str, body: &str, state: &str) -> Result<MsgId> {
+        let tx = self.conn.unchecked_transaction()?;
         self.conn.execute(
             r#"INSERT INTO messages("from", "to", body, state) VALUES (?1, ?2, ?3, ?4)"#,
             params![from, to, body, state],
         )?;
-        Ok(MsgId::try_from(self.conn.last_insert_rowid()).unwrap_or(0))
+        let id = u(self.conn.last_insert_rowid());
+        self.note(&Note::Mail {
+            id,
+            from: from.into(),
+            to: to.into(),
+            body: body.into(),
+            state: state.into(),
+        })?;
+        tx.commit()?;
+        Ok(id)
+    }
+
+    /// Every message in the index, oldest first.
+    #[cfg(test)]
+    pub fn messages(&self) -> Result<Vec<Message>> {
+        let mut stmt = self
+            .conn
+            .prepare(r#"SELECT id, "from", "to", body, state FROM messages ORDER BY id"#)?;
+        let rows = stmt.query_map([], message_row)?;
+        rows.collect()
     }
 
     pub fn message(&self, id: MsgId) -> Result<Option<Message>> {
@@ -199,11 +317,16 @@ impl Store {
     }
 
     pub fn set_message_state(&self, id: MsgId, state: &str) -> Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
         self.conn.execute(
             "UPDATE messages SET state = ?2 WHERE id = ?1",
             params![i(id), state],
         )?;
-        Ok(())
+        self.note(&Note::MailState {
+            id,
+            state: state.into(),
+        })?;
+        tx.commit()
     }
 
     /// Messages to `to` in one of `states`, oldest first.
@@ -514,9 +637,10 @@ mod tests {
             .events()
             .unwrap()
             .iter()
-            .fold(State::new(2, 1, 1), |s, ev| step(s, ev).0);
+            .fold(State::new(2, 1, 1), |s, (_, ev)| step(s, ev).0);
         assert_eq!(replayed, live);
-        assert_eq!(store.events().unwrap(), events);
+        let logged: Vec<Event> = store.events().unwrap().into_iter().map(|e| e.1).collect();
+        assert_eq!(logged, events);
         assert_eq!(live.tasks[0].attempts, 1);
     }
 
@@ -562,6 +686,13 @@ mod tests {
         store.set_message_state(m, "deliver").unwrap();
         assert_eq!(store.messages_to("a", &["deliver"]).unwrap()[0].body, "hi");
         assert!(store.messages_to("a", &["queued"]).unwrap().is_empty());
+        store.append(&Event::Tick { now_ms: 1 }).unwrap();
+        let n = store.add_message("fw", "captain", "notice", "new").unwrap();
+        store.set_message_state(n, "read").unwrap();
+        // The log alone rebuilds the mailboxes, exactly.
+        let entries: Vec<Entry> = store.entries().unwrap().into_iter().map(|e| e.1).collect();
+        assert_eq!(mailboxes(&entries), store.messages().unwrap());
+        assert_eq!(store.events().unwrap(), [(3, Event::Tick { now_ms: 1 })]);
         let pane = Pane {
             task: "a".into(),
             role: "build".into(),
