@@ -30,7 +30,8 @@ pub enum PaneRef {
 pub enum PaneStatus {
     /// The program runs (`pid` when the backend reports one).
     Running { pid: Option<u32> },
-    /// The program ended; the pane stays readable.
+    /// The program ended; the pane stays readable. tmux may omit the code
+    /// now and then; the `fw exec` report is the authority.
     Exited { code: Option<i32> },
     /// No such pane.
     Gone,
@@ -127,9 +128,11 @@ impl PaneBackend for Tmux {
         let s = &self.session;
         let window = format!("={s}:={name}");
         let exists = Self::tmux(&["has-session", "-t", &format!("={s}")]).is_ok();
+        // The slot's previous crew stayed readable until now; it is set aside
+        // and killed once the new window keeps the session alive.
+        let old = format!("{name}~");
         if exists {
-            // The slot's previous crew stayed readable until now.
-            let _ = Self::tmux(&["kill-window", "-t", &window]);
+            let _ = Self::tmux(&["rename-window", "-t", &window, &old]);
         }
         let mut args = if exists {
             strings(&["new-window", "-d", "-t", &format!("={s}:")])
@@ -159,6 +162,9 @@ impl PaneBackend for Tmux {
             "on",
         ]));
         let pane = run(Path::new("tmux"), &args)?.trim().to_string();
+        if exists {
+            let _ = Self::tmux(&["kill-window", "-t", &format!("={s}:={old}")]);
+        }
         Ok(PaneRef::Tmux {
             session: s.clone(),
             pane,

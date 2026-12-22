@@ -12,3 +12,7 @@ serde_json = "1"
 
 [dev-dependencies]
 tempfile = "3.27.0"
+
+[[test]]
+name = "proc"
+harness = false

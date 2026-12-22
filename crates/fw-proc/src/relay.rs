@@ -2,21 +2,22 @@
 //!
 //! The pane runs `fw relay-harness` ([`run_harness`]); the agent calls
 //! `fw relay next` ([`next`]) for each prompt and `fw relay end-turn`
-//! ([`end_turn`]) when its turn is over. Protocol, in one directory per
-//! session (`<state>/relay/<session>/`), every file written by rename:
+//! ([`end_turn`]) when its turn is over. State lives in one directory per
+//! session (`<state>/relay/<session>/`); every file is written by rename:
 //!
 //! - `lock`: the harness holds an exclusive `flock` on it while it lives, so
-//!   liveness survives SIGKILL and pid reuse. A second harness for the same
-//!   session is refused.
-//! - `prompt`: a prompt waiting for the agent. `next` claims it by renaming
-//!   it to `working` and prints it.
-//! - `end`: the agent's end-turn request. The harness then removes `working`,
-//!   runs `<fw> hook turn-end` exactly as a real harness runs its Stop hook,
-//!   and either writes the block reason as the next `prompt` (which
-//!   `end-turn` claims and prints) or exits 0 like a one-shot `-p` run.
+//!   liveness survives SIGKILL and pid reuse. A second harness is refused.
+//! - `prompt`: the next prompt. `next` claims it by renaming it `working`.
+//! - `end`: `end-turn` renames `working` to `end`. The harness runs
+//!   `<fw> hook turn-end` as a real harness runs its Stop hook; on block it
+//!   writes the reason as the next `prompt` (which `end-turn` then claims),
+//!   on allow it writes `exited` and exits 0 like a one-shot run.
 //!
-//! A harness that is gone, killed or finished, reads as [`Next::Ended`]. A
-//! resume starts a new harness on the same directory with a new prompt.
+//! With no live harness, any of these files means the agent's harness died
+//! or finished: the agent gets [`Next::Ended`] once and the files are
+//! cleared. A live harness with no `working` at `end-turn` is a resumed one,
+//! so the old turn also reads as ended. With neither, `next` waits for a
+//! harness to start: a resume is a new harness on the same directory.
 
 use std::fs::{self, File};
 use std::io::{self, Write};
@@ -27,12 +28,13 @@ use std::time::{Duration, Instant};
 use crate::hook::{HookEvent, run_hook, stop_payload};
 
 const POLL: Duration = Duration::from_millis(25);
+const TURN_FILES: [&str; 4] = ["prompt", "working", "end", "exited"];
 
 /// What the agent gets back.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Next {
     Prompt(String),
-    /// No harness runs for this session.
+    /// The harness this agent worked for is gone.
     Ended,
 }
 
@@ -49,24 +51,35 @@ fn remove(dir: &Path, name: &str) -> io::Result<()> {
     }
 }
 
+/// Clear the turn files; true when there were any.
+fn clear(dir: &Path) -> io::Result<bool> {
+    let mut any = false;
+    for name in TURN_FILES {
+        any |= dir.join(name).exists();
+        remove(dir, name)?;
+    }
+    Ok(any)
+}
+
 fn try_flock(file: &File, op: libc::c_int) -> bool {
     // SAFETY: flock on a descriptor this function borrows.
     unsafe { libc::flock(file.as_raw_fd(), op | libc::LOCK_NB) == 0 }
 }
 
-/// `Some(true)` while a harness holds the lock, `Some(false)` once one has
-/// and let go, `None` before any harness started here.
-fn harness_live(dir: &Path) -> io::Result<Option<bool>> {
-    match File::open(dir.join("lock")) {
-        Ok(file) => Ok(Some(!try_flock(&file, libc::LOCK_SH))),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e),
-    }
+/// `None` while a harness lives; otherwise a shared lock that keeps a
+/// harness from starting (and writing its first prompt) until it drops.
+fn idle_guard(dir: &Path) -> io::Result<Option<File>> {
+    fs::create_dir_all(dir)?;
+    let file = File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(dir.join("lock"))?;
+    Ok(try_flock(&file, libc::LOCK_SH).then_some(file))
 }
 
-/// Run the harness side until the hook lets the turn end (returns the exit
-/// code, 0) or the process is killed. `fw` is the `fw` command whose
-/// `hook turn-end` decides each turn end.
+/// Run the harness side until the hook lets the turn end (returns 0) or the
+/// process is killed. `fw` is the `fw` command whose `hook turn-end` decides.
 pub fn run_harness(
     dir: &Path,
     session: &str,
@@ -80,19 +93,17 @@ pub fn run_harness(
         .truncate(false)
         .write(true)
         .open(dir.join("lock"))?;
-    // A driver's probe holds the lock for an instant; a live harness holds it for good.
+    // A driver's probe holds the lock for an instant; a live harness for good.
     let deadline = Instant::now() + Duration::from_secs(1);
     while !try_flock(&lock, libc::LOCK_EX) {
         if Instant::now() > deadline {
             return Err(io::Error::other(format!(
-                "a relay harness already runs for session {session}"
+                "a relay harness already runs for {session}"
             )));
         }
         std::thread::sleep(POLL);
     }
-    for stale in ["prompt", "working", "end"] {
-        remove(dir, stale)?;
-    }
+    clear(dir)?;
     writeln!(out, "[relay {session}] prompt:\n{first_prompt}")?;
     write_atomic(dir, "prompt", first_prompt)?;
     let mut blocked = false;
@@ -100,56 +111,59 @@ pub fn run_harness(
         while !dir.join("end").exists() {
             std::thread::sleep(POLL);
         }
-        remove(dir, "end")?;
-        remove(dir, "working")?;
-        match run_hook(
+        if let Some(reason) = run_hook(
             fw,
             HookEvent::TurnEnd,
             None,
             &stop_payload(session, blocked),
         )? {
-            Some(reason) => {
-                writeln!(out, "[relay {session}] turn-end hook blocked:\n{reason}")?;
-                blocked = true;
-                write_atomic(dir, "prompt", &reason)?;
-            }
-            None => {
-                writeln!(out, "[relay {session}] turn-end hook allowed; exiting")?;
-                drop(lock);
-                return Ok(0);
-            }
+            writeln!(out, "[relay {session}] turn-end hook blocked:\n{reason}")?;
+            blocked = true;
+            write_atomic(dir, "prompt", &reason)?;
+            remove(dir, "end")?;
+        } else {
+            writeln!(out, "[relay {session}] turn-end hook allowed; exiting")?;
+            write_atomic(dir, "exited", "")?;
+            remove(dir, "end")?;
+            return Ok(0);
         }
     }
 }
 
 /// End the agent's turn and wait for what the turn-end hook decided: the
-/// next prompt, or [`Next::Ended`] when the harness exits.
+/// next prompt, or [`Next::Ended`] when the harness exits or is gone.
 pub fn end_turn(dir: &Path, timeout: Option<Duration>) -> io::Result<Next> {
-    if harness_live(dir)? != Some(true) {
+    if let Some(_idle) = idle_guard(dir)? {
+        clear(dir)?;
         return Ok(Next::Ended);
     }
-    if !dir.join("working").exists() {
-        return Err(io::Error::other(
-            "no turn in progress: run `fw relay next` first",
-        ));
+    match fs::rename(dir.join("working"), dir.join("end")) {
+        Ok(()) => next(dir, timeout),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Next::Ended),
+        Err(e) => Err(e),
     }
-    write_atomic(dir, "end", "")?;
-    next(dir, timeout)
 }
 
-/// Wait for the next prompt, or for the harness to be gone. Before any
-/// harness started here it waits for one. `timeout` `None` waits for good.
+/// Wait for the next prompt, or for the harness to be gone. With no harness
+/// and nothing left of one, it waits for one to start. `timeout` `None`
+/// waits for good.
 pub fn next(dir: &Path, timeout: Option<Duration>) -> io::Result<Next> {
     let deadline = timeout.map(|t| Instant::now() + t);
     loop {
-        match harness_live(dir)? {
-            Some(false) => return Ok(Next::Ended),
-            Some(true) => match fs::rename(dir.join("prompt"), dir.join("working")) {
+        if let Some(_idle) = idle_guard(dir)? {
+            if clear(dir)? {
+                return Ok(Next::Ended);
+            }
+        } else if dir.join("working").exists() {
+            return Err(io::Error::other(
+                "a turn is in progress: run `fw relay end-turn`",
+            ));
+        } else {
+            match fs::rename(dir.join("prompt"), dir.join("working")) {
                 Ok(()) => return fs::read_to_string(dir.join("working")).map(Next::Prompt),
                 Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
                 Err(_) => {}
-            },
-            None => {}
+            }
         }
         if deadline.is_some_and(|d| Instant::now() > d) {
             return Err(io::Error::new(io::ErrorKind::TimedOut, "no prompt yet"));
