@@ -1033,6 +1033,14 @@ fn a_red_gate_resumes_the_session_then_blocks() {
     let seen2 = fw.seen("r2");
     assert!(seen2.starts_with("Your last gate was red"), "{seen2}");
     assert!(seen2.contains("planted failure 1"), "{seen2}");
+    let log = fw.root.join(".fw/logs/r/1-gate.log");
+    assert!(
+        seen2.contains(&format!("Full output: {}", log.display())),
+        "{seen2}"
+    );
+    let text = std::fs::read_to_string(&log).unwrap();
+    assert_eq!(text.matches("$ cargo test").count(), 2, "both runs: {text}");
+    assert!(text.contains("planted failure 1"));
     assert!(
         fw.seen("r3").contains("planted failure 2"),
         "{}",
@@ -1883,6 +1891,14 @@ fn a_red_proof_no_verify_explains_charges_no_one_until_retry() {
             .count()
     };
     assert_eq!(proofs(&fw), 1, "a proof ran while batching was held");
+    let logs: Vec<String> = std::fs::read_dir(fw.root.join(".fw/logs/proof"))
+        .unwrap()
+        .map(|e| std::fs::read_to_string(e.unwrap().path()).unwrap())
+        .collect();
+    assert!(
+        logs.len() == 1 && logs[0].contains("proof env broken"),
+        "{logs:?}"
+    );
     assert_eq!(fw.git(&["rev-parse", "main"]), start);
     std::fs::remove_file(&broken).unwrap();
     fw.ok(&["retry"]);

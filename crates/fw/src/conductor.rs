@@ -83,8 +83,8 @@ pub struct Conductor {
     pending: VecDeque<Event>,
     /// The last captain notice a turn-end pointer named.
     pointed: MsgId,
-    /// The output tail of the last batch proof, for its notice.
-    proof_tail: String,
+    /// The last batch proof's log and output tail, for its notice.
+    proof_note: String,
     /// Added to the clock the reducer sees (`fw clock --advance`).
     skew_ms: u64,
     stopped: bool,
@@ -244,7 +244,7 @@ impl Conductor {
             reviews: BTreeMap::new(),
             pending: VecDeque::new(),
             pointed: 0,
-            proof_tail: String::new(),
+            proof_note: String::new(),
             skew_ms: 0,
             stopped: false,
         }
@@ -387,11 +387,34 @@ impl Conductor {
         self.pool.worktree(slot, self.repo_name())
     }
 
-    fn exec(&self) -> Exec {
+    /// How a gate or proof runs, its whole output appended to `log`.
+    fn exec(&self, log: PathBuf) -> Exec {
         Exec {
             timeout: self.cfg.gate_timeout(),
             env: Vec::new(),
+            log: Some(log),
         }
+    }
+
+    /// `<state>/logs/<task>/<attempt>-gate.log`: every gate run of the
+    /// task's running attempt.
+    fn gate_log(&self, t: TaskId) -> PathBuf {
+        let attempt = u32::from(self.s.tasks[t as usize].attempts) + 1;
+        self.cfg
+            .state
+            .join("logs")
+            .join(self.name(t))
+            .join(format!("{attempt}-gate.log"))
+    }
+
+    /// `<state>/logs/proof/<generation>.log`: a batch proof and its culprit
+    /// search.
+    fn proof_log(&self, generation: Head) -> PathBuf {
+        self.cfg
+            .state
+            .join("logs")
+            .join("proof")
+            .join(format!("{generation}.log"))
     }
 
     fn effect(&mut self, e: Effect) {
@@ -811,7 +834,7 @@ impl Conductor {
             onto,
             verify: spec.verify.clone().unwrap_or_default(),
             touches: spec.touches.clone(),
-            exec: self.exec(),
+            exec: self.exec(self.gate_log(t)),
             tests,
         });
     }
@@ -885,7 +908,7 @@ impl Conductor {
             upto,
             generation,
             proof,
-            exec: self.exec(),
+            exec: self.exec(self.proof_log(generation)),
             merged,
         });
     }
@@ -935,8 +958,8 @@ impl Conductor {
                 "Infrastructure failure: the batch proof of {upto} merge(s) failed, yet every \
                  task's own verify passed, so no one is charged. fw/next went back to main and \
                  the merges re-queue; no proof runs again until a new task merges or \
-                 `fw retry`.\n\n```\n{}\n```",
-                self.proof_tail
+                 `fw retry`.\n{}",
+                self.proof_note
             ),
         }
     }
@@ -1052,6 +1075,7 @@ impl Conductor {
             reason: reason.into(),
             tail: gate.map_or(detail.tail, |g| g.tail.clone()),
             changed: detail.changed,
+            log: detail.log,
             task: name,
         };
         self.store.add_result(&row).or_die();
@@ -1160,6 +1184,7 @@ impl Conductor {
                             let outcome = if row.pass { "green" } else { "red" };
                             let detail = Detail {
                                 changed: r.changed.clone(),
+                                log: written(self.gate_log(task)),
                                 ..Detail::default()
                             };
                             self.result_row(task, outcome, &row.reason, Some(&row), detail);
@@ -1173,7 +1198,11 @@ impl Conductor {
                     }
                     GateOutcome::Error(e) => {
                         if counts {
-                            self.result_row(task, "gate error", &e, None, Detail::default());
+                            let detail = Detail {
+                                log: written(self.gate_log(task)),
+                                ..Detail::default()
+                            };
+                            self.result_row(task, "gate error", &e, None, detail);
                         }
                         Event::GateResult {
                             task,
@@ -1206,11 +1235,15 @@ impl Conductor {
                         let reason = "the batch proof failed and your verify fails on fw/next";
                         let detail = Detail {
                             tail: light.clone(),
+                            log: written(self.proof_log(generation)),
                             ..Detail::default()
                         };
                         self.result_row(t, "proof red", reason, None, detail);
                     }
-                    self.proof_tail = tail;
+                    self.proof_note = format!(
+                        "Full output: {}\n\n```\n{tail}\n```",
+                        self.proof_log(generation).display()
+                    );
                     self.post(Event::BatchResult {
                         upto,
                         generation,
@@ -1855,6 +1888,17 @@ impl Conductor {
 struct Detail {
     tail: String,
     changed: Vec<String>,
+    /// The file holding the whole output, when one was written.
+    log: String,
+}
+
+/// `path` as text when the file exists, else empty.
+fn written(path: PathBuf) -> String {
+    if path.exists() {
+        path.display().to_string()
+    } else {
+        String::new()
+    }
 }
 
 /// Why the last attempt came back, for its resume notes: empty unless the
@@ -1883,6 +1927,9 @@ fn failure_note(r: &ResultRow) -> String {
             "Your verify changed {}; the gate put them back to your commit.\n",
             r.changed.join(", ")
         ));
+    }
+    if !r.log.is_empty() {
+        out.push_str(&format!("Full output: {}\n", r.log));
     }
     if !r.tail.is_empty() {
         out.push_str(&format!("\n```\n{}\n```\n", r.tail));
@@ -2771,15 +2818,21 @@ mod tests {
             generation: 0,
             outcome: GateOutcome::Ran(gated),
         });
-        fake.take()
+        let (upto, generation, log) = fake
+            .take()
             .into_iter()
             .find_map(|j| match j {
                 Job::Merge(MergeJob::Prove {
-                    upto, generation, ..
-                }) => Some((upto, generation)),
+                    upto,
+                    generation,
+                    exec,
+                    ..
+                }) => Some((upto, generation, exec.log)),
                 _ => None,
             })
-            .expect("a batch proof")
+            .expect("a batch proof");
+        assert_eq!(log, Some(c.cfg.state.join("logs/proof/1.log")));
+        (upto, generation)
     }
 
     /// A red proof that no task's light verify explains charges no one: no
@@ -2905,14 +2958,18 @@ mod tests {
             },
         );
         exited(&mut c, &sa, 1);
-        let head = fake
+        let gate = fake
             .take()
             .into_iter()
             .find_map(|j| match j {
-                Job::Gate(g) => Some(g.head),
+                Job::Gate(g) => Some(g),
                 _ => None,
             })
             .unwrap();
+        let (head, log) = (gate.head, gate.exec.log.unwrap());
+        assert_eq!(log, c.cfg.state.join("logs/a/1-gate.log"));
+        std::fs::create_dir_all(log.parent().unwrap()).unwrap();
+        std::fs::write(&log, "the whole output\n").unwrap();
         let run = fw_git::gate::RunSummary {
             exit: Some(101),
             timed_out: false,
@@ -2936,10 +2993,14 @@ mod tests {
         let notes = &launches(fake.take())[0].files[0];
         assert_eq!(
             notes.1,
-            "Your last gate was red: the verify failed (exit 101).\n\
-             Your verify changed Cargo.lock; the gate put them back to your commit.\n\n\
-             ```\nerror[E0425]: cannot find value `x`\n```\n"
+            format!(
+                "Your last gate was red: the verify failed (exit 101).\n\
+                 Your verify changed Cargo.lock; the gate put them back to your commit.\n\
+                 Full output: {}\n\n```\nerror[E0425]: cannot find value `x`\n```\n",
+                log.display()
+            )
         );
+        assert_eq!(c.store.results().unwrap()[0].log, log.display().to_string());
     }
 
     /// `fw amend` is the captain's or yours; a widened claim that overlaps an

@@ -79,6 +79,7 @@ fn exec(timeout: Duration) -> Exec {
     Exec {
         timeout,
         env: Vec::new(),
+        log: None,
     }
 }
 
@@ -179,6 +180,36 @@ fn a_verify_that_dirties_the_tree_is_put_back_after_the_gate() {
     assert_eq!(sh(&dir, "git status --porcelain --untracked-files=all"), "");
     assert_eq!(fs::read_to_string(dir.join("README")).unwrap(), "changed\n");
     assert!(dir.join("target/out").exists(), "build output kept");
+}
+
+/// With a log file set, each run appends its whole output there (the
+/// summary keeps only the tail): both runs of a red verify.
+#[test]
+fn every_run_appends_its_whole_output_to_the_log() {
+    let (tmp, dir) = task_repo("README", "changed\n");
+    let log = tmp.path().join("logs/a/1-gate.log");
+    let ex = Exec {
+        log: Some(log.clone()),
+        ..exec(Duration::from_secs(20))
+    };
+    let script = "seq 1 200; exit 3";
+    let r = gate(
+        &dir,
+        MAIN,
+        &Gate {
+            verify: script,
+            exec: &ex,
+            claim: &claim(&["README"]),
+            tests: &TestCounter::cargo(),
+        },
+    )
+    .unwrap();
+    assert_eq!(r.runs.len(), 2);
+    assert_eq!(r.runs[0].tail.lines().count(), fw_git::gate::TAIL_LINES);
+    let text = fs::read_to_string(&log).unwrap();
+    assert_eq!(text.matches("$ seq 1 200; exit 3\n").count(), 2, "{text}");
+    assert_eq!(text.matches("\n1\n2\n3\n").count(), 2);
+    assert_eq!(text.matches("# exit 3 after").count(), 2);
 }
 
 #[test]
@@ -843,6 +874,7 @@ fn cargo_gate_in_a_slot_with_the_lean_env() {
     let exec = Exec {
         timeout: Duration::from_secs(120),
         env: env::lean(&pool.target_dir(0), &pool.build_dir(), env::nightly(&wt)),
+        log: None,
     };
     let claimed = expand_globs(&wt, &["src/**"]).unwrap();
     let counter = TestCounter::cargo();

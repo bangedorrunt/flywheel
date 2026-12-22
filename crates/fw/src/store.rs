@@ -22,7 +22,7 @@ CREATE TABLE IF NOT EXISTS results(id INTEGER PRIMARY KEY, ts INTEGER NOT NULL, 
   tokens_in INTEGER NOT NULL, tokens_out INTEGER NOT NULL, outcome TEXT NOT NULL,
   verify_cmd TEXT NOT NULL, exit INTEGER, head TEXT NOT NULL, main TEXT NOT NULL,
   secs REAL NOT NULL, reason TEXT NOT NULL, tail TEXT NOT NULL DEFAULT '',
-  changed TEXT NOT NULL DEFAULT '[]');
+  changed TEXT NOT NULL DEFAULT '[]', log TEXT NOT NULL DEFAULT '');
 CREATE TABLE IF NOT EXISTS messages(id INTEGER PRIMARY KEY, "from" TEXT NOT NULL, "to" TEXT NOT NULL,
   body TEXT NOT NULL, state TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS panes(task TEXT NOT NULL, role TEXT NOT NULL, session TEXT NOT NULL,
@@ -43,6 +43,7 @@ CREATE TABLE IF NOT EXISTS plans(id INTEGER PRIMARY KEY, ts INTEGER NOT NULL, te
 const ADDED: &[(&str, &str, &str)] = &[
     ("results", "tail", "TEXT NOT NULL DEFAULT ''"),
     ("results", "changed", "TEXT NOT NULL DEFAULT '[]'"),
+    ("results", "log", "TEXT NOT NULL DEFAULT ''"),
 ];
 
 pub fn now_ms() -> u64 {
@@ -119,6 +120,8 @@ pub struct ResultRow {
     pub tail: String,
     /// Files its verify changed (the gate put them back).
     pub changed: Vec<String>,
+    /// The log file with the whole output, if one was written.
+    pub log: String,
 }
 
 pub struct Store {
@@ -352,8 +355,8 @@ impl Store {
     pub fn add_result(&self, r: &ResultRow) -> Result<()> {
         self.conn.execute(
             "INSERT INTO results(ts, task, attempt, harness, model, effort, tokens_in, tokens_out, \
-             outcome, verify_cmd, exit, head, main, secs, reason, tail, changed) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
+             outcome, verify_cmd, exit, head, main, secs, reason, tail, changed, log) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
             params![
                 now_i(),
                 r.task,
@@ -371,7 +374,8 @@ impl Store {
                 r.secs,
                 r.reason,
                 r.tail,
-                serde_json::to_string(&r.changed).expect("strings serialize")
+                serde_json::to_string(&r.changed).expect("strings serialize"),
+                r.log
             ],
         )?;
         Ok(())
@@ -380,7 +384,7 @@ impl Store {
     pub fn results(&self) -> Result<Vec<ResultRow>> {
         let mut stmt = self.conn.prepare(
             "SELECT task, attempt, harness, model, effort, tokens_in, tokens_out, outcome, \
-             verify_cmd, exit, head, main, secs, reason, tail, changed FROM results ORDER BY id",
+             verify_cmd, exit, head, main, secs, reason, tail, changed, log FROM results ORDER BY id",
         )?;
         let rows = stmt.query_map([], |r| {
             Ok(ResultRow {
@@ -400,6 +404,7 @@ impl Store {
                 reason: r.get(13)?,
                 tail: r.get(14)?,
                 changed: serde_json::from_str(&r.get::<_, String>(15)?).unwrap_or_default(),
+                log: r.get(16)?,
             })
         })?;
         rows.collect()

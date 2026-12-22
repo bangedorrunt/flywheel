@@ -440,6 +440,7 @@ mod tests {
             exec: Exec {
                 timeout: Duration::from_secs(20),
                 env: Vec::new(),
+                log: None,
             },
             tests: TestCounter::regex(r"(\d+) passed").unwrap(),
         }

@@ -2,9 +2,9 @@
 //! slot and refuses passes that prove nothing.
 
 use std::collections::BTreeSet;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::os::unix::process::CommandExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -16,11 +16,13 @@ use crate::{Error, Result, git, lines, rev};
 /// Output lines kept in a run summary.
 pub const TAIL_LINES: usize = 80;
 
-/// How to run a command: its time limit and extra environment.
+/// How to run a command: its time limit, extra environment, and the file
+/// each run's full output is appended to.
 #[derive(Clone, Debug)]
 pub struct Exec {
     pub timeout: Duration,
     pub env: Vec<(String, String)>,
+    pub log: Option<PathBuf>,
 }
 
 /// Counts the tests a run reports: the sum of capture group 1 over all lines.
@@ -273,13 +275,45 @@ pub fn run(
     };
     let output = String::from_utf8_lossy(&reader.join().unwrap_or_default()).into_owned();
     let all: Vec<&str> = output.lines().collect();
-    Ok(RunSummary {
+    let summary = RunSummary {
         exit: status.and_then(|s| s.code()),
         timed_out: status.is_none(),
         duration: start.elapsed(),
         tests: tests.map(|t| t.count(&output)),
         tail: all[all.len().saturating_sub(TAIL_LINES)..].join("\n"),
-    })
+    };
+    if let Some(log) = &exec.log {
+        append_log(log, dir, script, &output, &summary)?;
+    }
+    Ok(summary)
+}
+
+/// Appends one run to `log`: the command and folder, its whole output, how it ended.
+fn append_log(log: &Path, dir: &Path, script: &str, output: &str, run: &RunSummary) -> Result<()> {
+    if let Some(parent) = log.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut f = std::fs::File::options()
+        .create(true)
+        .append(true)
+        .open(log)?;
+    let end = match (run.timed_out, run.exit) {
+        (true, _) => "timed out".to_string(),
+        (false, Some(code)) => format!("exit {code}"),
+        (false, None) => "killed".to_string(),
+    };
+    write!(
+        f,
+        "$ {script}\n# in {}\n{output}{}# {end} after {:.1}s\n\n",
+        dir.display(),
+        if output.is_empty() || output.ends_with('\n') {
+            ""
+        } else {
+            "\n"
+        },
+        run.duration.as_secs_f64()
+    )?;
+    Ok(())
 }
 
 /// Uncommitted or untracked files in `worktree` (gitignored ones excepted).
