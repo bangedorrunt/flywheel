@@ -1,0 +1,75 @@
+{
+  "hooks": {
+    "PreCompact": [
+      {
+        "hooks": [
+          {
+            "command": "/opt/fw hook compact",
+            "type": "command"
+          }
+        ],
+        "matcher": ""
+      }
+    ],
+    "SessionEnd": [
+      {
+        "hooks": [
+          {
+            "command": "/opt/fw hook session-end",
+            "type": "command"
+          }
+        ],
+        "matcher": ""
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "command": "/opt/fw hook turn-end",
+            "type": "command"
+          }
+        ],
+        "matcher": ""
+      }
+    ],
+    "StopFailure": [
+      {
+        "hooks": [
+          {
+            "command": "/opt/fw hook failure rate_limit",
+            "type": "command"
+          }
+        ],
+        "matcher": "rate_limit"
+      },
+      {
+        "hooks": [
+          {
+            "command": "/opt/fw hook failure billing_error",
+            "type": "command"
+          }
+        ],
+        "matcher": "billing_error"
+      },
+      {
+        "hooks": [
+          {
+            "command": "/opt/fw hook failure authentication_failed",
+            "type": "command"
+          }
+        ],
+        "matcher": "authentication_failed"
+      },
+      {
+        "hooks": [
+          {
+            "command": "/opt/fw hook failure server_error",
+            "type": "command"
+          }
+        ],
+        "matcher": "server_error"
+      }
+    ]
+  }
+}
