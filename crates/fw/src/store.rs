@@ -5,8 +5,9 @@
 //! the log alone. The `messages` table is an index of those notes, written in
 //! the same transaction. The other tables hold what the log does not: panes,
 //! commit shas behind the reducer's handles, gate records, result rows and
-//! plans. Only the conductor thread writes. A narrow API, so the module can
-//! move into its own crate unchanged.
+//! plans. Only the conductor thread writes. Rows written for an event
+//! (`hold`) commit with that event. A narrow API, so the module can move
+//! into its own crate unchanged.
 
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -234,9 +235,41 @@ impl Store {
         Ok(Store { conn })
     }
 
-    /// Appends a reducer event; returns its sequence number.
+    /// Holds the writes that follow for the next `append`, which commits
+    /// them with its event: a kill between a row and the event that accounts
+    /// for it keeps both or neither. Notes do not end the hold.
+    pub fn hold(&self) -> Result<()> {
+        if self.conn.is_autocommit() {
+            self.conn.execute_batch("BEGIN IMMEDIATE")?;
+        }
+        Ok(())
+    }
+
+    /// Commits held writes.
+    pub fn release(&self) -> Result<()> {
+        if !self.conn.is_autocommit() {
+            self.conn.execute_batch("COMMIT")?;
+        }
+        Ok(())
+    }
+
+    /// Runs `f` as one transaction, or inside the held one.
+    fn atomic<T>(&self, f: impl FnOnce() -> Result<T>) -> Result<T> {
+        if !self.conn.is_autocommit() {
+            return f();
+        }
+        let tx = self.conn.unchecked_transaction()?;
+        let v = f()?;
+        tx.commit()?;
+        Ok(v)
+    }
+
+    /// Appends a reducer event and commits held writes with it; returns its
+    /// sequence number.
     pub fn append(&self, ev: &Event) -> Result<u64> {
-        self.log(&serde_json::to_string(ev).expect("events serialize"))
+        let seq = self.log(&serde_json::to_string(ev).expect("events serialize"))?;
+        self.release()?;
+        Ok(seq)
     }
 
     /// Appends a note the reducer does not read; returns its sequence number.
@@ -301,21 +334,21 @@ impl Store {
 
     /// Writes a message: its log note and its index row, at once.
     pub fn add_message(&self, from: &str, to: &str, body: &str, state: &str) -> Result<MsgId> {
-        let tx = self.conn.unchecked_transaction()?;
-        self.conn.execute(
-            r#"INSERT INTO messages("from", "to", body, state) VALUES (?1, ?2, ?3, ?4)"#,
-            params![from, to, body, state],
-        )?;
-        let id = u(self.conn.last_insert_rowid());
-        self.note(&Note::Mail {
-            id,
-            from: from.into(),
-            to: to.into(),
-            body: body.into(),
-            state: state.into(),
-        })?;
-        tx.commit()?;
-        Ok(id)
+        self.atomic(|| {
+            self.conn.execute(
+                r#"INSERT INTO messages("from", "to", body, state) VALUES (?1, ?2, ?3, ?4)"#,
+                params![from, to, body, state],
+            )?;
+            let id = u(self.conn.last_insert_rowid());
+            self.note(&Note::Mail {
+                id,
+                from: from.into(),
+                to: to.into(),
+                body: body.into(),
+                state: state.into(),
+            })?;
+            Ok(id)
+        })
     }
 
     /// Every message in the index, oldest first.
@@ -339,16 +372,17 @@ impl Store {
     }
 
     pub fn set_message_state(&self, id: MsgId, state: &str) -> Result<()> {
-        let tx = self.conn.unchecked_transaction()?;
-        self.conn.execute(
-            "UPDATE messages SET state = ?2 WHERE id = ?1",
-            params![i(id), state],
-        )?;
-        self.note(&Note::MailState {
-            id,
-            state: state.into(),
-        })?;
-        tx.commit()
+        self.atomic(|| {
+            self.conn.execute(
+                "UPDATE messages SET state = ?2 WHERE id = ?1",
+                params![i(id), state],
+            )?;
+            self.note(&Note::MailState {
+                id,
+                state: state.into(),
+            })?;
+            Ok(())
+        })
     }
 
     /// Messages to `to` in one of `states`, oldest first.

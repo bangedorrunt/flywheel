@@ -418,6 +418,7 @@ impl Conductor {
             }
         }
         self.place_launches();
+        self.store.release().or_die();
     }
 
     fn name(&self, t: TaskId) -> String {
@@ -1096,7 +1097,8 @@ impl Conductor {
     }
 
     /// The running attempt's result: its outcome, why, and what decided it
-    /// (a gate's output tail comes from its record).
+    /// (a gate's output tail comes from its record). It takes the tokens off
+    /// the pane row, and both commit with the event that follows it.
     fn result_row(
         &mut self,
         t: TaskId,
@@ -1105,6 +1107,7 @@ impl Conductor {
         gate: Option<&GateRow>,
         detail: Detail,
     ) {
+        self.store.hold().or_die();
         let name = self.name(t);
         // The attempt's tokens live on its pane row until a result takes them.
         let mut pane = self.panes.get(&(name.clone(), BUILD.into())).cloned();
@@ -3360,5 +3363,95 @@ mod tests {
                 &["a.txt".to_string(), "c.txt".to_string()][..]
             )
         );
+    }
+
+    /// Plans a and b and starts a's crew as a pid that stays alive, so a
+    /// restart adopts it; returns a's session.
+    fn a_running(c: &mut Conductor, fake: &Fake) -> String {
+        plan(c, PLAN);
+        let sa = sessions(&fake.take())[0].0.clone();
+        started(c, &sa, 1, std::process::id());
+        sa
+    }
+
+    /// Runs `f` while an insert into `table` matching `when` fails, the way
+    /// a kill lands between two writes: the conductor dies on the store
+    /// error, and what it had not committed is gone.
+    fn killed(
+        dir: &Path,
+        table: &str,
+        when: &str,
+        mut c: Conductor,
+        f: impl FnOnce(&mut Conductor),
+    ) {
+        let db = rusqlite::Connection::open(dir.join("fw.db")).unwrap();
+        db.execute_batch(&format!(
+            "CREATE TRIGGER kill BEFORE INSERT ON {table} WHEN {when} \
+             BEGIN SELECT RAISE(ABORT, 'killed'); END;"
+        ))
+        .unwrap();
+        let died = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(&mut c)));
+        assert!(died.is_err(), "the conductor outlived the failed insert");
+        drop(c);
+        db.execute_batch("DROP TRIGGER kill").unwrap();
+    }
+
+    fn gate_of(jobs: Vec<Job>, task: TaskId) -> (Head, String) {
+        jobs.into_iter()
+            .find_map(|j| match j {
+                Job::Gate(g) if g.task == task => Some((g.head, g.onto)),
+                _ => None,
+            })
+            .expect("a gate job")
+    }
+
+    fn green(c: &mut Conductor, head: Head, main: &str) {
+        c.lane(LaneDone::Gated {
+            task: 0,
+            head,
+            generation: 0,
+            outcome: GateOutcome::Ran(fw_git::gate::GateResult {
+                head: "s1".into(),
+                base: main.into(),
+                reason: None,
+                runs: Vec::new(),
+                changed: Vec::new(),
+            }),
+        });
+    }
+
+    fn spent(c: &Conductor) -> Vec<(String, u64, u64)> {
+        c.store
+            .results()
+            .unwrap()
+            .into_iter()
+            .map(|r| (r.outcome, r.tokens_in, r.tokens_out))
+            .collect()
+    }
+
+    fn done_a(session: &str) -> Request {
+        Request::Done {
+            session: session.into(),
+            result: json!({"summary": "a", "tokens_in": 7, "tokens_out": 3}),
+        }
+    }
+
+    #[test]
+    fn a_kill_while_writing_a_result_row_keeps_the_tokens() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = Fake::default();
+        let mut c = conductor(dir.path(), &fake);
+        c.start();
+        let sa = a_running(&mut c, &fake);
+        ok(&mut c, done_a(&sa));
+        let (head, main) = gate_of(fake.take(), 0);
+        killed(dir.path(), "results", "1", c, |c| green(c, head, &main));
+
+        // The restart gates a again, and its one result row has the tokens.
+        let mut c = reopen(dir.path(), &fake);
+        c.start();
+        let (head, main) = gate_of(fake.take(), 0);
+        green(&mut c, head, &main);
+        assert_eq!(spent(&c), [("green".to_string(), 7, 3)]);
     }
 }
