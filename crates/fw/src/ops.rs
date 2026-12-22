@@ -28,7 +28,14 @@ pub fn check_plan(
     let mut plan = weave::parse(text).map_err(|e| format!("{}: {e}", file.display()))?;
     for t in &mut plan.tasks {
         if t.verify.is_none() {
-            t.verify = cfg.and_then(|c| c.verify.clone());
+            // Tree mode gates the group, not a task: its tests verify all.
+            t.verify = cfg.and_then(|c| {
+                if c.tree() {
+                    Some(c.tree_checks().2)
+                } else {
+                    c.verify.clone()
+                }
+            });
         }
     }
     weave::check(&plan).map_err(|e| format!("{}: plan refused: {e}", file.display()))?;

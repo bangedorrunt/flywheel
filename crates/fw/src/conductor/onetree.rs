@@ -413,6 +413,11 @@ impl Conductor {
             tree::RETURNS
         );
         if self.live_builder(crew) {
+            // Its turn ends on the need, as a `fw need` would end it.
+            if let Some(p) = self.panes.get(&(name.clone(), BUILD.into())) {
+                let session = p.session.clone();
+                self.settle(&session);
+            }
             let msg = self
                 .store
                 .add_message(&name, "need", &text, "note")
