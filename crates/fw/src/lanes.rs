@@ -8,7 +8,6 @@
 //! - merge lane (one thread, in order): fast-forward `fw/next`, batch proofs,
 //!   resets. Order matters: a proof sees exactly the merges queued before it.
 
-use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -213,15 +212,7 @@ fn open(
 ) -> Result<PaneRef, String> {
     if let Some((task, base)) = &j.prepare {
         pool.discard(j.slot).map_err(|e| e.to_string())?;
-        let bases: BTreeMap<String, String> = pool
-            .repos()
-            .iter()
-            .enumerate()
-            .map(|(i, r)| {
-                let at = if i == 0 { base.clone() } else { "main".into() };
-                (r.name.clone(), at)
-            })
-            .collect();
+        let bases = pool.bases(task, base).map_err(|e| e.to_string())?;
         pool.prepare(j.slot, task, &bases)
             .map_err(|e| e.to_string())?;
     }

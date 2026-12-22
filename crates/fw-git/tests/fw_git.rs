@@ -367,6 +367,32 @@ fn slots_hold_repos_side_by_side_and_are_adopted_after_restart() {
     assert!(matches!(err, Error::Invalid(_)), "{err}");
 }
 
+/// Every repo of a slot is checked out for a task: a fresh task at each
+/// other repo's `fw/next` (or `main`), a task resuming in another slot on its
+/// own branch there, so its commits in that repo are kept.
+#[test]
+fn other_repos_in_a_slot_start_at_their_next_and_resume_on_the_task_branch() {
+    let tmp = TempDir::new().unwrap();
+    let repos = pool_repos(tmp.path());
+    let pool = Pool::open(&tmp.path().join("state"), repos.clone(), 2).unwrap();
+    let toron = &repos[1].path;
+    assert_eq!(pool.bases("t", MAIN).unwrap(), bases(&repos, MAIN));
+    let next = branch_commit(toron, NEXT, "src/next.rs", "next\n");
+    pool.prepare(0, "t", &pool.bases("t", MAIN).unwrap())
+        .unwrap();
+    let wt = pool.worktree(0, "toron");
+    assert_eq!(sh(&wt, "git rev-parse HEAD"), next);
+    assert_eq!(sh(&wt, "git rev-parse --abbrev-ref HEAD"), "fw/t");
+    let work = commit(&wt, "src/x.rs", "x\n", "work in toron");
+
+    // The task resumes in slot 1: its toron commit comes along.
+    pool.discard(0).unwrap();
+    let resume = pool.bases("t", "fw/t").unwrap();
+    assert_eq!(resume["toron"], "fw/t");
+    pool.prepare(1, "t", &resume).unwrap();
+    assert_eq!(sh(&pool.worktree(1, "toron"), "git rev-parse HEAD"), work);
+}
+
 #[test]
 fn prepare_cleans_all_but_build_output_and_touches_sources() {
     let tmp = TempDir::new().unwrap();

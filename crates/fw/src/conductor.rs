@@ -1724,6 +1724,7 @@ pub fn run(cfg: Config) -> Result<(), String> {
     use std::thread;
     use std::time::Instant;
 
+    crate::ops::slots_resolve(&cfg)?;
     let fw_bin = std::env::current_exe().map_err(|e| e.to_string())?;
     std::fs::create_dir_all(&cfg.state).map_err(|e| e.to_string())?;
     let sock = cfg.state.join(crate::proto::SOCKET);

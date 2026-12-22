@@ -233,3 +233,34 @@ fn two_tasks_merge_across_a_conductor_restart() {
     assert!(run.fw(&["stop"]).status.success());
     second.wait().unwrap();
 }
+
+/// A path dependency on a sibling repo that fw.toml does not list: slots
+/// could not load the workspace, so `fw doctor` fails on it and `fw run`
+/// refuses to start, naming the dependency and the fix.
+#[test]
+fn a_path_dependency_outside_the_slots_is_refused() {
+    let run = setup();
+    write(
+        &run.root.join("repo/Cargo.toml"),
+        "[package]\nname = \"tiny\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\
+         [dependencies]\ntoron-core = { path = \"../toron/crates/toron-core\" }\n",
+    );
+    run.git(&["commit", "-qam", "depend on toron"]);
+    let doctor = run.fw(&["doctor"]);
+    let text = String::from_utf8_lossy(&doctor.stdout);
+    assert_eq!(doctor.status.code(), Some(1), "{text}");
+    assert!(
+        text.contains(
+            "FAIL tiny/Cargo.toml: path dependency `toron-core` = \"../toron/crates/toron-core\" resolves outside the slot"
+        ),
+        "{text}"
+    );
+    let out = run.fw(&["run"]);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success());
+    assert!(
+        err.contains("`toron-core`") && err.contains("[[repo]]"),
+        "{err}"
+    );
+    assert!(!run.root.join(".fw/fw.sock").exists());
+}

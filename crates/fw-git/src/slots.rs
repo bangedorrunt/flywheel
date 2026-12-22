@@ -69,6 +69,28 @@ impl Pool {
         self.state.join("build")
     }
 
+    /// The bases for preparing `task`: `first` for the first repo; in each
+    /// other repo the task's own branch when it resumes there (`first` is
+    /// `fw/<task>` and the branch exists), else that repo's `fw/next`, else
+    /// its `main`, so every repo of a slot is checked out and in step.
+    pub fn bases(&self, task: &str, first: &str) -> Result<BTreeMap<String, String>> {
+        let branch = format!("fw/{task}");
+        let mut out = BTreeMap::new();
+        for (i, repo) in self.repos.iter().enumerate() {
+            let at = if i == 0 {
+                first.to_owned()
+            } else if first == branch && branch_exists(&repo.path, &branch)? {
+                branch.clone()
+            } else if branch_exists(&repo.path, NEXT)? {
+                NEXT.to_owned()
+            } else {
+                MAIN.to_owned()
+            };
+            out.insert(repo.name.clone(), at);
+        }
+        Ok(out)
+    }
+
     /// Checks out `fw/<task>` at `bases[repo]` in every repo of slot `n`,
     /// cleans all but build output and touches the sources. A fresh base
     /// starts the task's own commits there (see [`Pool::rebase`]). Refuses,

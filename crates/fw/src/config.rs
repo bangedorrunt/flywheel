@@ -23,7 +23,8 @@
 //! review = ["claude:haiku", "pi:deepseek-v4.1-flash"]
 //! ```
 
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
+use std::process::Command;
 use std::str::FromStr;
 use std::time::Duration;
 
@@ -228,6 +229,116 @@ impl Config {
     pub fn stub_script(&self, rung: &Rung, task: &str) -> PathBuf {
         self.root.join(rung.model.replace("{task}", task))
     }
+
+    /// Cargo path dependencies in the configured repos' manifests on `main`
+    /// that a slot cannot resolve: a slot holds `<slot>/<repo name>` for each
+    /// configured repo, so a path must land inside one of them. One line per
+    /// such dependency (or per repo that could not be read).
+    pub fn outside_path_deps(&self) -> Vec<String> {
+        let names: Vec<&str> = self.repos.iter().map(|r| r.name.as_str()).collect();
+        let mut bad = Vec::new();
+        for r in &self.repos {
+            let files = match git_out(&r.path, &["ls-tree", "-r", "--name-only", "main"]) {
+                Ok(f) => f,
+                Err(e) => {
+                    bad.push(format!("{}: {e}", r.name));
+                    continue;
+                }
+            };
+            for file in files
+                .lines()
+                .filter(|f| *f == "Cargo.toml" || f.ends_with("/Cargo.toml"))
+            {
+                let Ok(text) = git_out(&r.path, &["show", &format!("main:{file}")]) else {
+                    continue;
+                };
+                let Ok(manifest) = text.parse::<toml::Table>() else {
+                    bad.push(format!("{}/{file}: not valid TOML", r.name));
+                    continue;
+                };
+                let dir =
+                    Path::new(&r.name).join(Path::new(file).parent().unwrap_or(Path::new("")));
+                for (dep, path) in path_deps(&manifest) {
+                    let inside = slot_path(&dir.join(&path))
+                        .and_then(|p| p.components().next().map(|c| c.as_os_str().to_owned()))
+                        .is_some_and(|top| names.iter().any(|n| top == *n));
+                    if !inside {
+                        bad.push(format!(
+                            "{}/{file}: path dependency `{dep}` = \"{path}\" resolves outside the slot",
+                            r.name
+                        ));
+                    }
+                }
+            }
+        }
+        bad
+    }
+}
+
+/// `git -C dir args`, its stdout.
+fn git_out(dir: &Path, args: &[&str]) -> Result<String, String> {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .output()
+        .map_err(|e| e.to_string())?;
+    if out.status.success() {
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    } else {
+        Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
+    }
+}
+
+/// Every `name = { path = "..." }` in a manifest's dependency tables: plain,
+/// dev and build, under `[workspace]`, `[target.*]` and `[patch.*]`.
+fn path_deps(manifest: &toml::Table) -> Vec<(String, String)> {
+    fn scan<'a>(t: &'a toml::Table, tables: &mut Vec<&'a toml::Table>) {
+        const KINDS: [&str; 3] = ["dependencies", "dev-dependencies", "build-dependencies"];
+        tables.extend(KINDS.iter().filter_map(|k| t.get(*k)?.as_table()));
+    }
+    let mut tables: Vec<&toml::Table> = Vec::new();
+    scan(manifest, &mut tables);
+    if let Some(w) = manifest.get("workspace").and_then(toml::Value::as_table) {
+        scan(w, &mut tables);
+    }
+    for key in ["target", "patch"] {
+        for sub in manifest
+            .get(key)
+            .and_then(toml::Value::as_table)
+            .into_iter()
+            .flat_map(|t| t.values().filter_map(toml::Value::as_table))
+        {
+            scan(sub, &mut tables);
+            if key == "patch" {
+                tables.push(sub);
+            }
+        }
+    }
+    tables
+        .into_iter()
+        .flat_map(|t| t.iter())
+        .filter_map(|(name, v)| Some((name.clone(), v.get("path")?.as_str()?.to_string())))
+        .collect()
+}
+
+/// `p` with `.` and `..` folded away, relative to the slot folder; `None`
+/// when it climbs out of the slot.
+fn slot_path(p: &Path) -> Option<PathBuf> {
+    let mut out = PathBuf::new();
+    for c in p.components() {
+        match c {
+            Component::Normal(n) => out.push(n),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    return None;
+                }
+            }
+            Component::RootDir | Component::Prefix(_) => return None,
+        }
+    }
+    Some(out)
 }
 
 #[cfg(test)]
@@ -254,5 +365,96 @@ mod tests {
         assert_eq!(cfg.reviewer(cfg.rung(1)).unwrap().model, "flash");
         assert!("nope:x".parse::<Rung>().is_err());
         assert_eq!(Config::find(&root.join("a/b")), Some(root.join(FILE)));
+    }
+
+    fn git(dir: &Path, args: &[&str]) {
+        let ok = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok, "git {args:?}");
+    }
+
+    fn repo(root: &Path, name: &str, files: &[(&str, &str)]) {
+        let dir = root.join(name);
+        for (f, text) in files {
+            let path = dir.join(f);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        }
+        git(&dir, &["init", "-q", "-b", "main"]);
+        git(&dir, &["add", "-A"]);
+        git(
+            &dir,
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "commit",
+                "-qm",
+                "init",
+            ],
+        );
+    }
+
+    /// A workspace with path dependencies on sibling repos: each one that is
+    /// not a configured repo is reported, wherever cargo would read it.
+    #[test]
+    fn path_dependencies_outside_the_slot_are_found() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        repo(
+            root,
+            "app",
+            &[
+                (
+                    "Cargo.toml",
+                    "[workspace]\nmembers = [\"crates/a\"]\n\
+                     [workspace.dependencies]\nlib = { path = \"../lib/crates/lib\" }\n\
+                     [dev-dependencies]\nother = { path = \"../other\" }\n\
+                     [patch.crates-io]\nserde = { path = \"../vendor/serde\" }\n",
+                ),
+                (
+                    "crates/a/Cargo.toml",
+                    "[package]\nname = \"a\"\n[dependencies]\nb = { path = \"../b\" }\n\
+                     [target.'cfg(unix)'.dependencies]\nlib2 = { path = \"../../../lib\" }\n",
+                ),
+            ],
+        );
+        repo(
+            root,
+            "lib",
+            &[(
+                "crates/lib/Cargo.toml",
+                "[package]\nname = \"lib\"\n[dependencies]\nup = { path = \"../../../../x\" }\n",
+            )],
+        );
+        let cfg_with = |repos: &str| {
+            let path = root.join(FILE);
+            std::fs::write(
+                &path,
+                format!("{repos}[roles]\nbuild = [\"claude:opus\"]\n"),
+            )
+            .unwrap();
+            Config::load(&path).unwrap()
+        };
+        let one = cfg_with("[[repo]]\nname = \"app\"\npath = \"app\"\n");
+        let found = one.outside_path_deps();
+        let deps: Vec<&str> = found.iter().map(|l| l.split('`').nth(1).unwrap()).collect();
+        assert_eq!(deps, ["other", "lib", "serde", "lib2"], "{found:#?}");
+        assert!(
+            found[1].starts_with("app/Cargo.toml: path dependency `lib` = \"../lib/crates/lib\"")
+        );
+
+        let two = cfg_with(
+            "[[repo]]\nname = \"app\"\npath = \"app\"\n[[repo]]\nname = \"lib\"\npath = \"lib\"\n",
+        );
+        let found = two.outside_path_deps();
+        let deps: Vec<&str> = found.iter().map(|l| l.split('`').nth(1).unwrap()).collect();
+        assert_eq!(deps, ["other", "serde", "up"], "{found:#?}");
     }
 }

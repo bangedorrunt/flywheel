@@ -167,6 +167,7 @@ type Window = (String, Vec<String>, Vec<(String, String)>);
 /// lead pane, the watch pane and an idle pane per slot until a crew takes it.
 pub fn up(cfg_path: &Path, fw: &Path) -> Result<u8, String> {
     let cfg = Config::load(cfg_path)?;
+    slots_resolve(&cfg)?;
     std::fs::create_dir_all(&cfg.state).map_err(|e| e.to_string())?;
     let sock = cfg.state.join(SOCKET);
     if !conductor_up(&sock) {
@@ -260,6 +261,20 @@ pub fn up(cfg_path: &Path, fw: &Path) -> Result<u8, String> {
     Ok(0)
 }
 
+/// Refuse a run whose slots could not build: a cargo path dependency that
+/// resolves outside every configured repo of a slot.
+pub fn slots_resolve(cfg: &Config) -> Result<(), String> {
+    let outside = cfg.outside_path_deps();
+    if outside.is_empty() {
+        return Ok(());
+    }
+    Err(format!(
+        "slots hold only the configured repos, and these path dependencies resolve outside them:\n  {}\n\
+         List each repo they need as a [[repo]] in fw.toml (every slot then gets it side by side).",
+        outside.join("\n  ")
+    ))
+}
+
 fn on_path(bin: &str) -> bool {
     std::env::var_os("PATH")
         .is_some_and(|p| std::env::split_paths(&p).any(|d| d.join(bin).is_file()))
@@ -306,6 +321,19 @@ pub fn doctor(cli: &Cli) -> u8 {
     for r in &cfg.repos {
         let ok = fw_git::rev(&r.path, "main").is_ok();
         line(ok, true, format!("repo {} has a main branch", r.name));
+    }
+    let outside = cfg.outside_path_deps();
+    line(
+        outside.is_empty(),
+        true,
+        "cargo path dependencies resolve inside a slot".into(),
+    );
+    for o in &outside {
+        line(
+            false,
+            true,
+            format!("{o}; list that repo as a [[repo]] in fw.toml"),
+        );
     }
     if cfg.pane == PaneKind::Tmux {
         line(tool("tmux", &["-V"]), true, "tmux".into());
