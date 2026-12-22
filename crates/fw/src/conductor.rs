@@ -456,6 +456,7 @@ impl Conductor {
                 self.post(Event::Tick {
                     now_ms: self.clock(),
                 });
+                self.ends_past_grace();
             }
         }
     }
@@ -580,6 +581,9 @@ impl Conductor {
     }
 
     fn stop_process(&mut self, t: TaskId) {
+        if self.hold_end(t) {
+            return;
+        }
         let was_deferred = self.deferred.len();
         self.deferred
             .retain(|e| !matches!(e, Effect::Launch { task, .. } if *task == t));
@@ -1401,7 +1405,17 @@ impl Conductor {
                 }
             },
             done @ (LaneDone::Tree { .. } | LaneDone::Ran { .. }) => self.tree_lane(done),
-            LaneDone::Failed(e) => eprintln!("fw: {e}"),
+            LaneDone::Failed(e) => {
+                eprintln!("fw: {e}");
+                // The committer waits for that job's result: only a restart,
+                // which probes main, settles it.
+                if self.tree.is_some() && e.starts_with("tree ") {
+                    let text = format!(
+                        "The one tree failed: {e}. Restart the conductor (`fw stop`, then `fw serve`) to go on."
+                    );
+                    self.tell(CAPTAIN, &text);
+                }
+            }
         }
     }
 
@@ -1938,6 +1952,7 @@ impl Conductor {
         // Tree mode: a session whose work landed (or blocked) is over.
         if self.tree.is_some() && self.s.tasks[t as usize].phase.finished() {
             self.turns.insert(session.to_string(), Turn::default());
+            self.turn_ended(t);
             return Decision::Allow;
         }
         let nudge = if self.tree.is_some() {
