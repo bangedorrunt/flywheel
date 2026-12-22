@@ -1,0 +1,13 @@
+[package]
+name = "fw-git"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Slot worktrees, lean gate builds, the gate runner and merge-queue git operations for the fw conductor"
+
+[dependencies]
+libc = "0.2"
+regex-lite = "0.1"
+
+[dev-dependencies]
+tempfile = "3.27.0"

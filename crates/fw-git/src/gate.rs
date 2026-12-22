@@ -1,0 +1,343 @@
+//! The gate: the conductor, not the worker, runs the verify command in the
+//! slot and refuses passes that prove nothing.
+
+use std::collections::BTreeSet;
+use std::io::Read;
+use std::os::unix::process::CommandExt;
+use std::path::Path;
+use std::process::{Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use regex_lite::Regex;
+
+use crate::{Error, Result, git, lines, rev};
+
+/// Output lines kept in a run summary.
+pub const TAIL_LINES: usize = 80;
+
+/// How to run a command: its time limit and extra environment.
+#[derive(Clone, Debug)]
+pub struct Exec {
+    pub timeout: Duration,
+    pub env: Vec<(String, String)>,
+}
+
+/// Counts the tests a run reports: the sum of capture group 1 over all lines.
+#[derive(Clone, Debug)]
+pub struct TestCounter(Regex);
+
+impl TestCounter {
+    /// cargo's `test result: ok. N passed` lines.
+    pub fn cargo() -> Self {
+        TestCounter(Regex::new(r"test result: \w+\. (\d+) passed").expect("valid regex"))
+    }
+
+    pub fn regex(pattern: &str) -> Result<Self> {
+        Regex::new(pattern)
+            .map(TestCounter)
+            .map_err(|e| Error::Invalid(format!("test counter regex: {e}")))
+    }
+
+    fn count(&self, output: &str) -> u64 {
+        self.0
+            .captures_iter(output)
+            .filter_map(|c| c.get(1)?.as_str().parse::<u64>().ok())
+            .sum()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RunSummary {
+    /// None when killed (timeout or signal).
+    pub exit: Option<i32>,
+    pub timed_out: bool,
+    pub duration: Duration,
+    pub tests: Option<u64>,
+    pub tail: String,
+}
+
+impl RunSummary {
+    pub fn ok(&self) -> bool {
+        self.exit == Some(0)
+    }
+}
+
+/// Why a gate is red.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Refusal {
+    EmptyDiff,
+    /// Uncommitted or untracked files (gitignored build output excepted).
+    Dirty(Vec<String>),
+    OutsideClaim(Vec<String>),
+    /// Deleted test files, or files losing test functions or assert lines,
+    /// with no `Test-Change:` trailer in the range.
+    TestsRemoved(Vec<String>),
+    ZeroTests,
+    TimedOut,
+    Failed(Option<i32>),
+}
+
+/// What a gate checks: the verify command and the task's path claim.
+#[derive(Clone, Debug)]
+pub struct Gate<'a> {
+    pub verify: &'a str,
+    pub exec: &'a Exec,
+    pub claim: &'a BTreeSet<String>,
+    pub tests: &'a TestCounter,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GateResult {
+    pub head: String,
+    pub base: String,
+    pub reason: Option<Refusal>,
+    /// One run, or two when the first was red; empty when a check refused
+    /// before verify ran.
+    pub runs: Vec<RunSummary>,
+}
+
+impl GateResult {
+    pub fn pass(&self) -> bool {
+        self.reason.is_none()
+    }
+
+    /// The run that counts (the last one).
+    pub fn last_run(&self) -> Option<&RunSummary> {
+        self.runs.last()
+    }
+}
+
+/// Gates the HEAD of `worktree` against `base`.
+pub fn gate(worktree: &Path, base: &str, g: &Gate) -> Result<GateResult> {
+    let head = rev(worktree, "HEAD")?;
+    let base = rev(worktree, base)?;
+    let mut result = GateResult {
+        reason: checks(worktree, &base, g.claim)?,
+        head,
+        base,
+        runs: Vec::new(),
+    };
+    if result.reason.is_some() {
+        return Ok(result);
+    }
+    result.runs = verify(worktree, g.verify, g.exec, Some(g.tests))?;
+    let last = result.runs.last().expect("one run");
+    result.reason = red_reason(last, true).or_else(|| {
+        let dirty = dirty(worktree).ok()?;
+        (!dirty.is_empty()).then_some(Refusal::Dirty(dirty))
+    });
+    Ok(result)
+}
+
+/// The checks that need no run, in order: dirty, empty diff, outside the
+/// claim, tests removed. Usable alone for the other repos of a slot.
+pub fn checks(worktree: &Path, base: &str, claim: &BTreeSet<String>) -> Result<Option<Refusal>> {
+    let dirty = dirty(worktree)?;
+    if !dirty.is_empty() {
+        return Ok(Some(Refusal::Dirty(dirty)));
+    }
+    let range = [base, "HEAD"];
+    let changed = lines(&git(
+        worktree,
+        &[&["diff", "--name-only", "--no-renames"][..], &range].concat(),
+    )?);
+    if changed.is_empty() {
+        return Ok(Some(Refusal::EmptyDiff));
+    }
+    let outside: Vec<String> = changed.into_iter().filter(|f| !claim.contains(f)).collect();
+    if !outside.is_empty() {
+        return Ok(Some(Refusal::OutsideClaim(outside)));
+    }
+    let removed = tests_removed(worktree, base)?;
+    if removed.is_empty() || has_test_change_trailer(worktree, base)? {
+        return Ok(None);
+    }
+    Ok(Some(Refusal::TestsRemoved(removed)))
+}
+
+/// Expands path globs (git pathspec glob syntax: `*`, `**`, `?`, `[..]`)
+/// against the tracked files of `repo`.
+pub fn expand_globs(repo: &Path, globs: &[&str]) -> Result<BTreeSet<String>> {
+    if globs.is_empty() {
+        return Ok(BTreeSet::new());
+    }
+    let specs: Vec<String> = globs.iter().map(|g| format!(":(glob){g}")).collect();
+    let mut args = vec!["ls-files", "--"];
+    args.extend(specs.iter().map(String::as_str));
+    Ok(lines(&git(repo, &args)?).into_iter().collect())
+}
+
+/// Runs `script`; a red run is run once more and both summaries returned.
+pub fn verify(
+    dir: &Path,
+    script: &str,
+    exec: &Exec,
+    tests: Option<&TestCounter>,
+) -> Result<Vec<RunSummary>> {
+    let first = run(dir, script, exec, tests)?;
+    if red_reason(&first, tests.is_some()).is_none() {
+        return Ok(vec![first]);
+    }
+    Ok(vec![first, run(dir, script, exec, tests)?])
+}
+
+fn red_reason(run: &RunSummary, count_tests: bool) -> Option<Refusal> {
+    if run.timed_out {
+        Some(Refusal::TimedOut)
+    } else if !run.ok() {
+        Some(Refusal::Failed(run.exit))
+    } else if count_tests && run.tests == Some(0) {
+        Some(Refusal::ZeroTests)
+    } else {
+        None
+    }
+}
+
+/// Runs `sh -c script` in its own process group with stderr merged into
+/// stdout; on timeout, or once the shell exits, the whole group is killed.
+pub fn run(
+    dir: &Path,
+    script: &str,
+    exec: &Exec,
+    tests: Option<&TestCounter>,
+) -> Result<RunSummary> {
+    let start = Instant::now();
+    let mut child = Command::new("sh")
+        .arg("-c")
+        .arg(format!("exec 2>&1\n{script}"))
+        .current_dir(dir)
+        .envs(exec.env.iter().map(|(k, v)| (k, v)))
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .process_group(0)
+        .spawn()?;
+    let mut stdout = child.stdout.take().expect("piped stdout");
+    let reader = thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stdout.read_to_end(&mut buf);
+        buf
+    });
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break Some(status);
+        }
+        if start.elapsed() >= exec.timeout {
+            break None;
+        }
+        thread::sleep(Duration::from_millis(10));
+    };
+    // The group outlives the shell when it left background processes.
+    let pgid = libc::pid_t::try_from(child.id()).expect("pid fits pid_t");
+    // SAFETY: killpg takes plain integers and touches no memory.
+    unsafe { libc::killpg(pgid, libc::SIGKILL) };
+    let status = match status {
+        Some(s) => Some(s),
+        None => {
+            child.wait()?;
+            None
+        }
+    };
+    let output = String::from_utf8_lossy(&reader.join().unwrap_or_default()).into_owned();
+    let all: Vec<&str> = output.lines().collect();
+    Ok(RunSummary {
+        exit: status.and_then(|s| s.code()),
+        timed_out: status.is_none(),
+        duration: start.elapsed(),
+        tests: tests.map(|t| t.count(&output)),
+        tail: all[all.len().saturating_sub(TAIL_LINES)..].join("\n"),
+    })
+}
+
+fn dirty(worktree: &Path) -> Result<Vec<String>> {
+    let out = git(
+        worktree,
+        &["status", "--porcelain", "--untracked-files=all"],
+    )?;
+    Ok(out
+        .lines()
+        .map(|l| l.get(3..).unwrap_or(l).to_owned())
+        .collect())
+}
+
+fn has_test_change_trailer(worktree: &Path, base: &str) -> Result<bool> {
+    let out = git(
+        worktree,
+        &[
+            "log",
+            "--format=%(trailers:key=Test-Change,valueonly)",
+            &format!("{base}..HEAD"),
+        ],
+    )?;
+    Ok(!out.trim().is_empty())
+}
+
+fn is_test_path(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    path.split('/').any(|c| c == "tests" || c == "test")
+        || name.starts_with("test_")
+        || ["_test.", "_tests.", ".test.", ".spec."]
+            .iter()
+            .any(|m| name.contains(m))
+}
+
+/// Deleted test files, then files whose diff removes more test markers or
+/// assert lines than it adds.
+fn tests_removed(worktree: &Path, base: &str) -> Result<Vec<String>> {
+    let deleted = git(
+        worktree,
+        &[
+            "diff",
+            "--name-only",
+            "--no-renames",
+            "--diff-filter=D",
+            base,
+            "HEAD",
+        ],
+    )?;
+    let mut flagged: Vec<String> = lines(&deleted)
+        .into_iter()
+        .filter(|p| is_test_path(p))
+        .collect();
+    let marker = Regex::new(r"#\[(\w+::)*test\b|\bfn test_|\bdef test_").expect("valid regex");
+    let assert = Regex::new(r"\bassert").expect("valid regex");
+    let diff = git(worktree, &["diff", "-U0", "--no-renames", base, "HEAD"])?;
+    // (file, net markers, net asserts) per file section
+    let mut file: Option<(String, i64, i64)> = None;
+    let mut in_header = false;
+    for line in diff.lines() {
+        if line.starts_with("diff --git ") {
+            flush(file.take(), &mut flagged);
+            in_header = true;
+        } else if in_header {
+            if let Some(path) = line.strip_prefix("--- a/") {
+                file = Some((path.to_owned(), 0, 0));
+            } else if let Some(path) = line.strip_prefix("+++ b/") {
+                file = Some((path.to_owned(), 0, 0));
+            } else if line.starts_with("@@") {
+                in_header = false;
+            }
+        } else if let (Some((_, markers, asserts)), Some(sign)) =
+            (file.as_mut(), line.chars().next())
+        {
+            let delta = match sign {
+                '+' => 1,
+                '-' => -1,
+                _ => continue,
+            };
+            *markers += delta * i64::from(marker.is_match(&line[1..]));
+            *asserts += delta * i64::from(assert.is_match(&line[1..]));
+        }
+    }
+    flush(file, &mut flagged);
+    Ok(flagged)
+}
+
+fn flush(file: Option<(String, i64, i64)>, flagged: &mut Vec<String>) {
+    if let Some((path, markers, asserts)) = file
+        && (markers < 0 || asserts < 0)
+        && !flagged.contains(&path)
+    {
+        flagged.push(path);
+    }
+}
