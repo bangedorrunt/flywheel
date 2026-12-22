@@ -27,8 +27,6 @@ pub const RESUME_PATH: &str = ".fw/resume.md";
 const RESUME_PROMPT: &str = "Read .fw/resume.md and continue.";
 const REVIEW_PATH: &str = ".fw/review.md";
 const REVIEW_PROMPT: &str = "Read .fw/review.md and do it.";
-/// A usage cap without a reset time is retried after this long.
-const CAP_MS: u64 = 60 * 60 * 1000;
 pub const CAPTAIN: &str = "captain";
 pub const YOU: &str = "you";
 const BUILD: &str = "build";
@@ -72,6 +70,8 @@ pub struct Conductor {
     stopping: BTreeSet<TaskId>,
     turns: BTreeMap<String, Turn>,
     goals: BTreeMap<String, String>,
+    /// Tasks on a usage cap: not launched before this time (ms).
+    capped: BTreeMap<TaskId, u64>,
     /// Review sessions waiting for a verdict.
     reviews: BTreeMap<String, (TaskId, Head)>,
     pending: VecDeque<Event>,
@@ -205,6 +205,7 @@ impl Conductor {
             stopping: BTreeSet::new(),
             turns: BTreeMap::new(),
             goals,
+            capped: BTreeMap::new(),
             reviews: BTreeMap::new(),
             pending: VecDeque::new(),
             pointed: 0,
@@ -400,7 +401,11 @@ impl Conductor {
             else {
                 continue;
             };
-            match self.free_slot(task) {
+            let capped = self
+                .capped
+                .get(&task)
+                .is_some_and(|until| now_ms() < *until);
+            match self.free_slot(task).filter(|_| !capped) {
                 Some(slot) => self.launch(task, slot, resume, &msgs, tier, freeze_first),
                 None => waiting.push_back(Effect::Launch {
                     task,
@@ -1256,6 +1261,13 @@ impl Conductor {
                     .add_message(&reviewer, &self.name(t), agenda, "note")
                     .or_die();
                 self.settle(session);
+                // A verdict ends the reviewer's session.
+                if let Some(p) = self.row(session) {
+                    self.lanes.proc(ProcJob::Stop {
+                        pgid: p.pid,
+                        pane: p.pane,
+                    });
+                }
                 self.post(Event::ReviewResult {
                     task,
                     head,
@@ -1351,11 +1363,12 @@ impl Conductor {
                         if matches!(kind, Some(Failure::RateLimit | Failure::Billing))
                             && self.live_builder(t)
                         {
+                            let reset_at = call.payload["reset_at"]
+                                .as_u64()
+                                .unwrap_or(now_ms() + self.cfg.cap_wait * 1000);
+                            self.capped.insert(t, reset_at);
                             self.result_row(t, "capped", &format!("{kind:?}"), None);
-                            self.post(Event::Capped {
-                                task: t,
-                                reset_at: self.s.now + CAP_MS,
-                            });
+                            self.post(Event::Capped { task: t, reset_at });
                         }
                         Decision::Allow
                     }
@@ -1541,6 +1554,7 @@ impl Conductor {
                     "live": x.live,
                     "paused": x.paused,
                     "parked": x.parked.is_some(),
+                    "session": row.map(|r| r.session.clone()),
                     "launches": row.map_or(0, |r| r.launch),
                     "tokens_in": spent.get(&name).map_or(0, |s| s.0),
                     "tokens_out": spent.get(&name).map_or(0, |s| s.1),
@@ -2030,6 +2044,68 @@ mod tests {
             },
         );
         assert_eq!(inbox[0]["body"], "ping");
+    }
+
+    #[test]
+    fn a_usage_cap_costs_no_attempt_and_waits_to_relaunch() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = Fake::default();
+        let mut c = conductor(dir.path(), &fake);
+        c.start();
+        ok(
+            &mut c,
+            Request::Plan {
+                text: PLAN.into(),
+                goals: BTreeMap::new(),
+            },
+        );
+        let sa = sessions(&fake.take())[0].0.clone();
+        let report = ExecReport::Started { pid: 4_000_010 };
+        ok(
+            &mut c,
+            Request::Exec {
+                session: sa.clone(),
+                launch: 1,
+                report,
+            },
+        );
+        let payload = json!({"error": "rate_limit", "reset_at": now_ms() + 60_000});
+        let hook = Request::Hook {
+            session: sa.clone(),
+            event: "failure".into(),
+            arg: Some("rate_limit".into()),
+            payload,
+        };
+        assert_eq!(ok(&mut c, hook), json!({}));
+        assert!(matches!(
+            fake.take()[..],
+            [Job::Proc(ProcJob::Stop {
+                pgid: Some(4_000_010),
+                ..
+            })]
+        ));
+        let exited = ExecReport::Exited {
+            code: Some(1),
+            signal: None,
+        };
+        ok(
+            &mut c,
+            Request::Exec {
+                session: sa,
+                launch: 1,
+                report: exited,
+            },
+        );
+        assert_eq!(c.s.tasks[0].attempts, 0);
+        assert!(
+            sessions(&fake.take()).is_empty(),
+            "no relaunch before the cap resets"
+        );
+        assert_eq!(c.deferred.len(), 1);
+        assert_eq!(c.store.results().unwrap()[0].outcome, "capped");
+        c.capped.clear();
+        c.handle(Msg::Tick);
+        assert_eq!(sessions(&fake.take()).len(), 1);
     }
 
     #[test]

@@ -9,6 +9,7 @@
 //! gate_timeout = 900         # seconds
 //! tests = 'ok: (\d+) tests'  # test counter regex; cargo's by default
 //! build_cap_gb = 12
+//! cap_wait = 3600            # seconds a capped crew waits when no reset time is known
 //! notify = "notify-send fw \"$FW_NOTICE\""
 //! push = "origin"            # remote main is pushed to; off when absent
 //! captain = ["claude", "--model", "opus"]
@@ -125,6 +126,8 @@ pub struct Config {
     pub tests: Option<String>,
     #[serde(default = "default_build_cap")]
     pub build_cap_gb: u64,
+    #[serde(default = "default_cap_wait")]
+    pub cap_wait: u64,
     pub notify: Option<String>,
     pub push: Option<String>,
     pub captain: Option<Vec<String>>,
@@ -151,6 +154,9 @@ fn default_gate_timeout() -> u64 {
 fn default_build_cap() -> u64 {
     12
 }
+fn default_cap_wait() -> u64 {
+    3600
+}
 
 impl Config {
     pub fn load(path: &Path) -> Result<Config, String> {
@@ -167,6 +173,18 @@ impl Config {
             return Err(format!(
                 "{}: needs a [[repo]], a build ladder and at least one slot",
                 path.display()
+            ));
+        }
+        let top = cfg.roles.build.len() - 1;
+        if let Some(r) = cfg.roles.build[..top]
+            .iter()
+            .find(|r| cfg.reviewer(r).is_none())
+        {
+            return Err(format!(
+                "{}: a {}:{} build is reviewed, and no reviewer of another family is listed",
+                path.display(),
+                r.harness_name(),
+                r.model
             ));
         }
         cfg.state = root.join(&cfg.state);
