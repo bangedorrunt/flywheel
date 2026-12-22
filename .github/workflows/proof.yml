@@ -275,6 +275,45 @@ jobs:
         env: { FLYWHEEL_SPOCK_SKIP_TEAR: 1 }
         run: bash scripts/verify-spock.sh
 
+  # The fw conductor crates (phase 3): fmt, clippy and tests, with spock for
+  # the reducer's trace conformance. tmux backs the pane tests.
+  fw:
+    needs: prepare
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { path: flywheel, fetch-depth: 0 }
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { repository: bangedorrunt/toron, path: toron, ref: '${{ needs.prepare.outputs.toron_rev }}', token: '${{ secrets.CI_TORON_TOKEN }}' }
+      - uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772
+        with:
+          toolchain: nightly
+          components: "rustfmt, clippy"
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with: { workspaces: 'flywheel\ntoron' }
+      - name: Install tmux and z3
+        run: |
+          { sudo grep -rlZ packages.microsoft.com /etc/apt/sources.list.d || true; } | xargs -0r sudo rm -f
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends tmux z3
+      - name: Configure git identity for tests that commit
+        run: |
+          git config --global user.name "flywheel-ci"
+          git config --global user.email "flywheel-ci@users.noreply.github.com"
+      - name: Restore spock-cli (cached by prepare)
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.spock
+          key: spock-cli-${{ env.SPOCK_VERSION }}-${{ runner.os }}-${{ runner.arch }}
+          fail-on-cache-miss: true
+      - name: spock onto PATH
+        run: echo "$HOME/.spock/bin" >> "$GITHUB_PATH"
+      - name: fmt, clippy and tests for fw, fw-core, fw-git, fw-proc
+        working-directory: flywheel
+        run: |
+          cargo fmt --check -p fw -p fw-core -p fw-git -p fw-proc
+          cargo clippy -p fw -p fw-core -p fw-git -p fw-proc --all-targets --locked -- -D warnings
+          cargo test -p fw -p fw-core -p fw-git -p fw-proc --locked
+
   receipt:
     needs: [prepare, build, tests, integration, lints]
     if: ${{ always() }}
