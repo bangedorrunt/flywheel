@@ -353,7 +353,7 @@ impl Conductor {
                     "Task `{}` hit a usage cap; it resumes on the same tier (cap resets at {reset_at} ms).",
                     self.name(task)
                 );
-                self.store.add_message("fw", CAPTAIN, &text, "new").or_die();
+                self.tell(CAPTAIN, &text);
             }
             Effect::Notify { to, notice } => self.notify(to, &notice),
         }
@@ -541,7 +541,11 @@ impl Conductor {
     }
 
     fn pane_env(&self, task: &str, session: &str) -> Vec<(String, String)> {
+        // Crews call `fw` by name.
+        let dir = self.fw_bin.parent().unwrap_or(Path::new("/"));
+        let path = std::env::var("PATH").unwrap_or_default();
         vec![
+            ("PATH".into(), format!("{}:{path}", dir.display())),
             ("FW_STATE".into(), self.cfg.state.display().to_string()),
             ("FW_TASK".into(), task.into()),
             (fw_proc::hook::SESSION_ENV.into(), session.into()),
@@ -554,6 +558,11 @@ impl Conductor {
             PaneKind::Tmux => base.to_string(),
             PaneKind::Headless => format!("{base}.{task}.{launch}"),
         }
+    }
+
+    /// A notice from the conductor in the captain's or your inbox.
+    fn tell(&self, to: &str, text: &str) {
+        self.store.add_message("fw", to, text, "new").or_die();
     }
 
     fn put_pane(&mut self, row: Pane) {
@@ -645,7 +654,7 @@ impl Conductor {
             let text = format!(
                 "Task `{name}` needs a review and no reviewer of another family is configured."
             );
-            self.store.add_message("fw", CAPTAIN, &text, "new").or_die();
+            self.tell(CAPTAIN, &text);
             return;
         };
         let prev = self.panes.get(&(name.clone(), REVIEW.into())).cloned();
@@ -714,7 +723,7 @@ impl Conductor {
     fn run_gate(&mut self, t: TaskId, head: Head, generation: Head) {
         let Some(slot) = self.slot_of(t) else {
             let text = format!("Task `{}` has no slot to gate in.", self.name(t));
-            self.store.add_message("fw", CAPTAIN, &text, "new").or_die();
+            self.tell(CAPTAIN, &text);
             return;
         };
         let spec = &self.s.specs[t as usize];
@@ -761,7 +770,7 @@ impl Conductor {
             }
             None => {
                 let text = format!("Merge of `{name}`: no gate record for its head.");
-                self.store.add_message("fw", CAPTAIN, &text, "new").or_die();
+                self.tell(CAPTAIN, &text);
             }
         }
     }
@@ -878,10 +887,10 @@ impl Conductor {
                 }
             }
             Party::Captain => {
-                self.store.add_message("fw", CAPTAIN, &text, "new").or_die();
+                self.tell(CAPTAIN, &text);
             }
             Party::You => {
-                self.store.add_message("fw", YOU, &text, "new").or_die();
+                self.tell(YOU, &text);
                 if let Some(cmd) = self.cfg.notify.clone() {
                     std::thread::spawn(move || {
                         let _ = std::process::Command::new("sh")
@@ -921,9 +930,7 @@ impl Conductor {
                 });
             }
             Party::Captain | Party::You => {
-                self.store
-                    .add_message("fw", &to_name, &text, "new")
-                    .or_die();
+                self.tell(&to_name, &text);
             }
         }
     }
@@ -989,7 +996,7 @@ impl Conductor {
                 row.exited = true;
                 self.put_pane(row.clone());
                 let text = format!("Launch of `{}` failed: {error}", row.task);
-                self.store.add_message("fw", CAPTAIN, &text, "new").or_die();
+                self.tell(CAPTAIN, &text);
                 if let (BUILD, Some(t)) = (row.role.as_str(), self.s.task_id(&row.task)) {
                     if self.live_builder(t) {
                         self.result_row(t, "launch failed", &error, None);
@@ -1070,7 +1077,7 @@ impl Conductor {
                 }),
                 Err(e) => {
                     let text = format!("Batch proof could not run: {e}. `fw retry` runs it again.");
-                    self.store.add_message("fw", CAPTAIN, &text, "new").or_die();
+                    self.tell(CAPTAIN, &text);
                 }
             },
             LaneDone::Failed(e) => eprintln!("fw: {e}"),
@@ -1479,7 +1486,7 @@ impl Conductor {
                             "The review of `{}` ended without a verdict; `fw retry` runs it again.",
                             row.task
                         );
-                        self.store.add_message("fw", CAPTAIN, &text, "new").or_die();
+                        self.tell(CAPTAIN, &text);
                     }
                     return;
                 }
