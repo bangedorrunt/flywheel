@@ -1544,6 +1544,9 @@ impl Conductor {
     fn done(&mut self, session: &str, result: Value) -> Response {
         match self.role(session) {
             Some(Role::Build(t)) => {
+                // The tokens commit with TurnDone: a done retried after a
+                // kill between the two counts them once.
+                self.store.hold().or_die();
                 self.add_tokens(t, &result);
                 let head = self.head_of(t);
                 self.settle(session);
@@ -3450,6 +3453,27 @@ mod tests {
         // The restart gates a again, and its one result row has the tokens.
         let mut c = reopen(dir.path(), &fake);
         c.start();
+        let (head, main) = gate_of(fake.take(), 0);
+        green(&mut c, head, &main);
+        assert_eq!(spent(&c), [("green".to_string(), 7, 3)]);
+    }
+
+    #[test]
+    fn a_done_retried_after_a_kill_counts_its_tokens_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = Fake::default();
+        let mut c = conductor(dir.path(), &fake);
+        c.start();
+        let sa = a_running(&mut c, &fake);
+        killed(dir.path(), "events", "NEW.json LIKE '%TurnDone%'", c, |c| {
+            c.request(done_a(&sa));
+        });
+
+        // The client retries against the restarted conductor.
+        let mut c = reopen(dir.path(), &fake);
+        c.start();
+        fake.take();
+        ok(&mut c, done_a(&sa));
         let (head, main) = gate_of(fake.take(), 0);
         green(&mut c, head, &main);
         assert_eq!(spent(&c), [("green".to_string(), 7, 3)]);
