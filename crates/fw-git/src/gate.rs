@@ -122,11 +122,13 @@ pub fn gate(worktree: &Path, base: &str, g: &Gate) -> Result<GateResult> {
         return Ok(result);
     }
     result.runs = verify(worktree, g.verify, g.exec, Some(g.tests))?;
-    let last = result.runs.last().expect("one run");
-    result.reason = red_reason(last, true).or_else(|| {
-        let dirty = dirty(worktree).ok()?;
-        (!dirty.is_empty()).then_some(Refusal::Dirty(dirty))
-    });
+    result.reason = match red_reason(result.runs.last().expect("one run"), true) {
+        Some(red) => Some(red),
+        None => {
+            let dirty = dirty(worktree)?;
+            (!dirty.is_empty()).then_some(Refusal::Dirty(dirty))
+        }
+    };
     Ok(result)
 }
 

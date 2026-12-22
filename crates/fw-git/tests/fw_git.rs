@@ -693,7 +693,10 @@ fn cargo_gate_in_a_slot_with_the_lean_env() {
     );
     write(&dir, ".gitignore", "target/\n");
     write(&dir, "src/lib.rs", "pub fn one() -> u8 { 1 }\n");
-    sh(&dir, "cargo generate-lockfile --offline && git add -A && git commit -q -m init");
+    sh(
+        &dir,
+        "cargo generate-lockfile --offline && git add -A && git commit -q -m init",
+    );
     let repos = vec![Repo {
         name: "tiny".into(),
         path: dir,
