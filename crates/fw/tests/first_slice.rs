@@ -369,6 +369,11 @@ impl Fw {
         )
     }
 
+    /// A command that appends the slot's brief to `seen/<name>`.
+    fn log_brief(&self, name: &str) -> String {
+        format!("cat .fw/brief.md >> {}", self.seen_path(name).display())
+    }
+
     /// A command that appends the resume notes to `seen/<name>`.
     fn log_resume(&self, name: &str) -> String {
         format!("cat .fw/resume.md >> {}", self.seen_path(name).display())
@@ -1506,7 +1511,7 @@ fn the_captain_amends_a_running_task() {
         "a",
         &json!({"turns": [
             turn(&[passing("a"), passing("a2"), commit("a"), fw.wait_flag("a-go")], done("a")),
-            turn(&[fw.log_prompt("a")], done("a")),
+            turn(&[fw.log_prompt("a"), fw.log_brief("a-brief")], done("a")),
         ]}),
     );
     fw.script(
@@ -1541,6 +1546,8 @@ fn the_captain_amends_a_running_task() {
             "tests/a2.rs",
             "--budget",
             "2",
+            "--verify",
+            "cargo test --test a",
         ],
     );
     assert!(out.status.success(), "{out:?}");
@@ -1552,6 +1559,13 @@ fn the_captain_amends_a_running_task() {
         fw.seen("a").contains("- touches: tests/a.rs, tests/a2.rs"),
         "{}",
         fw.seen("a")
+    );
+    // The brief in its slot says the amended verify, never the old one.
+    let brief = fw.seen("a-brief");
+    assert!(
+        brief.contains("```sh\ncargo test --test a\n```")
+            && !brief.contains("```sh\ncargo test\n```"),
+        "{brief}"
     );
     fw.wait("a on main", 120, |s| phase(s, "a") == "Done");
     fw.touch("b-go");

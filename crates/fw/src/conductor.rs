@@ -34,6 +34,9 @@ pub const CAPTAIN: &str = "captain";
 pub const YOU: &str = "you";
 const BUILD: &str = "build";
 const REVIEW: &str = "review";
+/// Sections a launch appends after the rendered brief.
+const LEFT_OFF: &str = "\n## Where you left off\n\n";
+const MESSAGES: &str = "\n## Messages\n\n";
 
 pub enum Msg {
     Req(Request, std::sync::mpsc::Sender<Response>),
@@ -639,10 +642,10 @@ impl Conductor {
         } else {
             let mut brief = self.brief(t, freeze_first).render();
             if resume {
-                brief.push_str("\n## Where you left off\n\n");
+                brief.push_str(LEFT_OFF);
                 brief.push_str(&notes);
             } else if !msgs.is_empty() {
-                brief.push_str("\n## Messages\n\n");
+                brief.push_str(MESSAGES);
                 brief.push_str(&notes);
             }
             files.push((BRIEF_PATH.to_string(), brief));
@@ -1365,11 +1368,7 @@ impl Conductor {
         match req {
             Request::Brief { session } => match self.role(&session) {
                 Some(Role::Build(t)) => {
-                    let freeze = self.s.tasks[t as usize]
-                        .gives
-                        .iter()
-                        .any(|c| !self.s.frozen.contains_key(c));
-                    Response::ok(json!(self.brief(t, freeze).render()))
+                    Response::ok(json!(self.brief(t, self.freeze_first(t)).render()))
                 }
                 Some(Role::Review(t)) => {
                     let wt = self.slot_of(t).map(|n| self.worktree(n).join(REVIEW_PATH));
@@ -1730,7 +1729,30 @@ impl Conductor {
             from,
             msg,
         });
+        self.refresh_brief(t);
         Response::ok(json!({"amended": task, "msg": msg}))
+    }
+
+    /// Rewrite the brief in a task's slot from its spec as it is now,
+    /// keeping the notes its launch appended.
+    fn refresh_brief(&self, t: TaskId) {
+        let Some(slot) = self.slot_of(t) else { return };
+        let path = self.worktree(slot).join(BRIEF_PATH);
+        let Ok(old) = std::fs::read_to_string(&path) else {
+            return;
+        };
+        let text = with_notes(&self.brief(t, self.freeze_first(t)).render(), &old);
+        if let Err(e) = std::fs::write(&path, text) {
+            eprintln!("fw: {}: {e}", path.display());
+        }
+    }
+
+    /// The task gives a contract not frozen yet: its brief says freeze first.
+    fn freeze_first(&self, t: TaskId) -> bool {
+        self.s.tasks[t as usize]
+            .gives
+            .iter()
+            .any(|c| !self.s.frozen.contains_key(c))
     }
 
     /// The claim of `touches` globs: tracked files they match on main, plus
@@ -2092,6 +2114,16 @@ fn failure_note(r: &ResultRow) -> String {
 
 /// How often the clock reaches the reducer (need rungs, stalls) and dead
 /// headless children are reaped, at the latest.
+/// `rendered` with the notes a launch appended to the brief `old`.
+fn with_notes(rendered: &str, old: &str) -> String {
+    let notes = [LEFT_OFF, MESSAGES]
+        .iter()
+        .filter_map(|h| old.find(h))
+        .min()
+        .map_or("", |i| &old[i..]);
+    format!("{rendered}{notes}")
+}
+
 const TICK: std::time::Duration = std::time::Duration::from_secs(15);
 
 /// Run the conductor until `fw stop`: bind the socket, open the store, slots
@@ -2720,6 +2752,16 @@ mod tests {
             "relaunched inside its cap"
         );
         assert_eq!(c.store.results().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn an_amended_brief_keeps_its_launch_notes() {
+        let old = format!("# Task `a`\n\nverify: old\n{LEFT_OFF}red gate: x\n{MESSAGES}hi\n");
+        assert_eq!(
+            with_notes("# Task `a`\n\nverify: new\n", &old),
+            format!("# Task `a`\n\nverify: new\n{LEFT_OFF}red gate: x\n{MESSAGES}hi\n")
+        );
+        assert_eq!(with_notes("new\n", "old\n"), "new\n");
     }
 
     /// A capped crew that died while the conductor was down: the restart
