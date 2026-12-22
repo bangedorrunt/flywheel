@@ -11,13 +11,21 @@
 //!   {"run": ["echo x > a.txt", "git add a.txt", "git commit -qm a"], "then": "end"},
 //!   {"then": {"done": {"summary": "added a"}}},
 //!   {"then": {"need": {"kind": "decision", "contract": "store_api", "text": "which store?"}}},
-//!   {"then": {"exit": 3}}, {"then": "cap"}, {"then": "hang"}
+//!   {"then": {"exit": 3}}, {"then": "cap"}, {"then": "hang"},
+//!   {"then": {"try": "@@ src/lib.rs\n<<<<\nold\n====\nnew\n>>>>\n"}},
+//!   {"then": {"run": {"cmd": "cargo test", "program": null}}}
 //! ]}
+//! ```
+//!
+//! In tree mode `try` sends a program with `fw try -` and `run` tries a
+//! command with `fw run`; their answers print and never fail the turn.
+//!
+//! ```json
 //! ```
 
 use std::io::{self, Write};
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -57,6 +65,14 @@ pub enum Action {
     Cap,
     /// Never ends the turn.
     Hang,
+    /// Tree mode: `fw try -` with this program (the answer is printed).
+    Try(String),
+    /// Tree mode: `fw run <cmd> [-]`, more edits on stdin when given.
+    Run {
+        cmd: String,
+        #[serde(default)]
+        program: Option<String>,
+    },
     /// The turn ends with no result.
     #[default]
     End,
@@ -83,6 +99,30 @@ fn sh(cmd: &[String], cwd: &Path, prompt: &str, out: &mut impl Write) -> io::Res
         )));
     }
     Ok(())
+}
+
+/// Run `cmd` in `cwd` with `input` on stdin; copy its output to `out` and
+/// return its exit code (a program's answer, not a failure).
+fn answer(cmd: &[String], cwd: &Path, input: &str, out: &mut impl Write) -> io::Result<i32> {
+    let (bin, args) = cmd
+        .split_first()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "empty command"))?;
+    let mut child = Command::new(bin)
+        .args(args)
+        .current_dir(cwd)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    child
+        .stdin
+        .take()
+        .expect("piped stdin")
+        .write_all(input.as_bytes())?;
+    let res = child.wait_with_output()?;
+    out.write_all(&res.stdout)?;
+    out.write_all(&res.stderr)?;
+    Ok(res.status.code().unwrap_or(-1))
 }
 
 /// Run `script` from the turn saved in `pos_file`, the first turn on the
@@ -140,6 +180,19 @@ pub fn run(
                 args.extend(contract.as_deref());
                 args.push(text);
                 sh(&verb(&args), cwd, &prompt, out)?;
+            }
+            Action::Try(program) => {
+                let code = answer(&verb(&["try", "-"]), cwd, program, out)?;
+                writeln!(out, "[stub {session}] try exited {code}")?;
+            }
+            Action::Run { cmd, program } => {
+                let mut args = vec!["run", cmd.as_str()];
+                if program.is_some() {
+                    args.push("-");
+                }
+                let input = program.as_deref().unwrap_or("");
+                let code = answer(&verb(&args), cwd, input, out)?;
+                writeln!(out, "[stub {session}] run exited {code}")?;
             }
             Action::End => {}
         }

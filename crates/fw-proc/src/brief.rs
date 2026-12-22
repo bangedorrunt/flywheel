@@ -85,20 +85,28 @@ impl Brief {
     }
 }
 
-/// The brief of a crew in tree mode: it reads the read-only checkout of main
-/// and sends edit programs with `fw try`. One checkout serves every crew, so
-/// each brief has its own file, [`TreeBrief::path`].
+/// The brief of a crew session in tree mode: it reads the read-only checkout
+/// of main and sends edit programs with `fw try`. A session may take several
+/// tasks (the packer's choice), done in order. One checkout serves every
+/// crew, so each session's brief has its own file, [`TreeBrief::path`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TreeBrief {
-    pub task: String,
-    pub goal: String,
-    pub acceptance: Vec<String>,
-    /// Globs of the files the task may change; edits outside come back.
-    pub claim: Vec<String>,
+    /// The session's name: its file and its pane.
+    pub name: String,
+    pub tasks: Vec<TreeTask>,
     pub lessons: Vec<String>,
 }
 
-/// How a crew works in tree mode (after the how2 race brief).
+/// One task of a tree session.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TreeTask {
+    pub id: String,
+    pub goal: String,
+    pub acceptance: Vec<String>,
+    /// Globs of the files the task may change; edits outside are refused.
+    pub claim: Vec<String>,
+}
+
 const TREE_WORK: &str = r#"You read code; you never write files. This folder is a checkout of main that others' landed work appears in; sibling repos sit beside it. Read it as you like, but change nothing and run no cargo here: your file-editing tools are off. You answer with a program of edits. The conductor owns the only build tree: it puts your program on main, formats, runs clippy (-D warnings) and all tests, lands it, and answers `landed` or only what is wrong.
 
 Every response you make re-reads everything before it, so make few: read everything you expect to need in one response with parallel calls (whole files are fine), then send every edit, tests included, in one call (Bash timeout 600000 ms):
@@ -130,28 +138,46 @@ Each old text is a short anchor copied from the code: one to a few whole lines, 
 "#;
 
 impl TreeBrief {
-    /// Where the brief lives, relative to the checkout.
+    /// Where a session's brief lives, relative to the checkout.
     #[must_use]
-    pub fn path(task: &str) -> String {
-        format!(".fw/briefs/{task}.md")
+    pub fn path(name: &str) -> String {
+        format!(".fw/briefs/{name}.md")
+    }
+
+    /// Where a resumed session's notes live, relative to the checkout.
+    #[must_use]
+    pub fn resume_path(name: &str) -> String {
+        format!(".fw/resume/{name}.md")
     }
 
     /// The crew's first prompt: one short line that points to its brief.
     #[must_use]
-    pub fn first_prompt(task: &str) -> String {
-        format!("Read {} and do it.", Self::path(task))
+    pub fn first_prompt(name: &str) -> String {
+        format!("Read {} and do it.", Self::path(name))
+    }
+
+    /// A resumed crew's prompt: one short line that points to its notes.
+    #[must_use]
+    pub fn resume_prompt(name: &str) -> String {
+        format!("Read {} and continue.", Self::resume_path(name))
     }
 
     #[must_use]
     pub fn render(&self) -> String {
-        let mut out = format!(
-            "# Task `{}`\n\n## Goal\n\n{}\n",
-            self.task,
-            self.goal.trim()
-        );
-        section_list(&mut out, "Acceptance", &self.acceptance);
-        let claim: Vec<String> = self.claim.iter().map(|g| format!("`{g}`")).collect();
-        section_list(&mut out, "Files you may change", &claim);
+        let mut out = match self.tasks.as_slice() {
+            [one] => format!("# Task `{}`\n", one.id),
+            _ => format!(
+                "# Session `{}`: {} tasks\n\nDo them in order. Send one program for all, or one per task as each is ready.\n",
+                self.name,
+                self.tasks.len()
+            ),
+        };
+        for t in &self.tasks {
+            let _ = write!(out, "\n## Task `{}`\n\n{}\n", t.id, t.goal.trim());
+            list(&mut out, "Acceptance", &t.acceptance);
+            let claim: Vec<String> = t.claim.iter().map(|g| format!("`{g}`")).collect();
+            list(&mut out, "Files you may change", &claim);
+        }
         section_list(&mut out, "Lessons from earlier tasks", &self.lessons);
         let _ = write!(out, "\n## How you work\n\n{TREE_WORK}");
         out
@@ -159,10 +185,21 @@ impl TreeBrief {
 
     /// Write the brief into the checkout at `reader` and return its path.
     pub fn write(&self, reader: &Path) -> io::Result<PathBuf> {
-        let path = reader.join(Self::path(&self.task));
+        let path = reader.join(Self::path(&self.name));
         std::fs::create_dir_all(path.parent().expect("brief path has a parent"))?;
         std::fs::write(&path, self.render())?;
         Ok(path)
+    }
+}
+
+/// A labelled list inside a task's section.
+fn list(out: &mut String, label: &str, items: &[String]) {
+    if items.is_empty() {
+        return;
+    }
+    let _ = write!(out, "\n{label}:\n\n");
+    for item in items {
+        let _ = writeln!(out, "- {}", item.trim());
     }
 }
 
@@ -227,19 +264,26 @@ mod tests {
         assert!(!text.contains("## Rules") && !text.contains("## Contract"));
     }
 
+    fn tree_task(id: &str) -> TreeTask {
+        TreeTask {
+            id: id.into(),
+            goal: format!("Add the {id} module."),
+            acceptance: vec![format!("{id} replays")],
+            claim: vec![format!("crates/fw/src/{id}/**")],
+        }
+    }
+
     #[test]
     fn tree_brief_sends_programs_and_has_its_own_file() {
         let brief = TreeBrief {
-            task: "store".into(),
-            goal: "Add the store module.".into(),
-            acceptance: vec!["events replay".into()],
-            claim: vec!["crates/fw/src/store/**".into()],
+            name: "store".into(),
+            tasks: vec![tree_task("store")],
             lessons: vec![],
         };
         let text = brief.render();
         for part in [
             "# Task `store`",
-            "- events replay",
+            "- store replays",
             "- `crates/fw/src/store/**`",
             "fw try <<'PROGRAM'",
             "fw run \"<command>\"",
@@ -252,9 +296,33 @@ mod tests {
         let reader = tempfile::tempdir().unwrap();
         let path = brief.write(reader.path()).unwrap();
         assert_eq!(path, reader.path().join(".fw/briefs/store.md"));
-        let prompt = TreeBrief::first_prompt("store");
-        assert_eq!(prompt, "Read .fw/briefs/store.md and do it.");
-        assert!(prompt.is_ascii());
+        for prompt in [
+            TreeBrief::first_prompt("store"),
+            TreeBrief::resume_prompt("store"),
+        ] {
+            assert!(prompt.is_ascii() && !prompt.contains('\n'), "{prompt}");
+        }
+        assert_eq!(
+            TreeBrief::first_prompt("store"),
+            "Read .fw/briefs/store.md and do it."
+        );
+    }
+
+    #[test]
+    fn a_session_brief_lists_its_tasks_in_order() {
+        let text = TreeBrief {
+            name: "store+log".into(),
+            tasks: vec![tree_task("store"), tree_task("log")],
+            lessons: vec!["keep it small".into()],
+        }
+        .render();
+        let at = |part: &str| {
+            text.find(part)
+                .unwrap_or_else(|| panic!("{part:?} in\n{text}"))
+        };
+        assert!(at("# Session `store+log`: 2 tasks") < at("## Task `store`"));
+        assert!(at("## Task `store`") < at("## Task `log`"));
+        assert!(at("- `crates/fw/src/log/**`") < at("## Lessons"));
     }
 
     #[test]

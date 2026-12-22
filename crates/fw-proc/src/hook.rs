@@ -18,6 +18,8 @@ pub const MAX_BLOCKS: u32 = 3;
 
 /// The nudge a block carries when no message is queued.
 pub const NUDGE: &str = "You have not finished. Run `fw done --json '<result>'` when the task is done, or `fw need <kind> \"<what>\"` when you are blocked.";
+/// The nudge of a crew in tree mode, whose work ends when it lands.
+pub const TREE_NUDGE: &str = "Your work has not landed. Send your program (or only the correction) with `fw try`, or run `fw need help \"<what>\"` when you are blocked.";
 
 /// A hook event, as `fw hook <event>` names it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -111,6 +113,12 @@ impl Decision {
     /// delivered here (the conductor bounces or relaunches with them).
     #[must_use]
     pub fn decide(blocks_so_far: u32, settled: bool, queued: &[String]) -> Self {
+        Self::decide_with(NUDGE, blocks_so_far, settled, queued)
+    }
+
+    /// [`Decision::decide`] with another nudge (tree mode's).
+    #[must_use]
+    pub fn decide_with(nudge: &str, blocks_so_far: u32, settled: bool, queued: &[String]) -> Self {
         if settled {
             return Self::Allow;
         }
@@ -118,14 +126,14 @@ impl Decision {
             return Self::Stuck;
         }
         let reason = if queued.is_empty() {
-            NUDGE.to_string()
+            nudge.to_string()
         } else {
             let mut text = String::from("Messages for you:\n");
             for (i, msg) in queued.iter().enumerate() {
                 text.push_str(&format!("\n[{}] {msg}\n", i + 1));
             }
             text.push('\n');
-            text.push_str(NUDGE);
+            text.push_str(nudge);
             text
         };
         Self::Block { reason }
