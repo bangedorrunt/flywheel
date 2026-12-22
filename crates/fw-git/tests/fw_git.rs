@@ -464,6 +464,51 @@ fn slots_refuse_to_reset_unmerged_work() {
     pool.release(0).unwrap();
 }
 
+#[test]
+fn slot_rebase_replays_only_the_tasks_own_commits_and_lands_them_as_one() {
+    let tmp = TempDir::new().unwrap();
+    let repos = pool_repos(tmp.path());
+    let pool = Pool::open(&tmp.path().join("state"), repos.clone(), 1).unwrap();
+    let main = sh(&repos[1].path, "git rev-parse main");
+    let other = branch_commit(&repos[1].path, "other", "src/other.rs", "o\n");
+    pool.prepare(0, "t", &bases(&repos, MAIN)).unwrap();
+    let wt = pool.worktree(0, "toron");
+    commit(&wt, "src/t1.rs", "1\n", "t one");
+    let head = commit(&wt, "src/t2.rs", "2\n", "t two");
+    assert_eq!(
+        fw_git::landing(&wt, &main, &sh(&wt, "git rev-parse HEAD~")).unwrap(),
+        sh(&wt, "git rev-parse HEAD~")
+    );
+
+    // Onto another task's merge, then back onto main once it is rolled
+    // back: the other task's commit never rides along.
+    assert!(matches!(
+        pool.rebase(0, "toron", &other).unwrap(),
+        Rebase::Clean { .. }
+    ));
+    assert!(wt.join("src/other.rs").exists());
+    let Rebase::Clean { head: back, .. } = pool.rebase(0, "toron", &main).unwrap() else {
+        panic!("conflict");
+    };
+    assert!(
+        !wt.join("src/other.rs").exists(),
+        "a rolled-back merge rode along"
+    );
+    assert_eq!(sh(&wt, &format!("git rev-list --count {main}..HEAD")), "2");
+    assert_eq!(fw_git::rev(&wt, &head).unwrap(), head);
+
+    // Two commits land as one merge whose first parent is the base.
+    let land = fw_git::landing(&wt, &main, &back).unwrap();
+    assert_eq!(
+        sh(&wt, &format!("git rev-parse {land}^1 {land}^2")),
+        format!("{main}\n{back}")
+    );
+    assert_eq!(
+        sh(&wt, &format!("git rev-parse {land}^{{tree}}")),
+        sh(&wt, &format!("git rev-parse {back}^{{tree}}"))
+    );
+}
+
 /// Rebases `base..head` onto fw/next and fast-forwards; returns the new tip.
 fn merge(queue: &Queue, base: &str, head: &str) -> String {
     let Rebase::Clean { onto, head } = queue.rebase(base, head).unwrap() else {

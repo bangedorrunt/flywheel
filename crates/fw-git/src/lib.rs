@@ -170,6 +170,33 @@ pub(crate) fn unmerged(dir: &Path, tip: &str, keep: &[String]) -> Result<Vec<Str
     Ok(left.unwrap_or_default())
 }
 
+/// The commit that lands `base..head` on `base`: `head` itself when it is
+/// one commit, else a merge of `head` into `base` with `head`'s tree, so
+/// every commit on main's first-parent line is one a gate passed.
+pub fn landing(dir: &Path, base: &str, head: &str) -> Result<String> {
+    if git(dir, &["rev-list", "--count", &format!("{base}..{head}")])? == "1" {
+        return Ok(head.to_owned());
+    }
+    let branch = git(dir, &["symbolic-ref", "--short", "HEAD"]).unwrap_or_else(|_| head.to_owned());
+    git(
+        dir,
+        &[
+            "-c",
+            "user.name=fw",
+            "-c",
+            "user.email=fw@localhost",
+            "commit-tree",
+            &format!("{head}^{{tree}}"),
+            "-p",
+            base,
+            "-p",
+            head,
+            "-m",
+            &format!("Merge {branch}"),
+        ],
+    )
+}
+
 /// Whether `ancestor` is an ancestor of (or equal to) `descendant`.
 pub(crate) fn is_ancestor(dir: &Path, ancestor: &str, descendant: &str) -> Result<bool> {
     git_ok(dir, &["merge-base", "--is-ancestor", ancestor, descendant])

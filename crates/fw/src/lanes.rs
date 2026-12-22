@@ -293,7 +293,14 @@ fn run_gate(pool: &Pool, j: &GateJob) -> GateOutcome {
         claim: &claim,
         tests: &j.tests,
     };
-    match gate::gate(&wt, &j.onto, &g) {
+    // A pass is recorded for the commit that lands, the one main will hold.
+    let landed = gate::gate(&wt, &j.onto, &g).and_then(|mut r| {
+        if r.pass() {
+            r.head = fw_git::landing(&wt, &r.base, &r.head)?;
+        }
+        Ok(r)
+    });
+    match landed {
         Ok(r) => GateOutcome::Ran(r),
         Err(e) => GateOutcome::Error(e.to_string()),
     }

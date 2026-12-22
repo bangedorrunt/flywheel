@@ -70,9 +70,10 @@ impl Pool {
     }
 
     /// Checks out `fw/<task>` at `bases[repo]` in every repo of slot `n`,
-    /// cleans all but build output and touches the sources. Refuses, changing
-    /// nothing, when a repo's HEAD or an existing `fw/<task>` holds commits
-    /// that are in none of `fw/next`, `main` or the new base.
+    /// cleans all but build output and touches the sources. A fresh base
+    /// starts the task's own commits there (see [`Pool::rebase`]). Refuses,
+    /// changing nothing, when a repo's HEAD or an existing `fw/<task>` holds
+    /// commits that are in none of `fw/next`, `main` or the new base.
     pub fn prepare(&self, n: usize, task: &str, bases: &BTreeMap<String, String>) -> Result<()> {
         let branch = format!("fw/{task}");
         let mut plan = Vec::new();
@@ -83,16 +84,21 @@ impl Pool {
                 .ok_or_else(|| Error::Invalid(format!("no base for repo {}", repo.name)))?;
             let base = crate::rev(&wt, base)?;
             let mut tips = vec!["HEAD".to_owned()];
+            let mut fresh = true;
             if branch_exists(&wt, &branch)? {
+                fresh = crate::rev(&wt, &branch)? != base;
                 tips.push(branch.clone());
             }
             let keep = keep_refs(&wt, Some(&base))?;
             for tip in &tips {
                 refuse_unmerged(&wt, tip, &keep)?;
             }
-            plan.push((wt, base));
+            plan.push((wt, base, fresh));
         }
-        for (wt, base) in plan {
+        for (wt, base, fresh) in plan {
+            if fresh {
+                git(&wt, &["update-ref", &base_ref(&branch), &base])?;
+            }
             git(&wt, &["checkout", "--force", "-B", &branch, &base])?;
             git(&wt, &["clean", "-ffdx", "-e", "target"])?;
             touch_tracked(&wt)?;
@@ -100,12 +106,26 @@ impl Pool {
         Ok(())
     }
 
-    /// Replays the commits of `repo`'s HEAD in slot `n` that `onto` lacks
-    /// onto it (patch-identical commits drop out), moving the checked-out
-    /// branch. A conflict aborts the rebase and changes nothing.
+    /// Replays the task's own commits in `repo` of slot `n` onto `onto`,
+    /// moving the checked-out branch: those after the commit its last clean
+    /// rebase went onto (or its first base), so a merge that `onto` no longer
+    /// holds (rolled back, or a contract owner's freeze that merged as one
+    /// landing) is never carried along. Patch-identical commits drop out. A
+    /// conflict aborts the rebase and changes nothing.
     pub fn rebase(&self, n: usize, repo: &str, onto: &str) -> Result<Rebase> {
         let wt = self.worktree(n, repo);
-        if git(&wt, &["rebase", onto]).is_ok() {
+        let base = git(&wt, &["symbolic-ref", "--short", "HEAD"])
+            .ok()
+            .map(|branch| base_ref(&branch))
+            .filter(|r| crate::rev(&wt, r).is_ok());
+        let args = match &base {
+            Some(r) => vec!["rebase", "--onto", onto, r.as_str()],
+            None => vec!["rebase", onto],
+        };
+        if git(&wt, &args).is_ok() {
+            if let Some(r) = &base {
+                git(&wt, &["update-ref", r, onto])?;
+            }
             return Ok(Rebase::Clean {
                 onto: onto.to_owned(),
                 head: crate::rev(&wt, "HEAD")?,
@@ -159,6 +179,14 @@ impl Pool {
         }
         Ok(())
     }
+}
+
+/// Where branch `fw/<task>`'s own commits start: `refs/fw/base/<task>`.
+fn base_ref(branch: &str) -> String {
+    format!(
+        "refs/fw/base/{}",
+        branch.strip_prefix("fw/").unwrap_or(branch)
+    )
 }
 
 fn keep_refs(wt: &Path, base: Option<&str>) -> Result<Vec<String>> {
