@@ -67,7 +67,7 @@ pub struct Conductor {
     cfg: Config,
     store: Store,
     s: State,
-    lanes: Box<dyn Lanes>,
+    lanes: Box<dyn Lanes + Send>,
     backend: Backend,
     pool: Arc<Pool>,
     fw_bin: PathBuf,
@@ -167,7 +167,7 @@ impl Conductor {
     pub fn new(
         cfg: Config,
         store: Store,
-        lanes: Box<dyn Lanes>,
+        lanes: Box<dyn Lanes + Send>,
         backend: Backend,
         pool: Arc<Pool>,
         fw_bin: PathBuf,
@@ -1672,4 +1672,441 @@ pub fn run(cfg: Config) -> Result<(), String> {
     }
     let _ = std::fs::remove_file(sock);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::proto::{Pending, call};
+    use std::process::Command;
+    use std::sync::Mutex;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    enum Job {
+        Proc(ProcJob),
+        Gate(GateJob),
+        Merge(MergeJob),
+    }
+
+    #[derive(Clone, Default)]
+    struct Fake(Arc<Mutex<Vec<Job>>>);
+
+    impl Lanes for Fake {
+        fn proc(&self, job: ProcJob) {
+            self.0.lock().unwrap().push(Job::Proc(job));
+        }
+        fn gate(&self, job: GateJob) {
+            self.0.lock().unwrap().push(Job::Gate(job));
+        }
+        fn merge(&self, job: MergeJob) {
+            self.0.lock().unwrap().push(Job::Merge(job));
+        }
+    }
+
+    impl Fake {
+        fn take(&self) -> Vec<Job> {
+            std::mem::take(&mut self.0.lock().unwrap())
+        }
+    }
+
+    fn git(dir: &Path, args: &[&str]) -> String {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}: {out:?}");
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    /// A repo with one commit on main, fw.toml with 2 headless slots.
+    fn setup(dir: &Path) -> (Config, Arc<Pool>) {
+        let repo = dir.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        git(&repo, &["init", "-q", "-b", "main"]);
+        git(&repo, &["config", "user.name", "t"]);
+        git(&repo, &["config", "user.email", "t@t"]);
+        std::fs::write(repo.join("README"), "x\n").unwrap();
+        git(&repo, &["add", "README"]);
+        git(&repo, &["commit", "-qm", "init"]);
+        let toml = dir.join(crate::config::FILE);
+        std::fs::write(
+            &toml,
+            "slots = 2\npane = \"headless\"\nverify = \"true\"\n[[repo]]\nname = \"app\"\npath = \"repo\"\n\
+             [roles]\nbuild = [\"stub:{task}.json\"]\n",
+        )
+        .unwrap();
+        let cfg = Config::load(&toml).unwrap();
+        let repos = vec![fw_git::slots::Repo {
+            name: "app".into(),
+            path: cfg.repos[0].path.clone(),
+        }];
+        let pool = Arc::new(Pool::open(&cfg.state, repos, 2).unwrap());
+        (cfg, pool)
+    }
+
+    fn conductor(dir: &Path, fake: &Fake) -> Conductor {
+        let (cfg, pool) = setup(dir);
+        let store = Store::open(&dir.join("fw.db")).unwrap();
+        let backend: Backend = Arc::new(fw_proc::pane::Headless::new(dir.join("logs")));
+        Conductor::new(
+            cfg,
+            store,
+            Box::new(fake.clone()),
+            backend,
+            pool,
+            "/fw".into(),
+        )
+    }
+
+    const PLAN: &str = "plan t\nstage 1\n  task a touches a.txt review never\n  task b touches b.txt review never\n";
+
+    fn ok(c: &mut Conductor, req: Request) -> Value {
+        let r = c.request(req);
+        assert!(r.ok, "{r:?}");
+        r.data
+    }
+
+    fn sessions(jobs: &[Job]) -> Vec<(String, usize, u64)> {
+        jobs.iter()
+            .filter_map(|j| match j {
+                Job::Proc(ProcJob::Launch(l)) => Some((l.session.clone(), l.slot, l.launch)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn effects_map_to_lane_jobs() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = Fake::default();
+        let mut c = conductor(dir.path(), &fake);
+        c.start();
+        let main = c.git_rev("main");
+        assert!(matches!(&fake.take()[..], [Job::Merge(MergeJob::Reset { to })] if *to == main));
+
+        ok(
+            &mut c,
+            Request::Plan {
+                text: PLAN.into(),
+                goals: BTreeMap::new(),
+            },
+        );
+        let jobs = fake.take();
+        let launched = sessions(&jobs);
+        assert_eq!(
+            launched.iter().map(|l| (l.1, l.2)).collect::<Vec<_>>(),
+            [(0, 1), (1, 1)]
+        );
+        let Job::Proc(ProcJob::Launch(a)) = &jobs[0] else {
+            panic!()
+        };
+        assert_eq!(a.prepare, Some(("a".into(), main.clone())));
+        assert_eq!(a.files[0].0, BRIEF_PATH);
+        assert!(a.files[0].1.contains("# Task `a`"));
+        assert_eq!(&a.argv[..3], ["/fw", "exec", "--task"]);
+        assert!(a.argv.contains(&"stub-harness".to_string()));
+        assert!(a.env.contains(&("FW_SESSION".into(), a.session.clone())));
+        let (sa, sb) = (launched[0].0.clone(), launched[1].0.clone());
+
+        // a starts, finishes: its process ends and its gate runs.
+        for (s, pid) in [(&sa, 4_000_001), (&sb, 4_000_002)] {
+            let report = ExecReport::Started { pid };
+            ok(
+                &mut c,
+                Request::Exec {
+                    session: s.clone(),
+                    launch: 1,
+                    report,
+                },
+            );
+        }
+        ok(
+            &mut c,
+            Request::Done {
+                session: sa.clone(),
+                result: json!({"summary": "a", "tokens_in": 7, "tokens_out": 3}),
+            },
+        );
+        let jobs = fake.take();
+        assert!(matches!(
+            jobs[0],
+            Job::Proc(ProcJob::Stop {
+                pgid: Some(4_000_001),
+                ..
+            })
+        ));
+        let Job::Gate(g) = &jobs[1] else {
+            panic!("gate job")
+        };
+        assert_eq!(
+            (g.task, g.generation, g.slot, g.onto.as_str()),
+            (0, 0, 0, main.as_str())
+        );
+        assert_eq!(g.touches, ["a.txt"]);
+
+        // Green gate: merge into fw/next, then the batch proof.
+        let gated = fw_git::gate::GateResult {
+            head: "s1".into(),
+            base: main.clone(),
+            reason: None,
+            runs: Vec::new(),
+        };
+        let head = g.head;
+        c.lane(LaneDone::Gated {
+            task: 0,
+            head,
+            generation: 0,
+            outcome: GateOutcome::Ran(gated),
+        });
+        let jobs = fake.take();
+        assert!(
+            matches!(&jobs[0], Job::Merge(MergeJob::Advance { from, to }) if *from == main && to == "s1")
+        );
+        let Job::Merge(MergeJob::Prove {
+            upto: 1, merged, ..
+        }) = &jobs[1]
+        else {
+            panic!("proof")
+        };
+        assert_eq!(
+            (merged[0].task.as_str(), merged[0].head.as_str()),
+            ("a", "s1")
+        );
+        c.lane(LaneDone::Batched {
+            upto: 1,
+            generation: 1,
+            outcome: Ok((true, 0)),
+        });
+        assert_eq!(c.s.tasks[0].phase, Phase::Done);
+        assert_eq!(c.store.next(1).unwrap().as_deref(), Some("s1"));
+
+        // The asked-for exit is no failure; the result row has the tokens.
+        let exited = ExecReport::Exited {
+            code: Some(0),
+            signal: None,
+        };
+        ok(
+            &mut c,
+            Request::Exec {
+                session: sa.clone(),
+                launch: 1,
+                report: exited,
+            },
+        );
+        let rows = c.store.results().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            (
+                rows[0].outcome.as_str(),
+                rows[0].tokens_in,
+                rows[0].tokens_out
+            ),
+            ("green", 7, 3)
+        );
+        assert_eq!(
+            (rows[0].harness.as_str(), rows[0].head.as_str()),
+            ("stub", "s1")
+        );
+
+        // A steer stops b's process and resumes the session with the message,
+        // costing no attempt; a stale launch's start is stopped on sight.
+        ok(
+            &mut c,
+            Request::Send {
+                session: None,
+                to: "b".into(),
+                text: "use the log".into(),
+                now: true,
+            },
+        );
+        assert!(matches!(
+            fake.take()[..],
+            [Job::Proc(ProcJob::Stop {
+                pgid: Some(4_000_002),
+                ..
+            })]
+        ));
+        ok(
+            &mut c,
+            Request::Exec {
+                session: sb.clone(),
+                launch: 1,
+                report: exited,
+            },
+        );
+        let jobs = fake.take();
+        let Job::Proc(ProcJob::Launch(b)) = &jobs[0] else {
+            panic!("relaunch")
+        };
+        assert_eq!((b.session.as_str(), b.launch, b.slot), (sb.as_str(), 2, 1));
+        assert_eq!(b.prepare, None);
+        assert_eq!(b.files[0].0, RESUME_PATH);
+        assert!(b.files[0].1.contains("use the log"));
+        assert_eq!(c.s.tasks[1].attempts, 0);
+        let report = ExecReport::Started { pid: 4_000_003 };
+        ok(
+            &mut c,
+            Request::Exec {
+                session: sb.clone(),
+                launch: 1,
+                report,
+            },
+        );
+        assert!(matches!(
+            fake.take()[..],
+            [Job::Proc(ProcJob::Stop {
+                pgid: Some(4_000_003),
+                ..
+            })]
+        ));
+
+        // A crash mid-turn costs an attempt and resumes one tier up (capped
+        // at the ladder's top).
+        let report = ExecReport::Started { pid: 4_000_004 };
+        ok(
+            &mut c,
+            Request::Exec {
+                session: sb.clone(),
+                launch: 2,
+                report,
+            },
+        );
+        let crashed = ExecReport::Exited {
+            code: Some(3),
+            signal: None,
+        };
+        ok(
+            &mut c,
+            Request::Exec {
+                session: sb.clone(),
+                launch: 2,
+                report: crashed,
+            },
+        );
+        assert_eq!(c.s.tasks[1].attempts, 1);
+        assert_eq!(sessions(&fake.take()).len(), 1);
+        assert_eq!(c.store.results().unwrap().last().unwrap().outcome, "exited");
+    }
+
+    #[test]
+    fn turn_end_hands_over_messages_then_nudges_then_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = Fake::default();
+        let mut c = conductor(dir.path(), &fake);
+        c.start();
+        ok(
+            &mut c,
+            Request::Plan {
+                text: PLAN.into(),
+                goals: BTreeMap::new(),
+            },
+        );
+        let sa = sessions(&fake.take())[0].0.clone();
+        let hook = |c: &mut Conductor| {
+            let req = Request::Hook {
+                session: sa.clone(),
+                event: "turn-end".into(),
+                arg: None,
+                payload: json!({}),
+            };
+            ok(c, req)
+        };
+        let sb = c.panes[&("b".into(), BUILD.into())].session.clone();
+        ok(
+            &mut c,
+            Request::Send {
+                session: Some(sb),
+                to: "a".into(),
+                text: "ping".into(),
+                now: false,
+            },
+        );
+        let reply = hook(&mut c);
+        assert_eq!(reply["decision"], "block");
+        assert!(reply["reason"].as_str().unwrap().contains("from b: ping"));
+        for _ in 0..3 {
+            assert_eq!(hook(&mut c)["decision"], "block");
+        }
+        assert_eq!(hook(&mut c), json!({}));
+        assert_eq!(c.s.tasks[0].attempts, 1, "the empty turn cost an attempt");
+        let inbox = ok(
+            &mut c,
+            Request::Inbox {
+                session: Some(sa.clone()),
+            },
+        );
+        assert_eq!(inbox[0]["body"], "ping");
+    }
+
+    #[test]
+    fn socket_round_trips_through_the_conductor() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = Fake::default();
+        let mut c = conductor(dir.path(), &fake);
+        let sock = dir.path().join("fw.sock");
+        let listener = crate::proto::bind(&sock).unwrap();
+        let (tx, rx) = mpsc::channel::<Pending>();
+        std::thread::spawn(move || crate::proto::serve(listener, tx));
+        let server = std::thread::spawn(move || {
+            c.start();
+            for (req, reply) in rx {
+                c.handle(Msg::Req(req, reply));
+                if c.stopped() {
+                    return c.s.tasks.len();
+                }
+            }
+            0
+        });
+        let ask = |req: Request| call(&sock, &req, Duration::from_secs(5)).unwrap();
+        let cyclic =
+            "plan c\nstage 1\n  task x after y touches x.txt\n  task y after x touches y.txt\n";
+        let r = ask(Request::Plan {
+            text: cyclic.into(),
+            goals: BTreeMap::new(),
+        });
+        assert!(!r.ok && r.error.unwrap().contains("wait on each other"));
+        assert!(
+            ask(Request::Plan {
+                text: PLAN.into(),
+                goals: BTreeMap::new()
+            })
+            .ok
+        );
+        let status = ask(Request::Status).data;
+        assert_eq!(status["tasks"][0]["phase"], "Building");
+        assert_eq!(status["tasks"][1]["slot"], 1);
+        let r = ask(Request::Send {
+            session: None,
+            to: "nobody".into(),
+            text: "x".into(),
+            now: false,
+        });
+        assert!(!r.ok);
+        assert!(
+            ask(Request::Send {
+                session: None,
+                to: "captain".into(),
+                text: "hello".into(),
+                now: false
+            })
+            .ok
+        );
+        let r = ask(Request::Inbox {
+            session: Some(CAPTAIN.into()),
+        });
+        assert_eq!(r.data[0]["body"], "hello");
+        assert!(ask(Request::Pause { task: "a".into() }).ok);
+        assert_eq!(ask(Request::Status).data["tasks"][0]["paused"], true);
+        assert!(
+            !ask(Request::Brief {
+                session: "nope".into()
+            })
+            .ok
+        );
+        assert!(ask(Request::Stop).ok);
+        assert_eq!(server.join().unwrap(), 2);
+    }
 }
