@@ -1765,19 +1765,29 @@ fn a_message_to_a_finished_task_bounces_to_its_sender() {
 #[test]
 fn a_red_batch_rolls_back_the_culprit_and_requeues_the_rest() {
     let mut fw = Fw::new(&Setup {
-        plan: "plan batch\nstage 1\n  task x touches tests/x.rs review never\n  \
+        plan: "plan batch\nstage 1\n  task x touches tests/x.rs review never verify \"XVERIFY\"\n  \
                task y touches tests/y.rs review never\n",
         proof: Some("PROOF"),
         ..Setup::default()
     });
     // The proof holds until the test lets it go, and fails while any test
-    // file carries the marker.
+    // file carries the marker; so does x's own verify once the proof ran, so
+    // the culprit search names x.
     let toml = std::fs::read_to_string(fw.root.join("fw.toml")).unwrap();
     let proof = format!(
         "{}; cargo test -q && ! grep -rq PROOF-FAIL tests",
         fw.wait_flag("proof")
     );
     write(&fw.root.join("fw.toml"), &toml.replace("PROOF", &proof));
+    let plan = std::fs::read_to_string(fw.root.join("plan.weave")).unwrap();
+    let verify = format!(
+        "cargo test -q && ! {{ test -e {} && grep -rq PROOF-FAIL tests; }}",
+        fw.flag("proof")
+    );
+    write(
+        &fw.root.join("plan.weave"),
+        &plan.replace("XVERIFY", &verify),
+    );
     fw.script(
         "x",
         &json!({"turns": [
@@ -1830,5 +1840,57 @@ fn a_red_batch_rolls_back_the_culprit_and_requeues_the_rest() {
         .collect();
     assert_eq!(x_rows, ["green", "proof red", "green"]);
     fw.assert_results(&s);
+    fw.stop();
+}
+
+/// A red proof that every light verify passes (the proof's environment is
+/// broken) charges no one: the captain hears of an infrastructure failure
+/// with the proof's output, the task re-gates and re-merges, and no proof
+/// runs again until `fw retry`, which lands it.
+#[test]
+fn a_red_proof_no_verify_explains_charges_no_one_until_retry() {
+    let mut fw = Fw::new(&Setup {
+        plan: "plan infra\nstage 1\n  task x touches tests/x.rs review never\n",
+        proof: Some("PROOF"),
+        ..Setup::default()
+    });
+    let toml = std::fs::read_to_string(fw.root.join("fw.toml")).unwrap();
+    let broken = fw.flag("broken");
+    let proof =
+        format!("if [ -e {broken} ]; then echo proof env broken; exit 1; fi; cargo test -q");
+    write(&fw.root.join("fw.toml"), &toml.replace("PROOF", &proof));
+    fw.touch("broken");
+    fw.script(
+        "x",
+        &json!({"turns": [turn(&[passing("x"), commit("x")], done("x"))]}),
+    );
+    let start = fw.git(&["rev-parse", "main"]);
+    fw.start();
+    fw.plan();
+    fw.until("the infrastructure notice", 90, || {
+        fw.notices("captain")
+            .iter()
+            .any(|n| n.starts_with("Infrastructure failure") && n.contains("proof env broken"))
+    });
+    fw.wait("x merged again", 60, |s| {
+        phase(s, "x") == "Merged" && s["merged"] == 1
+    });
+    std::thread::sleep(Duration::from_millis(500));
+    let proofs = |fw: &Fw| {
+        fw.events()
+            .iter()
+            .filter(|e| e.get("BatchResult").is_some())
+            .count()
+    };
+    assert_eq!(proofs(&fw), 1, "a proof ran while batching was held");
+    assert_eq!(fw.git(&["rev-parse", "main"]), start);
+    std::fs::remove_file(&broken).unwrap();
+    fw.ok(&["retry"]);
+    let s = fw.finished(60);
+    fw.phase_is(&s, "x", "Done");
+    assert_eq!(task(&s, "x")["attempts"], 0);
+    assert_eq!(proofs(&fw), 2);
+    let rows: Vec<String> = fw.results().into_iter().map(|r| r.outcome).collect();
+    assert_eq!(rows, ["green"], "no one was charged");
     fw.stop();
 }

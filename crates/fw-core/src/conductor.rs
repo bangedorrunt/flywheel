@@ -112,6 +112,11 @@ pub enum Notice {
         task: TaskId,
     },
     PlanRefused(PlanError),
+    /// A red batch proof of `upto` merges that no light verify explains: the
+    /// merges went back to the queue uncharged and batching holds.
+    ProofFailed {
+        upto: usize,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -194,6 +199,10 @@ pub struct State {
     pub green: usize,
     /// The batch proof we wait for: (upto, generation).
     pub batch: Option<(usize, Head)>,
+    /// Tasks rolled back by a red proof that blamed no one (an
+    /// infrastructure failure): no batch runs again until `fw retry` or a
+    /// merge of a task outside this set.
+    pub held: BTreeSet<TaskId>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -242,13 +251,20 @@ pub enum Event {
     Restart {
         running: BTreeSet<TaskId>,
     },
-    /// The full proof on `fw/next` up to `upto` merges; on red, `culprit`
-    /// picks the merge to drop (from each bead's own light gate).
+    /// `fw retry`: a restart's re-runs, and batching held after an
+    /// infrastructure failure goes again.
+    Retry {
+        running: BTreeSet<TaskId>,
+    },
+    /// The full proof on `fw/next` up to `upto` merges. On red, `culprit`
+    /// picks the merge to drop (the first whose own light verify fails,
+    /// counted from the first merge main lacks); `None` when every light
+    /// verify passed: the proof's environment failed, and no one is charged.
     BatchResult {
         upto: usize,
         generation: Head,
         pass: bool,
-        culprit: usize,
+        culprit: Option<usize>,
     },
     /// `fw send`. With `now` from the captain or you, a running turn is
     /// interrupted. A send to a task parked on a need is its answer.
@@ -663,6 +679,10 @@ pub fn step(mut s: State, ev: &Event) -> (State, Vec<Effect>) {
             }
         }
         Event::Restart { running } => restart(&mut s, running, &mut fx),
+        Event::Retry { running } => {
+            s.held.clear();
+            restart(&mut s, running, &mut fx);
+        }
         Event::BatchResult {
             upto,
             generation: g,
@@ -677,9 +697,17 @@ pub fn step(mut s: State, ev: &Event) -> (State, Vec<Effect>) {
                     }
                     s.green = *upto;
                     fx.push(Effect::AdvanceMain { upto: *upto });
+                } else if let Some(c) = culprit {
+                    let at = s.green + c % (*upto - s.green);
+                    roll_back(&mut s, at, true, &mut fx);
                 } else {
-                    let at = s.green + culprit % (*upto - s.green);
-                    roll_back(&mut s, at, &mut fx);
+                    s.held = s.merged[s.green..].iter().map(|m| m.task).collect();
+                    let green = s.green;
+                    roll_back(&mut s, green, false, &mut fx);
+                    fx.push(Effect::Notify {
+                        to: Party::Captain,
+                        notice: Notice::ProofFailed { upto: *upto },
+                    });
                 }
             }
         }
@@ -952,7 +980,11 @@ fn finish(mut s: State, mut fx: Vec<Effect>) -> (State, Vec<Effect>) {
     while settle(&mut s, &mut fx) | advance_queue(&mut s, &mut fx) {}
     reroute(&mut s, &mut fx);
     launch_ready(&mut s, &mut fx);
-    if s.batch.is_none() && s.merged.len() > s.green {
+    let fresh = s.merged[s.green..]
+        .iter()
+        .any(|m| !s.held.contains(&m.task));
+    if s.batch.is_none() && fresh {
+        s.held.clear();
         s.batch = Some((s.merged.len(), s.generation));
         fx.push(Effect::RunBatch {
             upto: s.merged.len(),
@@ -1035,9 +1067,10 @@ fn reroute(s: &mut State, fx: &mut Vec<Effect>) {
     }
 }
 
-/// Drop the culprit and everything merged after it from `fw/next`. The
-/// culprit loses an attempt; the others re-enter the queue to re-gate.
-fn roll_back(s: &mut State, at: usize, fx: &mut Vec<Effect>) {
+/// Drop the merge at `at` and everything after it from `fw/next`. With
+/// `charge`, that first merge is the culprit and loses an attempt; every
+/// other one re-enters the queue to re-gate.
+fn roll_back(s: &mut State, at: usize, charge: bool, fx: &mut Vec<Effect>) {
     let tail = s.merged.split_off(at);
     s.generation += 1;
     fx.push(Effect::ResetNext { keep: at });
@@ -1045,7 +1078,7 @@ fn roll_back(s: &mut State, at: usize, fx: &mut Vec<Effect>) {
         let t = &mut s.tasks[ix(m.task)];
         t.gated = None;
         t.gate_for = None;
-        if i == 0 {
+        if charge && i == 0 {
             fail_attempt(s, m.task, fx);
         } else {
             t.phase = Phase::Queued;

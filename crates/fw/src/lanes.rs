@@ -82,6 +82,15 @@ pub enum MergeJob {
     },
 }
 
+/// A batch proof's verdict: `culprit` counted from the first merge main
+/// lacked (`None` on green, or when every light verify passed), and the
+/// proof run's output tail.
+pub struct Proof {
+    pub pass: bool,
+    pub culprit: Option<usize>,
+    pub tail: String,
+}
+
 pub enum GateOutcome {
     Conflict(Vec<String>),
     Ran(GateResult),
@@ -105,12 +114,10 @@ pub enum LaneDone {
         generation: Head,
         outcome: GateOutcome,
     },
-    /// A batch proof: `Ok((pass, culprit))`, the culprit counted from the
-    /// first merge main lacked.
     Batched {
         upto: usize,
         generation: Head,
-        outcome: Result<(bool, usize), String>,
+        outcome: Result<Proof, String>,
     },
     Failed(String),
 }
@@ -318,15 +325,23 @@ fn merge_lane(queue: &Queue, jobs: Receiver<MergeJob>, done: &Sender<LaneDone>) 
                 exec,
                 merged,
             } => {
+                let tail = |runs: &[gate::RunSummary]| {
+                    runs.last().map(|r| r.tail.clone()).unwrap_or_default()
+                };
                 let outcome = queue
                     .prove(&proof, &exec, &merged)
                     .map(|b| match b {
-                        Batch::Green { .. } => (true, 0),
-                        Batch::Red { culprit, .. } => {
-                            let at = culprit
-                                .and_then(|(m, _)| merged.iter().position(|x| x.head == m.head));
-                            (false, at.unwrap_or(0))
-                        }
+                        Batch::Green { proof, .. } => Proof {
+                            pass: true,
+                            culprit: None,
+                            tail: tail(&proof),
+                        },
+                        Batch::Red { proof, culprit, .. } => Proof {
+                            pass: false,
+                            culprit: culprit
+                                .and_then(|(m, _)| merged.iter().position(|x| x.head == m.head)),
+                            tail: tail(&proof),
+                        },
                     })
                     .map_err(|e| e.to_string());
                 Some(LaneDone::Batched {

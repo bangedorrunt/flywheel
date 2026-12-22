@@ -99,6 +99,7 @@ struct Count {
     amended: usize,
     amends_refused: usize,
     rollbacks: usize,
+    uncharged: usize,
     blocked: usize,
     deferred_ends: usize,
 }
@@ -110,7 +111,7 @@ struct World {
     gates: Vec<(TaskId, Head, Head)>,
     gates_done: Vec<(TaskId, Head, Head, bool)>,
     batches: Vec<(usize, Head)>,
-    batches_done: Vec<(usize, Head, bool, usize)>,
+    batches_done: Vec<(usize, Head, bool, Option<usize>)>,
     reviews: Vec<(TaskId, Head)>,
     reviews_done: Vec<(TaskId, Head, bool, MsgId)>,
     head: Head,
@@ -173,6 +174,10 @@ impl World {
                     notice: Notice::Blocked { .. },
                     ..
                 } => self.c.blocked += 1,
+                Effect::Notify {
+                    notice: Notice::ProofFailed { .. },
+                    ..
+                } => self.c.uncharged += 1,
                 _ => {}
             }
         }
@@ -315,11 +320,16 @@ impl World {
                     .copied()
                     .filter(|t| !lost.contains(t))
                     .collect();
-                self.feed(Event::Restart { running });
+                if i % 4 == 0 {
+                    self.feed(Event::Retry { running });
+                } else {
+                    self.feed(Event::Restart { running });
+                }
             }
             11 => {
                 if let Some((upto, generation)) = Self::take(&mut self.batches, i) {
-                    let culprit = usize::from(i / 7);
+                    // Now and then a red proof that no light verify explains.
+                    let culprit = (i % 5 != 0).then_some(usize::from(i / 7));
                     self.batches_done.push((upto, generation, flag, culprit));
                     self.feed(Event::BatchResult {
                         upto,
@@ -521,7 +531,7 @@ impl World {
                     upto,
                     generation,
                     pass: true,
-                    culprit: 0,
+                    culprit: None,
                 });
             } else if let Some((task, head)) = self.reviews.pop() {
                 let agenda = self.fresh_msg();
@@ -540,6 +550,10 @@ impl World {
                     head: self.head,
                     returns: None,
                 });
+            } else if !self.s.held.is_empty() && self.s.merged.len() > self.s.green {
+                // Batching held after an infrastructure failure: `fw retry`.
+                let running = self.l.live.clone();
+                self.feed(Event::Retry { running });
             } else {
                 return;
             }
@@ -661,6 +675,7 @@ fn coverage() {
         c.amended += w.c.amended;
         c.amends_refused += w.c.amends_refused;
         c.rollbacks += w.c.rollbacks;
+        c.uncharged += w.c.uncharged;
         c.blocked += w.c.blocked;
         c.deferred_ends += w.c.deferred_ends;
     }
@@ -675,6 +690,7 @@ fn coverage() {
         ("accepted amendments", c.amended),
         ("refused amendments", c.amends_refused),
         ("rollbacks", c.rollbacks),
+        ("red proofs that blame no one", c.uncharged),
         ("blocks", c.blocked),
         ("ends deferred by a pause", c.deferred_ends),
     ];
@@ -862,6 +878,73 @@ fn working(w: &World) -> Vec<TaskId> {
     w.l.working.iter().copied().collect()
 }
 
+/// A red proof that names no culprit (every light verify passed: the proof's
+/// environment failed) charges no one: `fw/next` goes back to main, its
+/// merges re-queue, the captain hears, and no batch runs again until a task
+/// outside the failed batch merges or `fw retry`.
+#[test]
+fn a_red_proof_without_a_culprit_charges_no_one_and_holds_batching() {
+    let mut w = World::new(3, 0, 2, disjoint_plan(3));
+    let finish = |w: &mut World, task: TaskId| {
+        w.head += 1;
+        w.feed(Event::TurnDone {
+            task,
+            head: w.head,
+            returns: None,
+        });
+        w.drain_gates();
+    };
+    let red = |w: &mut World| {
+        let (upto, generation) = w.batches.pop().expect("a batch proof runs");
+        w.batches.clear();
+        w.feed(Event::BatchResult {
+            upto,
+            generation,
+            pass: false,
+            culprit: None,
+        })
+    };
+    finish(&mut w, 0);
+    finish(&mut w, 1);
+    let fx = red(&mut w);
+    assert!(fx.contains(&Effect::ResetNext { keep: 0 }));
+    assert!(fx.contains(&Effect::Notify {
+        to: Party::Captain,
+        notice: Notice::ProofFailed { upto: 1 },
+    }));
+    assert!(w.s.tasks.iter().all(|t| t.attempts == 0 && t.tier == 0));
+    assert_eq!(w.s.held, BTreeSet::from([0, 1]));
+    w.drain_gates();
+    assert_eq!(w.s.merged.len(), 2, "both re-merged");
+    assert!(
+        w.batches.is_empty() && w.s.batch.is_none(),
+        "batching holds"
+    );
+
+    // A new merge proves everything again.
+    finish(&mut w, 2);
+    assert_eq!(w.batches, [(3, w.s.generation)]);
+    assert!(w.s.held.is_empty());
+    red(&mut w);
+    w.drain_gates();
+    assert!(w.batches.is_empty(), "held again");
+    assert!(w.s.tasks.iter().all(|t| t.attempts == 0));
+
+    // `fw retry` runs it again.
+    let running = w.l.live.clone();
+    w.feed(Event::Retry { running });
+    let (upto, generation) = w.batches.pop().expect("retried");
+    w.feed(Event::BatchResult {
+        upto,
+        generation,
+        pass: true,
+        culprit: None,
+    });
+    w.drain();
+    w.settled().unwrap();
+    assert!(w.s.tasks.iter().all(|t| t.phase == Phase::Done));
+}
+
 /// Two tasks parked on a need keep their worktrees (their diffs) while their
 /// processes end: with 2 process slots and 1 spare worktree a third task
 /// starts, a fourth waits for a worktree though a process slot is free, and
@@ -911,7 +994,7 @@ fn parked_tasks_keep_their_worktrees_and_resume_first() {
         upto: batch.0,
         generation: batch.1,
         pass: true,
-        culprit: 0,
+        culprit: None,
     });
     assert_eq!(w.s.tasks[2].phase, Phase::Done);
     assert!(working(&w).contains(&3));

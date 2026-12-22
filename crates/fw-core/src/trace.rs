@@ -123,7 +123,10 @@ impl Recorder {
                     json!([{ "task": task, "head": h, "gen": main }]),
                 )
             }
-            Event::Restart { running } => {
+            Event::Retry { .. } if !s.held.is_empty() => {
+                return Err("a retry of a held batch is not in the model".into());
+            }
+            Event::Restart { running } | Event::Retry { running } => {
                 let lose = s
                     .tasks
                     .iter()
@@ -132,13 +135,20 @@ impl Recorder {
                 ("restart", json!([lose]))
             }
             Event::BatchResult {
+                pass: false,
+                culprit: None,
+                ..
+            } => {
+                return Err("a red proof that blames no one is not in the model".into());
+            }
+            Event::BatchResult {
                 upto,
                 generation,
                 pass,
                 culprit,
             } => (
                 "batch_result",
-                json!([{ "upto": upto, "gen": generation }, pass, culprit % 2]),
+                json!([{ "upto": upto, "gen": generation }, pass, culprit.unwrap_or(0) % 2]),
             ),
             Event::Send { to, msg, now, .. } => ("send", json!([self.msg(*msg)?, to, now])),
             Event::ReviewResult {

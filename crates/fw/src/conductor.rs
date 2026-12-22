@@ -20,7 +20,9 @@ use fw_proc::hook::{Decision, HookCall, HookEvent};
 use serde_json::{Value, json};
 
 use crate::config::{Config, HarnessKind, PaneKind, Rung};
-use crate::lanes::{Backend, GateJob, GateOutcome, LaneDone, Lanes, LaunchJob, MergeJob, ProcJob};
+use crate::lanes::{
+    Backend, GateJob, GateOutcome, LaneDone, Lanes, LaunchJob, MergeJob, ProcJob, Proof,
+};
 use crate::proto::{ExecReport, Request, Response};
 use crate::store::{GateRow, Pane, ResultRow, Store, now_ms};
 
@@ -81,6 +83,8 @@ pub struct Conductor {
     pending: VecDeque<Event>,
     /// The last captain notice a turn-end pointer named.
     pointed: MsgId,
+    /// The output tail of the last batch proof, for its notice.
+    proof_tail: String,
     /// Added to the clock the reducer sees (`fw clock --advance`).
     skew_ms: u64,
     stopped: bool,
@@ -240,6 +244,7 @@ impl Conductor {
             reviews: BTreeMap::new(),
             pending: VecDeque::new(),
             pointed: 0,
+            proof_tail: String::new(),
             skew_ms: 0,
             stopped: false,
         }
@@ -882,7 +887,7 @@ impl Conductor {
                 upto,
                 generation,
                 pass: true,
-                culprit: 0,
+                culprit: None,
             });
             return;
         }
@@ -942,6 +947,13 @@ impl Conductor {
                 self.name(*task)
             ),
             Notice::PlanRefused(e) => format!("Plan refused: {e}"),
+            Notice::ProofFailed { upto } => format!(
+                "Infrastructure failure: the batch proof of {upto} merge(s) failed, yet every \
+                 task's own verify passed, so no one is charged. fw/next went back to main and \
+                 the merges re-queue; no proof runs again until a new task merges or \
+                 `fw retry`.\n\n```\n{}\n```",
+                self.proof_tail
+            ),
         }
     }
 
@@ -1173,13 +1185,18 @@ impl Conductor {
                 generation,
                 outcome,
             } => match outcome {
-                Ok((pass, culprit)) => {
+                Ok(Proof {
+                    pass,
+                    culprit,
+                    tail,
+                }) => {
                     // The culprit's attempt ends red after all.
-                    if !pass && self.s.batch == Some((upto, generation)) {
-                        let at = self.s.green + culprit % (upto - self.s.green);
+                    if let Some(c) = culprit.filter(|_| self.s.batch == Some((upto, generation))) {
+                        let at = self.s.green + c % (upto - self.s.green);
                         let t = self.s.merged[at].task;
                         self.result_row(t, "proof red", "the batch proof failed", None);
                     }
+                    self.proof_tail = tail;
                     self.post(Event::BatchResult {
                         upto,
                         generation,
@@ -1313,7 +1330,7 @@ impl Conductor {
                 let running = (0..self.s.tasks.len() as TaskId)
                     .filter(|t| self.s.tasks[*t as usize].live)
                     .collect();
-                self.post(Event::Restart { running });
+                self.post(Event::Retry { running });
                 Response::ok(Value::Null)
             }
             Request::Focus { task } => {
@@ -2126,7 +2143,11 @@ mod tests {
         c.lane(LaneDone::Batched {
             upto: 1,
             generation: 1,
-            outcome: Ok((true, 0)),
+            outcome: Ok(Proof {
+                pass: true,
+                culprit: None,
+                tail: String::new(),
+            }),
         });
         assert_eq!(c.s.tasks[0].phase, Phase::Done);
         assert_eq!(c.store.next(1).unwrap().as_deref(), Some("s1"));
@@ -2650,6 +2671,98 @@ mod tests {
         assert_eq!(
             back[0].files[0].1,
             "Rebasing onto fw/next conflicted on: a.txt, src/lib.rs. Rebase your commits onto fw/next and resolve.\n"
+        );
+    }
+
+    /// Runs a's turn to a green gate and its merge; returns the proof job's
+    /// (upto, generation).
+    fn merge_a(c: &mut Conductor, fake: &Fake) -> (usize, Head) {
+        plan(c, PLAN);
+        let sa = launches(fake.take())[0].session.clone();
+        started(c, &sa, 1, 4_400_001);
+        ok(
+            c,
+            Request::Done {
+                session: sa.clone(),
+                result: json!({}),
+            },
+        );
+        exited(c, &sa, 1);
+        let head = fake
+            .take()
+            .into_iter()
+            .find_map(|j| match j {
+                Job::Gate(g) => Some(g.head),
+                _ => None,
+            })
+            .unwrap();
+        let gated = fw_git::gate::GateResult {
+            head: "s1".into(),
+            base: c.git_rev("main"),
+            reason: None,
+            runs: Vec::new(),
+        };
+        c.lane(LaneDone::Gated {
+            task: 0,
+            head,
+            generation: 0,
+            outcome: GateOutcome::Ran(gated),
+        });
+        fake.take()
+            .into_iter()
+            .find_map(|j| match j {
+                Job::Merge(MergeJob::Prove {
+                    upto, generation, ..
+                }) => Some((upto, generation)),
+                _ => None,
+            })
+            .expect("a batch proof")
+    }
+
+    /// A red proof that no task's light verify explains charges no one: no
+    /// result row, no attempt; fw/next goes back to main and the captain
+    /// hears of an infrastructure failure with the proof's output.
+    #[test]
+    fn a_red_proof_without_a_culprit_is_an_infrastructure_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = Fake::default();
+        let mut c = conductor(dir.path(), &fake);
+        c.start();
+        let (upto, generation) = merge_a(&mut c, &fake);
+        c.lane(LaneDone::Batched {
+            upto,
+            generation,
+            outcome: Ok(Proof {
+                pass: false,
+                culprit: None,
+                tail: "error: failed to read `../toron/Cargo.toml`".into(),
+            }),
+        });
+        assert_eq!(c.s.tasks[0].attempts, 0);
+        assert!(
+            c.store
+                .results()
+                .unwrap()
+                .iter()
+                .all(|r| r.outcome == "green"),
+            "no one is charged"
+        );
+        let main = c.git_rev("main");
+        assert!(
+            fake.take()
+                .iter()
+                .any(|j| matches!(j, Job::Merge(MergeJob::Reset { to }) if *to == main))
+        );
+        let notice = ok(
+            &mut c,
+            Request::Inbox {
+                session: Some(CAPTAIN.into()),
+            },
+        );
+        let body = notice[0]["body"].as_str().unwrap();
+        assert!(
+            body.starts_with("Infrastructure failure") && body.contains("../toron/Cargo.toml"),
+            "{body}"
         );
     }
 

@@ -55,10 +55,14 @@ impl Ledger {
         fx: &[Effect],
     ) -> Result<(), String> {
         let fail = |rule: &str| Err(format!("{rule} broken by {ev:?}"));
-        let steps: [(&str, bool); 7] = [
+        let steps: [(&str, bool); 8] = [
             (
                 "cap_costs_no_attempt",
                 cap_costs_no_attempt(before, ev, after),
+            ),
+            (
+                "no_attempt_without_culprit",
+                no_attempt_without_culprit(before, ev, after),
             ),
             (
                 "steer_costs_no_attempt",
@@ -147,7 +151,7 @@ impl Ledger {
                 self.working.remove(task);
                 self.stopped.remove(task);
             }
-            Event::Restart { running } => {
+            Event::Restart { running } | Event::Retry { running } => {
                 self.live.retain(|t| running.contains(t));
                 self.working.retain(|t| running.contains(t));
                 self.stopped.retain(|t| running.contains(t));
@@ -176,7 +180,8 @@ impl Ledger {
             } => {
                 if *pass {
                     self.batch_passes.insert((*upto, *generation));
-                } else if *generation >= self.reset_at
+                } else if let Some(culprit) = culprit
+                    && *generation >= self.reset_at
                     && *upto > self.main
                     && *upto <= before.merged.len()
                 {
@@ -284,6 +289,31 @@ pub fn cap_costs_no_attempt(before: &State, ev: &Event, after: &State) -> bool {
             .iter()
             .zip(&after.tasks)
             .all(|(a, b)| a.attempts == b.attempts)
+}
+
+/// A batch result charges an attempt only to the culprit of a red proof we
+/// wait for: a red proof that names none (its environment failed) charges no one.
+#[must_use]
+pub fn no_attempt_without_culprit(before: &State, ev: &Event, after: &State) -> bool {
+    let Event::BatchResult {
+        upto,
+        generation,
+        pass,
+        culprit,
+    } = ev
+    else {
+        return true;
+    };
+    let awaited = before.batch == Some((*upto, *generation));
+    let blamed = culprit
+        .filter(|_| awaited && !pass)
+        .map(|c| before.merged[before.green + c % (upto - before.green)].task);
+    before
+        .tasks
+        .iter()
+        .zip(&after.tasks)
+        .enumerate()
+        .all(|(i, (a, b))| a.attempts == b.attempts || blamed == Some(i as TaskId))
 }
 
 /// A steer interrupt (stop, then resume with the message) never costs an attempt.

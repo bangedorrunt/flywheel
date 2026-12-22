@@ -83,7 +83,7 @@ impl Run {
             upto,
             generation,
             pass,
-            culprit: 0,
+            culprit: (!pass).then_some(0),
         });
     }
 }
