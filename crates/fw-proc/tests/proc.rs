@@ -462,6 +462,7 @@ fn relay_round_trip() {
         model: None,
         resume: false,
         first_prompt: FIRST_PROMPT,
+        edits_off: false,
     };
     let pane = tmux
         .open(
@@ -590,6 +591,7 @@ fn stub_script() {
         model: None,
         resume: false,
         first_prompt: FIRST_PROMPT,
+        edits_off: false,
     };
     let run = |launch: &Launch, code: i32| {
         let pane = headless

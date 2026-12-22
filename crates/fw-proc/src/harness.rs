@@ -36,6 +36,11 @@ pub struct Launch<'a> {
     /// One short ASCII line that points to a file (the brief, or the resume
     /// notes); long text never goes in argv.
     pub first_prompt: &'a str,
+    /// Start without the harness's file-editing tools (tree mode: crews
+    /// read a checkout and send programs with `fw try`). A shell tool can
+    /// still write; no flag stops that, so the brief routes every change
+    /// through `fw try`. Relay and stub ignore it.
+    pub edits_off: bool,
 }
 
 pub trait Harness {
@@ -151,9 +156,12 @@ fn fw_cmd(fw_bin: &Path, event: HookEvent, arg: Option<&str>) -> String {
     format!("{fw} hook {}{arg}", event.as_str())
 }
 
-/// `[bin, <session flags>, --model M, prompt]`.
-fn tui_argv(bin: &str, session_flags: &[&str], l: &Launch) -> Vec<String> {
+/// `[bin, <edits off flags>, <session flags>, --model M, prompt]`.
+fn tui_argv(bin: &str, edits_off: &[&str], session_flags: &[&str], l: &Launch) -> Vec<String> {
     let mut out = strings(&[bin]);
+    if l.edits_off {
+        out.extend(strings(edits_off));
+    }
     out.extend(strings(session_flags));
     if let Some(model) = l.model {
         out.extend(strings(&["--model", model]));
@@ -169,6 +177,10 @@ pub struct Claude {
 }
 
 pub const CLAUDE_SETTINGS: &str = ".fw/claude-settings.json";
+
+/// Claude's file-editing tools, denied when edits are off. Its option is
+/// variadic: a following option ends it, so it goes before the session flags.
+pub const CLAUDE_EDITS_OFF: [&str; 2] = ["--disallowedTools", "Edit,Write,MultiEdit,NotebookEdit"];
 
 /// Claude `StopFailure` matchers; each one calls `fw hook failure <matcher>`.
 pub const CLAUDE_FAILURE_MATCHERS: [&str; 4] = [
@@ -204,6 +216,7 @@ impl Harness for Claude {
         let flag = if l.resume { "--resume" } else { "--session-id" };
         tui_argv(
             &self.bin,
+            &CLAUDE_EDITS_OFF,
             &[flag, l.session, "--settings", CLAUDE_SETTINGS],
             l,
         )
@@ -222,6 +235,10 @@ pub struct Pi {
 }
 
 pub const PI_EXTENSION: &str = ".fw/pi-hooks.ts";
+
+/// pi's file-editing tools (`edit`, `write`), excluded when edits are off;
+/// read, bash, grep, find and ls stay.
+pub const PI_EDITS_OFF: [&str; 2] = ["--exclude-tools", "edit,write"];
 
 /// pi events and the `fw hook` event each one calls.
 pub const PI_EVENTS: [(&str, HookEvent); 5] = [
@@ -275,6 +292,7 @@ impl Harness for Pi {
     fn launch_argv(&self, l: &Launch) -> Vec<String> {
         tui_argv(
             &self.bin,
+            &PI_EDITS_OFF,
             &["--session-id", l.session, "-e", PI_EXTENSION],
             l,
         )
@@ -348,6 +366,7 @@ mod tests {
             model: Some("opus"),
             resume,
             first_prompt: PROMPT,
+            edits_off: false,
         }
     }
 
@@ -414,6 +433,50 @@ mod tests {
                 PROMPT
             ])
         );
+    }
+
+    #[test]
+    fn edits_off_denies_the_editing_tools() {
+        let off = Launch {
+            edits_off: true,
+            ..launch(false)
+        };
+        assert_eq!(
+            Claude {
+                bin: "claude".into()
+            }
+            .launch_argv(&off),
+            strings(&[
+                "claude",
+                "--disallowedTools",
+                "Edit,Write,MultiEdit,NotebookEdit",
+                "--session-id",
+                ID,
+                "--settings",
+                CLAUDE_SETTINGS,
+                "--model",
+                "opus",
+                PROMPT
+            ])
+        );
+        assert_eq!(
+            Pi { bin: "pi".into() }.launch_argv(&off),
+            strings(&[
+                "pi",
+                "--exclude-tools",
+                "edit,write",
+                "--session-id",
+                ID,
+                "-e",
+                PI_EXTENSION,
+                "--model",
+                "opus",
+                PROMPT
+            ])
+        );
+        let fw = PathBuf::from("/opt/fw");
+        let relay = Relay { fw_bin: fw };
+        assert_eq!(relay.launch_argv(&off), relay.launch_argv(&launch(false)));
     }
 
     #[test]
