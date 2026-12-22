@@ -1,0 +1,538 @@
+// One tree: crews send programs of edits; one committer composes the waiting
+// ones on the only build tree, gates the group once and moves main. Rust:
+// crates/fw-core/src/tree (the fold `tree::step`); one action here is one
+// `tree::Event`, except `advance` and `crash`, the world's steps, which a
+// trace does not log (`hidden`). As in `step`, a round starts by itself
+// (`kick`) whenever nothing runs and programs wait.
+//
+// Abstracted: a program is sound, broken by itself, or written against text
+// that crew CLASH changes (red only once that crew's work is under it, and
+// not if CLASH's program already covered it). Edits that do not fit, the
+// three-red limit and the second conductor are tested in Rust
+// (crates/fw-core/tests/tree.rs), not here.
+
+type Crew;
+
+type Quality =
+    | Sound
+    | Broken
+    // Fine alone, red together with the work of the clashing crew.
+    | Clashes
+
+type At =
+    | Working
+    | Sent
+    | Landed
+
+type Phase =
+    | Idle
+    // `Effect::Compose` is out for `group`, which still waits in `queue`.
+    | Composing
+    // The group is open (logged): the gate runs.
+    | Gating
+    // The gate named red tests; they run again alone.
+    | Rerunning
+    // Red with several members: blame runs.
+    | Blaming
+    // Green: `Effect::Advance` is out; main has not moved.
+    | Advancing
+    // Main moved; the log does not say so yet.
+    | Moved
+    // The process is gone.
+    | Down
+    // A new process asks main whether the open group landed.
+    | Probing
+
+type Bug =
+    | NoBug
+    // A restart gates an open group again without asking main.
+    | ForgetsHead
+    // A restart takes an open group as landed without asking main.
+    | TrustsLog
+    // A red group goes back whole.
+    | BlamesAll
+    // A program that is green alone goes back because of a neighbour.
+    | BlamesNeighbour
+    // A replaced session's program stays in the queue.
+    | KeepsGhost
+    // A restart drops the members of the open group.
+    | DropsGroup
+    // Members a smaller group leaves out are forgotten.
+    | DropsRest
+    // A red group is gated again as it is.
+    | NeverShrinks
+
+const CLASH: Crew;
+const MAX_BAD: Int;
+const MAX_CRASHES: Int;
+const MAX_LAUNCHES: Int;
+const BUG: Bug;
+
+struct State {
+    at: Map<Crew, At>,
+    quality: Map<Crew, Quality>,
+    // Sent by a session that has since been replaced.
+    ghost: Set<Crew>,
+    queue: Set<Crew>,
+    phase: Phase,
+    group: Set<Crew>,
+    // The group is logged as open (a restart must ask main about it).
+    open: Bool,
+    main: Set<Crew>,
+    // What CLASH saw on main when it last wrote, and so changed along.
+    covers: Set<Crew>,
+    // Some program is on main twice; an answer was untrue.
+    twice: Bool,
+    lied: Bool,
+    bad: Int,
+    crashes: Int,
+    launches: Int,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            at: {c -> Working for c: Crew},
+            quality: {c -> Sound for c: Crew},
+            ghost: {},
+            queue: {},
+            phase: Idle,
+            group: {},
+            open: false,
+            main: {},
+            covers: {},
+            twice: false,
+            lied: false,
+            bad: 0,
+            crashes: 0,
+            launches: 0,
+        }
+    }
+
+    // Is the whole tree red: main with `add` on top?
+    fn red(self, add: Set<Crew>) -> Bool {
+        let tree = self.main | add;
+        exists c in tree {
+            self.quality[c] == Broken || self.clashes(c, tree)
+        }
+    }
+
+    // `c` uses text that CLASH changed, and CLASH's program did not fix it.
+    fn clashes(self, c: Crew, tree: Set<Crew>) -> Bool {
+        self.quality[c] == Clashes && CLASH in tree && !(c in self.covers)
+    }
+
+    // The members an error points at.
+    fn suspects(self) -> Set<Crew> {
+        {
+            c for c in self.group if self.quality[c] == Broken
+            || self.clashes(c, self.main | self.group)
+        }
+    }
+
+    // Nothing runs and programs wait: compose them all (`step`'s tail).
+    fn kick(self) -> State {
+        if self.phase == Idle && self.queue != {} {
+            Self {
+                ..self,
+                phase: Composing,
+                group: self.queue,
+            }
+        } else {
+            self
+        }
+    }
+
+    // `fw try`. A model may get a program wrong a bounded number of times.
+    action send(self, c: Crew, q: Quality) -> State {
+        require self.phase != Down;
+        require self.at[c] == Working;
+        require q == Sound || self.bad < MAX_BAD;
+        // Having seen the clashing work on main, it no longer writes against
+        // the old text.
+        require !(q == Clashes && (c == CLASH || CLASH in self.main));
+        Self {
+            ..self,
+            at: self.at.update(c, Sent),
+            quality: self.quality.update(c, q),
+            queue: self.queue | {c},
+            covers: if c == CLASH { self.main } else { self.covers },
+            bad: if q == Sound { self.bad } else { self.bad + 1 },
+        }.kick()
+    }
+
+    // A session is replaced. Its waiting program is withdrawn; if it is in
+    // the round, the round stops and starts again without it. Once main may
+    // have the group, the launch waits for the verdict (not modelled: the
+    // action is off then).
+    action launch(self, c: Crew) -> State {
+        require self.launches < MAX_LAUNCHES;
+        require self.at[c] != Landed;
+        require self.phase != Down;
+        require !(
+            c in self.group
+            && (self.phase == Advancing || self.phase == Moved || self.phase == Probing)
+        );
+        let stop = c in self.group;
+        let queue = if stop { self.queue | self.group } else { self.queue };
+        Self {
+            ..self,
+            at: self.at.update(c, Working),
+            queue: if BUG == KeepsGhost { queue } else { queue - {c} },
+            ghost: if BUG == KeepsGhost && c in queue { self.ghost | {c} } else { self.ghost },
+            phase: if stop { Idle } else { self.phase },
+            group: if stop { {} } else { self.group },
+            open: if stop { false } else { self.open },
+            launches: self.launches + 1,
+        }.kick()
+    }
+
+    // `Event::Composed`: the group is on the tree and logged as open.
+    action composed(self) -> State {
+        require self.phase == Composing;
+        Self {
+            ..self,
+            phase: Gating,
+            queue: self.queue - self.group,
+            open: true,
+        }
+    }
+
+    // `Event::Gated` green.
+    action pass(self) -> State {
+        require self.phase == Gating;
+        require !self.red(self.group);
+        Self {
+            ..self,
+            phase: Advancing,
+        }
+    }
+
+    // `Event::Gated` red with no tests named (format, lint, build).
+    action fail(self) -> State {
+        require self.phase == Gating;
+        require self.red(self.group);
+        self.verdict()
+    }
+
+    // `Event::Gated` red naming tests: a real red, or a flaky one.
+    action red_tests(self) -> State {
+        require self.phase == Gating;
+        Self {
+            ..self,
+            phase: Rerunning,
+        }
+    }
+
+    // `Event::Rerun`: the red tests alone.
+    action rerun(self) -> State {
+        require self.phase == Rerunning;
+        if self.red(self.group) {
+            self.verdict()
+        } else {
+            Self {
+                ..self,
+                phase: Advancing,
+            }
+        }
+    }
+
+    // Red with one member: it goes back. With more: blame.
+    fn verdict(self) -> State {
+        if self.group.len() == 1 || BUG == BlamesAll {
+            self.give_back(self.group, {}).kick()
+        } else {
+            Self {
+                ..self,
+                phase: Blaming,
+            }
+        }
+    }
+
+    // `Event::Blamed`: the group shrinks to the members no error points at;
+    // when errors point at all of them, or at none (code main already had),
+    // to its first half (here: any smaller part). Everything goes back to the
+    // queue and the smaller group is composed again.
+    action blamed(self, keep: Set<Crew>) -> State {
+        require self.phase == Blaming;
+        let sus = self.suspects();
+        let clean = self.group - sus;
+        let halves = sus == {} || clean == {};
+        require keep <= self.group && keep != {} && keep != self.group;
+        require (halves && BUG != NeverShrinks) || keep == clean;
+        if BUG == BlamesNeighbour {
+            self.give_back(sus, clean).kick()
+        } else if BUG == NeverShrinks {
+            Self {
+                ..self,
+                phase: Composing,
+                queue: self.queue | self.group,
+                open: false,
+            }
+        } else {
+            Self {
+                ..self,
+                phase: Composing,
+                group: keep,
+                queue: if BUG == DropsRest { self.queue | keep } else { self.queue | self.group },
+                open: false,
+            }
+        }
+    }
+
+    fn give_back(self, out: Set<Crew>, rest: Set<Crew>) -> State {
+        Self {
+            ..self,
+            at: {c -> if c in out { Working } else { self.at[c] } for c: Crew},
+            group: {},
+            open: false,
+            queue: self.queue | rest,
+            phase: Idle,
+            lied:
+                self.lied
+                || (
+                    exists c in out {
+                        !self.red({c})
+                    }
+                ),
+        }
+    }
+
+    // The world moves main to the built tree in one step, named after the
+    // group. Not logged.
+    action advance(self) -> State {
+        require self.phase == Advancing;
+        Self {
+            ..self,
+            phase: Moved,
+            main: self.main | self.group,
+            twice: self.twice || (self.main & self.group) != {},
+        }
+    }
+
+    // `Event::Head` after an advance: main names the group.
+    action head(self) -> State {
+        require self.phase == Moved;
+        self.landed().kick()
+    }
+
+    fn landed(self) -> State {
+        Self {
+            ..self,
+            phase: Idle,
+            at: {c -> if c in self.group { Landed } else { self.at[c] } for c: Crew},
+            group: {},
+            open: false,
+            lied: self.lied || !(self.group <= self.main),
+        }
+    }
+
+    // The process dies at any point. Log and main stay. Not logged.
+    action crash(self) -> State {
+        require self.crashes < MAX_CRASHES;
+        require self.phase != Down;
+        Self {
+            ..self,
+            phase: Down,
+            crashes: self.crashes + 1,
+        }
+    }
+
+    // `Event::Opened`: a new process. A group being composed was never
+    // logged: it still waits. An open one is settled by asking main.
+    action opened(self) -> State {
+        require self.phase == Down;
+        if self.open {
+            Self {
+                ..self,
+                phase: Probing,
+            }
+        } else {
+            Self {
+                ..self,
+                phase: Idle,
+                group: {},
+            }.kick()
+        }
+    }
+
+    // `Event::Head` after a probe: the open group landed if main names it,
+    // else it waits again. (`group <= main` is `main's head is this group`.)
+    action probed(self) -> State {
+        require self.phase == Probing;
+        let moved = self.group <= self.main;
+        if (moved && BUG != ForgetsHead) || BUG == TrustsLog {
+            self.landed().kick()
+        } else {
+            Self {
+                ..self,
+                phase: Idle,
+                queue: if BUG == DropsGroup { self.queue } else { self.queue | self.group },
+                group: {},
+                open: false,
+            }.kick()
+        }
+    }
+
+    action next(self) -> State {
+        any c: Crew,
+        k: Set<Crew> {
+            self.send(c, Sound),
+            self.send(c, Broken),
+            self.send(c, Clashes),
+            self.launch(c),
+            self.composed(),
+            self.pass(),
+            self.fail(),
+            self.red_tests(),
+            self.rerun(),
+            self.blamed(k),
+            self.advance(),
+            self.head(),
+            self.crash(),
+            self.opened(),
+            self.probed(),
+        }
+    }
+
+    // 1. Main never holds a tree that is red.
+    fn main_is_green(self) -> Bool {
+        !self.red({})
+    }
+
+    // 2. No program lands twice.
+    fn lands_once(self) -> Bool {
+        !self.twice
+    }
+
+    // 3, 4. A crew is told the truth: landed means on main, red means red
+    // alone on main.
+    fn answers_are_true(self) -> Bool {
+        !self.lied
+    }
+
+    // 5. Nothing of a replaced session reaches main.
+    fn no_ghost(self) -> Bool {
+        (self.ghost & self.main) == {}
+    }
+
+    // 6. Every program out with the tree is waiting or in the group.
+    fn nothing_lost(self) -> Bool {
+        all c: Crew {
+            self.at[c] != Sent || c in self.queue || c in self.group
+        }
+    }
+
+    // 6. Every program sent is answered.
+    fn answered() -> Temporal {
+        all c: Crew {
+            leads_to(fn(s: State) { s.at[c] == Sent }, fn(s: State) { s.at[c] != Sent })
+        }
+    }
+}
+
+model fixed {
+    type Crew = {a, b, c};
+    const CLASH = a;
+    const MAX_BAD = 3;
+    const MAX_CRASHES = 2;
+    const MAX_LAUNCHES = 1;
+    const BUG = NoBug;
+    init = State::init;
+    next = State::next;
+    hidden = [
+        State::advance,
+        State::crash,
+    ];
+    invariants = [
+        State::main_is_green,
+        State::lands_once,
+        State::answers_are_true,
+        State::no_ghost,
+        State::nothing_lost,
+    ];
+    deadlock = false;
+}
+
+model live {
+    ..fixed;
+    const MAX_BAD = 2;
+    const MAX_CRASHES = 1;
+    const MAX_LAUNCHES = 1;
+    invariants = [];
+    properties = [State::answered];
+    fairness = [
+        weakly_fair(fn(s: State) { s.composed() }),
+        weakly_fair(fn(s: State) { s.pass() }),
+        weakly_fair(fn(s: State) { s.fail() }),
+        weakly_fair(fn(s: State) { s.rerun() }),
+        weakly_fair(fn(s: State) { s.advance() }),
+        weakly_fair(fn(s: State) { s.head() }),
+        weakly_fair(fn(s: State) { s.opened() }),
+        weakly_fair(fn(s: State) { s.probed() }),
+        weakly_fair(
+            fn(s: State) {
+                any k: Set<Crew> {
+                    s.blamed(k)
+                }
+            }
+        ),
+    ];
+}
+
+model bug_forgets_head {
+    ..fixed;
+    const BUG = ForgetsHead;
+    invariants = [State::lands_once];
+    expect = invariant(State::lands_once);
+}
+
+model bug_trusts_log {
+    ..fixed;
+    const BUG = TrustsLog;
+    invariants = [State::answers_are_true];
+    expect = invariant(State::answers_are_true);
+}
+
+model bug_blames_all {
+    ..fixed;
+    const BUG = BlamesAll;
+    invariants = [State::answers_are_true];
+    expect = invariant(State::answers_are_true);
+}
+
+model bug_blames_neighbour {
+    ..fixed;
+    const BUG = BlamesNeighbour;
+    invariants = [State::answers_are_true];
+    expect = invariant(State::answers_are_true);
+}
+
+model bug_keeps_ghost {
+    ..fixed;
+    const BUG = KeepsGhost;
+    invariants = [State::no_ghost];
+    expect = invariant(State::no_ghost);
+}
+
+model bug_drops_group {
+    ..fixed;
+    const BUG = DropsGroup;
+    invariants = [State::nothing_lost];
+    expect = invariant(State::nothing_lost);
+}
+
+model bug_drops_rest {
+    ..fixed;
+    const BUG = DropsRest;
+    invariants = [State::nothing_lost];
+    expect = invariant(State::nothing_lost);
+}
+
+model bug_never_shrinks {
+    ..live;
+    const BUG = NeverShrinks;
+    invariants = [];
+    properties = [State::answered];
+    expect = property(State::answered);
+}
