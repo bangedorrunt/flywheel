@@ -1209,17 +1209,21 @@ fn to_queue(s: &mut State, id: TaskId) {
 
 /// Merge the queue's head when its gate is current, else hold `fw/next` while
 /// it re-gates. A holder or head that left the queue's phases (merged, held,
-/// failed, in review) is dropped here. True if anything merged.
+/// failed, in review) is dropped here. True if anything merged or was held,
+/// so a held task whose owner blocked is settled in the same step.
 fn advance_queue(s: &mut State, fx: &mut Vec<Effect>) -> bool {
-    let mut merged = false;
+    let mut moved = false;
     loop {
         let Some(id) = s.holder.or_else(|| s.queue.front().copied()) else {
-            return merged;
+            return moved;
         };
         let t = &s.tasks[ix(id)];
         match t.phase {
-            Phase::Gating if s.holder == Some(id) => return merged,
-            Phase::Queued if !s.owners_merged(id) => to_queue(s, id),
+            Phase::Gating if s.holder == Some(id) => return moved,
+            Phase::Queued if !s.owners_merged(id) => {
+                to_queue(s, id);
+                moved = true;
+            }
             Phase::Queued if t.gated == Some((t.head, s.generation)) => {
                 let head = t.head;
                 s.merged.push(Merge {
@@ -1230,7 +1234,7 @@ fn advance_queue(s: &mut State, fx: &mut Vec<Effect>) -> bool {
                 s.generation += 1;
                 s.tasks[ix(id)].phase = Phase::Merged;
                 fx.push(Effect::MergeFastForward { task: id, head });
-                merged = true;
+                moved = true;
             }
             Phase::Queued => {
                 s.holder = Some(id);
@@ -1243,7 +1247,7 @@ fn advance_queue(s: &mut State, fx: &mut Vec<Effect>) -> bool {
                     head: t.head,
                     main: generation,
                 });
-                return merged;
+                return moved;
             }
             _ => leave_queue(s, id),
         }

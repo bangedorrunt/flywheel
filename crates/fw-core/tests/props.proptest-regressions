@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc ac8ab7d9338eb0c57755363831c854b274546079268c301e29ea6589a2f09707 # shrinks to spare = 0, top = 0, plan = [TaskSpec { id: "t0", stage: 0, gives: [], needs: [], after: [], touches: ["src/**"], paths: {"p0"}, verify: Some("cargo test"), review: Risky, budget: 1, size: None, returns: None }, TaskSpec { id: "t1", stage: 0, gives: ["c2"], needs: [], after: [], touches: ["src/**"], paths: {"p1"}, verify: Some("cargo test"), review: Risky, budget: 1, size: None, returns: None }, TaskSpec { id: "t2", stage: 0, gives: [], needs: [], after: ["t0"], touches: ["src/**"], paths: {"p2"}, verify: Some("cargo test"), review: Risky, budget: 1, size: None, returns: None }, TaskSpec { id: "t3", stage: 0, gives: [], needs: ["c2"], after: [], touches: ["src/**"], paths: {"p3"}, verify: Some("cargo test"), review: Risky, budget: 1, size: None, returns: None }], script = [(157, 103, false), (24, 0, false), (91, 0, false), (25, 0, false), (32, 0, false), (156, 92, true), (112, 0, false), (109, 56, false)]
