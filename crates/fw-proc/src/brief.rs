@@ -105,6 +105,9 @@ pub struct TreeTask {
     pub acceptance: Vec<String>,
     /// Globs of the files the task may change; edits outside are refused.
     pub claim: Vec<String>,
+    /// The command that decides the task is done, run on main once its
+    /// work landed.
+    pub verify: String,
 }
 
 const TREE_WORK: &str = r#"You read code; you never write files. This folder is a checkout of main that others' landed work appears in; sibling repos sit beside it. Read it as you like, but change nothing and run no cargo here: your file-editing tools are off. You answer with a program of edits. The conductor owns the only build tree: it puts your program on main, formats, runs clippy (-D warnings) and all tests, lands it, and answers `landed` or only what is wrong.
@@ -134,7 +137,7 @@ Each old text is a short anchor copied from the code: one to a few whole lines, 
 - Try a command on main plus your program without landing: `fw run "<command>"` (add ` - <<'PROGRAM'` to send more edits with it).
 - Stuck, or need a decision: `fw need help "<question>"`; it ends your turn and the answer resumes you.
 - Add or extend a test for each task. Do not install anything and do not message anyone.
-- Your session ends when your work lands.
+- A task is done when, after your work lands, its own verify passes on main and runs a test your work added or changed. `fw try` answers which tasks are still open and why; your session ends when every task is done.
 "#;
 
 impl TreeBrief {
@@ -177,6 +180,13 @@ impl TreeBrief {
             list(&mut out, "Acceptance", &t.acceptance);
             let claim: Vec<String> = t.claim.iter().map(|g| format!("`{g}`")).collect();
             list(&mut out, "Files you may change", &claim);
+            if !t.verify.is_empty() {
+                let _ = write!(
+                    out,
+                    "\nDone when this passes on main and runs a test you added or changed: `{}`\n",
+                    t.verify
+                );
+            }
         }
         section_list(&mut out, "Lessons from earlier tasks", &self.lessons);
         let _ = write!(out, "\n## How you work\n\n{TREE_WORK}");
@@ -270,6 +280,7 @@ mod tests {
             goal: format!("Add the {id} module."),
             acceptance: vec![format!("{id} replays")],
             claim: vec![format!("crates/fw/src/{id}/**")],
+            verify: format!("cargo test {id}"),
         }
     }
 
@@ -289,6 +300,8 @@ mod tests {
             "fw run \"<command>\"",
             "fw need help",
             "file-editing tools are off",
+            "Done when this passes on main and runs a test you added or changed: `cargo test store`",
+            "your session ends when every task is done",
         ] {
             assert!(text.contains(part), "missing {part:?} in\n{text}");
         }

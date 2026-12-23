@@ -438,7 +438,7 @@ fn a_crews_tests_and_a_verify_on_main_after_a_landing() {
     assert!(names("b").is_empty());
     let run = tree.verify_at(MAIN, "cargo test").unwrap();
     assert!(run.ok(), "{run:?}");
-    assert!(run.passed.contains(&"tests::adds_both_ways".to_string()));
+    assert!(run.passed.iter().any(|p| p == "tests::adds_both_ways"));
     let red = tree
         .verify_at(MAIN, "echo 'test result: FAILED. 0 passed'; exit 1")
         .unwrap();

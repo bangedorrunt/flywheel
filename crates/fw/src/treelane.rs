@@ -1,15 +1,20 @@
 //! Tree mode's lane: one thread owns the one build tree and the crews'
 //! read-only checkout, and runs the committer's jobs (compose, gate, rerun
-//! alone, blame, advance, probe) and `fw run`'s commands one at a time. A
-//! newer committer job cancels the one before it: the committer only waits
-//! for its latest job, so a stale one's result would be dropped anyway.
-//! Results come back as [`LaneDone`]s the conductor logs as records.
+//! alone, blame, advance, probe), the checks of a landed session's tasks
+//! and `fw run`'s commands one at a time. A newer committer job cancels the
+//! one before it: the committer only waits for its latest job, so a stale
+//! one's result would be dropped anyway. Results come back as [`LaneDone`]s
+//! the conductor logs as records. A job the machine fails (a full disk, a
+//! killed gate, a missing toolchain, an I/O error on the tree) answers
+//! [`Event::Broken`]: no crew is charged. The build folder is wiped before a
+//! round when it holds more than its cap.
 //!
 //! The edit forms differ: the committer's [`tree::Edit`] has an `old` text
 //! always, the tree's [`program::Edit`] none for a whole new file. An empty
 //! `old` stands for a new file (an empty anchor never fits anyway).
 
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
@@ -62,6 +67,36 @@ pub enum TreeJob {
         edits: Vec<tree::Edit>,
         cmd: String,
     },
+    /// A session's work landed: run each open task's verify on main. A task
+    /// is done when its verify passes and, with `require_new_test`, ran a
+    /// test the session's own commits since `base` add or change.
+    Check {
+        crew: Crew,
+        name: String,
+        base: String,
+        /// (task, verify) for each task still open.
+        tasks: Vec<(String, String)>,
+        require_new_test: bool,
+    },
+}
+
+/// One task's check on main.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Verdict {
+    pub task: String,
+    pub verify: String,
+    pub done: bool,
+    /// Why it is still open; empty when done.
+    pub why: String,
+    pub exit: Option<i32>,
+    pub tail: String,
+    pub secs: f64,
+}
+
+/// The build folder and the bytes it may hold before a round wipes it.
+pub struct Build {
+    pub dir: PathBuf,
+    pub cap: u64,
 }
 
 /// The conductor's end of the lane.
@@ -73,9 +108,9 @@ pub struct TreeLane {
 }
 
 impl TreeLane {
-    pub fn start(tree: Tree, reader: Reader, done: Sender<LaneDone>) -> TreeLane {
+    pub fn start(tree: Tree, reader: Reader, build: Build, done: Sender<LaneDone>) -> TreeLane {
         let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || run(tree, &reader, &rx, &done));
+        std::thread::spawn(move || run(tree, &reader, &build, &rx, &done));
         TreeLane {
             tx,
             upto: Arc::new(AtomicU64::new(0)),
@@ -124,6 +159,7 @@ struct Last {
 fn run(
     mut tree: Tree,
     reader: &Reader,
+    build: &Build,
     jobs: &Receiver<(TreeJob, Option<Cancel>)>,
     done: &Sender<LaneDone>,
 ) {
@@ -135,7 +171,31 @@ fn run(
         }
         tree.set_cancel(cancel.clone());
         let msg = match job {
-            TreeJob::Step { effect, names } => step(&tree, reader, &mut last, effect, &names),
+            TreeJob::Step { effect, names } => {
+                if matches!(effect, Effect::Compose { .. }) {
+                    // Between gates: nothing builds now.
+                    match fw_git::env::wipe_if_over(&build.dir, build.cap) {
+                        Ok(true) => eprintln!(
+                            "fw: the tree's build folder was over {} GB: wiped",
+                            build.cap >> 30
+                        ),
+                        Ok(false) => {}
+                        Err(e) => eprintln!("fw: wipe the tree's build folder: {e}"),
+                    }
+                }
+                step(&tree, reader, &mut last, effect, &names)
+            }
+            TreeJob::Check {
+                crew,
+                name,
+                base,
+                tasks,
+                require_new_test,
+            } => Some(LaneDone::Checked {
+                crew,
+                verdicts: check(&tree, &name, &base, &tasks, require_new_test)
+                    .map_err(|e| e.to_string()),
+            }),
             TreeJob::Run {
                 key,
                 crew,
@@ -159,8 +219,47 @@ fn result(event: Event) -> Option<LaneDone> {
     Some(LaneDone::Tree { event, gate: None })
 }
 
-fn failed(what: &str, e: &fw_git::Error) -> Option<LaneDone> {
-    Some(LaneDone::Failed(format!("tree {what}: {e}")))
+/// The machine failed job `job`: no crew is charged, the group waits.
+fn broken(job: u64, what: &str, e: &fw_git::Error) -> Option<LaneDone> {
+    result(Event::Broken {
+        job,
+        why: format!("{what}: {e}"),
+    })
+}
+
+/// Each task's verify on main, judged by the conductor's rules.
+fn check(
+    tree: &Tree,
+    crew: &str,
+    base: &str,
+    tasks: &[(String, String)],
+    require_new_test: bool,
+) -> fw_git::Result<Vec<Verdict>> {
+    let changed = tree.crew_tests(base, fw_git::MAIN, crew)?;
+    let mut out = Vec::new();
+    for (task, verify) in tasks {
+        let start = Instant::now();
+        let run = tree.verify_at(fw_git::MAIN, verify)?;
+        let why = if !run.ok() {
+            format!("its verify is red (`{verify}`):\n{}", run.tail)
+        } else if run.tests == Some(0) {
+            format!("its verify ran zero tests (`{verify}`)")
+        } else if require_new_test && !fw_git::gate::ran_new_test(&run.passed, &changed) {
+            format!("{} (`{verify}`)", fw_git::gate::NO_NEW_TEST)
+        } else {
+            String::new()
+        };
+        out.push(Verdict {
+            task: task.clone(),
+            verify: verify.clone(),
+            done: why.is_empty(),
+            why,
+            exit: run.exit,
+            tail: run.tail,
+            secs: start.elapsed().as_secs_f64(),
+        });
+    }
+    Ok(out)
 }
 
 fn step(
@@ -191,7 +290,7 @@ fn step(
                 .collect();
             let composed = match tree.compose(fw_git::MAIN, &subs) {
                 Ok(c) => c,
-                Err(e) => return failed("compose", &e),
+                Err(e) => return broken(job, "compose", &e),
             };
             let (mut alone, mut clashed) = (Vec::new(), Vec::new());
             for ((id, edits), (_, outcome)) in programs.iter().zip(&composed.outcomes) {
@@ -244,10 +343,7 @@ fn step(
             let gate = match tree.gate(&l.composed) {
                 Ok(None) => Gate::Green,
                 Ok(Some(red)) => why(&red),
-                Err(e) => Gate::Red {
-                    why: format!("the gate could not run: {e}"),
-                    tests: Vec::new(),
-                },
+                Err(e) => return broken(job, "gate", &e),
             };
             let (reason, tail) = match &gate {
                 Gate::Green => (String::new(), String::new()),
@@ -273,9 +369,19 @@ fn step(
             let start = Instant::now();
             // Each red test twice alone: a flake passes both, a real break
             // rarely does.
-            let pass = tests
-                .iter()
-                .all(|t| (0..2).all(|_| tree.rerun_alone(t).unwrap_or(false)));
+            let mut pass = true;
+            'tests: for t in &tests {
+                for _ in 0..2 {
+                    match tree.rerun_alone(t) {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            pass = false;
+                            break 'tests;
+                        }
+                        Err(e) => return broken(job, "rerun", &e),
+                    }
+                }
+            }
             let row = last.as_ref().filter(|_| pass).map(|l| TreeGateRow {
                 group: l.group,
                 sha: l.composed.head.clone(),
@@ -291,8 +397,9 @@ fn step(
             })
         }
         Effect::Blame { job, why, members } => {
-            let crews = match last.as_ref() {
-                Some(l) => tree.blame(&why, &l.composed).unwrap_or_default(),
+            let crews = match last.as_ref().map(|l| tree.blame(&why, &l.composed)) {
+                Some(Ok(crews)) => crews,
+                Some(Err(e)) => return broken(job, "blame", &e),
                 None => Vec::new(),
             };
             let suspects = last.as_ref().map_or_else(Vec::new, |l| {
@@ -311,7 +418,7 @@ fn step(
             match tree.probe(&l.composed.base) {
                 Ok(at) if at == from => {}
                 Ok(_) => return probe(tree, job),
-                Err(e) => return failed("probe", &e),
+                Err(e) => return broken(job, "probe", &e),
             }
             match tree.advance(&l.composed.base, &l.composed.head, group) {
                 Ok(Advance::Landed(_)) => {
@@ -328,7 +435,11 @@ fn step(
             }
         }
         Effect::Probe { job } => probe(tree, job),
-        Effect::Launch { .. } | Effect::Tell { .. } | Effect::Stuck { .. } | Effect::Fenced => None,
+        Effect::Launch { .. }
+        | Effect::Tell { .. }
+        | Effect::Stuck { .. }
+        | Effect::Broken { .. }
+        | Effect::Fenced => None,
     }
 }
 
@@ -340,7 +451,7 @@ fn on_tree(last: Option<&Last>, group: u64) -> Option<&Last> {
 fn probe(tree: &Tree, job: u64) -> Option<LaneDone> {
     match tree.probe(fw_git::MAIN) {
         Ok(group) => result(Event::Head { job, group }),
-        Err(e) => failed("probe", &e),
+        Err(e) => broken(job, "probe", &e),
     }
 }
 

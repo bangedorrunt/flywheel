@@ -136,6 +136,12 @@ pub enum LaneDone {
         key: u64,
         response: Response,
     },
+    /// A landed session's tasks checked on main, or why the check could not
+    /// run (the machine failed it).
+    Checked {
+        crew: fw_core::tree::Crew,
+        verdicts: Result<Vec<crate::treelane::Verdict>, String>,
+    },
     Failed(String),
 }
 

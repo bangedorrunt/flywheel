@@ -1484,7 +1484,9 @@ impl Conductor {
                     self.tell(CAPTAIN, &text);
                 }
             },
-            done @ (LaneDone::Tree { .. } | LaneDone::Ran { .. }) => self.tree_lane(done),
+            done @ (LaneDone::Tree { .. } | LaneDone::Ran { .. } | LaneDone::Checked { .. }) => {
+                self.tree_lane(done);
+            }
             LaneDone::Failed(e) => {
                 eprintln!("fw: {e}");
                 // The committer waits for that job's result: only a restart,
@@ -1640,6 +1642,9 @@ impl Conductor {
                     .filter(|t| self.s.tasks[*t as usize].live)
                     .collect();
                 self.post(Event::Retry { running });
+                if self.tree.is_some() {
+                    self.tree_retry();
+                }
                 Response::ok(Value::Null)
             }
             Request::Focus { task } => {
@@ -2061,6 +2066,9 @@ impl Conductor {
             self.turns.insert(session.to_string(), Turn::default());
             self.turn_ended(t);
             return Decision::Allow;
+        }
+        if let Some(reason) = self.tree.is_some().then(|| self.tree_checking(t)).flatten() {
+            return Decision::Block { reason };
         }
         let nudge = if self.tree.is_some() {
             fw_proc::hook::TREE_NUDGE

@@ -61,6 +61,9 @@ pub fn print_status(v: &Value) {
             tree["queue"],
             tree["main_group"]
         );
+        if let Some(why) = tree["broken"].as_str() {
+            println!("tree broken (fix it, then `fw retry`): {why}");
+        }
     } else {
         println!(
             "main {}  fw/next {}  merged {} (main has {})",
@@ -73,7 +76,7 @@ pub fn print_status(v: &Value) {
     for t in v["tasks"].as_array().into_iter().flatten() {
         if tree.is_object() {
             println!(
-                "{:<16} {:<8} {:<8} launch {} returns {} {}:{} tasks {}",
+                "{:<16} {:<8} {:<8} launch {} returns {} {}:{}",
                 t["id"].as_str().unwrap_or(""),
                 t["phase"].as_str().unwrap_or(""),
                 t["at"].as_str().unwrap_or("-"),
@@ -81,8 +84,16 @@ pub fn print_status(v: &Value) {
                 t["returns"],
                 t["harness"].as_str().unwrap_or(""),
                 t["model"].as_str().unwrap_or(""),
-                t["tasks"]
             );
+            for task in t["tasks"].as_array().into_iter().flatten() {
+                let why = task["why"].as_str().unwrap_or("");
+                println!(
+                    "  {:<14} {:<8} {}",
+                    task["id"].as_str().unwrap_or(""),
+                    task["state"].as_str().unwrap_or(""),
+                    why.lines().next().unwrap_or("")
+                );
+            }
             continue;
         }
         let mut flags = Vec::new();
