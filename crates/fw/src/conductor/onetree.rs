@@ -30,7 +30,7 @@ use super::{BUILD, CAPTAIN, Conductor, LEFT_OFF, MESSAGES, OrDie, Turn, build_se
 use crate::config::{Config, HarnessKind};
 use crate::lanes::{LaneDone, LaunchJob, ProcJob};
 use crate::proto::Response;
-use crate::store::{Pane, ResultRow, Store, now_ms};
+use crate::store::{Pane, ResultRow, Spent, Store, now_ms};
 use crate::treelane::{EPOCH_ENV, TreeJob, TreeLane, kill_at, to_git};
 
 /// Characters of a red answer kept in its result row.
@@ -86,8 +86,6 @@ pub struct TreeRun {
     s: tree::State,
     /// `fw try` calls waiting for their program's answer.
     tries: BTreeMap<Id, Vec<Sender<Response>>>,
-    /// Model calls each program's crew reported.
-    calls: BTreeMap<Id, u64>,
     runs: VecDeque<RunCall>,
     ran: BTreeMap<u64, Sender<Response>>,
     next_run: u64,
@@ -194,7 +192,6 @@ impl TreeRun {
         TreeRun {
             s,
             tries: BTreeMap::new(),
-            calls: BTreeMap::new(),
             runs: VecDeque::new(),
             ran: BTreeMap::new(),
             next_run: 0,
@@ -366,18 +363,20 @@ impl Conductor {
         let t = id.crew;
         let name = self.name(t);
         let mut pane = self.panes.get(&(name.clone(), BUILD.into())).cloned();
-        let (harness, model, secs, (tin, tout)) = match &mut pane {
+        let (harness, model, secs, spent) = match &mut pane {
             Some(p) => (
                 p.harness.clone(),
                 p.model.clone(),
                 now_ms().saturating_sub(p.started_ms) as f64 / 1000.0,
-                std::mem::take(&mut p.tokens),
+                std::mem::take(&mut p.spent),
             ),
             None => {
                 let rung = self.cfg.rung(self.s.tasks[t as usize].tier);
-                (rung.harness_name().into(), rung.model.clone(), 0.0, (0, 0))
+                let none = Spent::default();
+                (rung.harness_name().into(), rung.model.clone(), 0.0, none)
             }
         };
+        let session = pane.as_ref().map(|p| p.session.clone());
         if let Some(p) = pane {
             self.put_pane(p);
         }
@@ -392,8 +391,8 @@ impl Conductor {
             harness,
             model,
             effort: String::new(),
-            tokens_in: tin,
-            tokens_out: tout,
+            tokens_in: spent.tokens_in,
+            tokens_out: spent.tokens_out,
             outcome: outcome(answer).into(),
             verify_cmd: self.run_ref().test.clone(),
             exit: None,
@@ -409,9 +408,10 @@ impl Conductor {
             changed: Vec::new(),
             log: String::new(),
             group,
-            calls: self.run_mut().calls.remove(&id),
+            calls: spent.calls(),
         };
-        self.store.add_result(&row).or_die();
+        let id = self.store.add_result(&row).or_die();
+        self.decided(session, id);
     }
 
     /// Three red answers: the captain decides, through a need that climbs to
@@ -590,7 +590,7 @@ impl Conductor {
             model: rung.model.clone(),
             exited: false,
             started_ms: now_ms(),
-            tokens: (0, 0),
+            spent: Spent::default(),
             native,
         };
         self.put_pane(row);
@@ -656,7 +656,6 @@ impl Conductor {
         epoch: u64,
         seq: u64,
         edits: Vec<Edit>,
-        calls: Option<u64>,
         reply: Sender<Response>,
     ) {
         if self.tree.is_none() {
@@ -686,9 +685,6 @@ impl Conductor {
         let id = Id { crew, epoch, seq };
         let run = self.run_mut();
         run.tries.entry(id).or_default().push(reply);
-        if let Some(c) = calls {
-            run.calls.insert(id, c);
-        }
         self.tree_post(tree::Event::Send { id, edits });
     }
 

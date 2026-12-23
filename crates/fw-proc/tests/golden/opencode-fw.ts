@@ -45,11 +45,11 @@ export const FwHooks: Plugin = async ({client}) => {
   const failed = new Set<string>();
   const counted = new Set<string>();
   const turns = new Map<string, {agent?: string; model?: {providerID: string; modelID: string}}>();
-  const tokens = new Map<string, {tokens_in: number; tokens_out: number}>();
+  const spent = new Map<string, {tokens_in: number; tokens_out: number; calls: number}>();
   const root = (id?: string): id is string => !!id && !children.has(id);
   const used = (id: string) => {
-    const t = tokens.get(id) ?? {tokens_in: 0, tokens_out: 0};
-    tokens.delete(id);
+    const t = spent.get(id) ?? {tokens_in: 0, tokens_out: 0, calls: 0};
+    spent.delete(id);
     return t;
   };
   return {
@@ -73,10 +73,11 @@ export const FwHooks: Plugin = async ({client}) => {
           const m = p.info;
           if (m.role !== 'assistant' || !m.time?.completed || counted.has(m.id) || !root(m.sessionID)) return;
           counted.add(m.id);
-          const t = tokens.get(m.sessionID) ?? {tokens_in: 0, tokens_out: 0};
+          const t = spent.get(m.sessionID) ?? {tokens_in: 0, tokens_out: 0, calls: 0};
           t.tokens_in += m.tokens?.input ?? 0;
           t.tokens_out += (m.tokens?.output ?? 0) + (m.tokens?.reasoning ?? 0);
-          tokens.set(m.sessionID, t);
+          t.calls += 1;
+          spent.set(m.sessionID, t);
           return;
         }
         case 'session.status':

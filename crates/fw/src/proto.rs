@@ -112,8 +112,6 @@ pub enum Request {
         epoch: u64,
         seq: u64,
         edits: Vec<Edit>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        calls: Option<u64>,
     },
     /// Tree mode, `fw run`: the command's output on main plus the crew's
     /// program and `edits`, run when the tree is idle; main does not move.

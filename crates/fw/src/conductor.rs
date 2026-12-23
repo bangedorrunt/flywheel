@@ -29,7 +29,7 @@ use crate::lanes::{
     Backend, GateJob, GateOutcome, LaneDone, Lanes, LaunchJob, MergeJob, ProcJob, Proof,
 };
 use crate::proto::{ExecReport, Request, Response};
-use crate::store::{GateRow, Note, Pane, ResultRow, Store, now_ms};
+use crate::store::{GateRow, Note, Pane, ResultRow, Spent, Store, now_ms};
 
 pub const RESUME_PATH: &str = ".fw/resume.md";
 const RESUME_PROMPT: &str = "Read .fw/resume.md and continue.";
@@ -55,6 +55,9 @@ struct Turn {
     blocks: u32,
     /// `fw done` or `fw need` ran this turn.
     settled: bool,
+    /// The result row this turn decided: what the turn spent, reported when
+    /// it ends, goes onto it.
+    row: Option<i64>,
 }
 
 enum Role {
@@ -198,16 +201,18 @@ pub fn alive(pid: u32) -> bool {
         })
 }
 
-fn tokens(v: &Value) -> (u64, u64) {
+/// What a hook payload or a crew's result says was spent.
+fn spent(v: &Value) -> Spent {
     let n = |a: &str, b: &str| {
         v[a].as_u64()
             .or_else(|| v["usage"][b].as_u64())
             .unwrap_or(0)
     };
-    (
-        n("tokens_in", "input_tokens"),
-        n("tokens_out", "output_tokens"),
-    )
+    Spent {
+        tokens_in: n("tokens_in", "input_tokens"),
+        tokens_out: n("tokens_out", "output_tokens"),
+        calls: v["calls"].as_u64().unwrap_or(0),
+    }
 }
 
 /// A build launch's session: fw's id (kept on the same harness, else new),
@@ -451,10 +456,9 @@ impl Conductor {
                     epoch,
                     seq,
                     edits,
-                    calls,
                 },
                 reply,
-            ) => self.tree_try(&session, epoch, seq, edits, calls, reply),
+            ) => self.tree_try(&session, epoch, seq, edits, reply),
             Msg::Req(
                 Request::Run {
                     session,
@@ -753,7 +757,7 @@ impl Conductor {
             model: rung.model.clone(),
             exited: false,
             started_ms: now_ms(),
-            tokens: (0, 0),
+            spent: Spent::default(),
             native,
         };
         self.put_pane(row);
@@ -950,7 +954,7 @@ impl Conductor {
             model: reviewer.model.clone(),
             exited: false,
             started_ms: now_ms(),
-            tokens: (0, 0),
+            spent: Spent::default(),
             native: None,
         });
         self.turns.insert(session.clone(), Turn::default());
@@ -1208,18 +1212,20 @@ impl Conductor {
         let name = self.name(t);
         // The attempt's tokens live on its pane row until a result takes them.
         let mut pane = self.panes.get(&(name.clone(), BUILD.into())).cloned();
-        let (harness, model, secs, (tin, tout)) = match &mut pane {
+        let (harness, model, secs, spent) = match &mut pane {
             Some(p) => (
                 p.harness.clone(),
                 p.model.clone(),
                 now_ms().saturating_sub(p.started_ms) as f64 / 1000.0,
-                std::mem::take(&mut p.tokens),
+                std::mem::take(&mut p.spent),
             ),
             None => {
                 let rung = self.cfg.rung(self.s.tasks[t as usize].tier);
-                (rung.harness_name().into(), rung.model.clone(), 0.0, (0, 0))
+                let none = Spent::default();
+                (rung.harness_name().into(), rung.model.clone(), 0.0, none)
             }
         };
+        let session = pane.as_ref().map(|p| p.session.clone());
         if let Some(p) = pane {
             self.put_pane(p);
         }
@@ -1228,8 +1234,8 @@ impl Conductor {
             harness,
             model,
             effort: String::new(),
-            tokens_in: tin,
-            tokens_out: tout,
+            tokens_in: spent.tokens_in,
+            tokens_out: spent.tokens_out,
             outcome: outcome.into(),
             verify_cmd: self.s.specs[t as usize].verify.clone().unwrap_or_default(),
             exit: gate.and_then(|g| g.exit),
@@ -1241,10 +1247,18 @@ impl Conductor {
             changed: detail.changed,
             log: detail.log,
             group: None,
-            calls: None,
+            calls: spent.calls(),
             task: name,
         };
-        self.store.add_result(&row).or_die();
+        let id = self.store.add_result(&row).or_die();
+        self.decided(session, id);
+    }
+
+    /// A session's turn decided result row `id`.
+    fn decided(&mut self, session: Option<String>, id: i64) {
+        if let Some(session) = session {
+            self.turns.entry(session).or_default().row = Some(id);
+        }
     }
 
     /// The running attempt's last result row is green.
@@ -1641,14 +1655,19 @@ impl Conductor {
         self.store.head(&sha).or_die()
     }
 
-    fn add_tokens(&mut self, t: TaskId, v: &Value) {
-        let (tin, tout) = tokens(v);
-        if tin + tout == 0 {
+    /// What a build session spent waits on its pane row for the next result
+    /// row. A harness reports it when a turn ends, which can be after the
+    /// call that decided a result (`fw done`'s gate, `fw try`'s landing): it
+    /// then goes onto the row that turn decided.
+    fn add_spent(&mut self, t: TaskId, session: &str, v: &Value) {
+        let s = spent(v);
+        if s.is_empty() {
             return;
         }
-        if let Some(mut p) = self.panes.get(&(self.name(t), BUILD.into())).cloned() {
-            p.tokens.0 += tin;
-            p.tokens.1 += tout;
+        if let Some(id) = self.turns.get_mut(session).and_then(|x| x.row.take()) {
+            self.store.add_to_result(id, s).or_die();
+        } else if let Some(mut p) = self.panes.get(&(self.name(t), BUILD.into())).cloned() {
+            p.spent.add(s);
             self.put_pane(p);
         }
     }
@@ -1663,7 +1682,7 @@ impl Conductor {
                 // The tokens commit with TurnDone: a done retried after a
                 // kill between the two counts them once.
                 self.store.hold().or_die();
-                self.add_tokens(t, &result);
+                self.add_spent(t, session, &result);
                 let head = self.head_of(t);
                 self.settle(session);
                 self.post(Event::TurnDone {
@@ -1905,7 +1924,7 @@ impl Conductor {
                 // result row and its event), so a hook retried after a kill
                 // counts them once.
                 self.store.hold().or_die();
-                self.add_tokens(t, &call.payload);
+                self.add_spent(t, session, &call.payload);
                 let d = match call.event {
                     HookEvent::TurnEnd => self.turn_end(session, t),
                     HookEvent::Failure => {
@@ -2114,11 +2133,13 @@ impl Conductor {
     }
 
     pub fn status(&self) -> Value {
-        let mut spent: BTreeMap<String, (u64, u64)> = BTreeMap::new();
+        let mut spent: BTreeMap<String, Spent> = BTreeMap::new();
         for r in self.store.results().or_die() {
-            let e = spent.entry(r.task).or_default();
-            e.0 += r.tokens_in;
-            e.1 += r.tokens_out;
+            spent.entry(r.task).or_default().add(Spent {
+                tokens_in: r.tokens_in,
+                tokens_out: r.tokens_out,
+                calls: r.calls.unwrap_or(0),
+            });
         }
         let tasks: Vec<Value> = self
             .s
@@ -2143,8 +2164,9 @@ impl Conductor {
                     "parked": x.parked.is_some(),
                     "session": row.map(|r| r.session.clone()),
                     "launches": row.map_or(0, |r| r.launch),
-                    "tokens_in": spent.get(&name).map_or(0, |s| s.0),
-                    "tokens_out": spent.get(&name).map_or(0, |s| s.1),
+                    "tokens_in": spent.get(&name).map_or(0, |s| s.tokens_in),
+                    "tokens_out": spent.get(&name).map_or(0, |s| s.tokens_out),
+                    "calls": spent.get(&name).map_or(0, |s| s.calls),
                     "pid": row.and_then(|r| r.pid),
                 })
             })
@@ -3467,6 +3489,7 @@ mod tests {
                 [
                     "env",
                     "OPENCODE_CONFIG=.fw/opencode.json",
+                    r#"OPENCODE_CONFIG_CONTENT={"small_model":"opencode/glm-5.3-flash-free"}"#,
                     "opencode",
                     "--model",
                     "opencode/glm-5.3-flash-free",
@@ -3518,6 +3541,7 @@ mod tests {
             [
                 "env",
                 "OPENCODE_CONFIG=.fw/opencode.json",
+                r#"OPENCODE_CONFIG_CONTENT={"small_model":"opencode/glm-5.3-flash-free"}"#,
                 "FW_RESUME=ses_a1",
                 &format!("FW_PROMPT={RESUME_PROMPT}"),
                 "FW_MODEL=opencode/glm-5.3-flash-free",
@@ -3858,6 +3882,44 @@ mod tests {
         let (head, main) = gate_of(fake.take(), 0);
         green(&mut c, head, &main);
         assert_eq!(spent(&c), [("green".to_string(), 7, 3)]);
+    }
+
+    /// Model calls come from the hooks: what a turn end reports waits on
+    /// the pane for the attempt's result row, and a turn that ends after the
+    /// call that decided a row (here `fw done`, gated green before its turn
+    /// ended) adds what it spent to that row, once.
+    #[test]
+    fn hooks_count_calls_onto_the_row_their_turn_decided() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = Fake::default();
+        let mut c = conductor(dir.path(), &fake);
+        c.start();
+        let sa = a_running(&mut c, &fake);
+        let turn_end = |tokens_in: u64, calls: u64| Request::Hook {
+            session: sa.clone(),
+            event: "turn-end".into(),
+            arg: None,
+            payload: json!({"tokens_in": tokens_in, "tokens_out": 1, "calls": calls}),
+        };
+        ok(&mut c, turn_end(5, 2));
+        ok(&mut c, done_a(&sa));
+        let (head, main) = gate_of(fake.take(), 0);
+        green(&mut c, head, &main);
+        let calls = |c: &Conductor| -> Vec<(u64, u64, Option<u64>)> {
+            c.store
+                .results()
+                .unwrap()
+                .into_iter()
+                .map(|r| (r.tokens_in, r.tokens_out, r.calls))
+                .collect()
+        };
+        assert_eq!(calls(&c), [(12, 4, Some(2))]);
+        ok(&mut c, turn_end(4, 1));
+        assert_eq!(calls(&c), [(16, 5, Some(3))]);
+        // A later turn's spending waits for the next row.
+        ok(&mut c, turn_end(1, 1));
+        assert_eq!(calls(&c), [(16, 5, Some(3))]);
+        assert_eq!(c.status()["tasks"][0]["calls"], 3);
     }
 
     #[test]

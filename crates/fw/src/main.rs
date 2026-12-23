@@ -108,9 +108,6 @@ enum Cmd {
     Try {
         #[arg(default_value = "-")]
         file: String,
-        /// Model calls you made so far, for the run's records.
-        #[arg(long)]
-        calls: Option<u64>,
     },
     /// Tree mode: run a command on main plus your program (and the edits in
     /// FILE or `-`), without landing; prints its exit and output.
@@ -453,7 +450,7 @@ fn dispatch(cli: &Cli) -> Result<u8, String> {
         Cmd::Gate { base, verify } => {
             return ops::open_gate(cli.load().ok(), base, verify.as_deref());
         }
-        Cmd::Try { file, calls } => {
+        Cmd::Try { file } => {
             let edits = match program(&read_text(file)?) {
                 Ok(e) => e,
                 Err(bad) => {
@@ -473,7 +470,6 @@ fn dispatch(cli: &Cli) -> Result<u8, String> {
                 epoch: epoch()?,
                 seq,
                 edits,
-                calls: *calls,
             };
             let answer = ask(&cli.sock()?, &req, WORKER_PATIENCE)?;
             println!("{}", answer["text"].as_str().unwrap_or(""));

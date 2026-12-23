@@ -2,7 +2,20 @@
   "$schema": "https://opencode.ai/config.json",
   "autoupdate": false,
   "permission": {
-    "edit": "deny"
+    "*": "deny",
+    "bash": "allow",
+    "edit": "deny",
+    "external_directory": {
+      "*": "deny",
+      "<parent>/*": "allow"
+    },
+    "glob": "allow",
+    "grep": "allow",
+    "list": "allow",
+    "lsp": "allow",
+    "read": "allow",
+    "task": "allow",
+    "todowrite": "allow"
   },
   "plugin": [
     "./opencode-fw.ts"

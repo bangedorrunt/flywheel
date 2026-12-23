@@ -79,6 +79,7 @@ fn fake_fw(state: &Path, args: &[String]) -> i32 {
                 println!("{{}}");
                 return 0;
             }
+            log(state, &format!("calls {}", call.payload["calls"]));
             let blocks: u32 = read(state, "blocks").trim().parse().unwrap_or(0);
             let settled = fs::remove_file(state.join("settled")).is_ok();
             let queued: Vec<String> = read(state, "queue").lines().map(str::to_string).collect();
@@ -499,6 +500,12 @@ fn relay_round_trip() {
         Next::Ended
     );
     assert_exits(&tmux, &pane, 0);
+    // Each end-turn is one model call, counted by the turn-end hook.
+    let calls = read(state, "log")
+        .lines()
+        .filter(|l| *l == "calls 1")
+        .count();
+    assert_eq!(calls, 3);
     let quick = Some(Duration::from_millis(100));
     assert_eq!(
         relay::next(&relay_dir, quick, || false).unwrap_err().kind(),

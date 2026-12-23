@@ -185,10 +185,16 @@ pub fn run_hook(
 }
 
 /// The payload a simulated harness sends with its turn end, in claude's
-/// `Stop` shape.
+/// `Stop` shape. Its agent answers each prompt with one turn, so each turn
+/// end counts one model call.
 #[must_use]
 pub fn stop_payload(session: &str, blocked_before: bool) -> Value {
-    json!({ "session_id": session, "hook_event_name": "Stop", "stop_hook_active": blocked_before })
+    json!({
+        "session_id": session,
+        "hook_event_name": "Stop",
+        "stop_hook_active": blocked_before,
+        "calls": 1,
+    })
 }
 
 #[cfg(test)]

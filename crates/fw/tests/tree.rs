@@ -475,10 +475,11 @@ fn three_programs_land_in_one_group() {
 
 /// Small tasks share one session (the packer's default: about 450 lines),
 /// whose brief lists them in order; one program lands both, its result row
-/// carrying the calls the crew reported. `fw status` shows the crew's state
-/// and the tree's stage.
+/// carrying the model calls its hooks counted: the turn that sent it ends
+/// after it landed, and its count still lands on that row. `fw status`
+/// shows the crew's state and the tree's stage.
 #[test]
-fn small_tasks_share_one_session_and_report_calls() {
+fn small_tasks_share_one_session_and_count_calls() {
     let mut run = Run::new(
         Pane::Headless,
         2,
@@ -493,7 +494,7 @@ fn small_tasks_share_one_session_and_report_calls() {
     write(&run.root.join("pq.program"), &program);
     let brief = format!("cat .fw/briefs/p+q.md > {}", run.seen("brief").display());
     let send = format!(
-        "fw try --calls 4 {} > {}",
+        "fw try {} > {}",
         run.root.join("pq.program").display(),
         run.seen("answer").display()
     );
@@ -509,15 +510,20 @@ fn small_tasks_share_one_session_and_report_calls() {
     assert!(brief.contains("# Session `p+q`: 2 tasks"), "{brief}");
     assert!(brief.contains("Add test p.") && brief.find("## Task `p`") < brief.find("## Task `q`"));
     assert!(brief.contains("fw try <<'PROGRAM'"), "{brief}");
-    let calls: Option<i64> = run
-        .db()
-        .query_row(
-            "SELECT calls FROM results WHERE outcome = 'landed'",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap();
-    assert_eq!(calls, Some(4));
+    let calls = || -> Option<i64> {
+        run.db()
+            .query_row(
+                "SELECT calls FROM results WHERE outcome = 'landed'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap()
+    };
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while calls().is_none() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert_eq!(calls(), Some(1));
     let text = String::from_utf8(run.fw(&["status"]).stdout).unwrap();
     assert!(
         text.contains("tree idle") && text.contains("Landed"),

@@ -94,7 +94,7 @@ fn the_plugin_runs_in_opencode() {
     );
     assert_eq!(
         calls[1].1,
-        json!({"sessionID": "ses_root", "tokens_in": 7, "tokens_out": 3})
+        json!({"sessionID": "ses_root", "tokens_in": 7, "tokens_out": 3, "calls": 1})
     );
     assert_eq!(
         calls[2].1["message"],
@@ -112,4 +112,89 @@ fn the_plugin_runs_in_opencode() {
         "{reset} vs {now}"
     );
     assert_eq!(calls[5].1["tokens_in"], 0);
+}
+
+/// The last rule of an agent's permission list that applies to `perm` for
+/// any path (opencode takes the last match).
+fn last_rule<'a>(rules: &'a [Value], perm: &str) -> &'a str {
+    rules
+        .iter()
+        .rfind(|r| (r["permission"] == perm || r["permission"] == "*") && r["pattern"] == "*")
+        .and_then(|r| r["action"].as_str())
+        .unwrap_or("none")
+}
+
+/// The generated configs, as opencode resolves them for its build agent:
+/// nothing is left to ask a person (no question tool, no permission prompt),
+/// and edits off drops the editing tools.
+#[test]
+fn the_config_leaves_nothing_to_ask() {
+    if Command::new("opencode").arg("--version").output().is_err() {
+        eprintln!("skipped: opencode is not on PATH");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (slot, home) = (dir.path().join("slot"), dir.path().join("home"));
+    std::fs::create_dir_all(&slot).unwrap();
+    Opencode {
+        bin: "opencode".into(),
+    }
+    .install_hooks(&slot, Path::new("/bin/true"))
+    .unwrap();
+    for (config, edits) in [
+        (".fw/opencode.json", true),
+        (".fw/opencode-edits-off.json", false),
+    ] {
+        let run = Command::new("opencode")
+            .args(["debug", "agent", "build"])
+            .current_dir(&slot)
+            .env("OPENCODE_CONFIG", config)
+            .env("OPENCODE_DISABLE_AUTOUPDATE", "1")
+            .env("XDG_CONFIG_HOME", home.join("config"))
+            .env("XDG_DATA_HOME", home.join("data"))
+            .env("XDG_STATE_HOME", home.join("state"))
+            .env("XDG_CACHE_HOME", home.join("cache"))
+            .output()
+            .unwrap();
+        assert!(run.status.success(), "{run:?}");
+        let agent: Value = serde_json::from_slice(&run.stdout).unwrap();
+        let rules = agent["permission"].as_array().unwrap();
+        for perm in [
+            "question",
+            "doom_loop",
+            "external_directory",
+            "plan_enter",
+            "skill",
+            "webfetch",
+            "bash",
+            "read",
+            "edit",
+        ] {
+            assert_ne!(last_rule(rules, perm), "ask", "{config}: {perm} asks");
+        }
+        // Every rule that asks (`.env` reads among them) comes before the
+        // deny-all that overrides it.
+        let last = |f: &dyn Fn(&Value) -> bool| rules.iter().rposition(f);
+        assert!(
+            last(&|r| r["action"] == "ask")
+                < last(&|r| r["permission"] == "*" && r["action"] == "deny"),
+            "{config}: a rule still asks"
+        );
+        let tools = &agent["tools"];
+        assert_eq!(tools["question"], false, "{config}");
+        assert_eq!(tools["skill"], false, "{config}");
+        assert_eq!(
+            (&tools["bash"], &tools["read"]),
+            (&json!(true), &json!(true))
+        );
+        assert_eq!(tools["edit"], edits, "{config}");
+        assert_eq!(tools["write"], edits, "{config}");
+        let outside = format!("{}/*", dir.path().canonicalize().unwrap().display());
+        assert!(
+            rules.iter().any(|r| r["permission"] == "external_directory"
+                && r["pattern"] == outside.as_str()
+                && r["action"] == "allow"),
+            "{config}: the sibling folder is readable"
+        );
+    }
 }

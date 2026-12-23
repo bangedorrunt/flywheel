@@ -351,23 +351,53 @@ pub const OPENCODE_PLUGIN: &str = ".fw/opencode-fw.ts";
 pub const OPENCODE_RESUME_ENV: &str = "FW_RESUME";
 pub const OPENCODE_PROMPT_ENV: &str = "FW_PROMPT";
 pub const OPENCODE_MODEL_ENV: &str = "FW_MODEL";
+/// Inline config opencode merges over `OPENCODE_CONFIG`.
+pub const OPENCODE_CONTENT_ENV: &str = "OPENCODE_CONFIG_CONTENT";
+/// The tools a crew keeps besides `edit`: reading, searching, the shell,
+/// subagents and its todo list.
+pub const OPENCODE_TOOLS: [&str; 8] = [
+    "bash",
+    "read",
+    "glob",
+    "grep",
+    "list",
+    "lsp",
+    "task",
+    "todowrite",
+];
 
 impl Opencode {
     /// The config a launch points `OPENCODE_CONFIG` at: the plugin, no
-    /// self-update mid-task, and with edits off the `edit` permission denied
-    /// (opencode then drops its edit, write and patch tools; bash stays).
+    /// self-update mid-task, and permissions under which nothing ever waits
+    /// for a person. Every tool is denied (opencode then drops it: `question`,
+    /// `skill`, the web tools, plan mode; a repeated call, `doom_loop`, is
+    /// refused rather than asked about) except the ones a crew works with;
+    /// with edits off `edit` stays denied (no edit, write or patch tool; bash
+    /// stays). Folders outside the session's are refused, but for the folder
+    /// that holds its repo and the sibling repos beside it (`cwd`'s parent).
     #[must_use]
-    pub fn config(edits_off: bool) -> Value {
+    pub fn config(edits_off: bool, cwd: &Path) -> Value {
         let plugin = format!("./{}", OPENCODE_PLUGIN.trim_start_matches(".fw/"));
-        let mut cfg = json!({
+        let siblings = cwd.parent().unwrap_or(cwd).join("*");
+        let mut permission = serde_json::Map::new();
+        permission.insert("*".into(), json!("deny"));
+        for tool in OPENCODE_TOOLS {
+            permission.insert(tool.into(), json!("allow"));
+        }
+        permission.insert(
+            "edit".into(),
+            json!(if edits_off { "deny" } else { "allow" }),
+        );
+        let mut outside = serde_json::Map::new();
+        outside.insert("*".into(), json!("deny"));
+        outside.insert(siblings.to_string_lossy().into(), json!("allow"));
+        permission.insert("external_directory".into(), outside.into());
+        json!({
             "$schema": "https://opencode.ai/config.json",
             "autoupdate": false,
             "plugin": [plugin],
-        });
-        if edits_off {
-            cfg["permission"] = json!({ "edit": "deny" });
-        }
-        cfg
+            "permission": permission,
+        })
     }
 
     /// The plugin: `session.idle` is the turn end, `session.error` a
@@ -376,9 +406,12 @@ impl Opencode {
     /// `tool.execute.after` a tool end. It reports only the root session (a
     /// `task` subagent's child sessions are skipped), and a turn that failed
     /// reports its failure, not a turn end (opencode goes idle more than
-    /// once after an error; the next busy clears it). A blocked turn end goes on with the reason as
-    /// the next user message, on the turn's agent and model. On a resume it
-    /// sends the resume prompt, once per process.
+    /// once after an error; the next busy clears it). A turn end or failure
+    /// carries what the root session spent since the last one: its tokens,
+    /// and its model calls (`calls`: one per finished assistant message,
+    /// which opencode writes for each step of a turn). A blocked turn end
+    /// goes on with the reason as the next user message, on the turn's agent
+    /// and model. On a resume it sends the resume prompt, once per process.
     #[must_use]
     pub fn plugin(fw_bin: &Path) -> String {
         let fw = serde_json::to_string(&fw_bin.to_string_lossy()).expect("a string serializes");
@@ -430,11 +463,11 @@ export const FwHooks: Plugin = async ({{client}}) => {{
   const failed = new Set<string>();
   const counted = new Set<string>();
   const turns = new Map<string, {{agent?: string; model?: {{providerID: string; modelID: string}}}}>();
-  const tokens = new Map<string, {{tokens_in: number; tokens_out: number}}>();
+  const spent = new Map<string, {{tokens_in: number; tokens_out: number; calls: number}}>();
   const root = (id?: string): id is string => !!id && !children.has(id);
   const used = (id: string) => {{
-    const t = tokens.get(id) ?? {{tokens_in: 0, tokens_out: 0}};
-    tokens.delete(id);
+    const t = spent.get(id) ?? {{tokens_in: 0, tokens_out: 0, calls: 0}};
+    spent.delete(id);
     return t;
   }};
   return {{
@@ -458,10 +491,11 @@ export const FwHooks: Plugin = async ({{client}}) => {{
           const m = p.info;
           if (m.role !== 'assistant' || !m.time?.completed || counted.has(m.id) || !root(m.sessionID)) return;
           counted.add(m.id);
-          const t = tokens.get(m.sessionID) ?? {{tokens_in: 0, tokens_out: 0}};
+          const t = spent.get(m.sessionID) ?? {{tokens_in: 0, tokens_out: 0, calls: 0}};
           t.tokens_in += m.tokens?.input ?? 0;
           t.tokens_out += (m.tokens?.output ?? 0) + (m.tokens?.reasoning ?? 0);
-          tokens.set(m.sessionID, t);
+          t.calls += 1;
+          spent.set(m.sessionID, t);
           return;
         }}
         case 'session.status':
@@ -547,6 +581,12 @@ impl Harness for Opencode {
             OPENCODE_CONFIG
         };
         let mut out = vec!["env".to_string(), format!("OPENCODE_CONFIG={cfg}")];
+        // Session titles use the "small model", which opencode would pick
+        // itself from the provider's list: pin it to the crew's own.
+        out.extend(
+            l.model
+                .map(|m| format!("{OPENCODE_CONTENT_ENV}={}", json!({ "small_model": m }))),
+        );
         if l.resume {
             out.push(format!("{OPENCODE_RESUME_ENV}={}", l.session));
             out.push(format!("{OPENCODE_PROMPT_ENV}={}", l.first_prompt));
@@ -566,8 +606,10 @@ impl Harness for Opencode {
     }
 
     fn install_hooks(&self, slot: &Path, fw_bin: &Path) -> io::Result<()> {
+        // opencode compares the real paths of the folders it reads.
+        let cwd = slot.canonicalize()?;
         for (path, edits_off) in [(OPENCODE_CONFIG, false), (OPENCODE_CONFIG_EDITS_OFF, true)] {
-            let text = serde_json::to_string_pretty(&Self::config(edits_off))? + "\n";
+            let text = serde_json::to_string_pretty(&Self::config(edits_off, &cwd))? + "\n";
             write_fw_file(slot, path.trim_start_matches(".fw/"), &text)?;
         }
         write_fw_file(
@@ -745,6 +787,7 @@ mod tests {
             strings(&[
                 "env",
                 "OPENCODE_CONFIG=.fw/opencode.json",
+                r#"OPENCODE_CONFIG_CONTENT={"small_model":"opencode/deepseek-v4.1-flash-free"}"#,
                 "opencode",
                 "--model",
                 "opencode/deepseek-v4.1-flash-free",
@@ -781,6 +824,7 @@ mod tests {
             strings(&[
                 "env",
                 "OPENCODE_CONFIG=.fw/opencode.json",
+                r#"OPENCODE_CONFIG_CONTENT={"small_model":"opencode/glm-5.3-flash-free"}"#,
                 "FW_RESUME=ses_3f1c9a2b7ffeA1b2C3d4E5f6G7",
                 &format!("FW_PROMPT={PROMPT}"),
                 "FW_MODEL=opencode/glm-5.3-flash-free",
@@ -983,8 +1027,14 @@ mod tests {
         Relay { fw_bin: fw.into() }
             .install_hooks(slot.path(), fw)
             .unwrap();
-        let read =
-            |name: &str| std::fs::read_to_string(slot.path().join(".fw").join(name)).unwrap();
+        // The folder beside the slot is the one outside folder allowed.
+        let parent = slot.path().canonicalize().unwrap();
+        let parent = parent.parent().unwrap().to_string_lossy().into_owned();
+        let read = |name: &str| {
+            std::fs::read_to_string(slot.path().join(".fw").join(name))
+                .unwrap()
+                .replace(&parent, "<parent>")
+        };
         assert_eq!(
             read("claude-settings.json"),
             include_str!("../tests/golden/claude-settings.json")

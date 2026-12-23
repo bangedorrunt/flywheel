@@ -62,6 +62,7 @@ const ADDED: &[(&str, &str, &str)] = &[
     ("results", "grp", "INTEGER"),
     ("results", "calls", "INTEGER"),
     ("panes", "native", "TEXT"),
+    ("panes", "calls", "INTEGER NOT NULL DEFAULT 0"),
 ];
 
 pub fn now_ms() -> u64 {
@@ -154,9 +155,35 @@ pub struct Message {
     pub state: String,
 }
 
+/// What a session spent, from its hooks (and a crew's own `fw done`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Spent {
+    pub tokens_in: u64,
+    pub tokens_out: u64,
+    /// Model calls its hooks counted (none for a harness that counts none).
+    pub calls: u64,
+}
+
+impl Spent {
+    pub fn add(&mut self, o: Spent) {
+        self.tokens_in += o.tokens_in;
+        self.tokens_out += o.tokens_out;
+        self.calls += o.calls;
+    }
+
+    pub fn is_empty(&self) -> bool {
+        *self == Spent::default()
+    }
+
+    /// The `calls` of a result row: unknown when no hook counted any.
+    pub fn calls(&self) -> Option<u64> {
+        (self.calls > 0).then_some(self.calls)
+    }
+}
+
 /// The pane of a task's build or review session, one row per (task, role);
 /// each launch replaces it and bumps `launch`. It also carries the running
-/// attempt's start and token tally until a result row takes them.
+/// attempt's start and what it spent until a result row takes them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Pane {
     pub task: String,
@@ -171,7 +198,7 @@ pub struct Pane {
     pub model: String,
     pub exited: bool,
     pub started_ms: u64,
-    pub tokens: (u64, u64),
+    pub spent: Spent,
     /// The harness's own session id, for a harness that names its sessions
     /// (opencode): reported by its hooks, passed back on a resume.
     pub native: Option<String>,
@@ -216,7 +243,7 @@ pub struct ResultRow {
     pub log: String,
     /// Tree mode: the group the program was gated in.
     pub group: Option<u64>,
-    /// Model calls the crew reported for it.
+    /// Model calls its session's hooks counted for it.
     pub calls: Option<u64>,
 }
 
@@ -524,8 +551,8 @@ impl Store {
             .map(|r| serde_json::to_string(r).expect("pane refs serialize"));
         self.conn.execute(
             "INSERT OR REPLACE INTO panes(task, role, session, launch, slot, backend, ref, pid, \
-             harness, model, exited, started, tokens_in, tokens_out, native) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+             harness, model, exited, started, tokens_in, tokens_out, native, calls) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
             params![
                 p.task,
                 p.role,
@@ -539,9 +566,10 @@ impl Store {
                 p.model,
                 p.exited,
                 i(p.started_ms),
-                i(p.tokens.0),
-                i(p.tokens.1),
-                p.native
+                i(p.spent.tokens_in),
+                i(p.spent.tokens_out),
+                p.native,
+                i(p.spent.calls)
             ],
         )?;
         Ok(())
@@ -550,7 +578,7 @@ impl Store {
     pub fn panes(&self) -> Result<Vec<Pane>> {
         let mut stmt = self.conn.prepare(
             "SELECT task, role, session, launch, slot, ref, pid, harness, model, exited, started, \
-             tokens_in, tokens_out, native FROM panes",
+             tokens_in, tokens_out, native, calls FROM panes",
         )?;
         let rows = stmt.query_map([], |r| {
             let pane: Option<String> = r.get(5)?;
@@ -566,7 +594,11 @@ impl Store {
                 model: r.get(8)?,
                 exited: r.get(9)?,
                 started_ms: u(r.get(10)?),
-                tokens: (u(r.get(11)?), u(r.get(12)?)),
+                spent: Spent {
+                    tokens_in: u(r.get(11)?),
+                    tokens_out: u(r.get(12)?),
+                    calls: u(r.get(14)?),
+                },
                 native: r.get(13)?,
             })
         })?;
@@ -644,7 +676,8 @@ impl Store {
             .optional()
     }
 
-    pub fn add_result(&self, r: &ResultRow) -> Result<()> {
+    /// Returns the row's id.
+    pub fn add_result(&self, r: &ResultRow) -> Result<i64> {
         self.conn.execute(
             "INSERT INTO results(ts, task, attempt, harness, model, effort, tokens_in, tokens_out, \
              outcome, verify_cmd, exit, head, main, secs, reason, tail, changed, log, grp, calls) \
@@ -672,6 +705,16 @@ impl Store {
                 r.group.map(i),
                 r.calls.map(i)
             ],
+        )?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    /// Add what a session spent to a result row already written.
+    pub fn add_to_result(&self, id: i64, s: Spent) -> Result<()> {
+        self.conn.execute(
+            "UPDATE results SET tokens_in = tokens_in + ?1, tokens_out = tokens_out + ?2, \
+             calls = CASE WHEN ?3 > 0 THEN COALESCE(calls, 0) + ?3 ELSE calls END WHERE id = ?4",
+            params![i(s.tokens_in), i(s.tokens_out), i(s.calls), id],
         )?;
         Ok(())
     }
@@ -999,7 +1042,11 @@ mod tests {
             model: "m".into(),
             exited: false,
             started_ms: 5,
-            tokens: (1, 2),
+            spent: Spent {
+                tokens_in: 1,
+                tokens_out: 2,
+                calls: 3,
+            },
             native: Some("ses_1".into()),
         };
         store.put_pane(&pane).unwrap();
