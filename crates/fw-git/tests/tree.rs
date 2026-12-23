@@ -431,8 +431,10 @@ fn a_crews_tests_and_a_verify_on_main_after_a_landing() {
         Advance::Landed(_)
     ));
     let names = |crew| tree.crew_tests(&base, MAIN, crew).unwrap();
+    let a_tests = names("a");
+    assert_eq!(a_tests.len(), 1, "{a_tests:?}");
     assert_eq!(
-        names("a").into_iter().collect::<Vec<_>>(),
+        a_tests["src/lib.rs"].iter().collect::<Vec<_>>(),
         ["adds_both_ways"]
     );
     assert!(names("b").is_empty());

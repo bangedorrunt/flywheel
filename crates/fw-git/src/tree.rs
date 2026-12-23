@@ -9,14 +9,15 @@
 //! commit carries the group number, and [`Tree::probe`] reads it back after a
 //! crash. Which crews leave a red group is the caller's decision.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use regex_lite::Regex;
 
 use crate::gate::{
-    Cancel, Exec, RunSummary, TestCounter, changed_tests, dirty, infra, run_output, tests_removed,
+    Cancel, Exec, RunSummary, TestCounter, changed_tests_by_file, dirty, infra, run_output,
+    tests_removed,
 };
 use crate::program::{Edit, Fit, apply_with};
 use crate::slots::Repo;
@@ -306,8 +307,14 @@ impl Tree {
     }
 
     /// The test functions `crew`'s commits between `base` and `main` add or
-    /// change: its commits carry its name in their `Fw-Crew` trailer.
-    pub fn crew_tests(&self, base: &str, main: &str, crew: &str) -> Result<BTreeSet<String>> {
+    /// change, by file: its commits carry its name in their `Fw-Crew`
+    /// trailer.
+    pub fn crew_tests(
+        &self,
+        base: &str,
+        main: &str,
+        crew: &str,
+    ) -> Result<BTreeMap<String, BTreeSet<String>>> {
         let repo = &self.repos[0].path;
         let log = git(
             repo,
@@ -317,12 +324,14 @@ impl Tree {
                 &format!("{base}..{main}"),
             ],
         )?;
-        let mut out = BTreeSet::new();
+        let mut out: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         for line in log.lines() {
             if let Some((sha, who)) = line.split_once(' ')
                 && who.trim() == crew
             {
-                out.extend(changed_tests(repo, &format!("{sha}^"), sha)?);
+                for (file, names) in changed_tests_by_file(repo, &format!("{sha}^"), sha)? {
+                    out.entry(file).or_default().extend(names);
+                }
             }
         }
         Ok(out)

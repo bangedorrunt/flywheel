@@ -1,7 +1,7 @@
 //! The gate: the conductor, not the worker, runs the verify command in the
 //! slot and refuses passes that prove nothing.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Write};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -511,6 +511,18 @@ pub fn ran_new_test(passed: &[String], changed: &BTreeSet<String>) -> bool {
 /// The test functions that `from..to` adds or changes: each test in a file
 /// at `to` with a changed line in its span (its attribute through its body).
 pub fn changed_tests(dir: &Path, from: &str, to: &str) -> Result<BTreeSet<String>> {
+    Ok(changed_tests_by_file(dir, from, to)?
+        .into_values()
+        .flatten()
+        .collect())
+}
+
+/// [`changed_tests`], by the file each test is in.
+pub fn changed_tests_by_file(
+    dir: &Path,
+    from: &str,
+    to: &str,
+) -> Result<BTreeMap<String, BTreeSet<String>>> {
     let diff = git(dir, &["diff", "-U0", "--no-renames", from, to])?;
     let hunk = Regex::new(r"^@@ -\S+ \+(\d+)(?:,(\d+))? @@").expect("valid regex");
     // file -> lines at `to` that changed (a deletion marks the lines around it)
@@ -531,7 +543,7 @@ pub fn changed_tests(dir: &Path, from: &str, to: &str) -> Result<BTreeSet<String
             }
         }
     }
-    let mut out = BTreeSet::new();
+    let mut out: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for (path, lines) in touched {
         if path.is_empty() || lines.is_empty() {
             continue;
@@ -541,7 +553,7 @@ pub fn changed_tests(dir: &Path, from: &str, to: &str) -> Result<BTreeSet<String
         };
         for (name, span) in test_spans(&text) {
             if lines.range(span).next().is_some() {
-                out.insert(name);
+                out.entry(path.clone()).or_default().insert(name);
             }
         }
     }

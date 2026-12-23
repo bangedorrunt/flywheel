@@ -37,7 +37,7 @@ use crate::config::{Config, HarnessKind};
 use crate::lanes::{LaneDone, LaunchJob, ProcJob};
 use crate::proto::Response;
 use crate::store::{Pane, ResultRow, Spent, Store, now_ms};
-use crate::treelane::{Build, EPOCH_ENV, TreeJob, TreeLane, Verdict, kill_at, to_git};
+use crate::treelane::{Build, EPOCH_ENV, TaskCheck, TreeJob, TreeLane, Verdict, kill_at, to_git};
 
 /// Characters of a red answer kept in its result row.
 const REASON_CHARS: usize = 2000;
@@ -428,15 +428,19 @@ impl Conductor {
         }
     }
 
-    /// The session's tasks not done yet, with their verify.
-    fn open_tasks(&self, name: &str) -> Vec<(String, String)> {
+    /// The session's tasks not done yet, with their verify and files.
+    fn open_tasks(&self, name: &str) -> Vec<TaskCheck> {
         let run = self.run_ref();
         run.packs
             .get(name)
             .into_iter()
             .flatten()
             .filter(|t| !run.checks.get(&t.id).is_some_and(|c| c.0))
-            .map(|t| (t.id.clone(), t.verify.clone()))
+            .map(|t| TaskCheck {
+                task: t.id.clone(),
+                verify: t.verify.clone(),
+                claim: t.claim.clone(),
+            })
             .collect()
     }
 

@@ -148,7 +148,7 @@ impl Run {
         write(
             &run.root.join("fw.toml"),
             &format!(
-                "mode = \"tree\"\nslots = {slots}\npane = \"{pane}\"\nproof = \"cargo test -q\"\n\
+                "mode = \"tree\"\nslots = {slots}\npane = \"{pane}\"\nproof = \"cargo test\"\n\
                  lint = \"cargo clippy -q --all-targets -- -D warnings\"\ngate_timeout = 300\n\
                  [[repo]]\nname = \"tiny\"\npath = \"repo\"\n\
                  [roles]\nbuild = [\"stub:scripts/{{task}}.json\"]\n"
@@ -327,6 +327,21 @@ impl Run {
 
     /// The result rows of program answers.
     fn rows(&self) -> Vec<Row> {
+        self.all_rows()
+            .into_iter()
+            .filter(|r| !r.outcome.starts_with("task "))
+            .collect()
+    }
+
+    /// The result rows of each task's check after its session landed.
+    fn checks_of(&self, task: &str) -> Vec<Row> {
+        self.all_rows()
+            .into_iter()
+            .filter(|r| r.task == task && r.outcome.starts_with("task "))
+            .collect()
+    }
+
+    fn all_rows(&self) -> Vec<Row> {
         self.db()
             .prepare("SELECT task, attempt, outcome, grp, reason FROM results ORDER BY id")
             .unwrap()
@@ -560,7 +575,10 @@ fn small_tasks_share_one_session_and_count_calls() {
     let s = run.finished(120);
     let tasks = s["tasks"].as_array().unwrap();
     assert_eq!(tasks.len(), 1, "{s:#}");
-    assert_eq!(tasks[0]["tasks"], json!(["p", "q"]));
+    assert_eq!(
+        tasks[0]["tasks"],
+        json!([{"id": "p", "state": "done", "why": ""}, {"id": "q", "state": "done", "why": ""}])
+    );
     assert_eq!(s["tree"]["stage"], "idle");
     let brief = std::fs::read_to_string(run.seen("brief")).unwrap();
     assert!(brief.contains("# Session `p+q`: 2 tasks"), "{brief}");
@@ -798,6 +816,128 @@ fn three_reds_make_a_crew_stuck_and_the_captain_hears() {
     run.stop();
 }
 
+/// The plan of two small tasks one session holds, each with its own file.
+const TWO: &str = "plan two\nstage 1\n  task p touches tests/p.rs\n  task q touches tests/q.rs\n";
+
+/// A session of two tasks lands a program for one: the conductor checks
+/// each task on the new main, so only that one is done. The session works
+/// on, its `fw try` saying which task is open and why, and `fw status` shows
+/// each task's state; its second program completes the other, and only then
+/// is the session done.
+#[test]
+fn a_landing_completes_only_the_tasks_its_check_proves() {
+    let mut run = Run::new(Pane::Headless, 1, TWO);
+    write(
+        &run.root.join("p.program"),
+        &new_file("tests/p.rs", &passing("p")),
+    );
+    write(
+        &run.root.join("q.program"),
+        &new_file("tests/q.rs", &passing("q")),
+    );
+    let send = |n: &str| {
+        format!(
+            "fw try {} > {}",
+            run.root.join(format!("{n}.program")).display(),
+            run.seen(n).display()
+        )
+    };
+    let (p, q) = (send("p"), send("q"));
+    run.script(
+        "p+q",
+        &[
+            turn(&[p], json!("end")),
+            turn(&[run.wait_flag("q-go"), q], json!("end")),
+        ],
+    );
+    run.start();
+    run.plan();
+    let s = run.wait("p done and q open", 150, |s| {
+        s["tasks"][0]["tasks"][1]["state"] == "open" && s["tasks"][0]["tasks"][0]["state"] == "done"
+    });
+    let session = Run::session(&s, "p+q");
+    assert_eq!(session["phase"], "Building", "{session}");
+    assert_eq!(session["at"], "Working", "{session}");
+    assert_eq!(session["returns"], 0, "{session}");
+    let why = session["tasks"][1]["why"].as_str().unwrap();
+    assert!(why.contains("no new or changed test ran"), "{why}");
+    let said = std::fs::read_to_string(run.seen("p")).unwrap();
+    assert!(
+        said.contains("1 of 2 tasks are still open")
+            && said.contains("- `q`: no new or changed test ran"),
+        "{said}"
+    );
+    let text = String::from_utf8(run.fw(&["status"]).stdout).unwrap();
+    assert!(text.contains("p              done"), "{text}");
+    assert!(
+        text.contains("q              open     no new or changed test ran"),
+        "{text}"
+    );
+    let outcomes = |task: &str| -> Vec<String> {
+        run.checks_of(task).into_iter().map(|r| r.outcome).collect()
+    };
+    assert_eq!(outcomes("p"), ["task done"]);
+    assert_eq!(outcomes("q"), ["task open"]);
+    run.touch("q-go");
+    let s = run.finished(150);
+    let session = Run::session(&s, "p+q");
+    assert_eq!(session["phase"], "Done", "{session}");
+    assert_eq!(session["at"], "Landed", "{session}");
+    assert_eq!(outcomes("q"), ["task open", "task done"]);
+    let said = std::fs::read_to_string(run.seen("q")).unwrap();
+    assert!(
+        said.starts_with("landed: every task of your session is done (p, q)"),
+        "{said}"
+    );
+    assert_eq!(run.landings().len(), 2);
+    run.stop();
+}
+
+/// A test the session adds in one task's files never completes another
+/// task: three landings that leave the open task as it was count as three
+/// red answers, and the session is stuck for the captain.
+#[test]
+fn landings_that_leave_a_task_open_three_times_make_the_session_stuck() {
+    let mut run = Run::new(Pane::Headless, 1, TWO);
+    let more = |n: u32, before: &str| {
+        let body = "    assert_eq!(tiny::one(), 1);\n}\n\n#[test]\n";
+        edit(
+            "tests/p.rs",
+            &format!("fn {before}() {{"),
+            &format!("fn p{n}() {{\n{body}fn {before}() {{"),
+        )
+    };
+    run.script(
+        "p+q",
+        &[
+            turn(&[], try_(&new_file("tests/p.rs", &passing("p")))),
+            turn(&[], try_(&more(2, "p"))),
+            turn(&[], try_(&more(3, "p2"))),
+            turn(&[], try_(&more(4, "p3"))),
+        ],
+    );
+    run.start();
+    run.plan();
+    let s = run.wait("the stuck session's need", 240, |s| {
+        s["needs"].as_array().is_some_and(|n| !n.is_empty())
+    });
+    let session = Run::session(&s, "p+q");
+    assert_eq!(session["at"], "Stuck", "{session}");
+    assert_eq!(session["phase"], "Building", "{session}");
+    let need = &s["needs"][0];
+    assert_eq!(need["to"], "captain");
+    let question = need["question"].as_str().unwrap();
+    assert!(
+        question.contains("is stuck") && question.contains("- `q`: no new or changed test ran"),
+        "{question}"
+    );
+    let outcomes: Vec<String> = run.checks_of("q").into_iter().map(|r| r.outcome).collect();
+    assert_eq!(outcomes, ["task open"; 4]);
+    assert_eq!(run.landings().len(), 4);
+    assert!(run.main_file("tests/p.rs").contains("fn p4()"));
+    run.stop();
+}
+
 /// A SIGKILL at `point` (see `FW_KILL_AT`) and a restart: main is probed,
 /// the crew's waiting `fw try` gets its answer, and the work landed once.
 fn killed_at(point: &str) -> Run {
@@ -821,7 +961,10 @@ fn killed_at(point: &str) -> Run {
         "the crew was relaunched"
     );
     let deadline = Instant::now() + Duration::from_secs(30);
-    while std::fs::read_to_string(&answer).unwrap_or_default().trim() != "landed" {
+    while !std::fs::read_to_string(&answer)
+        .unwrap_or_default()
+        .starts_with("landed: every task of your session is done")
+    {
         assert!(
             Instant::now() < deadline,
             "the crew never heard landed\n{}",

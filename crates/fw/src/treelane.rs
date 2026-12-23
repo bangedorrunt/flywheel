@@ -69,15 +69,23 @@ pub enum TreeJob {
     },
     /// A session's work landed: run each open task's verify on main. A task
     /// is done when its verify passes and, with `require_new_test`, ran a
-    /// test the session's own commits since `base` add or change.
+    /// test the session's own commits since `base` add or change in the
+    /// task's own files.
     Check {
         crew: Crew,
         name: String,
         base: String,
-        /// (task, verify) for each task still open.
-        tasks: Vec<(String, String)>,
+        tasks: Vec<TaskCheck>,
         require_new_test: bool,
     },
+}
+
+/// A task to check: its verify and its files (`touches` globs).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TaskCheck {
+    pub task: String,
+    pub verify: String,
+    pub claim: Vec<String>,
 }
 
 /// One task's check on main.
@@ -227,25 +235,49 @@ fn broken(job: u64, what: &str, e: &fw_git::Error) -> Option<LaneDone> {
     })
 }
 
-/// Each task's verify on main, judged by the conductor's rules.
+/// Each task's verify on main, judged by the conductor's rules: a test
+/// counts for a task when the session's commits added or changed it in one
+/// of the task's own files, so one task's test never completes another.
 fn check(
     tree: &Tree,
     crew: &str,
     base: &str,
-    tasks: &[(String, String)],
+    tasks: &[TaskCheck],
     require_new_test: bool,
 ) -> fw_git::Result<Vec<Verdict>> {
     let changed = tree.crew_tests(base, fw_git::MAIN, crew)?;
     let mut out = Vec::new();
-    for (task, verify) in tasks {
+    for TaskCheck {
+        task,
+        verify,
+        claim,
+    } in tasks
+    {
         let start = Instant::now();
         let run = tree.verify_at(fw_git::MAIN, verify)?;
+        let globs: Vec<&str> = claim.iter().map(String::as_str).collect();
+        let mut files = fw_git::gate::expand_globs(&tree.path(), &globs)?;
+        files.extend(
+            claim
+                .iter()
+                .filter(|g| !g.contains(['*', '?', '[']))
+                .cloned(),
+        );
+        let mine: std::collections::BTreeSet<String> = changed
+            .iter()
+            .filter(|(file, _)| files.contains(*file))
+            .flat_map(|(_, names)| names.iter().cloned())
+            .collect();
         let why = if !run.ok() {
             format!("its verify is red (`{verify}`):\n{}", run.tail)
         } else if run.tests == Some(0) {
             format!("its verify ran zero tests (`{verify}`)")
-        } else if require_new_test && !fw_git::gate::ran_new_test(&run.passed, &changed) {
-            format!("{} (`{verify}`)", fw_git::gate::NO_NEW_TEST)
+        } else if require_new_test && !fw_git::gate::ran_new_test(&run.passed, &mine) {
+            format!(
+                "{} (in this task's files: {}; verify `{verify}`)",
+                fw_git::gate::NO_NEW_TEST,
+                claim.join(", ")
+            )
         } else {
             String::new()
         };
