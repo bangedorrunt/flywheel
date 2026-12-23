@@ -1980,8 +1980,8 @@ impl Conductor {
                     HookEvent::Failure => {
                         let rung = self.cfg.rung(self.s.tasks[t as usize].tier);
                         let h = harness(&self.cfg, rung, &self.name(t), &self.fw_bin);
-                        let kind = h.classify_failure(None, Some(call));
-                        if matches!(kind, Some(Failure::RateLimit | Failure::Billing))
+                        if let Some(kind @ (Failure::RateLimit | Failure::Billing)) =
+                            h.classify_failure(None, Some(call))
                             && self.live_builder(t)
                         {
                             let reset_at = call.payload["reset_at"]
@@ -2914,6 +2914,57 @@ mod tests {
         c.capped.clear();
         c.handle(Msg::Tick);
         assert_eq!(sessions(&fake.take()).len(), 1);
+    }
+
+    /// opencode's free tier running out (its error, as the plugin sends it
+    /// after opencode's own retries) is a cap: no attempt is charged, the
+    /// session ends, and the capped row keeps what the turn spent.
+    #[test]
+    fn an_opencode_free_usage_error_is_a_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = Fake::default();
+        drop(conductor(dir.path(), &fake));
+        let toml = dir.path().join(crate::config::FILE);
+        let text = std::fs::read_to_string(&toml)
+            .unwrap()
+            .replace("stub:{task}.json", "opencode:opencode/muse-ember-1.1-free");
+        std::fs::write(&toml, text).unwrap();
+        let mut c = reopen(dir.path(), &fake);
+        c.start();
+        fake.take();
+        plan(&mut c, PLAN);
+        let sa = launches(fake.take())[0].session.clone();
+        started(&mut c, &sa, 1, 4_000_011);
+        let body = r#"{"type":"error","error":{"type":"FreeUsageLimitError","message":"Free usage limit reached"}}"#;
+        let hook = Request::Hook {
+            session: sa.clone(),
+            event: "failure".into(),
+            arg: None,
+            payload: json!({
+                "sessionID": "ses_a1",
+                "error": {"name": "APIError", "data": {
+                    "message": "Unauthorized", "statusCode": 401, "isRetryable": false,
+                    "responseBody": body,
+                }},
+                "tokens_in": 9, "tokens_out": 2, "calls": 3,
+            }),
+        };
+        assert_eq!(ok(&mut c, hook), json!({}));
+        assert!(matches!(
+            fake.take()[..],
+            [Job::Proc(ProcJob::Stop {
+                pgid: Some(4_000_011),
+                ..
+            })]
+        ));
+        exited(&mut c, &sa, 1);
+        assert_eq!(c.s.tasks[0].attempts, 0);
+        let rows = c.store.results().unwrap();
+        assert_eq!(
+            (rows[0].outcome.as_str(), rows[0].reason.as_str()),
+            ("capped", "RateLimit")
+        );
+        assert_eq!((rows[0].tokens_in, rows[0].calls), (9, Some(3)));
     }
 
     #[test]
