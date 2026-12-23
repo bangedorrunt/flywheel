@@ -332,8 +332,12 @@ impl Harness for Pi {
 /// (`OPENCODE_CONFIG`, set in argv through `env`) loads. opencode names its
 /// own sessions (`ses_…`) and takes no id from the caller, so a new launch
 /// starts without one and the plugin's payloads report it; a resume passes
-/// it to `--session`. The first prompt goes in with `--prompt`, which the TUI
-/// submits.
+/// it to `--session`. A new session's first prompt goes in with `--prompt`,
+/// which the TUI submits; the TUI drops `--prompt` with `--session`, so a
+/// resume's prompt rides in `FW_PROMPT` (and its model in `FW_MODEL`) and
+/// the plugin sends it once the session is open. `opencode run` is no
+/// alternative: it exits when the session goes idle, before a blocked turn
+/// end can go on.
 #[derive(Debug, Clone)]
 pub struct Opencode {
     pub bin: String,
@@ -343,6 +347,10 @@ pub const OPENCODE_CONFIG: &str = ".fw/opencode.json";
 /// The same config with the editing tools off (tree mode).
 pub const OPENCODE_CONFIG_EDITS_OFF: &str = ".fw/opencode-edits-off.json";
 pub const OPENCODE_PLUGIN: &str = ".fw/opencode-fw.ts";
+/// A resume's session, prompt and model, for the plugin to send.
+pub const OPENCODE_RESUME_ENV: &str = "FW_RESUME";
+pub const OPENCODE_PROMPT_ENV: &str = "FW_PROMPT";
+pub const OPENCODE_MODEL_ENV: &str = "FW_MODEL";
 
 impl Opencode {
     /// The config a launch points `OPENCODE_CONFIG` at: the plugin, no
@@ -365,10 +373,12 @@ impl Opencode {
     /// The plugin: `session.idle` is the turn end, `session.error` a
     /// failure, a `session.status` of `retry` a retry,
     /// `experimental.session.compacting` a compaction and
-    /// `tool.execute.after` a tool end. It reports only the root session (a `task` subagent's
-    /// child sessions are skipped), and a turn that failed reports its
-    /// failure, not a turn end. A blocked turn end goes on with the reason as
-    /// the next user message, on the turn's agent and model.
+    /// `tool.execute.after` a tool end. It reports only the root session (a
+    /// `task` subagent's child sessions are skipped), and a turn that failed
+    /// reports its failure, not a turn end (opencode goes idle more than
+    /// once after an error; the next busy clears it). A blocked turn end goes on with the reason as
+    /// the next user message, on the turn's agent and model. On a resume it
+    /// sends the resume prompt, once per process.
     #[must_use]
     pub fn plugin(fw_bin: &Path) -> String {
         let fw = serde_json::to_string(&fw_bin.to_string_lossy()).expect("a string serializes");
@@ -404,6 +414,18 @@ function resetAt(error: any): number | undefined {{
 }}
 
 export const FwHooks: Plugin = async ({{client}}) => {{
+  const resume = process.env.{resume_env};
+  const prompt = process.env.{prompt_env};
+  const once = globalThis as {{fwResumed?: boolean}};
+  if (resume && prompt && !once.fwResumed) {{
+    once.fwResumed = true;
+    const m = process.env.{model_env} ?? '';
+    const at = m.indexOf('/');
+    const model = at > 0 ? {{providerID: m.slice(0, at), modelID: m.slice(at + 1)}} : undefined;
+    setTimeout(() => {{
+      client.session.promptAsync({{path: {{id: resume}}, body: {{model, parts: [{{type: 'text', text: prompt}}]}}}});
+    }}, 0);
+  }}
   const children = new Set<string>();
   const failed = new Set<string>();
   const counted = new Set<string>();
@@ -443,6 +465,7 @@ export const FwHooks: Plugin = async ({{client}}) => {{
           return;
         }}
         case 'session.status':
+          if (p.status.type === 'busy') failed.delete(p.sessionID);
           if (p.status.type === 'retry' && root(p.sessionID)) await hook('{retry}', {{sessionID: p.sessionID, ...p.status}});
           return;
         case 'session.error':
@@ -452,7 +475,7 @@ export const FwHooks: Plugin = async ({{client}}) => {{
           return;
         case 'session.idle': {{
           const id = p.sessionID;
-          if (!root(id) || failed.delete(id)) return;
+          if (!root(id) || failed.has(id)) return;
           const reply = await hook('{turn_end}', {{sessionID: id, ...used(id)}});
           if (reply.decision === 'block' && reply.reason) {{
             const turn = turns.get(id) ?? {{}};
@@ -470,6 +493,9 @@ export const FwHooks: Plugin = async ({{client}}) => {{
             retry = HookEvent::Retry.as_str(),
             failure = HookEvent::Failure.as_str(),
             turn_end = HookEvent::TurnEnd.as_str(),
+            resume_env = OPENCODE_RESUME_ENV,
+            prompt_env = OPENCODE_PROMPT_ENV,
+            model_env = OPENCODE_MODEL_ENV,
         )
     }
 }
@@ -520,18 +546,22 @@ impl Harness for Opencode {
         } else {
             OPENCODE_CONFIG
         };
-        let mut out = vec![
-            "env".to_string(),
-            format!("OPENCODE_CONFIG={cfg}"),
-            self.bin.clone(),
-        ];
+        let mut out = vec!["env".to_string(), format!("OPENCODE_CONFIG={cfg}")];
+        if l.resume {
+            out.push(format!("{OPENCODE_RESUME_ENV}={}", l.session));
+            out.push(format!("{OPENCODE_PROMPT_ENV}={}", l.first_prompt));
+            out.extend(l.model.map(|m| format!("{OPENCODE_MODEL_ENV}={m}")));
+        }
+        out.push(self.bin.clone());
         if l.resume {
             out.extend(strings(&["--session", l.session]));
         }
         if let Some(model) = l.model {
             out.extend(strings(&["--model", model]));
         }
-        out.extend(strings(&["--prompt", l.first_prompt]));
+        if !l.resume {
+            out.extend(strings(&["--prompt", l.first_prompt]));
+        }
         out
     }
 
@@ -734,11 +764,31 @@ mod tests {
             strings(&[
                 "env",
                 "OPENCODE_CONFIG=.fw/opencode-edits-off.json",
+                "FW_RESUME=ses_3f1c9a2b7ffeA1b2C3d4E5f6G7",
+                &format!("FW_PROMPT={PROMPT}"),
                 "opencode",
                 "--session",
                 "ses_3f1c9a2b7ffeA1b2C3d4E5f6G7",
-                "--prompt",
-                PROMPT
+            ])
+        );
+        let with_model = Launch {
+            model: Some("opencode/glm-5.3-flash-free"),
+            edits_off: false,
+            ..resume
+        };
+        assert_eq!(
+            o.launch_argv(&with_model),
+            strings(&[
+                "env",
+                "OPENCODE_CONFIG=.fw/opencode.json",
+                "FW_RESUME=ses_3f1c9a2b7ffeA1b2C3d4E5f6G7",
+                &format!("FW_PROMPT={PROMPT}"),
+                "FW_MODEL=opencode/glm-5.3-flash-free",
+                "opencode",
+                "--session",
+                "ses_3f1c9a2b7ffeA1b2C3d4E5f6G7",
+                "--model",
+                "opencode/glm-5.3-flash-free",
             ])
         );
         assert!(o.names_own_session());

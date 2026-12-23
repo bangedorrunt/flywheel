@@ -3512,15 +3512,20 @@ mod tests {
             (sa.as_str(), sb.as_str())
         );
         assert_eq!(a.files[0].0, RESUME_PATH);
+        let at = a.argv.iter().position(|w| w == "env").unwrap();
         assert_eq!(
-            a.argv[a.argv.len() - 6..],
+            a.argv[at..],
             [
+                "env",
+                "OPENCODE_CONFIG=.fw/opencode.json",
+                "FW_RESUME=ses_a1",
+                &format!("FW_PROMPT={RESUME_PROMPT}"),
+                "FW_MODEL=opencode/glm-5.3-flash-free",
+                "opencode",
                 "--session",
                 "ses_a1",
                 "--model",
                 "opencode/glm-5.3-flash-free",
-                "--prompt",
-                RESUME_PROMPT
             ]
         );
         assert_eq!(c.row(&sa).unwrap().native.as_deref(), Some("ses_a1"));

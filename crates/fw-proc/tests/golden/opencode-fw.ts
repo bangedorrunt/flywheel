@@ -29,6 +29,18 @@ function resetAt(error: any): number | undefined {
 }
 
 export const FwHooks: Plugin = async ({client}) => {
+  const resume = process.env.FW_RESUME;
+  const prompt = process.env.FW_PROMPT;
+  const once = globalThis as {fwResumed?: boolean};
+  if (resume && prompt && !once.fwResumed) {
+    once.fwResumed = true;
+    const m = process.env.FW_MODEL ?? '';
+    const at = m.indexOf('/');
+    const model = at > 0 ? {providerID: m.slice(0, at), modelID: m.slice(at + 1)} : undefined;
+    setTimeout(() => {
+      client.session.promptAsync({path: {id: resume}, body: {model, parts: [{type: 'text', text: prompt}]}});
+    }, 0);
+  }
   const children = new Set<string>();
   const failed = new Set<string>();
   const counted = new Set<string>();
@@ -68,6 +80,7 @@ export const FwHooks: Plugin = async ({client}) => {
           return;
         }
         case 'session.status':
+          if (p.status.type === 'busy') failed.delete(p.sessionID);
           if (p.status.type === 'retry' && root(p.sessionID)) await hook('retry', {sessionID: p.sessionID, ...p.status});
           return;
         case 'session.error':
@@ -77,7 +90,7 @@ export const FwHooks: Plugin = async ({client}) => {
           return;
         case 'session.idle': {
           const id = p.sessionID;
-          if (!root(id) || failed.delete(id)) return;
+          if (!root(id) || failed.has(id)) return;
           const reply = await hook('turn-end', {sessionID: id, ...used(id)});
           if (reply.decision === 'block' && reply.reason) {
             const turn = turns.get(id) ?? {};
