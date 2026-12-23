@@ -74,7 +74,7 @@ export const FwHooks: Plugin = async ({client}) => {
           if (m.role !== 'assistant' || !m.time?.completed || counted.has(m.id) || !root(m.sessionID)) return;
           counted.add(m.id);
           const t = spent.get(m.sessionID) ?? {tokens_in: 0, tokens_out: 0, calls: 0};
-          t.tokens_in += m.tokens?.input ?? 0;
+          t.tokens_in += (m.tokens?.input ?? 0) + (m.tokens?.cache?.read ?? 0) + (m.tokens?.cache?.write ?? 0);
           t.tokens_out += (m.tokens?.output ?? 0) + (m.tokens?.reasoning ?? 0);
           t.calls += 1;
           spent.set(m.sessionID, t);

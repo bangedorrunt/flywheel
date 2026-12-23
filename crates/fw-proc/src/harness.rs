@@ -407,8 +407,9 @@ impl Opencode {
     /// `task` subagent's child sessions are skipped), and a turn that failed
     /// reports its failure, not a turn end (opencode goes idle more than
     /// once after an error; the next busy clears it). A turn end or failure
-    /// carries what the root session spent since the last one: its tokens,
-    /// and its model calls (`calls`: one per finished assistant message,
+    /// carries what the root session spent since the last one: its tokens
+    /// (input counts the whole prompt each call read, cached or not), and
+    /// its model calls (`calls`: one per finished assistant message,
     /// which opencode writes for each step of a turn). A blocked turn end
     /// goes on with the reason as the next user message, on the turn's agent
     /// and model. On a resume it sends the resume prompt, once per process.
@@ -492,7 +493,7 @@ export const FwHooks: Plugin = async ({{client}}) => {{
           if (m.role !== 'assistant' || !m.time?.completed || counted.has(m.id) || !root(m.sessionID)) return;
           counted.add(m.id);
           const t = spent.get(m.sessionID) ?? {{tokens_in: 0, tokens_out: 0, calls: 0}};
-          t.tokens_in += m.tokens?.input ?? 0;
+          t.tokens_in += (m.tokens?.input ?? 0) + (m.tokens?.cache?.read ?? 0) + (m.tokens?.cache?.write ?? 0);
           t.tokens_out += (m.tokens?.output ?? 0) + (m.tokens?.reasoning ?? 0);
           t.calls += 1;
           spent.set(m.sessionID, t);

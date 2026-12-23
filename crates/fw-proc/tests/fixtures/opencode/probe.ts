@@ -11,7 +11,7 @@ export const Probe = async (input: any) => {
   const ev = (type: string, properties: unknown) => hooks.event({event: {type, properties}});
   await hooks['chat.message']({sessionID: 'ses_root', agent: 'build', model: {providerID: 'p', modelID: 'm'}}, {});
   await ev('session.created', {info: {id: 'ses_child', parentID: 'ses_root'}});
-  const done = {role: 'assistant', time: {completed: 1}, tokens: {input: 7, output: 2, reasoning: 1}};
+  const done = {role: 'assistant', time: {completed: 1}, tokens: {input: 3, output: 2, reasoning: 1, cache: {read: 4, write: 0}}};
   await ev('message.updated', {info: {id: 'msg_1', sessionID: 'ses_root', ...done}});
   await ev('message.updated', {info: {id: 'msg_1', sessionID: 'ses_root', ...done}});
   await ev('message.updated', {info: {id: 'msg_2', sessionID: 'ses_child', ...done}});
