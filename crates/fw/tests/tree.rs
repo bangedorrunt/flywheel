@@ -938,6 +938,97 @@ fn landings_that_leave_a_task_open_three_times_make_the_session_stuck() {
     run.stop();
 }
 
+/// A conductor that panics (here its tree lane, as a round starts) says
+/// why, where and in which thread, on stderr and in its own log, and exits
+/// rather than waiting for a lane that is gone.
+#[test]
+fn a_conductor_that_panics_says_why_and_exits() {
+    let mut run = Run::new(Pane::Headless, 1, &plan(&["k"]));
+    run.script(
+        "k",
+        &[turn(&[], try_(&new_file("tests/k.rs", &passing("k"))))],
+    );
+    run.start_with(&[("FW_KILL_AT", "panic:compose")]);
+    run.plan();
+    run.died(120);
+    let stderr = std::fs::read_to_string(run.root.join("fw-1.log")).unwrap();
+    let log = std::fs::read_to_string(run.root.join(".fw/logs/conductor.log")).unwrap();
+    for text in [&stderr, &log] {
+        assert!(
+            text.contains(
+                "the conductor panicked in thread `tree lane` at crates/fw/src/treelane.rs"
+            ) && text.contains("fault injected at compose"),
+            "{text}"
+        );
+    }
+}
+
+/// A full disk at the gate is the machine's failure, not the crew's: no
+/// red answer is charged and the program waits, the captain hears, and
+/// `fw retry` lands it. With `build_cap_gb = 0` the tree's build folder is
+/// wiped between gates.
+#[test]
+fn a_full_disk_charges_no_crew_and_waits_for_a_retry() {
+    let mut run = Run::new(Pane::Headless, 1, &plan(&["k", "m"]));
+    let toml = std::fs::read_to_string(run.root.join("fw.toml")).unwrap();
+    let full = run.flag("full");
+    let lint = format!(
+        "lint = \"if [ -e {full} ]; then echo 'error: could not write: No space left on device (os error 28)'; exit 101; fi; cargo clippy -q --all-targets -- -D warnings\"\nbuild_cap_gb = 0"
+    );
+    let toml = toml.replace(
+        "lint = \"cargo clippy -q --all-targets -- -D warnings\"",
+        &lint,
+    );
+    write(&run.root.join("fw.toml"), &toml);
+    run.touch("full");
+    for c in ["k", "m"] {
+        let program = new_file(&format!("tests/{c}.rs"), &passing(c));
+        run.script(c, &[turn(&[], try_(&program))]);
+    }
+    run.start();
+    run.plan();
+    let s = run.wait("the broken tree", 120, |s| s["tree"]["broken"].is_string());
+    assert!(
+        s["tree"]["broken"]
+            .as_str()
+            .unwrap()
+            .contains("No space left on device"),
+        "{s:#}"
+    );
+    let k = Run::session(&s, "k");
+    assert_eq!(
+        (k["at"].as_str(), k["returns"].as_u64()),
+        (Some("Sent"), Some(0)),
+        "{k}"
+    );
+    assert!(
+        run.rows_of("k").is_empty(),
+        "the crew was answered: {:?}",
+        run.rows_of("k")
+    );
+    let told: i64 = run
+        .db()
+        .query_row(
+            "SELECT count(*) FROM messages WHERE \"to\" = 'captain' AND body LIKE '%The one tree is broken%'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(told, 1);
+    std::fs::remove_file(&full).unwrap();
+    assert!(run.fw(&["retry"]).status.success());
+    run.finished(180);
+    let outcomes: Vec<String> = run.rows_of("k").into_iter().map(|r| r.outcome).collect();
+    assert_eq!(outcomes, ["landed"]);
+    assert_eq!(run.landings().len(), 2);
+    let stderr = std::fs::read_to_string(run.root.join("fw-1.log")).unwrap();
+    assert!(
+        stderr.contains("the tree's build folder was over 0 GB: wiped"),
+        "{stderr}"
+    );
+    run.stop();
+}
+
 /// A SIGKILL at `point` (see `FW_KILL_AT`) and a restart: main is probed,
 /// the crew's waiting `fw try` gets its answer, and the work landed once.
 fn killed_at(point: &str) -> Run {

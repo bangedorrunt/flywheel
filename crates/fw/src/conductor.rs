@@ -165,15 +165,19 @@ pub struct Conductor {
 /// mode `fw try` hears its answer first (after a restart it asks again).
 const ENDING_GRACE_MS: u64 = 10_000;
 
+/// A store that cannot be written is fatal: the panic names the caller.
+#[track_caller]
 fn store_err(e: rusqlite::Error) -> ! {
     panic!("fw store: {e}")
 }
 
 trait OrDie<T> {
+    #[track_caller]
     fn or_die(self) -> T;
 }
 
 impl<T> OrDie<T> for rusqlite::Result<T> {
+    #[track_caller]
     fn or_die(self) -> T {
         self.unwrap_or_else(|e| store_err(e))
     }
@@ -2351,9 +2355,19 @@ fn with_notes(rendered: &str, old: &str) -> String {
 
 const TICK: std::time::Duration = std::time::Duration::from_secs(15);
 
-/// Run the conductor until `fw stop`: bind the socket, open the store, slots
-/// and queue, start the lanes, replay and adopt, then serve.
+/// Run the conductor until `fw stop`. Every fatal error and panic is written
+/// to stderr and the conductor's log before the process exits.
 pub fn run(cfg: Config) -> Result<(), String> {
+    crate::fatal::install(&cfg.state);
+    if let Err(e) = serve(cfg) {
+        crate::fatal::exit(1, &format!("the conductor stops: {e}"));
+    }
+    Ok(())
+}
+
+/// Bind the socket, open the store, slots and queue, start the lanes,
+/// replay and adopt, then serve until `fw stop`.
+fn serve(cfg: Config) -> Result<(), String> {
     use std::sync::mpsc;
     use std::thread;
     use std::time::Instant;
@@ -2433,7 +2447,9 @@ pub fn run(cfg: Config) -> Result<(), String> {
         match rx.recv_timeout(tick_at.saturating_duration_since(now)) {
             Ok(msg) => c.handle(msg),
             Err(mpsc::RecvTimeoutError::Timeout) => {}
-            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                return Err("its socket and lanes all stopped".into());
+            }
         }
         if Instant::now() >= tick_at {
             tick_at = Instant::now() + TICK;

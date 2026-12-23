@@ -42,13 +42,20 @@ pub const EPOCH_ENV: &str = "FW_EPOCH";
 
 /// Fault injection for tests (`FW_KILL_AT`): `advance` kills the conductor
 /// with SIGKILL when an Advance is due, before it runs; `landed` right after
-/// main moved, before the result is logged.
+/// main moved, before the result is logged; `panic:<point>` panics there
+/// instead (`panic:compose`: the lane, as a round starts).
 pub const KILL_AT: &str = "FW_KILL_AT";
 
 pub fn kill_at(point: &str) {
-    if std::env::var(KILL_AT).is_ok_and(|v| v == point) {
+    let Ok(at) = std::env::var(KILL_AT) else {
+        return;
+    };
+    if at == point {
         // SAFETY: kill takes plain integers and touches no memory.
         unsafe { libc::kill(libc::getpid(), libc::SIGKILL) };
+    }
+    if at.strip_prefix("panic:") == Some(point) {
+        panic!("fault injected at {point}");
     }
 }
 
@@ -118,7 +125,10 @@ pub struct TreeLane {
 impl TreeLane {
     pub fn start(tree: Tree, reader: Reader, build: Build, done: Sender<LaneDone>) -> TreeLane {
         let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || run(tree, &reader, &build, &rx, &done));
+        std::thread::Builder::new()
+            .name("tree lane".into())
+            .spawn(move || run(tree, &reader, &build, &rx, &done))
+            .expect("a thread for the tree lane");
         TreeLane {
             tx,
             upto: Arc::new(AtomicU64::new(0)),
@@ -181,6 +191,7 @@ fn run(
         let msg = match job {
             TreeJob::Step { effect, names } => {
                 if matches!(effect, Effect::Compose { .. }) {
+                    kill_at("compose");
                     // Between gates: nothing builds now.
                     match fw_git::env::wipe_if_over(&build.dir, build.cap) {
                         Ok(true) => eprintln!(

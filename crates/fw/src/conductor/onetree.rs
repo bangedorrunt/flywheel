@@ -333,8 +333,10 @@ impl Conductor {
             }
         };
         if self.store.append_tree(&record).or_die().is_none() {
-            eprintln!("fw: fenced: a newer conductor owns the store; this one stops");
-            std::process::exit(3);
+            crate::fatal::exit(
+                3,
+                "fenced: a newer conductor owns the store; this one stops",
+            );
         }
         let before = std::mem::take(&mut self.run_mut().s);
         let (s, fx) = tree::step(before.clone(), &record);
@@ -372,8 +374,10 @@ impl Conductor {
                 self.tell(CAPTAIN, &text);
             }
             tree::Effect::Fenced => {
-                eprintln!("fw: fenced: a newer conductor owns the store; this one stops");
-                std::process::exit(3);
+                crate::fatal::exit(
+                    3,
+                    "fenced: a newer conductor owns the store; this one stops",
+                );
             }
             job => {
                 if matches!(job, tree::Effect::Advance { .. }) {

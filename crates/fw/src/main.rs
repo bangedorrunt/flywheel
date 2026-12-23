@@ -9,6 +9,7 @@
 
 mod conductor;
 mod config;
+mod fatal;
 mod lanes;
 mod ops;
 mod proto;
