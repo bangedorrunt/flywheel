@@ -408,6 +408,62 @@ impl Run {
     }
 }
 
+/// Every test ends its conductor and panes, passing or not: the conductor,
+/// every process of this sandbox (crews carry its state dir, the rest name
+/// it on their command line) and, in rex, the session's blocks.
+impl Drop for Run {
+    fn drop(&mut self) {
+        if let Some(mut c) = self.conductor.take() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+        let root = self.sandbox.root().display().to_string();
+        for (pid, cmdline) in procs() {
+            let env = std::fs::read(format!("/proc/{pid}/environ")).unwrap_or_default();
+            let env = String::from_utf8_lossy(&env);
+            if cmdline.iter().any(|a| a.contains(&root)) || env.contains(&root) {
+                // SAFETY: signals to this test's own processes and groups.
+                unsafe {
+                    if libc::getpgid(pid) == pid {
+                        libc::kill(-pid, libc::SIGKILL);
+                    }
+                    libc::kill(pid, libc::SIGKILL);
+                }
+            }
+        }
+        if let Some((bin, endpoint)) = &self.rex
+            && let Ok(root) = self.root.canonicalize()
+        {
+            let session = fw_proc::pane::Rex::for_state_dir(&root.join(".fw")).session;
+            let _ = Command::new(bin)
+                .env("REX_SERVER", endpoint)
+                .env("REX_AUTOSTART", "false")
+                .args(["kill", &session])
+                .output();
+        }
+    }
+}
+
+/// Every process: pid and argv.
+fn procs() -> Vec<(i32, Vec<String>)> {
+    let mut out = Vec::new();
+    for e in std::fs::read_dir("/proc").unwrap().flatten() {
+        let Ok(pid) = e.file_name().to_string_lossy().parse::<i32>() else {
+            continue;
+        };
+        let Ok(raw) = std::fs::read(e.path().join("cmdline")) else {
+            continue;
+        };
+        let args = raw
+            .split(|b| *b == 0)
+            .filter(|a| !a.is_empty())
+            .map(|a| String::from_utf8_lossy(a).into_owned())
+            .collect();
+        out.push((pid, args));
+    }
+    out
+}
+
 /// Plan tasks of `size` 400, one per session (the packer fills a session to
 /// about 450 lines).
 fn plan(tasks: &[&str]) -> String {
