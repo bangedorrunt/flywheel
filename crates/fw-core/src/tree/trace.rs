@@ -5,7 +5,8 @@
 //! left for spock to fill in: the fold sees only what landed. A program's
 //! quality is the caller's to say, since the fold cannot see it. Records the
 //! model cannot express are refused: edits that do not fit, a stuck crew, a
-//! launch that waits for a verdict, a fourth crew.
+//! launch that waits for a verdict, a fourth crew, a broken tree, a crew
+//! reopened by its task check.
 
 use super::{At, Crew, Effect, Event, Gate, Record, Stage, State, step};
 use serde_json::{Value, json};
@@ -125,6 +126,10 @@ impl Recorder {
                 }
                 _ => return Err("blame left no smaller group".into()),
             },
+            Event::Broken { .. } | Event::Retry => {
+                return Err("a broken tree is not in the model".into());
+            }
+            Event::Reopen { .. } => return Err("a reopened crew is not in the model".into()),
             Event::Head { .. } if b.stage == Stage::Probing => ("probed", json!([])),
             Event::Head { .. } => ("head", json!([])),
         }))

@@ -1,7 +1,8 @@
 //! Random runs of the committer against a second, independent account of
 //! main (ported from rev 6's prototype tests). The world performs effects;
 //! crews, results, crashes, restarts, duplicated calls and replaced sessions
-//! interleave in any order. After every step the seven rules hold, and the
+//! interleave in any order; the tree breaks and is retried; a landed crew's
+//! task check reopens it. After every step the seven rules hold, and the
 //! test re-judges every answer against main itself.
 
 use fw_core::pack::{Pack, pack};
@@ -216,6 +217,16 @@ enum Do {
     Work {
         dies: Option<u8>,
     },
+    /// The world does the pending job, but the machine fails it: its result
+    /// is lost and the tree reports it broken.
+    Break,
+    /// `fw retry` after the tree broke.
+    Retry,
+    /// A landed crew's task check left tasks open.
+    Reopen {
+        crew: u32,
+        progress: bool,
+    },
     /// The last result is logged again.
     Echo,
     Restart,
@@ -223,6 +234,7 @@ enum Do {
 
 fn action() -> impl Strategy<Value = Do> {
     let c = 0..CREWS;
+    let c2 = 0..CREWS;
     prop_oneof![
         6 => (c.clone(), prop::collection::vec((0..PLACES, 1..10u16), 1..3), prop::bool::weighted(0.15))
             .prop_map(|(crew, edits, stale)| Do::Send { crew, edits, stale }),
@@ -230,6 +242,9 @@ fn action() -> impl Strategy<Value = Do> {
         1 => c.clone().prop_map(|crew| Do::Ghost { crew }),
         2 => c.prop_map(|crew| Do::Launch { crew }),
         12 => prop::option::weighted(0.08, 0..2u8).prop_map(|dies| Do::Work { dies }),
+        1 => Just(Do::Break),
+        1 => Just(Do::Retry),
+        2 => (c2, prop::bool::weighted(0.6)).prop_map(|(crew, progress)| Do::Reopen { crew, progress }),
         1 => Just(Do::Echo),
         1 => Just(Do::Restart),
     ]
@@ -260,6 +275,8 @@ struct Run {
     returned: usize,
     recovered: usize,
     stuck: usize,
+    broke: usize,
+    reopened: usize,
     /// Launches asked for and not done yet.
     launches: BTreeSet<u32>,
     replies: Vec<(Id, Answer)>,
@@ -284,6 +301,8 @@ impl Run {
             returned: 0,
             recovered: 0,
             stuck: 0,
+            broke: 0,
+            reopened: 0,
             launches: BTreeSet::new(),
             replies: Vec::new(),
         };
@@ -320,7 +339,7 @@ impl Run {
         match e {
             Effect::Launch { crew, epoch } => {
                 assert!(
-                    !self.w.landed.iter().any(|i| i.crew == crew),
+                    !self.crews.get(&crew).is_some_and(|m| m.done),
                     "a crew whose work is on main was started again"
                 );
                 if let Some(id) = self.crews.get(&crew).and_then(|m| m.out) {
@@ -341,6 +360,7 @@ impl Run {
                 self.stuck += 1;
             }
             Effect::Fenced => panic!("the only process was fenced"),
+            Effect::Broken { .. } => self.broke += 1,
             // A new job replaces one a stopped round left behind.
             job => self.job = Some(job),
         }
@@ -391,12 +411,6 @@ impl Run {
         assert!(broken(&self.w.main).is_none(), "main is red");
         let ids: BTreeSet<_> = self.w.landed.iter().collect();
         assert_eq!(ids.len(), self.w.landed.len(), "a program landed twice");
-        let crews: BTreeSet<_> = self.w.landed.iter().map(|i| i.crew).collect();
-        assert_eq!(
-            crews.len(),
-            self.w.landed.len(),
-            "a crew's work landed twice"
-        );
         assert!(
             self.w.landed.iter().all(|i| !self.withdrawn.contains(i)),
             "a withdrawn program landed"
@@ -519,6 +533,32 @@ impl Run {
                 self.write(Event::Launch { crew });
             }
             Do::Restart => self.restart(),
+            Do::Break => {
+                let Some(job) = self.job.take() else { return };
+                let Some(n) = job_of(&job) else { return };
+                // The work may have been done (main moved) before it failed.
+                self.w.perform(&job);
+                self.write(Event::Broken {
+                    job: n,
+                    why: "No space left on device".into(),
+                });
+            }
+            Do::Retry => self.write(Event::Retry),
+            Do::Reopen { crew, progress } => {
+                if self.s.at(crew) != Some(tree::At::Landed) {
+                    return;
+                }
+                let me = self.crews.get_mut(&crew).unwrap();
+                assert!(me.done && me.out.is_none());
+                (me.done, me.program) = (false, Vec::new());
+                self.reopened += 1;
+                self.write(Event::Reopen { crew, progress });
+                // A launch asked for while it was landed was held by the
+                // conductor (the committer drops it): it goes now.
+                if self.launches.contains(&crew) {
+                    self.write(Event::Launch { crew });
+                }
+            }
             Do::Echo => {
                 let (job, before) = (self.job.clone(), self.s.clone());
                 if let Some(e) = self.last.clone() {
@@ -546,18 +586,42 @@ impl Run {
     }
 }
 
+/// The job number of a job effect.
+fn job_of(e: &Effect) -> Option<u64> {
+    match e {
+        Effect::Compose { job, .. }
+        | Effect::Gate { job, .. }
+        | Effect::Rerun { job, .. }
+        | Effect::Blame { job, .. }
+        | Effect::Advance { job, .. }
+        | Effect::Probe { job } => Some(*job),
+        _ => None,
+    }
+}
+
+/// Run the pending jobs undisturbed, retrying a broken tree.
+fn settle(r: &mut Run) {
+    let mut n = 0;
+    loop {
+        if r.s.held.is_some() {
+            r.act(Do::Retry);
+        }
+        if r.job.is_none() {
+            return;
+        }
+        r.act(Do::Work { dies: None });
+        n += 1;
+        assert!(n < 200, "programs wait for ever");
+    }
+}
+
 fn runs(names_nobody: bool, flaky: u32, steps: Vec<Do>) -> Run {
     let mut r = Run::new(names_nobody, flaky);
     for d in steps {
         r.act(d);
     }
     // Everything sent is answered once rounds run undisturbed.
-    let mut n = 0;
-    while r.job.is_some() {
-        r.act(Do::Work { dies: None });
-        n += 1;
-        assert!(n < 200, "programs wait for ever");
-    }
+    settle(&mut r);
     assert!(rules::all_answered(&r.s), "a program was never answered");
     assert!(
         r.crews.values().all(|m| m.out.is_none()),
@@ -604,6 +668,7 @@ fn coverage() {
     );
     let (mut landed, mut returned, mut recovered, mut stuck, mut shared, mut flaky) =
         (0, 0, 0, 0, 0, 0);
+    let (mut broke, mut reopened, mut again) = (0, 0, 0);
     let n = cases(2000);
     for _ in 0..n {
         let (nobody, f, steps) = strat.new_tree(&mut runner).unwrap().current();
@@ -614,9 +679,13 @@ fn coverage() {
         stuck += r.stuck;
         shared += usize::from(r.w.landed.len() > r.w.passed.len());
         flaky += usize::from(f > r.w.flaky);
+        broke += r.broke;
+        reopened += r.reopened;
+        let crews: BTreeSet<_> = r.w.landed.iter().map(|i| i.crew).collect();
+        again += usize::from(crews.len() < r.w.landed.len());
     }
     println!(
-        "landed {landed} returned {returned} recovered {recovered} stuck {stuck} shared gates {shared} flaky {flaky}"
+        "landed {landed} returned {returned} recovered {recovered} stuck {stuck} shared gates {shared} flaky {flaky} broke {broke} reopened {reopened} landed again {again}"
     );
     let k = n as usize;
     assert!(
@@ -626,6 +695,9 @@ fn coverage() {
             && stuck > k / 100
             && shared > k / 20
             && flaky > k / 10
+            && broke > k / 10
+            && reopened > k / 10
+            && again > k / 50
     );
 }
 
@@ -636,12 +708,6 @@ fn three_sends(r: &mut Run, digits: [u16; 3]) {
             edits: vec![(crew as u8, digit)],
             stale: false,
         });
-    }
-}
-
-fn settle(r: &mut Run) {
-    while r.job.is_some() {
-        r.act(Do::Work { dies: None });
     }
 }
 
@@ -923,4 +989,90 @@ fn small_work_is_one_session_and_chains_follow() {
         packs.iter().map(|p| p.tasks.clone()).collect::<Vec<_>>(),
         [vec!["t1".to_string(), "t2".to_string()]]
     );
+}
+
+/// The tree breaks mid-round (a full disk at the gate): nobody is charged,
+/// the group waits whole and nothing composes until `fw retry`, which runs
+/// it again and lands it.
+#[test]
+fn a_broken_tree_charges_no_one_and_waits_for_a_retry() {
+    let mut r = Run::new(false, 0);
+    r.act(Do::Send {
+        crew: 0,
+        edits: vec![(0, 1)],
+        stale: false,
+    });
+    r.act(Do::Work { dies: None }); // compose
+    r.act(Do::Break); // the gate
+    assert_eq!((r.broke, r.returned, r.s.at(0)), (1, 0, Some(At::Sent)));
+    assert!(r.job.is_none(), "a broken tree composes nothing");
+    r.act(Do::Send {
+        crew: 1,
+        edits: vec![(1, 1)],
+        stale: false,
+    });
+    assert!(r.job.is_none(), "nor a program sent while it is broken");
+    r.act(Do::Retry);
+    settle(&mut r);
+    assert_eq!(r.w.landed.len(), 2);
+    assert_eq!(r.returned, 0);
+}
+
+/// The tree breaks while main moves: after the retry a probe finds the
+/// landing, and the group lands once.
+#[test]
+fn a_tree_broken_at_the_advance_probes_after_the_retry() {
+    let mut r = Run::new(false, 0);
+    r.act(Do::Send {
+        crew: 0,
+        edits: vec![(0, 1)],
+        stale: false,
+    });
+    r.act(Do::Work { dies: None }); // compose
+    r.act(Do::Work { dies: None }); // gate
+    r.act(Do::Break); // advance: main moved, the result was lost
+    assert!(r.job.is_none());
+    r.act(Do::Retry);
+    assert!(matches!(r.job, Some(Effect::Probe { .. })));
+    settle(&mut r);
+    assert_eq!((r.w.landed.len(), r.w.gates), (1, 1));
+    assert_eq!(r.s.at(0), Some(At::Landed));
+}
+
+/// A landed crew whose tasks are still open is reopened: it sends and lands
+/// a second program from main; checks that find nothing newly done count as
+/// red answers, and the third makes it stuck.
+#[test]
+fn a_reopened_crew_lands_again_and_three_idle_checks_make_it_stuck() {
+    let mut r = Run::new(false, 0);
+    for n in 1..=2 {
+        r.act(Do::Send {
+            crew: 0,
+            edits: vec![(n, 1)],
+            stale: false,
+        });
+        settle(&mut r);
+        assert_eq!(r.s.at(0), Some(At::Landed));
+        assert!(r.s.crews[&0].program.is_empty(), "its program is main's");
+        r.act(Do::Reopen {
+            crew: 0,
+            progress: true,
+        });
+        assert_eq!(r.s.at(0), Some(At::Working));
+    }
+    assert_eq!(r.w.landed.len(), 2);
+    for n in 0..RETURNS {
+        r.act(Do::Send {
+            crew: 0,
+            edits: vec![(3 + n, 1)],
+            stale: false,
+        });
+        settle(&mut r);
+        r.act(Do::Reopen {
+            crew: 0,
+            progress: false,
+        });
+    }
+    assert_eq!((r.s.at(0), r.stuck), (Some(At::Stuck), 1));
+    assert_eq!(r.s.crews[&0].returns, RETURNS);
 }

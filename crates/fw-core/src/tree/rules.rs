@@ -3,7 +3,7 @@
 //! effects. [`check`] runs them all; the property tests call it after every
 //! step and judge the world's side (main, the gate) themselves.
 
-use super::{Answer, At, Effect, Event, Gate, Id, Record, Stage, State};
+use super::{Answer, At, Crew, Effect, Event, Gate, Id, Record, Stage, State};
 
 /// 1. Main is only ever a tree that passed the whole gate: main moves only
 ///    on a green gate (or a red whose tests all passed alone) of the open
@@ -29,19 +29,22 @@ pub fn main_moves_on_green(before: &State, r: &Record, fx: &[Effect]) -> bool {
 }
 
 /// 2. A crew's work lands once, however often a call is repeated or the
-///    conductor restarts: one landed program per crew, and a landed crew is
+///    conductor restarts: a landed program stays landed, a crew lands a
+///    second program only after its check reopened it, and a landed crew is
 ///    never started again.
 #[must_use]
-pub fn lands_once(after: &State, fx: &[Effect]) -> bool {
-    let mut crews: Vec<_> = after
+pub fn lands_once(before: &State, r: &Record, after: &State, fx: &[Effect]) -> bool {
+    let reopened = |c: Crew| matches!(r.event, Event::Reopen { crew, .. } if crew == c);
+    before
         .answers
         .iter()
-        .filter(|(_, a)| **a == Answer::Landed)
-        .map(|(id, _)| id.crew)
-        .collect();
-    let n = crews.len();
-    crews.dedup();
-    crews.len() == n
+        .all(|(id, a)| *a != Answer::Landed || after.answers.get(id) == Some(a))
+        && changed_to(before, after, |a| *a == Answer::Landed)
+            .iter()
+            .all(|id| before.at(id.crew) != Some(At::Landed))
+        && before.crews.keys().all(|c| {
+            before.at(*c) != Some(At::Landed) || after.at(*c) == Some(At::Landed) || reopened(*c)
+        })
         && fx.iter().all(
             |e| !matches!(e, Effect::Launch { crew, .. } if after.at(*crew) == Some(At::Landed)),
         )
@@ -140,7 +143,7 @@ pub fn older_refused(before: &State, r: &Record, after: &State, fx: &[Effect]) -
 pub fn check(before: &State, r: &Record, after: &State, fx: &[Effect]) -> Result<(), String> {
     let rules = [
         ("main_moves_on_green", main_moves_on_green(before, r, fx)),
-        ("lands_once", lands_once(after, fx)),
+        ("lands_once", lands_once(before, r, after, fx)),
         (
             "landed_means_on_main",
             landed_means_on_main(before, r, after),

@@ -59,7 +59,8 @@ pub enum At {
     Sent,
     /// Came back red [`RETURNS`] times: the captain decides.
     Stuck,
-    /// Its work is on main: the session is over.
+    /// Its program is on main. The session is over, unless the conductor's
+    /// check of its tasks reopens it ([`Event::Reopen`]).
     Landed,
 }
 
@@ -73,6 +74,11 @@ pub enum Move {
     Land,
     /// The session died or was replaced.
     Relaunch,
+    /// Its program landed but tasks are still open; `returns` counts a
+    /// check that found none newly done.
+    Reopen {
+        returns: u8,
+    },
 }
 
 /// The session chart. `None` when the move is not allowed from `from`.
@@ -84,6 +90,8 @@ pub fn chart(from: At, mv: Move) -> Option<At> {
         (At::Sent, Move::Back { returns }) if returns >= RETURNS => Some(At::Stuck),
         (At::Sent, Move::Back { .. }) => Some(At::Working),
         (At::Working | At::Sent | At::Stuck, Move::Relaunch) => Some(At::Working),
+        (At::Landed, Move::Reopen { returns }) if returns >= RETURNS => Some(At::Stuck),
+        (At::Landed, Move::Reopen { .. }) => Some(At::Working),
         _ => None,
     }
 }
@@ -162,6 +170,22 @@ pub enum Event {
         job: u64,
         group: Option<u64>,
     },
+    /// The job could not be done for the machine, not the work (a full
+    /// disk, a killed gate, a missing toolchain, an I/O error). No crew is
+    /// charged: the group waits, whole, until [`Event::Retry`].
+    Broken {
+        job: u64,
+        why: String,
+    },
+    /// `fw retry`: the tree is fixed; what [`Event::Broken`] held goes on.
+    Retry,
+    /// The conductor checked a landed crew's tasks and some are still open:
+    /// the session works on. `progress`: the check found a task newly done;
+    /// one that found none counts as a red answer.
+    Reopen {
+        crew: Crew,
+        progress: bool,
+    },
 }
 
 /// A logged event and the conductor process that wrote it.
@@ -206,6 +230,8 @@ pub enum Effect {
     },
     /// Read the group main's head names. Answer [`Event::Head`].
     Probe { job: u64 },
+    /// The tree broke ([`Event::Broken`]): the captain fixes it, then retries.
+    Broken { why: String },
     /// This process is not the newest: stop writing.
     Fenced,
 }
@@ -259,6 +285,8 @@ pub struct State {
     pub stage: Stage,
     /// Launches that wait for the open group's verdict.
     pub deferred: BTreeSet<Crew>,
+    /// Why the tree is broken: nothing composes until [`Event::Retry`].
+    pub held: Option<String>,
 }
 
 impl State {
@@ -420,11 +448,17 @@ impl State {
         fx.push(Effect::Tell { id, answer });
     }
 
-    /// Main has the open group: its members landed.
+    /// Main has the open group: its members landed, and their programs
+    /// are main's now.
     fn landed(&mut self, group: u64, fx: &mut Vec<Effect>) {
         self.main = Some(group);
         for id in self.open.take().map(|(_, m)| m).unwrap_or_default() {
             self.go(id.crew, Move::Land);
+            self.crews
+                .get_mut(&id.crew)
+                .expect("a launched crew")
+                .program
+                .clear();
             self.answers.insert(id, Answer::Landed);
             fx.push(Effect::Tell {
                 id,
@@ -472,8 +506,13 @@ impl State {
             | Event::Gated { job, .. }
             | Event::Rerun { job, .. }
             | Event::Blamed { job, .. }
-            | Event::Head { job, .. } => Some(*job),
-            Event::Opened | Event::Launch { .. } | Event::Send { .. } => None,
+            | Event::Head { job, .. }
+            | Event::Broken { job, .. } => Some(*job),
+            Event::Opened
+            | Event::Launch { .. }
+            | Event::Send { .. }
+            | Event::Retry
+            | Event::Reopen { .. } => None,
         }
     }
 
@@ -567,6 +606,34 @@ impl State {
                 }
                 self.settle(fx);
             }
+            Event::Broken { why, .. } => {
+                if matches!(self.stage, Stage::Advancing | Stage::Probing) {
+                    // Main may have moved: only a probe after the retry knows.
+                    self.stage = Stage::Probing;
+                } else {
+                    self.reopen();
+                    self.settle(fx);
+                }
+                self.held = Some(why.clone());
+                fx.push(Effect::Broken { why: why.clone() });
+            }
+            Event::Retry => {
+                if self.held.take().is_some() && self.stage == Stage::Probing {
+                    let job = self.next_job();
+                    fx.push(Effect::Probe { job });
+                }
+            }
+            Event::Reopen { crew, progress } => {
+                if self.at(*crew) == Some(At::Landed) {
+                    let s = self.crews.get_mut(crew).expect("a landed crew");
+                    s.returns += u8::from(!progress);
+                    let returns = s.returns;
+                    self.go(*crew, Move::Reopen { returns });
+                    if self.at(*crew) == Some(At::Stuck) {
+                        fx.push(Effect::Stuck { crew: *crew });
+                    }
+                }
+            }
             Event::Gated { .. } | Event::Blamed { .. } | Event::Head { .. } => {}
         }
     }
@@ -586,7 +653,7 @@ pub fn step(mut s: State, r: &Record) -> (State, Vec<Effect>) {
     s.process = r.by;
     let mut fx = Vec::new();
     s.apply(&r.event, &mut fx);
-    if s.stage == Stage::Idle && !s.queue.is_empty() {
+    if s.stage == Stage::Idle && s.held.is_none() && !s.queue.is_empty() {
         let members = s.queue.iter().copied().collect();
         s.compose(members, &mut fx);
     }
