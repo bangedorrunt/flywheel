@@ -35,9 +35,6 @@ use crate::treelane::{EPOCH_ENV, TreeJob, TreeLane, kill_at, to_git};
 
 /// Characters of a red answer kept in its result row.
 const REASON_CHARS: usize = 2000;
-/// How long a landed crew's session may take to end its turn before it is
-/// ended (after a restart its `fw try` asks again first).
-const ENDING_GRACE_MS: u64 = 10_000;
 
 /// Open the one tree and the crews' checkout, and start their lane.
 pub fn lane(
@@ -92,9 +89,6 @@ pub struct TreeRun {
     /// A reducer launch's resume flag, messages and tier, until the
     /// committer starts the crew.
     launches: BTreeMap<Crew, (bool, Vec<MsgId>, u8)>,
-    /// Landed crews whose turn has not ended yet: since when, and whether
-    /// their session's end waits for it.
-    ending: BTreeMap<Crew, (u64, bool)>,
     /// The plan's tasks as written (the reducer holds sessions).
     plan: Vec<TaskSpec>,
     /// Session name -> its tasks, in order.
@@ -196,7 +190,6 @@ impl TreeRun {
             ran: BTreeMap::new(),
             next_run: 0,
             launches: BTreeMap::new(),
-            ending: BTreeMap::new(),
             plan,
             packs,
             reader: cfg.state.join("reader").join(&cfg.repos[0].name),
@@ -330,10 +323,7 @@ impl Conductor {
         if *answer == Answer::Landed {
             // The session ends once its turn ends, so its `fw try` (waiting,
             // or asking again after a restart) hears the answer first.
-            self.run_mut()
-                .ending
-                .entry(id.crew)
-                .or_insert((now_ms(), false));
+            self.end_after_turn(id.crew);
         }
         let first = match answer {
             Answer::Replaced | Answer::Refused => true,
@@ -454,48 +444,6 @@ impl Conductor {
             });
         } else {
             self.tell(CAPTAIN, &text);
-        }
-    }
-
-    /// Whether ending landed crew `t`'s session waits for its turn to end
-    /// (it hears `landed` first); the end is then held until that, or the
-    /// grace.
-    pub(super) fn hold_end(&mut self, t: TaskId) -> bool {
-        match self.tree.as_mut().and_then(|r| r.ending.get_mut(&t)) {
-            Some(held) => {
-                held.1 = true;
-                true
-            }
-            None => false,
-        }
-    }
-
-    /// A landed crew's turn ended: an end held for it is due now.
-    pub(super) fn turn_ended(&mut self, t: TaskId) {
-        if self
-            .tree
-            .as_mut()
-            .and_then(|r| r.ending.remove(&t))
-            .is_some_and(|(_, due)| due)
-        {
-            self.stop_process(t);
-        }
-    }
-
-    /// At a tick: ends held past the grace are due.
-    pub(super) fn ends_past_grace(&mut self) {
-        let Some(run) = self.tree.as_mut() else {
-            return;
-        };
-        let now = now_ms();
-        let late: Vec<Crew> = run
-            .ending
-            .iter()
-            .filter(|(_, (since, _))| now.saturating_sub(*since) >= ENDING_GRACE_MS)
-            .map(|(c, _)| *c)
-            .collect();
-        for crew in late {
-            self.turn_ended(crew);
         }
     }
 

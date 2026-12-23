@@ -155,7 +155,15 @@ pub struct Conductor {
     stopped: bool,
     /// Tree mode: the committer and the crews' calls waiting on it.
     tree: Option<onetree::TreeRun>,
+    /// Crews whose work is in (`fw done`, a landing) and whose turn has not
+    /// ended yet: since when, and whether their session's end waits for it.
+    ending: BTreeMap<TaskId, (u64, bool)>,
 }
+
+/// How long a crew whose work is in may take to end its turn before its
+/// session is ended. The turn end reports what the turn spent, and in tree
+/// mode `fw try` hears its answer first (after a restart it asks again).
+const ENDING_GRACE_MS: u64 = 10_000;
 
 fn store_err(e: rusqlite::Error) -> ! {
     panic!("fw store: {e}")
@@ -352,6 +360,7 @@ impl Conductor {
             skew_ms: 0,
             stopped: false,
             tree,
+            ending: BTreeMap::new(),
         }
     }
 
@@ -604,6 +613,44 @@ impl Conductor {
                 self.tell(CAPTAIN, &text);
             }
             Effect::Notify { to, notice } => self.notify(to, &notice),
+        }
+    }
+
+    /// Crew `t`'s work is in: ending its session waits for its turn to end.
+    fn end_after_turn(&mut self, t: TaskId) {
+        self.ending.entry(t).or_insert((now_ms(), false));
+    }
+
+    /// Whether ending crew `t`'s session waits for its turn to end; the end
+    /// is then held until that, or the grace.
+    fn hold_end(&mut self, t: TaskId) -> bool {
+        match self.ending.get_mut(&t) {
+            Some(held) => {
+                held.1 = true;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Crew `t`'s turn ended: an end held for it is due now.
+    fn turn_ended(&mut self, t: TaskId) {
+        if self.ending.remove(&t).is_some_and(|(_, due)| due) {
+            self.stop_process(t);
+        }
+    }
+
+    /// At a tick: ends held past the grace are due.
+    fn ends_past_grace(&mut self) {
+        let now = now_ms();
+        let late: Vec<TaskId> = self
+            .ending
+            .iter()
+            .filter(|(_, (since, _))| now.saturating_sub(*since) >= ENDING_GRACE_MS)
+            .map(|(t, _)| *t)
+            .collect();
+        for t in late {
+            self.turn_ended(t);
         }
     }
 
@@ -1685,6 +1732,9 @@ impl Conductor {
                 self.add_spent(t, session, &result);
                 let head = self.head_of(t);
                 self.settle(session);
+                if self.live_builder(t) {
+                    self.end_after_turn(t);
+                }
                 self.post(Event::TurnDone {
                     task: t,
                     head,
@@ -1947,6 +1997,8 @@ impl Conductor {
                             );
                             self.post(Event::Capped { task: t, reset_at });
                         }
+                        // The failed turn is over.
+                        self.turn_ended(t);
                         Decision::Allow
                     }
                     _ => Decision::Allow,
@@ -2030,6 +2082,7 @@ impl Conductor {
             }
             if self.turns.get(session).is_some_and(|x| x.settled) {
                 self.turns.insert(session.to_string(), Turn::default());
+                self.turn_ended(t);
                 return Decision::Allow;
             }
             // Messages waiting in the reducer's inbox: this boundary hands them over.
@@ -2096,7 +2149,9 @@ impl Conductor {
                     }
                     return;
                 }
-                if !self.stopping.remove(&t) && self.live_builder(t) {
+                // An end held for the turn's end was asked for too.
+                let held = self.ending.remove(&t).is_some_and(|(_, due)| due);
+                if !self.stopping.remove(&t) && !held && self.live_builder(t) {
                     let why = format!("exit {code:?} signal {signal:?}");
                     self.result_row(t, "exited", &why, None, Detail::default());
                     self.pending.push_back(Event::TurnEmpty { task: t });
@@ -2552,7 +2607,8 @@ mod tests {
         assert!(a.env.contains(&("FW_SESSION".into(), a.session.clone())));
         let (sa, sb) = (launched[0].0.clone(), launched[1].0.clone());
 
-        // a starts, finishes: its process ends and its gate runs.
+        // a starts, finishes: its gate runs, and its process ends once its
+        // turn ends (which reports what the turn spent).
         for (s, pid) in [(&sa, 4_000_001), (&sb, 4_000_002)] {
             let report = ExecReport::Started { pid };
             ok(
@@ -2572,16 +2628,23 @@ mod tests {
             },
         );
         let jobs = fake.take();
+        let [Job::Gate(g)] = &jobs[..] else {
+            panic!("only the gate job")
+        };
+        let turn_end = Request::Hook {
+            session: sa.clone(),
+            event: "turn-end".into(),
+            arg: None,
+            payload: json!({"calls": 2}),
+        };
+        assert_eq!(ok(&mut c, turn_end), json!({}));
         assert!(matches!(
-            jobs[0],
-            Job::Proc(ProcJob::Stop {
+            fake.take()[..],
+            [Job::Proc(ProcJob::Stop {
                 pgid: Some(4_000_001),
                 ..
-            })
+            })]
         ));
-        let Job::Gate(g) = &jobs[1] else {
-            panic!("gate job")
-        };
         assert_eq!(
             (g.task, g.generation, g.slot, g.onto.as_str()),
             (0, 0, 0, main.as_str())
