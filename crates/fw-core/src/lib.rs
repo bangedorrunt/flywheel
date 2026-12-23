@@ -39,8 +39,9 @@
 //! - [`trace`]: export a run as JSONL in `spec/conductor`'s trace format.
 //! - [`tree`]: phase 4's one tree. [`tree::step`]`(tree::State, &tree::Record)`
 //!   is the committer as a fold of fw's event log (compose, gate, rerun alone,
-//!   blame, advance, probe), [`tree::rules`] its seven rules, [`tree::trace`]
-//!   its export to `spec/onetree/one_tree.spock`.
+//!   blame, advance, probe; a tree the machine broke waits for a retry; a
+//!   landed crew whose tasks are still open is reopened), [`tree::rules`] its
+//!   seven rules, [`tree::trace`] its export to `spec/onetree/one_tree.spock`.
 //! - [`pack::pack`]`(&[TaskSpec], &done, limit) -> Vec<Pack>`: ready tasks into
 //!   crew sessions of up to [`pack::SESSION_LINES`] lines (Weave `size`).
 
