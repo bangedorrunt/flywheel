@@ -2091,7 +2091,7 @@ fn a_red_batch_rolls_back_the_culprit_and_requeues_the_rest() {
     write(&fw.root.join("fw.toml"), &toml.replace("PROOF", &proof));
     let plan = std::fs::read_to_string(fw.root.join("plan.weave")).unwrap();
     let verify = format!(
-        "cargo test -q && ! {{ test -e {} && grep -rq PROOF-FAIL tests; }}",
+        "cargo test && ! {{ test -e {} && grep -rq PROOF-FAIL tests; }}",
         fw.flag("proof")
     );
     write(

@@ -1048,6 +1048,7 @@ impl Conductor {
             touches: spec.touches.clone(),
             exec: self.exec(self.gate_log(t)),
             tests,
+            require_new_test: self.cfg.require_new_test,
         });
     }
 
@@ -2631,6 +2632,8 @@ mod tests {
         let [Job::Gate(g)] = &jobs[..] else {
             panic!("only the gate job")
         };
+        // A pass must have run a test the work adds or changes, by default.
+        assert!(g.require_new_test);
         let turn_end = Request::Hook {
             session: sa.clone(),
             event: "turn-end".into(),
@@ -3775,6 +3778,7 @@ mod tests {
             timed_out: false,
             duration: std::time::Duration::from_secs(1),
             tests: Some(0),
+            passed: Vec::new(),
             tail: "error[E0425]: cannot find value `x`".into(),
         };
         let red = fw_git::gate::GateResult {

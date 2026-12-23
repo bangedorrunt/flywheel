@@ -9,7 +9,8 @@ use std::process::Command;
 use std::time::{Duration, Instant, SystemTime};
 
 use fw_git::gate::{
-    Cancel, Exec, Gate, GateResult, Refusal, TestCounter, expand_globs, gate, run_output,
+    Cancel, Exec, Gate, GateResult, Refusal, TestCounter, changed_tests, expand_globs, gate,
+    passed_tests, run_output,
 };
 use fw_git::queue::{Batch, Merged, Queue, Rebase};
 use fw_git::slots::{Pool, Repo};
@@ -133,6 +134,7 @@ fn gate_with(
             exec: &exec,
             claim,
             tests,
+            require_new_test: false,
         },
     )
     .unwrap()
@@ -158,6 +160,78 @@ fn gate_passes_a_real_change() {
     assert_eq!(r.head, sh(&dir, "git rev-parse HEAD"));
     assert_eq!(r.base, sh(&dir, "git rev-parse main"));
     assert!(r.runs[0].tail.contains("test result: ok. 3 passed"));
+}
+
+/// The tests a diff adds or changes, by function name: a changed body, a new
+/// test, an attribute with a path, a Python test; not an untouched test or
+/// a changed helper.
+#[test]
+fn changed_tests_are_the_ones_the_diff_adds_or_touches() {
+    let changed_lib = "#[test]\nfn a() {\n    assert!(true);\n}\n\n#[test]\nfn b() {\n    assert_eq!(2, 2);\n}\n\n\
+        fn helper() -> u8 {\n    1\n}\n\n#[cfg(test)]\nmod tests {\n    #[tokio::test]\n    async fn d() {\n        \
+        let s = \"}\";\n        assert_eq!(s, \"}\");\n    }\n\n    #[test]\n    #[should_panic]\n    fn e() {\n        \
+        panic!(\"{{\");\n    }\n}\n";
+    let (_tmp, dir) = task_repo("src/lib.rs", changed_lib);
+    commit(
+        &dir,
+        "py/test_x.py",
+        "def test_f():\n    assert True\n\nx = 1\n",
+        "py",
+    );
+    let names = changed_tests(&dir, MAIN, "HEAD").unwrap();
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    assert_eq!(names, ["b", "d", "e", "test_f"]);
+    // A test whose only change is a deleted line counts too.
+    let base = sh(&dir, "git rev-parse HEAD");
+    commit(
+        &dir,
+        "src/lib.rs",
+        &changed_lib.replace("        let s = \"}\";\n", ""),
+        "cut",
+    );
+    assert!(changed_tests(&dir, &base, "HEAD").unwrap().contains("d"));
+    assert!(changed_tests(&dir, "HEAD", "HEAD").unwrap().is_empty());
+}
+
+#[test]
+fn passed_tests_are_cargos_ok_lines() {
+    let out = "running 3 tests\ntest a ... ok\ntest m::tests::b ... FAILED\n\
+        test m::c - should panic ... ok\ntest d ... ignored\ntest result: ok. 2 passed\n";
+    assert_eq!(passed_tests(out), ["a", "m::c"]);
+}
+
+/// With `require_new_test`, a green verify that ran only tests the diff did
+/// not add or change is refused, saying so; one that ran a new test passes.
+#[test]
+fn a_gate_needs_a_new_or_changed_test_to_have_run() {
+    let (_tmp, dir) = task_repo(
+        "src/lib.rs",
+        &format!("{LIB}\n#[cfg(test)]\nmod tests {{\n    #[test]\n    fn c() {{}}\n}}\n"),
+    );
+    let exec = exec(Duration::from_secs(20));
+    let gate_ran = |verify: &str| {
+        gate(
+            &dir,
+            MAIN,
+            &Gate {
+                verify,
+                exec: &exec,
+                claim: &claim(&["src/lib.rs"]),
+                tests: &TestCounter::cargo(),
+                require_new_test: true,
+            },
+        )
+        .unwrap()
+    };
+    let old = gate_ran("echo 'test a ... ok'; echo 'test result: ok. 1 passed'");
+    assert_eq!(old.reason, Some(Refusal::NoNewTest));
+    assert!(
+        Refusal::NoNewTest
+            .to_string()
+            .contains("no new or changed test ran")
+    );
+    let new = gate_ran("echo 'test tests::c ... ok'; echo 'test result: ok. 1 passed'");
+    assert!(new.pass(), "{new:?}");
 }
 
 #[test]
@@ -231,6 +305,7 @@ fn every_run_appends_its_whole_output_to_the_log() {
             exec: &ex,
             claim: &claim(&["README"]),
             tests: &TestCounter::cargo(),
+            require_new_test: false,
         },
     )
     .unwrap();
@@ -944,6 +1019,7 @@ fn cargo_gate_in_a_slot_with_the_lean_env() {
             exec: &exec,
             claim: &claimed,
             tests: &counter,
+            require_new_test: false,
         },
     )
     .unwrap();

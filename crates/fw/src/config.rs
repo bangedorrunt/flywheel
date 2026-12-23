@@ -12,6 +12,7 @@
 //! lint = "cargo clippy --workspace --all-targets -- -D warnings"  # tree mode
 //! gate_timeout = 900         # seconds
 //! tests = 'ok: (\d+) tests'  # test counter regex; cargo's by default
+//! require_new_test = true    # a pass counts only if a test the work adds or changes ran
 //! build_cap_gb = 12
 //! cap_wait = 3600            # seconds a capped crew waits when no reset time is known
 //! notify = "notify-send fw \"$FW_NOTICE\""
@@ -155,6 +156,10 @@ pub struct Config {
     #[serde(default = "default_gate_timeout")]
     pub gate_timeout: u64,
     pub tests: Option<String>,
+    /// A gate (slots) or a task's completion check (tree) counts only if a
+    /// test the work added or changed ran.
+    #[serde(default = "default_true")]
+    pub require_new_test: bool,
     #[serde(default = "default_build_cap")]
     pub build_cap_gb: u64,
     #[serde(default = "default_cap_wait")]
@@ -187,6 +192,9 @@ fn default_pane() -> PaneKind {
 }
 fn default_gate_timeout() -> u64 {
     900
+}
+fn default_true() -> bool {
+    true
 }
 fn default_build_cap() -> u64 {
     12

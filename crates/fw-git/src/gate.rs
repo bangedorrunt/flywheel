@@ -74,6 +74,8 @@ pub struct RunSummary {
     pub timed_out: bool,
     pub duration: Duration,
     pub tests: Option<u64>,
+    /// The tests it reports passed, by full name ([`passed_tests`]).
+    pub passed: Vec<String>,
     pub tail: String,
 }
 
@@ -94,6 +96,8 @@ pub enum Refusal {
     /// with no `Test-Change:` trailer in the range.
     TestsRemoved(Vec<String>),
     ZeroTests,
+    /// Every test that passed was there, unchanged, before the diff.
+    NoNewTest,
     TimedOut,
     Failed(Option<i32>),
 }
@@ -117,6 +121,7 @@ impl std::fmt::Display for Refusal {
                 list(files)
             ),
             Refusal::ZeroTests => f.write_str("the verify ran zero tests"),
+            Refusal::NoNewTest => f.write_str(NO_NEW_TEST),
             Refusal::TimedOut => f.write_str("the verify timed out"),
             Refusal::Failed(Some(code)) => write!(f, "the verify failed (exit {code})"),
             Refusal::Failed(None) => f.write_str("the verify was killed"),
@@ -124,14 +129,20 @@ impl std::fmt::Display for Refusal {
     }
 }
 
-/// What a gate checks: the verify command and the task's path claim.
+/// What a gate checks: the verify command and the task's path claim, and
+/// whether a pass must have run a test the diff adds or changes.
 #[derive(Clone, Debug)]
 pub struct Gate<'a> {
     pub verify: &'a str,
     pub exec: &'a Exec,
     pub claim: &'a BTreeSet<String>,
     pub tests: &'a TestCounter,
+    pub require_new_test: bool,
 }
+
+/// Why a pass that ran only old tests proves nothing; crews act on it.
+pub const NO_NEW_TEST: &str = "no new or changed test ran: add or change a test that proves your \
+     work, and make sure the verify runs it";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GateResult {
@@ -178,8 +189,18 @@ pub fn gate(worktree: &Path, base: &str, g: &Gate) -> Result<GateResult> {
         git(worktree, &["reset", "--hard", "--quiet", "HEAD"])?;
         git(worktree, &["clean", "-ffd", "--quiet"])?;
     }
-    result.reason = red_reason(result.runs.last().expect("one run"), true)
+    let last = result.runs.last().expect("one run");
+    result.reason = red_reason(last, true)
         .or_else(|| (!result.changed.is_empty()).then(|| Refusal::Dirty(result.changed.clone())));
+    if result.reason.is_none()
+        && g.require_new_test
+        && !ran_new_test(
+            &last.passed,
+            &changed_tests(worktree, &result.base, "HEAD")?,
+        )
+    {
+        result.reason = Some(Refusal::NoNewTest);
+    }
     Ok(result)
 }
 
@@ -308,6 +329,7 @@ pub fn run_output(
         timed_out: status.is_none(),
         duration: start.elapsed(),
         tests: tests.map(|t| t.count(&output)),
+        passed: passed_tests(&output),
         tail: all[all.len().saturating_sub(TAIL_LINES)..].join("\n"),
     };
     if let Some(log) = &exec.log {
@@ -436,4 +458,133 @@ fn flush(file: Option<(String, i64, i64)>, flagged: &mut Vec<String>) {
     {
         flagged.push(path);
     }
+}
+
+/// The full names of the tests a run reports passed: cargo's
+/// `test <name> ... ok` lines.
+pub fn passed_tests(output: &str) -> Vec<String> {
+    let re = Regex::new(r"(?m)^test (\S+) (?:- should panic )?\.\.\. ok$").expect("valid regex");
+    re.captures_iter(output).map(|c| c[1].to_owned()).collect()
+}
+
+/// Whether a passed test is one of `changed` (test function names): a full
+/// name matches by its last path segment.
+pub fn ran_new_test(passed: &[String], changed: &BTreeSet<String>) -> bool {
+    passed
+        .iter()
+        .any(|p| changed.contains(p.rsplit("::").next().unwrap_or(p)))
+}
+
+/// The test functions that `from..to` adds or changes: each test in a file
+/// at `to` with a changed line in its span (its attribute through its body).
+pub fn changed_tests(dir: &Path, from: &str, to: &str) -> Result<BTreeSet<String>> {
+    let diff = git(dir, &["diff", "-U0", "--no-renames", from, to])?;
+    let hunk = Regex::new(r"^@@ -\S+ \+(\d+)(?:,(\d+))? @@").expect("valid regex");
+    // file -> lines at `to` that changed (a deletion marks the lines around it)
+    let mut touched: Vec<(String, BTreeSet<usize>)> = Vec::new();
+    for line in diff.lines() {
+        if let Some(path) = line.strip_prefix("+++ b/") {
+            touched.push((path.to_owned(), BTreeSet::new()));
+        } else if line.starts_with("+++ ") {
+            // A deleted file has no tests left to run.
+            touched.push((String::new(), BTreeSet::new()));
+        } else if let (Some(c), Some((_, lines))) = (hunk.captures(line), touched.last_mut()) {
+            let start: usize = c[1].parse().unwrap_or(0);
+            let count: usize = c.get(2).map_or(1, |n| n.as_str().parse().unwrap_or(0));
+            if count == 0 {
+                lines.extend([start, start + 1]);
+            } else {
+                lines.extend(start..start + count);
+            }
+        }
+    }
+    let mut out = BTreeSet::new();
+    for (path, lines) in touched {
+        if path.is_empty() || lines.is_empty() {
+            continue;
+        }
+        let Ok(text) = git(dir, &["show", &format!("{to}:{path}")]) else {
+            continue;
+        };
+        for (name, span) in test_spans(&text) {
+            if lines.range(span).next().is_some() {
+                out.insert(name);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Each test function in `text`: its name and its 1-based line span. A
+/// test is a `fn` under a `#[..test]` attribute, or a `fn test_` / `def
+/// test_`; a Rust body ends where its braces balance, a Python one at the
+/// next line indented no deeper than its `def`.
+fn test_spans(text: &str) -> Vec<(String, std::ops::RangeInclusive<usize>)> {
+    let attr = Regex::new(r"^\s*#\[(\w+::)*test\b").expect("valid regex");
+    let rust_fn = Regex::new(r"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?(?:unsafe\s+)?fn\s+(\w+)")
+        .expect("valid regex");
+    let py_def = Regex::new(r"^(\s*)(?:async\s+)?def\s+(test_\w+)").expect("valid regex");
+    let lines: Vec<&str> = text.lines().collect();
+    let mut out = Vec::new();
+    let mut attr_at: Option<usize> = None;
+    for (i, line) in lines.iter().enumerate() {
+        if attr.is_match(line) {
+            attr_at.get_or_insert(i);
+            continue;
+        }
+        if let Some(c) = py_def.captures(line) {
+            let indent = c[1].len();
+            let end = lines[i + 1..]
+                .iter()
+                .position(|l| !l.trim().is_empty() && l.len() - l.trim_start().len() <= indent)
+                .map_or(lines.len(), |n| i + 1 + n);
+            out.push((c[2].to_owned(), attr_at.take().unwrap_or(i) + 1..=end));
+            continue;
+        }
+        let Some(c) = rust_fn.captures(line) else {
+            if !line.trim_start().starts_with("#[") && !line.trim().is_empty() {
+                attr_at = None;
+            }
+            continue;
+        };
+        let start = attr_at.take();
+        if start.is_none() && !c[1].starts_with("test_") {
+            continue;
+        }
+        out.push((
+            c[1].to_owned(),
+            start.unwrap_or(i) + 1..=body_end(&lines, i) + 1,
+        ));
+    }
+    out
+}
+
+/// The index of the line where the body opened at line `from` closes:
+/// braces counted outside strings and `//` comments.
+fn body_end(lines: &[&str], from: usize) -> usize {
+    let mut depth = 0i64;
+    let mut opened = false;
+    for (i, line) in lines.iter().enumerate().skip(from) {
+        let mut chars = line.chars();
+        let mut in_str = false;
+        while let Some(ch) = chars.next() {
+            match ch {
+                '\\' if in_str => {
+                    chars.next();
+                }
+                '"' => in_str = !in_str,
+                '/' if !in_str && chars.clone().next() == Some('/') => break,
+                '{' if !in_str => {
+                    depth += 1;
+                    opened = true;
+                }
+                '}' if !in_str => depth -= 1,
+                _ => {}
+            }
+        }
+        if opened && depth <= 0 {
+            return i;
+        }
+    }
+    lines.len().saturating_sub(1)
 }

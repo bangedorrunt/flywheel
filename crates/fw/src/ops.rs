@@ -174,6 +174,7 @@ pub fn open_gate(cfg: Option<Config>, base: &str, verify: Option<&str>) -> Resul
         exec: &exec,
         claim: &claim,
         tests: &tests,
+        require_new_test: cfg.as_ref().is_none_or(|c| c.require_new_test),
     };
     let r = gate::gate(Path::new(&wt), base, &g).map_err(|e| e.to_string())?;
     if let Some(run) = r.last_run() {

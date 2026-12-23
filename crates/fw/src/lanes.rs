@@ -69,6 +69,7 @@ pub struct GateJob {
     pub touches: Vec<String>,
     pub exec: Exec,
     pub tests: TestCounter,
+    pub require_new_test: bool,
 }
 
 pub enum MergeJob {
@@ -345,6 +346,7 @@ fn run_gate(pool: &Pool, j: &GateJob) -> GateOutcome {
         exec: &exec,
         claim: &claim,
         tests: &j.tests,
+        require_new_test: j.require_new_test,
     };
     // A pass is recorded for the commit that lands, the one main will hold.
     let landed = gate::gate(&wt, &j.onto, &g).and_then(|mut r| {
@@ -492,6 +494,7 @@ mod tests {
                 cancel: None,
             },
             tests: TestCounter::regex(r"(\d+) passed").unwrap(),
+            require_new_test: false,
         }
     }
 
