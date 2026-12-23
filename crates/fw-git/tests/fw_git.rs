@@ -10,10 +10,11 @@ use std::time::{Duration, Instant, SystemTime};
 
 use fw_git::gate::{
     Cancel, Exec, Gate, GateResult, Refusal, TestCounter, changed_tests, expand_globs, gate, infra,
-    passed_tests, run_output,
+    passed_tests, run_output, strip_ansi,
 };
 use fw_git::queue::{Batch, Merged, Queue, Rebase};
 use fw_git::slots::{Pool, Repo};
+use fw_git::tree::{failing_tests, locations};
 use fw_git::{Error, MAIN, NEXT, env};
 use tempfile::TempDir;
 
@@ -198,6 +199,52 @@ fn passed_tests_are_cargos_ok_lines() {
     let out = "running 3 tests\ntest a ... ok\ntest m::tests::b ... FAILED\n\
         test m::c - should panic ... ok\ntest d ... ignored\ntest result: ok. 2 passed\n";
     assert_eq!(passed_tests(out), ["a", "m::c"]);
+}
+
+/// cargo's output under `CARGO_TERM_COLOR=always`.
+const COLORED: &str = "\x1b[0m\x1b[1m\x1b[38;5;9merror[E0425]\x1b[0m\x1b[0m\x1b[1m: cannot find value `nowhere`\x1b[0m\n\
+    \x1b[0m  \x1b[0m\x1b[0m\x1b[1m\x1b[38;5;12m--> \x1b[0m\x1b[0msrc/lib.rs:10:10\x1b[0m\n\
+    test a ... \x1b[32mok\x1b[0m\n\
+    test m::c ... \x1b[31mFAILED\x1b[0m\n\
+    \x1b]8;;file:///x\x07link\x1b]8;;\x1b\\\x1b[K\n\
+    ---- m::c stdout ----\n\
+    thread 'm::c' panicked at src/m.rs:4:9:\n\
+    test result: \x1b[31mFAILED\x1b[0m. 1 passed; 1 failed\n";
+
+#[test]
+fn strip_ansi_leaves_the_plain_text() {
+    let plain = strip_ansi(COLORED);
+    assert!(!plain.contains('\x1b'), "{plain:?}");
+    assert!(
+        plain.starts_with("error[E0425]: cannot find value `nowhere`\n  --> src/lib.rs:10:10\n")
+    );
+    assert!(plain.contains("\nlink\n"));
+    assert_eq!(strip_ansi("a\x1b(Bb\x1b7c\x1b"), "abc");
+    assert_eq!(strip_ansi("plain ✓ text\n"), "plain ✓ text\n");
+}
+
+/// A run's captured output is plain text whatever colors the command
+/// printed, so every parser of it reads colored cargo output.
+#[test]
+fn a_runs_output_is_parsed_without_its_colors() {
+    let tmp = TempDir::new().unwrap();
+    fs::write(tmp.path().join("colored"), COLORED).unwrap();
+    let (run, out) = run_output(
+        tmp.path(),
+        "cat colored",
+        &exec(Duration::from_secs(20)),
+        Some(&TestCounter::cargo()),
+    )
+    .unwrap();
+    assert_eq!(out, strip_ansi(COLORED));
+    assert!(!run.tail.contains('\x1b'));
+    assert_eq!(run.passed, ["a"]);
+    assert_eq!(run.tests, Some(1));
+    assert_eq!(
+        locations(&out),
+        [("src/lib.rs".to_owned(), 10), ("src/m.rs".to_owned(), 4)]
+    );
+    assert_eq!(failing_tests(&out), ["m::c"]);
 }
 
 /// With `require_new_test`, a green verify that ran only tests the diff did

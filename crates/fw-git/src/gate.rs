@@ -322,7 +322,7 @@ pub fn run_output(
             None
         }
     };
-    let output = String::from_utf8_lossy(&reader.join().unwrap_or_default()).into_owned();
+    let output = strip_ansi(&String::from_utf8_lossy(&reader.join().unwrap_or_default()));
     let all: Vec<&str> = output.lines().collect();
     let summary = RunSummary {
         exit: status.and_then(|s| s.code()),
@@ -336,6 +336,43 @@ pub fn run_output(
         append_log(log, dir, script, &output, &summary)?;
     }
     Ok((summary, output))
+}
+
+/// `text` without its terminal escape sequences (colors, cursor moves, window
+/// titles, links), so parsers and crews see the plain text a run would print
+/// with color off: CSI `ESC [ params final`, OSC `ESC ] .. BEL|ESC \\`, and
+/// other `ESC intermediates final` sequences.
+pub fn strip_ansi(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '\x1b' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('[') => {
+                // Parameter and intermediate bytes, then one final byte.
+                while chars.next_if(|c| matches!(c, '\x20'..='\x3f')).is_some() {}
+                chars.next_if(|c| matches!(c, '\x40'..='\x7e'));
+            }
+            Some(']') => {
+                while let Some(c) = chars.next() {
+                    if c == '\x07' || (c == '\x1b' && chars.next_if_eq(&'\\').is_some()) {
+                        break;
+                    }
+                }
+            }
+            Some('\x20'..='\x2f') => {
+                while chars.next_if(|c| matches!(c, '\x20'..='\x2f')).is_some() {}
+                chars.next_if(|c| matches!(c, '\x30'..='\x7e'));
+            }
+            Some('\x30'..='\x7e') => {}
+            Some(c) => out.push(c),
+            None => {}
+        }
+    }
+    out
 }
 
 /// Appends one run to `log`: the command and folder, its whole output, how it ended.
