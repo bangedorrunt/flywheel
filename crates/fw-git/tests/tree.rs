@@ -12,7 +12,7 @@ use fw_git::program::{Edit, Fit, apply, misfits, outside_claim, parse};
 use fw_git::reader::Reader;
 use fw_git::slots::Repo;
 use fw_git::tree::{Advance, Checks, Outcome, Red, Submission, Tree, failing_tests, locations};
-use fw_git::{MAIN, rev};
+use fw_git::{Error, MAIN, rev};
 use tempfile::TempDir;
 
 const LIB: &str = "pub fn add(a: i32, b: i32) -> i32 {
@@ -61,6 +61,13 @@ fn write(dir: &Path, file: &str, text: &str) {
 
 /// A one-crate cargo repo `demo` and a tree over it with real cargo checks.
 fn setup() -> (TempDir, PathBuf, Tree) {
+    setup_with(
+        "cargo fmt --all",
+        "cargo clippy -q --all-targets -- -D warnings",
+    )
+}
+
+fn setup_with(format: &str, lint: &str) -> (TempDir, PathBuf, Tree) {
     let tmp = TempDir::new().unwrap();
     let repo = tmp.path().join("demo");
     write(
@@ -76,8 +83,8 @@ fn setup() -> (TempDir, PathBuf, Tree) {
          && git config commit.gpgsign false && git add -A && git commit -q -m init",
     );
     let checks = Checks {
-        format: "cargo fmt --all".into(),
-        lint: "cargo clippy -q --all-targets -- -D warnings".into(),
+        format: format.into(),
+        lint: lint.into(),
         test: "cargo test -q".into(),
         tests: TestCounter::cargo(),
         exec: Exec {
@@ -404,4 +411,60 @@ fn a_test_red_in_the_group_can_pass_alone() {
         .command("cargo test -q 2>&1 | grep -c only_alone")
         .unwrap();
     assert!(run.summary.ok() && run.text.trim() != "0", "{}", run.text);
+}
+
+/// After a landing, the tests each crew's own commits add or change, and a
+/// task's verify run on main as it is now, with the names of what passed.
+#[test]
+fn a_crews_tests_and_a_verify_on_main_after_a_landing() {
+    let (_tmp, repo, tree) = setup();
+    let base = rev(&repo, MAIN).unwrap();
+    let a = [edit(
+        "src/lib.rs",
+        "    use super::*;",
+        "    use super::*;\n\n    #[test]\n    fn adds_both_ways() {\n        assert_eq!(add(1, 2), add(2, 1));\n    }",
+    )];
+    let b = [edit("src/lib.rs", "    a * b", "    b * a")];
+    let group = tree.compose(MAIN, &[sub("a", &a), sub("b", &b)]).unwrap();
+    assert!(matches!(
+        tree.advance(&group.base, &group.head, 1).unwrap(),
+        Advance::Landed(_)
+    ));
+    let names = |crew| tree.crew_tests(&base, MAIN, crew).unwrap();
+    assert_eq!(
+        names("a").into_iter().collect::<Vec<_>>(),
+        ["adds_both_ways"]
+    );
+    assert!(names("b").is_empty());
+    let run = tree.verify_at(MAIN, "cargo test").unwrap();
+    assert!(run.ok(), "{run:?}");
+    assert!(run.passed.contains(&"tests::adds_both_ways".to_string()));
+    let red = tree
+        .verify_at(MAIN, "echo 'test result: FAILED. 0 passed'; exit 1")
+        .unwrap();
+    assert_eq!(red.exit, Some(1));
+    assert_eq!(
+        fw_git::gate::dirty(&tree.path()).unwrap(),
+        Vec::<String>::new()
+    );
+}
+
+/// A gate the machine fails (a full disk at the lint, a test killed by
+/// signal 9) is an infrastructure error, not a red of the group.
+#[test]
+fn a_gate_the_machine_fails_is_not_red() {
+    let (_tmp, _repo, tree) = setup_with(
+        "",
+        "echo 'error: failed to write: No space left on device (os error 28)'; exit 101",
+    );
+    let group = tree.compose(MAIN, &[]).unwrap();
+    match tree.gate(&group) {
+        Err(Error::Infra(why)) => assert!(why.contains("No space left on device"), "{why}"),
+        other => panic!("{other:?}"),
+    }
+    let (_tmp, _repo, tree) = setup_with("", "true");
+    match tree.verify_at(MAIN, "sh -c 'kill -9 $$'") {
+        Err(Error::Infra(why)) => assert!(why.contains("signal 9"), "{why}"),
+        other => panic!("{other:?}"),
+    }
 }

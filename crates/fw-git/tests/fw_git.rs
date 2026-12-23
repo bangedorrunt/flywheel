@@ -9,7 +9,7 @@ use std::process::Command;
 use std::time::{Duration, Instant, SystemTime};
 
 use fw_git::gate::{
-    Cancel, Exec, Gate, GateResult, Refusal, TestCounter, changed_tests, expand_globs, gate,
+    Cancel, Exec, Gate, GateResult, Refusal, TestCounter, changed_tests, expand_globs, gate, infra,
     passed_tests, run_output,
 };
 use fw_git::queue::{Batch, Merged, Queue, Rebase};
@@ -232,6 +232,32 @@ fn a_gate_needs_a_new_or_changed_test_to_have_run() {
     );
     let new = gate_ran("echo 'test tests::c ... ok'; echo 'test result: ok. 1 passed'");
     assert!(new.pass(), "{new:?}");
+}
+
+/// Runs the machine failed are told from runs the work failed.
+#[test]
+fn infra_names_what_the_machine_failed() {
+    let tmp = TempDir::new().unwrap();
+    let run = |script: &str| {
+        let (run, out) =
+            run_output(tmp.path(), script, &exec(Duration::from_secs(20)), None).unwrap();
+        infra(&run, &out)
+    };
+    let full =
+        run("echo 'error: could not write: No space left on device (os error 28)'; exit 101");
+    assert!(full.unwrap().contains("No space left on device"));
+    assert!(
+        run("sh -c 'kill -9 $$'; exit $?")
+            .unwrap()
+            .contains("signal 9")
+    );
+    assert!(run("no-such-tool-here").is_some());
+    assert_eq!(run("echo 'assertion failed'; exit 101"), None);
+    assert_eq!(
+        run("echo 'No space left on device'"),
+        None,
+        "a pass is the work's"
+    );
 }
 
 #[test]

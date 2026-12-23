@@ -467,6 +467,39 @@ pub fn passed_tests(output: &str) -> Vec<String> {
     re.captures_iter(output).map(|c| c[1].to_owned()).collect()
 }
 
+/// Output that says the machine failed the run, not the work in it.
+const INFRA: &[&str] = &[
+    "No space left on device",
+    "Disk quota exceeded",
+    "Input/output error",
+    "Read-only file system",
+    "Cannot allocate memory",
+    "memory allocation of",
+    "out of memory",
+    "(signal: 9, SIGKILL",
+    "could not choose a version of",
+    "is not installed",
+    "command not found",
+];
+
+/// Why a red run is the machine's failure and not the work's: a full disk,
+/// an I/O error, a kill by signal 9 or the out-of-memory killer, a missing
+/// toolchain or command. `None` for a run that passed or failed on its own.
+pub fn infra(run: &RunSummary, output: &str) -> Option<String> {
+    if run.ok() || run.timed_out {
+        return None;
+    }
+    if let Some(line) = output.lines().find(|l| INFRA.iter().any(|m| l.contains(m))) {
+        return Some(line.trim().chars().take(300).collect());
+    }
+    match run.exit {
+        None => Some("killed by a signal".into()),
+        Some(137) => Some("killed by signal 9 (out of memory?)".into()),
+        Some(127) => Some("a command was not found (exit 127)".into()),
+        Some(_) => None,
+    }
+}
+
 /// Whether a passed test is one of `changed` (test function names): a full
 /// name matches by its last path segment.
 pub fn ran_new_test(passed: &[String], changed: &BTreeSet<String>) -> bool {

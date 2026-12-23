@@ -38,6 +38,8 @@ pub enum Error {
         commits: Vec<String>,
     },
     Invalid(String),
+    /// The machine failed the run, not the work in it ([`gate::infra`]).
+    Infra(String),
 }
 
 impl fmt::Display for Error {
@@ -55,6 +57,7 @@ impl fmt::Display for Error {
                 commits.join(" ")
             ),
             Error::Invalid(msg) => f.write_str(msg),
+            Error::Infra(why) => write!(f, "the machine failed, not the work: {why}"),
         }
     }
 }

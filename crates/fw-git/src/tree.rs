@@ -9,12 +9,15 @@
 //! commit carries the group number, and [`Tree::probe`] reads it back after a
 //! crash. Which crews leave a red group is the caller's decision.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use regex_lite::Regex;
 
-use crate::gate::{Cancel, Exec, RunSummary, TestCounter, dirty, run_output, tests_removed};
+use crate::gate::{
+    Cancel, Exec, RunSummary, TestCounter, changed_tests, dirty, infra, run_output, tests_removed,
+};
 use crate::program::{Edit, Fit, apply_with};
 use crate::slots::Repo;
 use crate::{
@@ -180,7 +183,9 @@ impl Tree {
             std::fs::write(p, text)?;
         }
         if !self.checks.format.is_empty() {
-            let (run, text) = run_output(&wt, &self.checks.format, &self.checks.exec, None)?;
+            let (run, text) = self.run(&self.checks.format, None).inspect_err(|_| {
+                let _ = reset(&wt);
+            })?;
             if !run.ok() {
                 reset(&wt)?;
                 return Ok(Outcome::Unformatted(text));
@@ -228,20 +233,22 @@ impl Tree {
             return Ok(Some(Red::TestsRemoved(removed)));
         }
         if !ch.format.is_empty() {
-            run_output(&wt, &ch.format, &ch.exec, None)?;
+            self.run(&ch.format, None)?;
             let changed = dirty(&wt)?;
             if !changed.is_empty() {
                 reset(&wt)?;
                 return Ok(Some(Red::Format(changed)));
             }
         }
-        let (summary, text) = run_output(&wt, &ch.lint, &ch.exec, None)?;
+        let lint = self.run(&ch.lint, None);
         reset(&wt)?;
+        let (summary, text) = lint?;
         if !summary.ok() {
             return Ok(Some(Red::Lint(Output { summary, text })));
         }
-        let (summary, text) = run_output(&wt, &ch.test, &ch.exec, Some(&ch.tests))?;
+        let test = self.run(&ch.test, Some(&ch.tests));
         reset(&wt)?;
+        let (summary, text) = test?;
         let zero = summary.tests == Some(0);
         let out = Output { summary, text };
         Ok(if !out.summary.ok() {
@@ -256,11 +263,69 @@ impl Tree {
     /// Runs one test by its full name (as a failure prints it) on the tree as
     /// it is; true when it passes and ran at least once.
     pub fn rerun_alone(&self, test: &str) -> Result<bool> {
-        let (wt, ch) = (self.path(), &self.checks);
+        let ch = &self.checks;
         let script = format!("{} -- --exact {}", ch.test, quote(test));
-        let (run, _) = run_output(&wt, &script, &ch.exec, Some(&ch.tests))?;
-        reset(&wt)?;
+        let run = self.run(&script, Some(&ch.tests));
+        reset(&self.path())?;
+        let (run, _) = run?;
         Ok(run.ok() && run.tests.unwrap_or(0) > 0)
+    }
+
+    /// Runs `script` in the first repo's worktree; a red run the machine
+    /// failed ([`infra`]) is [`Error::Infra`], not a red of the work.
+    fn run(&self, script: &str, tests: Option<&TestCounter>) -> Result<(RunSummary, String)> {
+        let (run, text) = run_output(&self.path(), script, &self.checks.exec, tests)?;
+        match infra(&run, &text) {
+            Some(why) => Err(Error::Infra(why)),
+            None => Ok((run, text)),
+        }
+    }
+
+    /// Runs a task's verify on `main` (a rev of the first repo; the others
+    /// at their `main`), once more when red, and puts the tree back. The
+    /// last run counts.
+    pub fn verify_at(&self, main: &str, script: &str) -> Result<RunSummary> {
+        let wt = self.path();
+        sync(&wt, &rev(&wt, main)?)?;
+        for repo in &self.repos[1..] {
+            sync(&self.dir.join(&repo.name), MAIN)?;
+        }
+        let tests = Some(&self.checks.tests);
+        let mut last = None;
+        for _ in 0..2 {
+            let run = self.run(script, tests);
+            reset(&wt)?;
+            let (run, _) = run?;
+            let green = run.ok() && run.tests != Some(0);
+            last = Some(run);
+            if green {
+                break;
+            }
+        }
+        Ok(last.expect("one run"))
+    }
+
+    /// The test functions `crew`'s commits between `base` and `main` add or
+    /// change: its commits carry its name in their `Fw-Crew` trailer.
+    pub fn crew_tests(&self, base: &str, main: &str, crew: &str) -> Result<BTreeSet<String>> {
+        let repo = &self.repos[0].path;
+        let log = git(
+            repo,
+            &[
+                "log",
+                "--format=%H %(trailers:key=Fw-Crew,valueonly,separator=)",
+                &format!("{base}..{main}"),
+            ],
+        )?;
+        let mut out = BTreeSet::new();
+        for line in log.lines() {
+            if let Some((sha, who)) = line.split_once(' ')
+                && who.trim() == crew
+            {
+                out.extend(changed_tests(repo, &format!("{sha}^"), sha)?);
+            }
+        }
+        Ok(out)
     }
 
     /// Runs `script` in the tree as it is (`fw run`), then puts it back.
